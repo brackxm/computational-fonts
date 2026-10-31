@@ -29,6 +29,7 @@ class Limits:
     max_steps: int = 16  # basic-block transitions per invocation, including entry
     max_call_depth: int = 3
     max_memory_bytes: int = 64
+    max_dynamic_alloca_bytes: int = 16
     max_gates: int = 24000
     max_lowered_instructions: int = 20000
     max_indirect_targets: int = 16
@@ -36,7 +37,7 @@ class Limits:
 
     def __post_init__(self):
         for name, maximum in [('max_steps', 128), ('max_call_depth', 8),
-                              ('max_memory_bytes', 4096), ('max_gates', 32000),
+                              ('max_memory_bytes', 4096), ('max_dynamic_alloca_bytes',4096), ('max_gates', 32000),
                               ('max_lowered_instructions', 1000000), ('max_indirect_targets',256),
                               ('max_initializers',256)]:
             value = getattr(self, name)
@@ -84,8 +85,8 @@ def split_top(text):
 
 
 def integer_width(typ):
-    match = re.fullmatch(r'i(1|8|16|32|64)', str(typ))
-    if not match: raise LLVMError(f'unsupported integer type: {typ}')
+    match = re.fullmatch(r'i([1-9][0-9]*)', str(typ))
+    if not match or not 1<=int(match[1])<=128: raise LLVMError(f'unsupported integer type: {typ}')
     return int(match[1])
 
 
@@ -139,10 +140,32 @@ def call_parts(inst):
         elif text[end]=='(': depth += 1
         elif text[end]==')': depth -= 1
         if depth==0:
-            if re.search(r'(?:^|\s)\[',text[end+1:]): raise LLVMError('call operand bundles are unsupported')
+            bundles = []
+            tail = text[end+1:]
+            opening = re.search(r'\[',mask_strings(tail))
+            if opening:
+                callee = list(inst.operands)[-1]
+                if callee.value_kind.name!='function' or callee.name!='llvm.assume':
+                    raise LLVMError('call operand bundles are supported only on llvm.assume')
+                depth,quoted,escape = 1,False,False
+                for close in range(opening.end(),len(tail)):
+                    char = tail[close]
+                    if quoted:
+                        if escape: escape = False
+                        elif char=='\\': escape = True
+                        elif char=='"': quoted = False
+                    elif char=='"': quoted = True
+                    elif char=='[': depth += 1
+                    elif char==']': depth -= 1
+                    if depth==0: break
+                if depth: raise LLVMError('unterminated call operand bundles')
+                for bundle in split_top(tail[opening.end():close]):
+                    match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"\((.*)\)',bundle,re.S)
+                    if not match: raise LLVMError('unsupported call operand bundle syntax')
+                    bundles.append((match[1],split_top(match[2]) if match[2].strip() else []))
             prefix = text[:callee_start]
             if '...' in syntax_text(prefix): raise LLVMError('variadic call sites are unsupported')
-            return prefix,split_top(text[start:end]) if text[start:end].strip() else []
+            return prefix,split_top(text[start:end]) if text[start:end].strip() else [],bundles
     raise LLVMError('unsupported call syntax')
 
 
@@ -175,13 +198,24 @@ def calling_convention(text):
 
 
 def intrinsic_kind(name):
-    if re.fullmatch(r'llvm\.(?:[su](?:min|max)|ctpop|ctlz|cttz|abs|fshl|fshr)\.i(?:1|8|16|32|64)',name): return 'scalar'
-    if re.fullmatch(r'llvm\.[su](?:add|sub|mul)\.with\.overflow\.i(?:1|8|16|32|64)',name): return 'overflow'
-    if re.fullmatch(r'llvm\.[su](?:add|sub|shl)\.sat\.i(?:1|8|16|32|64)',name): return 'saturation'
+    scalar = re.fullmatch(r'llvm\.([su](?:min|max)|ctpop|ctlz|cttz|abs|fshl|fshr|bitreverse|bswap|expect|expect\.with\.probability)\.i([1-9][0-9]*)',name)
+    if scalar and 1<=int(scalar[2])<=128:
+        if scalar[1]=='bswap' and int(scalar[2])%16: return None
+        return {'expect':'expect','expect.with.probability':'expect_probability'}.get(scalar[1],'scalar')
+    if name=='llvm.assume': return 'assume'
+    if name in ('llvm.stacksave.p0','llvm.stackrestore.p0'): return 'stack'
+    if re.fullmatch(r'llvm\.objectsize\.i(?:32|64)\.p0',name): return 'objectsize'
+    overflow = re.fullmatch(r'llvm\.[su](?:add|sub|mul)\.with\.overflow\.i([1-9][0-9]*)',name)
+    if overflow and 1<=int(overflow[1])<=128: return 'overflow'
+    saturation = re.fullmatch(r'llvm\.[su](?:add|sub|shl)\.sat\.i([1-9][0-9]*)',name)
+    if saturation and 1<=int(saturation[1])<=128: return 'saturation'
     if re.fullmatch(r'llvm\.lifetime\.(?:start|end)\.p0',name): return 'lifetime'
     if re.fullmatch(r'llvm\.(?:memcpy(?:\.inline)?|memmove)\.p0\.p0\.i(?:32|64)',name): return 'memory'
     if re.fullmatch(r'llvm\.memset(?:\.inline)?\.p0\.i(?:32|64)',name): return 'memory'
     return None
+
+
+CHECKED_MEMORY = {'__memcpy_chk':'memcpy','__memmove_chk':'memmove','__memset_chk':'memset'}
 
 
 def abi_attribute(parameter):
@@ -227,11 +261,35 @@ class Lowering:
         self.aliases = {}
         self.used_aliases = set()
         self.metadata_nodes = {}
-        for line in str(module).splitlines():
+        module_text = str(module)
+        for line in module_text.splitlines():
             alias = re.fullmatch(r'(@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = ((?:[a-z_]+(?:\([^)]*\))?\s+)*)alias (.*)',line)
             if alias: self.aliases[self.global_name(alias[1])] = (alias[2],split_top(alias[3]))
             node = re.fullmatch(r'!(\d+) = (?:distinct )?!\{(.*)\}',line)
             if node: self.metadata_nodes[node[1]] = split_top(node[2]) if node[2].strip() else []
+        # LLVMPrintValueToString assigns metadata slots in a function's scope;
+        # those numbers need not match LLVMPrintModuleToString. Match tagged
+        # instructions in order against their module-level spelling, allowing
+        # only metadata numbers to differ. Quoted strings remain literal.
+        self.metadata_texts = {}
+        bodies = re.findall(r'^define [^\n]*\n(.*?)^}',module_text,re.M|re.S)
+        definitions = [f for f in module.functions if not f.is_declaration]
+        if len(bodies)!=len(definitions): raise LLVMError('cannot resolve canonical function metadata')
+        for function,body in zip(definitions,bodies):
+            cursor = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if not metadata_tags(inst): continue
+                    text = str(inst).strip()
+                    pattern,position = [],0
+                    for slot in re.finditer(r'!\d+',mask_strings(text)):
+                        pattern.extend((re.escape(text[position:slot.start()]),r'!\d+'))
+                        position = slot.end()
+                    pattern.append(re.escape(text[position:]))
+                    match = re.compile(r'^  '+''.join(pattern),re.M).search(body,cursor)
+                    if not match: raise LLVMError('cannot resolve canonical instruction metadata')
+                    self.metadata_texts[inst] = match[0]
+                    cursor = match.end()
         self.function_ids = {name:0x80000000+i for i,name in enumerate(self.functions,1)}
         self.function_headers = {}
         self.function_signatures = {}
@@ -243,6 +301,8 @@ class Lowering:
         self.indirect_calls = {}
         self.call_targets = {}
         self.callee_constraints = {}
+        self.result_contracts = {}
+        self.assumptions = {}
         self.initializers = []
         self.global_pointers = {}
         self.global_initializing = set()
@@ -250,6 +310,9 @@ class Lowering:
         self.pointer_memory_used = False
         self.memory = {}  # allocation -> list[Scalar byte]; all values are wires
         self.object_sizes = {}  # Retain bounds after frame deallocation for pointer arithmetic.
+        self.stack_live = {}
+        self.stack_saves = {}
+        self.pointer_cases = {}  # Optional bounded static size-analysis facts.
         self.readonly = set()
         self.alive = {}
         self.lifetime_allocas = set()
@@ -285,8 +348,11 @@ class Lowering:
         if isinstance(yes, tuple): return tuple(self.mux(condition, a, b) for a,b in zip(yes,no))
         poison = c.MUX(condition, yes.poison, no.poison)
         if isinstance(yes, Pointer):
-            return Pointer(c.mux(condition, yes.object, no.object),
-                           c.mux(condition, yes.offset, no.offset), poison)
+            pointer = Pointer(c.mux(condition, yes.object, no.object),
+                              c.mux(condition, yes.offset, no.offset), poison)
+            a,b = self.pointer_facts(yes),self.pointer_facts(no)
+            if a is not None and b is not None: self.record_pointer_facts(pointer,a|b)
+            return pointer
         provenance = None
         if yes.provenance is not None or no.provenance is not None:
             empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
@@ -294,6 +360,18 @@ class Lowering:
             provenance = PointerByte(self.mux(condition,a.pointer,b.pointer),
                                      c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid))
         return Scalar(c.mux(condition, yes.value, no.value), poison,provenance)
+
+    def pointer_facts(self, pointer):
+        if pointer.poison==1: return frozenset()
+        identity,offset = self.c.known(pointer.object),self.c.known(pointer.offset)
+        if identity is not None and offset is not None: return frozenset(((identity,offset),))
+        return self.pointer_cases.get((pointer.object.bits,pointer.offset.bits,pointer.poison))
+
+    def record_pointer_facts(self, pointer, cases):
+        # Losing precision is legal for a static objectsize query: use its
+        # specified unknown-size sentinel instead of expanding arbitrary sets.
+        if len(cases)<=256:
+            self.pointer_cases[(pointer.object.bits,pointer.offset.bits,pointer.poison)] = frozenset(cases)
 
     def zero(self, typ, poison=0, _budget=None, _depth=0):
         if _budget is None: _budget = [0]
@@ -422,7 +500,7 @@ class Lowering:
 
     def call_signature(self, inst):
         operands = list(inst.operands)
-        prefix,parameters = call_parts(inst)
+        prefix,parameters,_ = call_parts(inst)
         return inst.type,tuple(x.type for x in operands[:-1]),calling_convention(prefix),False,tuple(map(abi_attribute,parameters))
 
     def abi_type(self, attribute):
@@ -467,7 +545,7 @@ class Lowering:
         raise LLVMError(f'symbol is not a defined function base: {symbol_spelling(name)}')
 
     def callee_constraint(self, inst):
-        attachment = next(part for part in split_top(rhs_text(inst)) if part.startswith('!callees '))
+        attachment = next(part for part in split_top(self.metadata_texts[inst]) if part.startswith('!callees '))
         match = re.fullmatch(r'!callees !(\d+)',attachment)
         if not match or match[1] not in self.metadata_nodes: raise LLVMError('unsupported !callees metadata node')
         names = set()
@@ -478,6 +556,96 @@ class Lowering:
             self.function_pointer(name)
             names.add(name)
         return names
+
+    def metadata_values(self, inst, tag):
+        attachment = next(part for part in split_top(self.metadata_texts[inst]) if part.startswith(tag+' '))
+        match = re.fullmatch(re.escape(tag)+r' !(\d+)',attachment)
+        if not match or match[1] not in self.metadata_nodes:
+            raise LLVMError(f'unsupported {tag} metadata node')
+        return self.metadata_nodes[match[1]]
+
+    def metadata_contracts(self, inst):
+        if inst in self.result_contracts: return self.result_contracts[inst]
+        tags = metadata_tags(inst)
+        intervals,attributes = [],[]
+        if '!range' in tags:
+            integer_width(inst.type)
+            bounds = [self.constant(inst.type,self.untyped(inst.type,x)).value for x in self.metadata_values(inst,'!range')]
+            intervals = list(zip(bounds[::2],bounds[1::2]))
+        for tag in ('!nonnull','!align','!dereferenceable','!dereferenceable_or_null'):
+            if tag not in tags: continue
+            attribute = tag[1:]
+            if tag!='!nonnull':
+                item = self.metadata_values(inst,tag)[0]
+                number = self.c.known(self.constant(self.typed_source('i64'),self.untyped(self.typed_source('i64'),item)).value)
+                if tag!='!align' and not number: raise LLVMError('dereferenceability metadata requires a positive byte count')
+                attribute += (' '+str(number)) if tag=='!align' else f'({number})'
+            attributes.append(attribute)
+        contracts = intervals,attributes,'!noundef' in tags
+        self.result_contracts[inst] = contracts
+        return contracts
+
+    def result_metadata(self, inst, data, active):
+        """Apply promises to the loaded/called result, before any noundef check."""
+        intervals,attributes,noundef = self.metadata_contracts(inst)
+        if intervals:
+            valid = 0
+            for lo,hi in intervals:
+                ge = self.c.NOT(self.c.lt(data.value,lo))
+                lt = self.c.lt(data.value,hi)
+                interval = (self.c.AND(ge,lt) if self.c.known(lo)<self.c.known(hi) else self.c.OR(ge,lt))
+                valid = self.c.OR(valid,interval)
+            data = self.add_poison(data,self.c.NOT(valid))
+        for attribute in attributes:
+            data = self.call_argument(data,attribute,active)
+        if noundef: self.flag('trap.undefined_behavior',self.any_poison(data),active)
+        return data
+
+    def assumption_bundles(self, inst):
+        """Validate the supported, bounded parameter-like assume contracts."""
+        if inst in self.assumptions: return self.assumptions[inst]
+        _,parameters,bundles = call_parts(inst)
+        operands = list(inst.operands)[len(parameters):-1]
+        contracts,position = [],0
+        for spelling,arguments in bundles:
+            try: tag = self.llvm_bytes(spelling).decode('ascii')
+            except UnicodeError: raise LLVMError('unsupported llvm.assume operand bundle encoding') from None
+            values = operands[position:position+len(arguments)]
+            position += len(arguments)
+            if tag=='noundef' and len(values)==1:
+                contracts.append((tag,values[0],None,None))
+                continue
+            count = {'nonnull':(1,), 'align':(2,3), 'dereferenceable':(2,), 'dereferenceable_or_null':(2,)}
+            if tag not in count or len(values) not in count[tag] or str(values[0].type)!='ptr':
+                raise LLVMError(f'unsupported llvm.assume operand bundle: {spelling}')
+            numbers = []
+            for value in values[1:]:
+                if value.value_kind.name!='constant_int':
+                    raise LLVMError('llvm.assume bundle sizes, alignments and offsets must be constant integers')
+                integer_width(value.type)
+                numbers.append(value.get_constant_value())
+            if tag=='align' and (not 1<=numbers[0]<=1<<32 or numbers[0]&(numbers[0]-1)):
+                raise LLVMError('llvm.assume alignment must be a power of two up to 2^32')
+            if tag.startswith('dereferenceable') and not numbers[0]:
+                raise LLVMError('llvm.assume dereferenceability requires a positive byte count')
+            if tag.startswith('dereferenceable') and numbers[0] >= 1<<64:
+                raise LLVMError('llvm.assume dereferenceability byte count must fit in 64 bits')
+            contracts.append((tag,values[0],numbers[0] if numbers else None,numbers[1] if len(numbers)>1 else None))
+        self.assumptions[inst] = contracts
+        return contracts
+
+    def apply_assumptions(self, inst, env, active):
+        for tag,operand,number,offset in self.assumption_bundles(inst):
+            value = self.operand(operand,env)
+            if tag=='noundef': checked = value
+            elif tag=='align':
+                if offset is not None:
+                    value = Pointer(value.object,self.c.add(value.offset,self.c.const(offset,64),True),value.poison)
+                checked = self.call_argument(value,'align '+str(number),active)
+            else:
+                attribute = tag if tag=='nonnull' else f'{tag}({number})'
+                checked = self.call_argument(value,attribute,active)
+            self.flag('trap.undefined_behavior',self.any_poison(checked),active)
 
     def global_definition(self, value):
         text = re.sub(r'^@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(value))
@@ -632,6 +800,14 @@ class Lowering:
         bits = value.bits
         return Value(bits[:width] + ((bits[-1] if signed else 0),)*max(0,width-len(bits)))
 
+    def shift(self, op, value, amount):
+        """Embed an odd-width shift in the existing power-of-two shifter."""
+        width = value.width
+        if width&(width-1)==0: return self.c.shift(op,value,amount)
+        padded = 1<<(width-1).bit_length()
+        result = self.c.shift(op,self.resize(value,padded,op=='shr_s'),self.resize(amount,padded))
+        return Value(result.bits[:width])
+
     def typed_source(self, text):
         """Read GEP/alloca's source element type via LLVM, including named structs."""
         if text in self.source_types: return self.source_types[text]
@@ -663,6 +839,8 @@ class Lowering:
         self.zero(result_type)
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
+        static_allocas = {inst for inst in blocks[0].instructions if inst.opcode=='alloca' and
+                          list(inst.operands)[0].value_kind.name=='constant_int'}
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
@@ -673,7 +851,15 @@ class Lowering:
                 syntax = syntax_text(text)
                 if inst.opcode not in allowed: raise LLVMError(f'unsupported instruction: {text.strip()}')
                 operands = list(inst.operands)
+                callee_name = (self.symbol_key(operands[-1]) if inst.opcode=='call' and
+                               operands[-1].value_kind.name=='function' else '')
+                kind = intrinsic_kind(callee_name)
                 for index,operand in enumerate(operands):
+                    if kind=='expect_probability' and index==2:
+                        if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
+                                not 0<=operand.get_constant_value()<=1):
+                            raise LLVMError('expect probability must be a constant double between zero and one')
+                        continue  # Compile-time branch hint, never a floating-point runtime value.
                     if operand.value_kind.name=='function' and not (inst.opcode=='call' and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
                     if operand.value_kind.name in {'global_variable','global_alias','constant_expr','constant_array','constant_data_array','constant_struct'}:
@@ -682,16 +868,17 @@ class Lowering:
                     if operand.value_kind.name not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand.value_kind.name})')
-                if re.search(r'\b(?:volatile|atomic|musttail|inalloca|swifterror|addrspace|nusw|samesign)\b',syntax):
+                if re.search(r'\b(?:volatile|atomic|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
+                if inst.opcode=='icmp' and 'samesign' in syntax.split() and operands[0].type.is_pointer:
+                    raise LLVMError('icmp samesign requires integer operands in this subset')
                 tags = metadata_tags(inst)
-                if tags & {'!range','!dereferenceable','!dereferenceable_or_null','!align','!absolute_symbol'} or (
+                if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call')) or (
+                        tags & {'!dereferenceable','!dereferenceable_or_null','!align'} and inst.opcode!='load') or (
                         tags & {'!noundef','!nonnull'} and inst.opcode!='load') or ('!callees' in tags and inst.opcode!='call'):
                     raise LLVMError(f'unsupported semantic metadata: {text.strip()}')
-                if inst.opcode == 'alloca' and block != blocks[0]:
-                    raise LLVMError('alloca must be in the entry block (no repeated allocations)')
-                if inst.opcode == 'alloca' and list(inst.operands)[0].value_kind.name != 'constant_int':
-                    raise LLVMError('dynamic alloca is unsupported')
+                if inst.opcode in ('load','call'): self.metadata_contracts(inst)
+                if inst.opcode == 'alloca': integer_width(operands[0].type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode == 'br' and any(x == blocks[0] for x in inst.operands):
@@ -699,7 +886,8 @@ class Lowering:
                 if inst.opcode == 'call':
                     callee = operands[-1]
                     callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
-                    prefix,parameters = call_parts(inst)
+                    prefix,parameters,bundles = call_parts(inst)
+                    if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee_name) if direct else None
                     prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror|nofpclass)\b'
@@ -723,6 +911,8 @@ class Lowering:
                     if callee_name.startswith('llvm.'):
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
+                        if kind=='objectsize' and any(x.value_kind.name!='constant_int' or str(x.type)!='i1' for x in operands[1:4]):
+                            raise LLVMError('objectsize flags must be constant i1 values')
                         if kind=='memory':
                             volatile = operands[-2]
                             if volatile.value_kind.name!='constant_int' or volatile.get_constant_value()!=0:
@@ -730,11 +920,15 @@ class Lowering:
                         if kind=='lifetime':
                             root = self.lifetime_root(operands[1],instruction_map)
                             if root is None: raise LLVMError('lifetime markers require a local alloca base (or all-zero GEP)')
+                            if root not in static_allocas:
+                                raise LLVMError('lifetime markers require constant entry-block allocas')
                             size = operands[0]
                             if size.value_kind.name!='constant_int' or size.get_constant_value() not in (
                                     (1<<64)-1,self.allocation_size(root)):
                                 raise LLVMError('lifetime markers require the complete allocation size or -1')
                             if '.start.' in callee_name: self.lifetime_allocas.add(root)
+                    elif definition.is_declaration and callee_name in CHECKED_MEMORY:
+                        self.check_checked_memory(inst,definition)
                     else:
                         if self.function_signature(definition)!=self.call_signature(inst):
                             raise LLVMError('call/definition signature mismatch')
@@ -780,12 +974,12 @@ class Lowering:
         elif op in ('shl','lshr','ashr'):
             invalid = c.NOT(c.lt(y,c.const(width,width))) if width > 1 else c.nonzero(y)
             poison = c.OR(poison,invalid)
-            result = c.shift({'shl':'shl','lshr':'shr_u','ashr':'shr_s'}[op],x,y)
+            result = self.shift({'shl':'shl','lshr':'shr_u','ashr':'shr_s'}[op],x,y)
             if 'exact' in flags:
-                restored = c.shift('shl',result,y)
+                restored = self.shift('shl',result,y)
                 poison = c.OR(poison,c.NOT(c.eq(restored,x)))
             for flag in sorted(flags & {'nsw','nuw'}):
-                restored = c.shift('shr_s' if flag=='nsw' else 'shr_u',result,y)
+                restored = self.shift('shr_s' if flag=='nsw' else 'shr_u',result,y)
                 poison = c.OR(poison,c.NOT(c.eq(restored,x)))
         else:
             zero = c.const(0,width)
@@ -807,6 +1001,13 @@ class Lowering:
     def intrinsic(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='objectsize': return self.objectsize(name,args)
+        if kind=='stack': return self.stack_intrinsic(name,args,active)
+        if kind in ('expect','expect_probability'): return args[0]
+        if kind=='assume':
+            condition = args[0]
+            self.flag('trap.undefined_behavior',c.OR(condition.poison,c.NOT(condition.value.bits[0])),active)
+            return ()
         if kind=='memory': return self.memory_intrinsic(name,args,active)
         if kind=='lifetime': return self.lifetime(name,args,active)
         if kind=='saturation':
@@ -816,8 +1017,8 @@ class Lowering:
             width = a.value.width
             poison = c.OR(a.poison,b.poison)
             if op[1:]=='shl':
-                result = c.shift('shl',a.value,b.value)
-                back = c.shift('shr_s' if signed else 'shr_u',result,b.value)
+                result = self.shift('shl',a.value,b.value)
+                back = self.shift('shr_s' if signed else 'shr_u',result,b.value)
                 overflow = c.NOT(c.eq(back,a.value))
                 invalid = c.NOT(c.lt(b.value,c.const(width,width)))
                 poison = c.OR(poison,invalid)
@@ -843,16 +1044,25 @@ class Lowering:
         op = name.split('.')[1]
         a = args[0]
         poison = self.any_poison(a)
+        if op=='bitreverse': return Scalar(Value(a.value.bits[::-1]),poison)
+        if op=='bswap':
+            width = a.value.width
+            return Scalar(Value(tuple(a.value.bits[width-8-8*(i//8)+i%8] for i in range(width))),poison)
         if op in ('fshl','fshr'):
             b,shift = args[1:]
             width = a.value.width
-            distance = Value(shift.value.bits[:width.bit_length()-1]+(0,)*(width-width.bit_length()+1))
-            negative = c.add(c.const(0,width),distance,True)
-            if a.value.bits==b.value.bits:
+            power_of_two = width&(width-1)==0
+            if power_of_two:
+                distance = Value(shift.value.bits[:width.bit_length()-1]+(0,)*(width-width.bit_length()+1))
+                negative = c.add(c.const(0,width),distance,True)
+            else:
+                _,distance = c.unsigned_divmod(shift.value,c.const(width,width))
+                negative = c.add(c.const(width,width),distance,True)
+            if a.value.bits==b.value.bits and power_of_two:
                 value = c.shift('rotl' if op=='fshl' else 'rotr',a.value,distance)
             else:
-                left = c.shift('shl',a.value,distance if op=='fshl' else negative)
-                right = c.shift('shr_u',b.value,negative if op=='fshl' else distance)
+                left = self.shift('shl',a.value,distance if op=='fshl' else negative)
+                right = self.shift('shr_u',b.value,negative if op=='fshl' else distance)
                 value = c.bitwise('or',left,right)
                 value = c.mux(c.nonzero(distance),value,a.value if op=='fshl' else b.value)
             return Scalar(value,c.OR(poison,c.OR(b.poison,shift.poison)))
@@ -870,6 +1080,68 @@ class Lowering:
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
 
+    def objectsize(self, name, args):
+        c = self.c
+        pointer,minimum,null_unknown,dynamic = args
+        minimum,null_unknown,dynamic = (c.known(x.value) for x in (minimum,null_unknown,dynamic))
+        width = int(name.split('.')[2][1:])
+        unknown = c.const(0 if minimum else -1,width)
+        if not dynamic:
+            facts = self.pointer_facts(pointer)
+            sizes = []
+            if facts is not None:
+                for identity,offset in sorted(facts):
+                    if identity==0:
+                        if null_unknown: break
+                        sizes.append(0)
+                        continue
+                    if identity not in self.object_sizes or offset>>(64-1): break
+                    size = c.known(self.object_extent(identity))
+                    if size is None: break
+                    sizes.append(max(size-offset,0))
+                else:
+                    result = c.const((min(sizes) if minimum else max(sizes)) if sizes else 0,width)
+                    return Scalar(c.mux(pointer.poison,c.const(0,width),result))
+            return Scalar(c.mux(pointer.poison,c.const(0,width),unknown))
+        result = unknown
+        if not null_unknown:
+            result = c.mux(c.eq(pointer.object,c.const(0,32)),c.const(0,width),result)
+        for identity in self.object_sizes:
+            size = self.object_extent(identity)
+            remaining = c.add(size,pointer.offset,True)
+            remaining = c.mux(c.lt(size,pointer.offset),c.const(0,64),remaining)
+            result = c.mux(c.eq(pointer.object,c.const(identity,32)),self.resize(remaining,width),result)
+        # LLVM may refine objectsize(poison) to zero. This query never accesses
+        # memory, including when the object's lifetime has already ended.
+        return Scalar(c.mux(pointer.poison,c.const(0,width),result))
+
+    def check_checked_memory(self, inst, function):
+        name = self.symbol_key(function)
+        result,parameters,convention,varargs,abi = self.function_signature(function)
+        expected = ('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')
+        if (str(result)!='ptr' or tuple(map(str,parameters))!=expected or convention!='ccc' or
+                varargs or any(abi) or self.call_signature(inst)!=self.function_signature(function)):
+            raise LLVMError('checked memory calls require the plain ccc pointer/size_t64 signature')
+        call_attributes = ' '.join(x.decode() for x in inst.attributes)
+        attributes = ' '.join(x.decode() for value in (function,inst.function) for x in value.attributes)
+        if 'nobuiltin' in call_attributes or ('no-builtins' in attributes and not re.search(r'\bbuiltin\b',call_attributes)):
+            raise LLVMError('checked memory declarations with nobuiltin are unsupported')
+
+    def checked_memory(self, function, args, active):
+        c = self.c
+        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        dest,source,length,bound = args
+        self.flag('trap.undefined_behavior',c.OR(length.poison,bound.poison),active)
+        overflow = c.lt(bound.value,length.value)
+        self.flag('trap.buffer_overflow',overflow,active)
+        operation = CHECKED_MEMORY[self.symbol_key(function)]
+        if operation=='memset': source = Scalar(self.resize(source.value,8),source.poison)
+        intrinsic = 'llvm.'+operation+('.p0.i64' if operation=='memset' else '.p0.p0.i64')
+        self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],c.AND(active,c.NOT(overflow)))
+        header = self.function_header(function)
+        return self.call_argument(dest,header[:callee_span(header)[0]],active)
+
     def allocate(self, inst):
         return self.allocate_bytes(self.allocation_size(inst),int(inst not in self.lifetime_allocas))
 
@@ -879,7 +1151,69 @@ class Lowering:
         self.memory[identity] = [Scalar(self.c.const(0,8)) for _ in range(size)]
         self.object_sizes[identity] = size
         self.alive[identity] = alive
+        self.stack_live[identity] = 1
         return Pointer(self.c.const(identity,32), self.c.const(0,64))
+
+    def object_extent(self, identity, width=64):
+        size = self.object_sizes[identity]
+        return self.c.const(size,width) if isinstance(size,int) else self.resize(size,width)
+
+    def dynamic_allocate(self, inst, count, active):
+        c = self.c
+        typ = self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0])
+        self.zero(typ)  # Check aggregate/type bounds before asking LLVM for size.
+        stride = self.layout.get_abi_size(typ)
+        if not stride: raise LLVMError('zero-sized dynamic alloca elements are unsupported')
+        # Constant high zero bits can reduce the bank, independently of inputs.
+        upper = sum((bit!=0)<<i for i,bit in enumerate(count.value.bits))
+        capacity = max(1,min(self.limits.max_dynamic_alloca_bytes,upper*stride))
+        allowed = capacity//stride
+        too_large = (c.lt(c.const(allowed,count.value.width),count.value)
+                     if allowed<(1<<count.value.width) else 0)
+        self.flag('limit.dynamic_alloca_bytes',too_large,active)
+        self.flag('trap.undefined_behavior',count.poison,active)
+        pointer = self.allocate_bytes(capacity,active)
+        identity = c.known(pointer.object)
+        self.object_sizes[identity] = c.mul(self.resize(count.value,64),c.const(stride,64))
+        self.stack_live[identity] = active
+        self.frames[-1].append(identity)
+        return pointer
+
+    def stack_intrinsic(self, name, args, active):
+        c = self.c
+        frame = self.frames[-1]
+        if '.stacksave.' in name:
+            token = 0x40000000+len(self.stack_saves)
+            snapshot = {i:self.stack_live[i] for i in frame}
+            self.stack_saves[token] = frame,snapshot,active
+            return Pointer(c.const(token,32),c.const(0,64))
+        pointer = args[0]
+        valid = 0
+        # A restore can select a prior token through SSA or pointer memory.
+        # Evaluate all candidates against one pre-restore stack-state snapshot.
+        before = dict(self.stack_live)
+        hits = []
+        for token,(owner,snapshot,saved) in self.stack_saves.items():
+            if owner is not frame: continue
+            hit = c.AND(c.eq(pointer.object,c.const(token,32)),c.NOT(c.nonzero(pointer.offset)))
+            hit = c.AND(hit,c.AND(saved,c.NOT(pointer.poison)))
+            for identity,was_live in snapshot.items():
+                hit = c.AND(hit,c.OR(c.NOT(was_live),before.get(identity,0)))
+            valid = c.OR(valid,hit)
+            hits.append((c.AND(active,hit),snapshot))
+        self.flag('trap.invalid_stack_restore',c.NOT(valid),active)
+        for hit,snapshot in hits:
+            for identity in frame:
+                if identity in snapshot: continue
+                self.alive[identity] = c.AND(self.alive[identity],c.NOT(hit))
+                self.stack_live[identity] = c.AND(self.stack_live[identity],c.NOT(hit))
+        return ()
+
+    def stack_token(self, pointer):
+        token = 0
+        for identity in self.stack_saves:
+            token = self.c.OR(token,self.c.eq(pointer.object,self.c.const(identity,32)))
+        return token
 
     def sret_contract(self, pointer, typ, attributes, active):
         c = self.c
@@ -902,9 +1236,16 @@ class Lowering:
             input_bits += width
             if input_bits>MAX_ENTRY_INPUT_BITS:
                 raise ResourceLimit('entry arguments exceed OpenType glyph-count capacity')
-            value = Scalar(self.c.argument(len(types),width))
-            types.append(f'i{width}'); names.append(name)
-            return value
+            start,bits = len(types),[]
+            for offset in range(0,width,64):
+                carrier = min(64,width-offset)
+                bits.extend(self.c.argument(len(types),carrier).bits)
+                types.append(f'i{carrier}'); names.append(name if width<=64 else f'{name}.{offset//64}')
+            if width>64:
+                adapter.setdefault('wide_parameters',[]).append({
+                    'name':name,'type':f'i{width}','arguments':list(range(start,len(types))),
+                    'order':'least-significant-first'})
+            return Scalar(Value(tuple(bits)))
         def fields(recurse, typ, name):
             if typ.is_struct or typ.is_array:
                 elements = aggregate_elements(typ)
@@ -944,14 +1285,14 @@ class Lowering:
         valid = 0
         for identity,cells in self.memory.items():
             hit = c.AND(c.eq(pointer.object,c.const(identity,32)),
-                        c.NOT(c.lt(c.const(len(cells),65),end)))
+                        c.NOT(c.lt(self.object_extent(identity,65),end)))
             valid = c.OR(valid,c.AND(hit,self.alive.get(identity,1)))
         return valid
 
     def call_argument(self, data, parameter, active):
         c = self.c
         parameter = syntax_text(parameter)
-        range_attr = re.search(r'\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)',parameter)
+        range_attr = re.search(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)',parameter)
         if range_attr:
             if not isinstance(data,Scalar) or data.value.width!=int(range_attr[1]): raise LLVMError('unsupported range attribute')
             width = data.value.width
@@ -1073,6 +1414,7 @@ class Lowering:
                 if start % alignment: continue
                 hit = c.AND(same,c.eq(pointer.offset,c.const(start,64)))
                 hit = c.AND(hit,self.alive.get(identity,1))
+                hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(start+size,64))))
                 valid = c.OR(valid,hit)
                 if hit == 0: continue
                 for i in range(size):
@@ -1158,13 +1500,14 @@ class Lowering:
         if text.startswith('nusw '): raise LLVMError('standalone GEP nusw is unsupported')
         typ = self.typed_source(split_top(text)[0])
         pointer = args[0]
+        facts = self.pointer_facts(pointer)
         offset = pointer.offset
         poison = pointer.poison
         def valid_offset(offset):
             valid = 0
             for identity,size in self.object_sizes.items():
                 valid = c.OR(valid,c.AND(c.eq(pointer.object,c.const(identity,32)),
-                                        c.NOT(c.lt(c.const(size,64),offset))))
+                                        c.NOT(c.lt(self.object_extent(identity),offset))))
             return c.OR(valid,c.AND(c.eq(pointer.object,c.const(0,32)),c.eq(offset,c.const(0,64))))
         inbounds_bad = c.NOT(valid_offset(offset)) if inbounds else 0
         all_zero = 1
@@ -1181,7 +1524,15 @@ class Lowering:
                     if not typ.is_array: raise LLVMError('GEP index into non-aggregate type')
                     typ = list(typ.elements)[0]
                 scale = self.layout.get_abi_size(typ)
-                wide = c.mul(self.resize(index.value,128,True),c.const(scale,128))
+                # LLVM truncates to the pointer index width before scaling.
+                # Inbounds requires that truncation to preserve the signed
+                # value; nuw also requires preserving the unsigned value.
+                # Check these independently of overflow in the scaled offset.
+                index64 = self.resize(index.value,64,True)
+                if inbounds and index.value.width>64:
+                    inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(index.value,self.resize(index64,index.value.width,True))))
+                    if nuw: poison = c.OR(poison,c.NOT(c.eq(index.value,self.resize(index64,index.value.width))))
+                wide = c.mul(self.resize(index64,128,True),c.const(scale,128))
                 step = Value(wide.bits[:64])
                 if inbounds: inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(wide,self.resize(step,128,True))))
             summed = c.add(self.resize(offset,65,True),self.resize(step,65,True))
@@ -1190,25 +1541,39 @@ class Lowering:
             # per-step object bounds checks already exclude all other wraps.
             if nuw: poison = c.OR(poison,step.bits[-1])
             offset = Value(summed.bits[:64])
+            known_step = c.known(step)
+            if facts is not None:
+                facts = (frozenset((identity,(before+known_step)&((1<<64)-1)) for identity,before in facts)
+                         if known_step is not None else None)
             if inbounds:
                 inbounds_bad = c.OR(inbounds_bad,c.XOR(summed.bits[64],summed.bits[63]))
                 inbounds_bad = c.OR(inbounds_bad,c.NOT(valid_offset(offset)))
         # An all-zero GEP is inbounds even for a non-allocated base address.
         if inbounds: poison = c.OR(poison,c.AND(c.NOT(all_zero),inbounds_bad))
-        return Pointer(pointer.object,offset,poison)
+        result = Pointer(pointer.object,offset,poison)
+        if facts is not None: self.record_pointer_facts(result,facts)
+        return result
 
     def instruction(self, inst, env, active, depth, allocations):
         c, op = self.c, inst.opcode
         operands = list(inst.operands)
-        if op == 'alloca': return allocations[inst]
+        if op == 'alloca':
+            if inst in allocations: return allocations[inst]
+            return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op == 'call':
-            args = [self.operand(x,env) for x in operands[:-1]]
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
-            prefix,parameters = call_parts(inst)
+            prefix,parameters,bundles = call_parts(inst)
+            # Probability is a validated constant hint. It does not enter the
+            # glyph representation or add general floating-point support.
+            runtime_operands = operands[:len(parameters)-(1 if intrinsic_kind(name)=='expect_probability' else 0)]
+            args = [self.operand(x,env) for x in runtime_operands]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
+            if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
+                definition = self.functions[name]
                 result = (self.intrinsic(name,args,active) if name.startswith('llvm.') else
-                          self.invoke(self.functions[name],args,active,depth+1))
+                          self.checked_memory(definition,args,active) if definition.is_declaration and name in CHECKED_MEMORY else
+                          self.invoke(definition,args,active,depth+1))
             else:
                 callee = self.operand(operands[-1],env)
                 result = self.zero(inst.type)
@@ -1221,14 +1586,17 @@ class Lowering:
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
-            return self.call_argument(result,prefix,active)
+            return self.call_argument(self.result_metadata(inst,result,active),prefix,active)
         args = [self.operand(x,env) for x in operands]
         if op in {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr'}:
             return self.binary(inst,*args,active)
         if op == 'icmp':
             a,b = args
-            predicate = re.search(r'\bicmp\s+(\w+)',syntax_text(str(inst)))[1]
+            comparison = re.search(r'\bicmp\s+(samesign\s+)?(\w+)',syntax_text(str(inst)))
+            predicate = comparison[2]
             if isinstance(a,Pointer):
+                opaque = c.OR(self.stack_token(a),self.stack_token(b))
+                if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
                 if predicate not in ('eq','ne'): raise LLVMError('ordered pointer comparison is unsupported')
                 value = c.AND(c.eq(a.object,b.object),c.eq(a.offset,b.offset))
                 if predicate=='ne': value = c.NOT(value)
@@ -1240,7 +1608,9 @@ class Lowering:
                 if predicate[1:] in ('gt','le'): x,y = y,x
                 value = c.lt(x,y,predicate.startswith('s'))
                 if predicate[1:] in ('le','ge'): value = c.NOT(value)
-            return Scalar(Value((value,)),c.OR(a.poison,b.poison))
+            poison = c.OR(a.poison,b.poison)
+            if comparison[1]: poison = c.OR(poison,c.XOR(a.value.bits[-1],b.value.bits[-1]))
+            return Scalar(Value((value,)),poison)
         if op in ('trunc','sext','zext'):
             a = args[0]
             width = integer_width(inst.type)
@@ -1265,9 +1635,7 @@ class Lowering:
             typ = inst.type if op=='load' else operands[0].type
             align = int(alignment[1]) if alignment else self.layout.get_abi_alignment(typ)
             result = self.memory_access(pointer,typ,active,None if op=='load' else args[0],align)
-            if op=='load' and '!nonnull' in metadata_tags(inst): result = self.call_argument(result,'nonnull',active)
-            if op=='load' and '!noundef' in metadata_tags(inst): self.flag('trap.undefined_behavior',self.any_poison(result),active)
-            return result
+            return self.result_metadata(inst,result,active) if op=='load' else result
         if op in ('extractvalue','insertvalue'):
             indices = [int(x) for x in split_top(str(inst))[2 if op=='insertvalue' else 1:]
                        if not x.startswith('!')]
@@ -1329,7 +1697,7 @@ class Lowering:
         self.frames.append(owned)
         allocations = {}
         for inst in instructions[blocks[0]]:
-            if inst.opcode == 'alloca':
+            if inst.opcode == 'alloca' and list(inst.operands)[0].value_kind.name=='constant_int':
                 allocations[inst] = self.allocate(inst)
                 owned.append(c.known(allocations[inst].object))
         edges = {(None,blocks[0]):active}
@@ -1392,6 +1760,7 @@ class Lowering:
         for identity in owned:
             del self.memory[identity]
             self.alive.pop(identity,None)
+            self.stack_live.pop(identity,None)
         self.frames.pop()
         return result
 
@@ -1464,11 +1833,17 @@ def compile_module(module, function, limits, optimize, lowerings):
         result = lowering.memory_access(pointer,typ,1)
     lowering.flag('trap.poison_result',lowering.any_poison(result))
     results = []
-    def flatten(value):
+    def flatten(value, path=()):
         if isinstance(value,tuple):
-            for x in value: flatten(x)
+            for i,x in enumerate(value): flatten(x,path+(i,))
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
-        else: results.append(value.value)
+        else:
+            start = len(results)
+            for offset in range(0,value.value.width,64): results.append(Value(value.value.bits[offset:offset+64]))
+            if value.value.width>64:
+                adapter.setdefault('wide_results',[]).append({
+                    'type':f'i{value.value.width}','path':list(path),'results':list(range(start,len(results))),
+                    'order':'least-significant-first'})
     flatten(result)
     return Program(lowering.c,results,lowering.flags,parameter_types,
                    [f'i{x.width}' for x in results],

@@ -29499,6 +29499,7 @@
     "max_steps": 32,
     "max_call_depth": 3,
     "max_memory_bytes": 64,
+    "max_dynamic_alloca_bytes": 16,
     "max_gates": 24000,
     "max_lowered_instructions": 20000,
     "max_indirect_targets": 16,

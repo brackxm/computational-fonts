@@ -201,7 +201,7 @@ define void @f(ptr sret(%Result) align 4 %p,i32 %x){
         gc.collect()  # Dispose modules before their isolated LLVM contexts.
     failures=[]
     for _ in range(3):
-        try: compile_ir(source.replace('i32','i128'))
+        try: compile_ir(source.replace('i32','i129'))
         except LLVMError as error: failures.append(error)
     gc.collect()  # Tracebacks may retain Lowering objects after a failed build.
     assert len(failures)==3

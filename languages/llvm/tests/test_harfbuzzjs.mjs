@@ -57,6 +57,32 @@ const cases = {
   rust_triple: [[['10','3'],octets([13n,9n,7n])],[['0','1'],octets([1n,1n,(1n<<64n)-1n])]],
   rust_triple_calls: [[['10','3'],'26']],
   rust_triple_callback: [[['1','10','3'],octets([13n,9n,(1n<<64n)-7n])],[['0','10','3'],octets([13n,9n,7n])]],
+  clang_swap64: [[['81985529216486895'],'17279655951921914625'],[['1'],'72057594037927936']],
+  clang_hinted_bits: [[['19088743'],'1732584193'],[['19088742'],'1721943168']],
+  clang_assumed_bits: [[['19088743'],'2179458945'],[['1'],'2164260864']],
+  rust_reverse32: [[['19088743'],'3869426816'],[['1'],'2147483648']],
+  rust_hinted_bits: [[['19088743'],'1732584193'],[['19088742'],'1721943168']],
+  rust_assumed_bits: [[['19088743'],'2179458945'],[['1'],'2164260864']],
+  clang_bool_contract: [[['1','100'],'111'],[['0','100'],'107']],
+  clang_aligned_contract: [[['2','100'],'111'],[['3','100'],'117']],
+  clang_offset_contract: [[['3','100'],'111'],[['0','100'],'103']],
+  rust_bool_contract: [[['0','100'],'107'],[['1','100'],'111']],
+  rust_reference_contract: [[['1','100'],'129'],[['0','100'],'113']],
+  range_guard: [[['0'],'0'],[['255'],'255'],[['254'],'254'],[['1'],'1']],
+  dynamic_stack: [[['1','7'],'7'],[['8','100'],'100'],[['16','255'],'255']],
+  clang_vla: [[['3','100'],'107'],[['0','100'],'101']],
+  clang_vla_scoped: [[['3','100'],'110'],[['0','100'],'107']],
+  clang_dynamic_objectsize: [[['3','2'],'5'],[['0','3'],'1']],
+  clang_checked_copy: [[['8','100'],'103'],[['0','100'],'100']],
+  clang_checked_move: [[['7','100'],'1893'],[['0','100'],'2150']],
+  clang_checked_set: [[['8','42'],'10794'],[['1','255'],'255'],[['0','255'],'0']],
+  clang_bit33: [[['8589934591','1','32'],'1'],[['4294967296','0','0'],'0']],
+  clang_optimized_sum: [[['4294967295'],'2147483649'],[['5'],'10'],[['0'],'0']],
+  clang_wide_add: [[['18446744073709551615','0','1','0'],['0','1']],
+    [['18446744073709551615','18446744073709551615','1','0'],['0','0']]],
+  rust_wide_rotate: [[['1','0','65'],['0','2']],[['0','1','64'],['1','0']]],
+  rust_wide_saturate: [[['18446744073709551615','18446744073709551615','1','0'],['18446744073709551615','18446744073709551615']],
+    [['18446744073709551615','0','1','0'],['0','1']]],
 };
 for (const [name, inputs] of Object.entries(cases)) {
   test(name + ': LLVM font computes with browser HarfBuzz', async () => {
@@ -71,6 +97,20 @@ for (const [name, inputs] of Object.entries(cases)) {
     assert.throws(() => font.invoke(inputs[0][0],false), {name:'IncompleteShaping'});
     if (name==='loop') {
       assert.throws(() => font.invoke(['15']), {name:'ExecutionBoundExceeded',message:'block_steps'});
+    }
+    if (name.endsWith('_assumed_bits')) {
+      assert.throws(() => font.invoke(['0']), {name:'WasmTrap',message:'undefined_behavior'});
+    }
+    if (name==='range_guard') {
+      assert.throws(() => font.invoke(['42']), {name:'WasmTrap',message:'poison_result'});
+    }
+    if (name==='dynamic_stack') {
+      assert.throws(() => font.invoke(['17','7']), {name:'ExecutionBoundExceeded',message:'dynamic_alloca_bytes'});
+      assert.throws(() => font.invoke(['0','7']), {name:'WasmTrap',message:'invalid_memory'});
+    }
+    if (['clang_checked_copy','clang_checked_move','clang_checked_set'].includes(name)) {
+      assert.throws(() => font.invoke([name==='clang_checked_move'?'8':'9','42']),
+        {name:'WasmTrap',message:'buffer_overflow'});
     }
   });
 }

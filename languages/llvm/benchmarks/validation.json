@@ -1,28 +1,43 @@
 {
-  "recorded_on": "2026-10-29",
+  "recorded_on": "2026-10-31",
   "checks": [
     {
       "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests -q -x --junitxml=languages/llvm/benchmarks/junit.xml",
-      "passed": 315,
+      "passed": 947,
       "skipped": 0,
-      "seconds": 192.72,
-      "notes": "Rust 1.90.0 via RUSTC; PYTHONHASHSEED=1. Native LLVM/Clang/Rust comparisons through .ll and .bc, including integer, intrinsic, control-flow, memory, global, alias, constructor, indirect dispatch and aggregate ABI checks. Includes 31 symbol/store-span regressions, 23 startup/resource-boundary regressions and reproduction of all forty-seven bundled fonts/manifests. Aliased and quoted-name constructor startup use a native linked loader. Custom-layout memory is normalized under its original layout; host code generation is used only after memory/layout-dependent instructions and calls have been eliminated."
+      "seconds": 358.32,
+      "notes": "Rust 1.90.0 via RUSTC; PYTHONHASHSEED=1. Native LLVM/Clang/Rust differential execution across the documented subset, plus reproduction of all seventy-one bundled font/manifest pairs. Includes 147 object-size/checked-memory cases: static/dynamic i32/i64 queries, selected-object bounds, null/unknown/negative offsets, finite-analysis limits, ended stack objects, native C-library memory calls, return pointers, bounds/overlap/poison diagnostics and declaration checks. Clang -O0/-O1 text and bitcode are compared with native shared libraries. The custom defined checked-name reference uses code-generation opt=0 to retain the explicit call. Prior arithmetic, memory, control-flow, alias, constructor, ABI, metadata, assumption and dynamic-stack tests remain in the full run. Comparisons use defined inputs; unsupported/UB/poison cases check documented diagnostics or allowed refinements. Includes 162 additional odd/wide integer cases against native LLVM/Clang/Rust, and i128 operations through low/high register adapters. The new five fonts run in browser HarfBuzz and all 66 preceding font/manifest pairs remain byte-identical. Includes 64 review regressions for wide GEP index truncation and bounded assumption-bundle sizes; all 71 bundled font/manifest pairs reproduce byte-for-byte after these fixes."
     },
     {
       "command": "python -m pytest languages/shared/tests languages/verilog/tests -q -x",
       "passed": 328,
       "skipped": 216,
-      "seconds": 33.46
+      "seconds": 30.08
     },
     {
       "command": "node --test languages/llvm/tests/test_harfbuzzjs.mjs",
-      "passed": 47,
+      "passed": 71,
       "skipped": 0,
-      "seconds": 0.458
+      "seconds": 0.473866417
     },
     {
       "command": "git diff --check",
       "result": "passed"
+    },
+    {
+      "command": "python languages/llvm/build_examples.py --iterations 20",
+      "result": "passed",
+      "fonts": 71,
+      "notes": "Rebuilt all fonts/manifests and refreshed timing/size metrics. Compared saved SHA-256 digests: all 66 prior font/manifest pairs are byte-for-byte unchanged. All 71 metric sets agree with their manifests."
+    },
+    {
+      "command": "build(..., optimize=True) on checked-in Clang/Rust wide bitcode, followed by native HarfBuzz invocation",
+      "result": "passed",
+      "programs": [
+        "wide_add",
+        "rust_wide_rotate",
+        "optimized_sum"
+      ]
     }
   ],
   "prior_checks": [
@@ -60,7 +75,10 @@
       "Separate LLVM store spans from allocation/GEP stride, preserve global allocation padding, and exclude padding from scalar/pointer loads.",
       "Parse section attributes outside quoted global names and initializer data so constructor tables cannot be silently skipped.",
       "Reject unsupported Mach-O startup/finalizer type flags instead of ignoring initializer sections.",
-      "Bound source-file reads before parsing and check entry input-bit capacity during scalar/byval argument lowering."
+      "Bound source-file reads before parsing and check entry input-bit capacity during scalar/byval argument lowering.",
+      "Resolve tagged instruction metadata against canonical module text; function-scoped metadata slot numbers can differ from module node numbers.",
+      "Normalize GEP indices to the 64-bit pointer index type before multiplication; check signed/unsigned truncation promises separately so scaling cannot hide poison.",
+      "Reject llvm.assume dereferenceability bundle byte counts above uint64 instead of truncating them to a smaller span."
     ],
     "issues": [
       {
@@ -86,7 +104,39 @@
         "title": "Input resource limits were applied after large host allocations",
         "status": "fixed",
         "regression_suite": "tests/test_startup_limits.py"
+      },
+      {
+        "priority": "P1",
+        "title": "Function-scoped metadata slot numbers could resolve to unrelated module nodes",
+        "status": "fixed",
+        "regression_suite": "tests/test_contracts.py"
+      },
+      {
+        "priority": "P2",
+        "title": "Wide inbounds GEP products could wrap to zero before the index-truncation poison check",
+        "status": "fixed",
+        "regression_suite": "tests/test_integer_widths.py::test_wide_gep_truncation_before_scaling_native"
+      },
+      {
+        "priority": "P2",
+        "title": "Wide dereferenceability assumption sizes silently truncated to uint64",
+        "status": "fixed",
+        "regression_suite": "tests/test_contracts.py::test_wide_assume_dereferenceability_rejects_unrepresentable_sizes"
       }
     ]
-  }
+  },
+  "coverage_additions": [
+    "llvm.bitreverse at i1/i8/i16/i32/i64 and llvm.bswap at i16/i32/i64 through wire permutations and GSUB output copies.",
+    "Integer llvm.expect and llvm.expect.with.probability preserve the value operand; probability is a validated compile-time double hint only.",
+    "Boolean llvm.assume faults on active false/poison conditions and preserves branch/call predication; operand bundles remain rejected.",
+    "All ten integer icmp samesign predicates preserve poison for differing sign bits; pointer samesign remains unsupported.",
+    "120 new differential and boundary tests with native LLVM plus Clang/Rust shared-library references for .ll and .bc, six bundled fonts and browser checks.",
+    "Integer load/direct/indirect call !range unions; pointer load !align, !dereferenceable and !dereferenceable_or_null. Poison promises compose with noundef and remain guarded.",
+    "llvm.assume nonnull, noundef, constant align with optional constant offset, dereferenceable and dereferenceable_or_null bundles; other bundles remain explicitly rejected.",
+    "88 additional native LLVM/Clang/Rust metadata and assumption tests, including module/instruction metadata slot differences, quoted identifiers, bitcode, optimization and callee constraints.",
+    "51 new tests for bounded variable-count/non-entry alloca, logical extents, nested and selected stacksave/stackrestore tokens, pointer-memory round trips, bounded allocation loops, poison and invalid states. Clang C99 VLA .ll/.bc at -O0/-O1 are compared with native libraries. Three new demo fonts include browser allocation-cap checks.",
+    "147 tests for llvm.objectsize i32/i64 static/dynamic modes, finite pointer-selection bounds, null/unknown/negative offsets, precision caps and ended stack objects; direct __memcpy_chk/__memmove_chk/__memset_chk standard declarations, native-library results, bounds/overlap/poison diagnostics, strict signatures, no-builtin restrictions and custom defined bodies. Clang -O0/-O1 text and bitcode are compared with native libraries. Four new demonstration fonts run in browser HarfBuzz.",
+    "162 odd/wide integer tests: all scalar i1 through i128 are accepted within resource bounds; native LLVM/Clang wrappers and actual HarfBuzz compare i3/i7/i33/i65/i128 arithmetic including wide multiplication/division, all comparison predicates and conversions, non-power-of-two funnel-shift modulo, bit counts/reversal, extended byte swaps and overflow/saturation. Exhaustive i3 and no-wrap/exact shift checks preserve fault/poison semantics. Tests include range promises, aggregate memory/results, byval/sret field splitting and explicit gate/width limits. Clang _BitInt(33), optimized i33 summation and Clang/Rust u128 text/bitcode match native shared libraries. Five new fonts expose low/high register parts and run in browser HarfBuzz without shared-runtime changes.",
+    "64 review regressions for i65/i128 GEP truncation before scaling: signed preservation under inbounds, unsigned preservation under inbounds nuw, ordinary wrapping GEPs, zero-sized elements and large indices whose 128-bit scaled product would wrap to zero. Defined inputs are compared with Clang-linked native execution; poison is checked through HarfBuzz. Wide dereferenceability and dereferenceable_or_null bundle sizes above uint64 are rejected before optimization through text and bitcode; representable wide-typed sizes retain native defined-input results and runtime diagnostics."
+  ]
 }

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-forty-seven executable fonts, paired manifests and benchmark results.
+seventy-one executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -86,6 +86,38 @@ python3.12 -m venv /tmp/llvmfont-env
 /tmp/llvmfont-env/bin/python languages/llvm/run.py \
   languages/llvm/fonts/clang_byval.ttf 13 9 7
 # 26
+
+# Byte swap or bit reversal selected from the runtime input.
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/clang-bits.bc --function hinted_mix32 -o /tmp/bits.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py /tmp/bits.ttf 0x01234567
+# 1732584193
+/tmp/llvmfont-env/bin/python languages/llvm/run.py /tmp/bits.ttf 0x01234566
+# 1721943168
+
+# Optimized Rust reference loads: non-null, alignment and noundef metadata.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/rust_reference_contract.ttf 1 100
+# 129
+# The same range-checking font accepts 0/1/254/255; other values report poison.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/range_guard.ttf 255
+# 255
+
+# Bounded C99 variable-length arrays compiled by Clang.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_vla.ttf 3 100
+# 107
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/dynamic_stack.ttf 8 100
+# 100
+
+# Raise the per-allocation cap when a program needs a larger bounded array.
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/dynamic-stack.ll --max-dynamic-alloca-bytes 32 \
+  -o /tmp/stack.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py /tmp/stack.ttf 17 7
+# 7
 ~~~
 
 Keep the `.json` manifest beside each `.ttf`. Its digest binds the ABI to that
@@ -100,6 +132,23 @@ modulo their declared width by the shared encoder. Aggregate results are
 flattened in element order. Entry parameters are individual integers or the
 flattened integer fields of a `byval` parameter. An `sret` entry's hidden result
 pointer is supplied by the font and its stored fields become the outputs.
+
+Integers wider than 64 bits use two register arguments/results, least-significant
+part first. An `i128` value is `(low64, high64)`; `i65` is `(low64, high1)`.
+This also applies to wide fields inside flattened `byval` inputs and aggregate/
+`sret` outputs. Manifests record the mapping in `entry_abi.wide_parameters` and
+`wide_results`, with argument/result indices, original LLVM types and aggregate
+result paths. Registers remain at most 64 bits, so Python and browser HarfBuzz
+use the existing shared runtime. Reconstruct a wide result as `low | (high << 64)`;
+`--signed` interprets each register separately. Whole-value signed decoding must
+use the original LLVM width after reconstruction.
+
+~~~sh
+# i128 addition: (2^64 - 1) + 1 -> low=0, high=1.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_wide_add.ttf 18446744073709551615 0 1 0
+# 0 1
+~~~
 
 Python API:
 
@@ -124,10 +173,10 @@ tests and further backend work.
 | Area | Implemented behavior |
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
-| Integers | `i1`, `i8`, `i16`, `i32`, `i64` |
+| Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
-| Comparison | All ten integer `icmp` predicates; pointer `eq`/`ne` |
+| Comparison | All ten integer `icmp` predicates, including `samesign`; pointer `eq`/`ne` |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg` |
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates and byte strings, `freeze`, `select` |
 | Control | Blocks, conditional/unconditional `br`, `switch`, parallel `phi`, `ret`, `unreachable` |
@@ -139,38 +188,55 @@ tests and further backend work.
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened integer results |
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
-| Memory | Constant entry-block `alloca`, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
+| Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
+| Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
 | Addressing | `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
-| Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr` |
+| Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
+| Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
+| Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
-| Saturation | `llvm.[su]{add,sub,shl}.sat` at i1/i8/i16/i32/i64, including poison for oversized shift amounts |
+| Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
+| Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
+| Fortified memory | Direct standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local allocation bases and whole-object sizes |
-| Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null`; load `!noundef`/`!nonnull` |
+| Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
+| Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
 
-Explicitly rejected: external calls/addresses, weak/linkonce/available-externally,
+Explicitly rejected: other external calls and external function addresses, weak/linkonce/available-externally,
 thread-local, partitioned and non-default-space aliases, ifuncs,
 indirect branches, floating point, vectors, other
-integer widths (including `i33`), global declarations without definitions,
+integer widths above 128 bits, global declarations without definitions,
 `externally_initialized`/thread-local/absolute-address globals,
 module destructors, unsupported startup-section formats, constant
 expressions other than GEP, ordinary pointer entry parameters/results and pointer
-fields in entry `byval`/`sret` storage, pointer/integer casts, dynamic or
-non-entry allocas, atomics, volatile memory, exceptions, inline assembly,
+fields in entry `byval`/`sret` storage, pointer/integer casts,
+zero-sized allocation element types/static zero-byte allocations, atomics,
+volatile memory, exceptions, inline assembly,
 varargs, calling conventions other than `ccc`/`fastcc`, other ABI attributes such
-as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters, semantic
-metadata such as `!range`, standalone GEP `nuw/nusw`, `icmp samesign`,
+as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
+unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile/atomic memory intrinsics.
+Lifetime markers on variable-count/non-entry allocas remain unsupported.
+General floating-point values remain unsupported; the probability intrinsic's
+constant `double` operand is accepted only as a compile-time hint in [0,1].
+Other operand bundles remain rejected, including `separate_storage`, `cold`,
+and bundles attached to calls other than `llvm.assume`. Bundle sizes, alignments
+and offsets must be constants of supported integer types. Alignments must be
+powers of two up to 2^32; zero/non-power-of-two alignments are rejected, including
+LLVM's special null-pointer cases. Dereferenceability metadata and bundles
+require positive byte counts that fit in 64 bits. Bundle operands may use wider
+integer types when their values fit; larger sizes are explicitly rejected.
 
 Validation covers all blocks of the selected entry and its direct callees
 before optimization, including runtime-unreachable blocks. Uncalled functions
 are not compiled. Frontend output depends on version/options: optimized C loops
-may introduce `i33`, which remains rejected. The original C examples use `-O0`
-to retain loops/local memory; `intrinsics.c` and `intrinsics.rs` are compiled
+can introduce `i33` multiplication and shifts, now supported. The original C
+examples use `-O0` to retain loops/local memory; `intrinsics.c` and `intrinsics.rs` are compiled
 at `-O1` and exercise immutable arrays, copies, lifetimes and checked arithmetic.
 Not every LLVM intrinsic/runtime call is lowered.
 `state.c` and `state.rs` add optimized saturation, mutable-global calls and
@@ -186,6 +252,17 @@ a constructor alias, and a constrained callback table.
 `abi.c` and `abi.rs` add large struct returns, nested calls, and callbacks that
 write result buffers. The x86-64 Clang variant also exercises implicit `byval`
 copies; arm64 frontends often emit explicit caller storage instead.
+`bits.c` and `bits.rs` exercise byte swaps, bit reversal, guarded nonzero
+assumptions and runtime bit selection. The checked-in Clang variant retains its
+frontend intrinsics with LLVM passes disabled, including a probability hint.
+`contracts.c` adds boolean load ranges and alignment assumptions with and without
+offsets. `contracts.rs` adds optimized boolean and reference loads with semantic
+metadata. Both compile at `-O1`; tests also cover Clang with LLVM passes disabled.
+`vla.c` adds C99 variable-length arrays and scoped stack restoration at `-O0`
+and `-O1`, with a helper call that prevents complete array elimination.
+`objectsize.c` adds compile-time bounds over selected arrays, runtime VLA suffix
+sizes and fortified memory calls. The unoptimized object-size example retains
+the query intrinsic; all copies and fills compute through the memory backend.
 
 ## Semantics and execution bounds
 
@@ -200,9 +277,38 @@ is not poison. Both fields propagate poison from their operands. `or disjoint`
 produces poison when the operands share a set bit. Integer `range` attributes
 produce poison outside their possibly wrapping interval; `noundef` turns such
 poison into an immediate diagnostic. Load `!noundef` is also checked.
+Integer `!range` metadata on a load or call applies a union of half-open,
+possibly wrapping intervals. Out-of-range results become poison. Loaded-pointer
+`!align` violations also produce poison; `!noundef` or a call's `noundef` result
+contract makes such poison an immediate undefined-behavior diagnostic.
+Loaded-pointer dereferenceability metadata requires a valid live byte span
+(or null for `!dereferenceable_or_null`) and diagnoses violations immediately.
+Integer `icmp samesign` produces poison when the operand sign bits differ,
+independent of the selected comparison predicate. `bitreverse` and `bswap`
+preserve operand poison while permuting its bit or byte wires. Output copies
+still execute through GSUB. This uses no input/output enumeration.
+The `expect` intrinsics return their first operand, including its poison;
+the expected value and probability are optimization hints rather than value
+constraints. Boolean `llvm.assume` reports `trap.undefined_behavior` for an
+executed false or poison condition. Untaken branches and inactive calls do not
+report assumption failures.
+Supported `llvm.assume` bundles are immediate guarantees: invalid non-null,
+alignment, dereferenceability or well-definedness assumptions report
+`trap.undefined_behavior` only when executed. An alignment offset checks that
+the pointer minus the constant offset is aligned. Loaded-value metadata and
+assumption guarantees follow the [LLVM 20 contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#load-instruction).
 Saturating arithmetic clamps overflow to the appropriate signed or unsigned
 bound instead of producing poison. Saturating shifts still produce poison if
 their unsigned shift amount is greater than or equal to the integer width.
+Non-power-of-two shifts use a padded barrel shifter and retain the original
+LLVM width for poison checks and arithmetic sign extension. Funnel shifts reduce
+the count modulo the actual width, including `i33`; counts are not rounded to a
+power of two. Integer widths and wide-register adapters do not change the
+operation-level GSUB execution model.
+GEP indices are truncated or sign-extended to the 64-bit pointer index type
+before scaling. `inbounds` checks signed preservation during truncation and
+scaling; `inbounds nuw` additionally checks unsigned preservation. A wrapped
+wide product or zero-sized element cannot hide an invalid index truncation.
 
 Active division/remainder by zero or signed MIN/-1, poison control conditions,
 invalid/unaligned accesses, executed `unreachable`, and poison across supported
@@ -362,13 +468,42 @@ Misaligned/nonnull argument promises produce poison, `noundef` checks that
 poison, and dereferenceability requires a valid live span. Invalid or overlong
 copies report an error rather than returning a partially copied result.
 
+`llvm.objectsize` queries allocation extents without dereferencing pointers,
+including after a stack object's lifetime has ended. Static queries return a
+constant min/max bound when known allocation identities and constant offsets
+are available. Optional finite pointer facts cover SSA selections/phis and
+constant GEPs, with a 256-case precision cap. Unknown or larger sets use zero
+for minimum queries and all ones for maximum queries. Static analysis may gain
+precision through bounded call specialization and pointer copies. The sentinel
+records conservative size knowledge.
+Dynamic queries select the runtime allocation extent, subtract the byte offset
+and clamp offsets beyond the object (including negative offsets) to
+zero. Null returns zero unless the intrinsic's null-unknown flag requests the
+unknown sentinel. Static negative offsets use the unknown sentinel. Poison
+pointer queries refine to zero, matching LLVM's supported refinement. The three
+mode flags must be constant `i1` values. Results are `i32` or `i64`; these queries
+follow the [LLVM 20 object-size contract](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-objectsize-intrinsic).
+
+The three checked C memory declarations assume standard library semantics.
+They check the runtime byte count against the supplied destination-size bound
+and report `trap.buffer_overflow` before copying/filling on failure. Successful
+calls return the destination pointer and reuse the same overlap, poison,
+pointer-provenance and actual-memory bounds checks as LLVM memory intrinsics.
+An all-ones unknown destination bound does not bypass actual memory checks.
+`memset` truncates its `i32` fill argument to a byte. Other signatures/ABIs and
+`nobuiltin` calls are rejected; a caller's `"no-builtins"` attribute requires an
+explicit `builtin` call. Defined functions with these names use their LLVM
+bodies; the native custom-body test disables optimized library-name rewriting.
+Indirect calls to external checked functions remain unsupported. This support
+does not add a general C runtime or heap allocator.
+
 Lifetime semantics follow **LLVM 20.1**, matching the pinned parser. A local
 object with a `lifetime.start` marker begins dead. Starting a dead object makes
 it live with uninitialized bytes (refined to zero); starting an already-live
 object poisons its contents. Ending a lifetime makes the object inaccessible;
 ending an already-dead object is a no-op. Lifetimes are predicated and work
 across bounded loop iterations. Markers must refer directly to an entry-block
-alloca or an all-zero GEP to it, and specify its full size or `-1`. Other marker
+constant alloca or an all-zero GEP to it, and specify its full size or `-1`. Other marker
 forms are rejected. Ending a lifetime does not reclaim the frame's byte budget.
 
 | Resource | Default | Maximum |
@@ -376,6 +511,7 @@ forms are rejected. Ending a lifetime does not reclaim the frame's byte budget.
 | Blocks executed per invocation | 16 | 128 |
 | Call depth, including entry | 3 | 8 |
 | Global and frame allocation bytes | 64 | 4,096 |
+| Bytes per variable-count/non-entry alloca | 16 | 4,096 |
 | Boolean gates, including output copies | 24,000 | 32,000 |
 | Lowered instruction instances | 20,000 | 1,000,000 |
 | Candidates per indirect call | 16 | 256 |
@@ -388,11 +524,44 @@ and OpenType glyph/layout capacity. Entry arguments have a 32,766-bit total limi
 including flattened `byval` fields, checked during argument lowering.
 Outputs and gates further reduce the available glyph capacity.
 A 32,000 gate budget does not guarantee fitting 65,535 glyphs.
-Compilation resource exhaustion raises `ResourceLimit`.
+Compilation resource exhaustion raises `ResourceLimit`. Wide operations can
+reach this bound quickly: a plain i128 multiplication or division fits the
+default gate budget in isolation, but i128 overflow multiplication needs a
+256-bit product and exceeds even the maximum gate budget. Such programs are
+rejected explicitly; supported widths do not promise every program fits.
 `--max-indirect-targets` and `--max-initializers` configure the new bounds.
 Constructor invocations each count as a root call at depth one and use their
 own block budget; all startup and entry stages share the gate, memory and
 lowered-instruction budgets.
+
+Variable-count allocations and fixed-size allocations outside the entry block
+reserve bounded glyph byte banks. Their logical byte extent is computed from
+the runtime element count and LLVM allocation stride. Loads, stores, bulk-memory
+intrinsics, dereferenceability checks and inbounds GEPs check that extent; unused
+bank capacity cannot be accessed. `--max-dynamic-alloca-bytes` sets the per-event
+cap. Executing an allocation above that cap reports
+`ExecutionBoundExceeded: dynamic_alloca_bytes`. Poison counts report undefined
+behavior. Runtime zero counts create empty objects with no accessible bytes;
+their chosen identities are distinct, one refinement allowed by LLVM.
+
+Each potentially executed allocation event in bounded lowering gets its own
+bank and identity. Constant high zero bits can reduce bank capacity without
+specializing on input values. All banks count toward `--max-memory-bytes`;
+stack restoration changes liveness rather than reclaiming compiler banks.
+Loops may require a larger total byte budget even when each native iteration
+reuses a small stack region. Normalization may eliminate allocations entirely,
+so execution limits and diagnostics apply to the normalized program.
+
+[Stack-save values](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-stacksave-intrinsic)
+are opaque restore tokens. Restoration invalidates later
+objects in the same invocation, preserves writes to earlier objects, and does
+not restart ended lifetimes. Tokens can flow through SSA and typed pointer
+memory. Null/poison/foreign-invocation tokens, and states containing allocations
+already popped by an earlier restore, report `trap.invalid_stack_restore`.
+Restoring such popped states is outside this subset. Comparing stack tokens as
+ordinary pointer values reports `trap.stack_token_as_pointer`; token bits do not
+encode a host stack address. Compile-time frame cleanup still invalidates all
+callee-owned storage on return.
 
 One step is **one basic-block execution**, including entry/exit, not one source
 loop iteration. Still-active paths at `max_steps` set `limit.block_steps`.
@@ -537,8 +706,84 @@ rustc --crate-type=lib --edition=2021 --emit=llvm-bc \
   -o languages/llvm/examples/rust-abi.bc
 ~~~
 
+Regenerate bit operations and hints (Rust 1.90.0; Clang 17):
+
+~~~sh
+clang -S -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  -Xclang -disable-llvm-passes languages/llvm/examples/bits.c \
+  -o languages/llvm/examples/clang-bits.ll
+clang -c -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  -Xclang -disable-llvm-passes languages/llvm/examples/bits.c \
+  -o languages/llvm/examples/clang-bits.bc
+rustc --crate-type=lib --edition=2021 --emit=llvm-ir \
+  -C opt-level=1 -C panic=abort languages/llvm/examples/bits.rs \
+  -o languages/llvm/examples/rust-bits.ll
+rustc --crate-type=lib --edition=2021 --emit=llvm-bc \
+  -C opt-level=1 -C panic=abort languages/llvm/examples/bits.rs \
+  -o languages/llvm/examples/rust-bits.bc
+~~~
+
+Regenerate load metadata and pointer assumptions:
+
+~~~sh
+clang -S -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/contracts.c -o languages/llvm/examples/clang-contracts.ll
+clang -c -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/contracts.c -o languages/llvm/examples/clang-contracts.bc
+rustc --crate-type=lib --edition=2021 --emit=llvm-ir \
+  -C opt-level=1 -C panic=abort languages/llvm/examples/contracts.rs \
+  -o languages/llvm/examples/rust-contracts.ll
+rustc --crate-type=lib --edition=2021 --emit=llvm-bc \
+  -C opt-level=1 -C panic=abort languages/llvm/examples/contracts.rs \
+  -o languages/llvm/examples/rust-contracts.bc
+~~~
+
+Regenerate variable-length stack-array examples:
+
+~~~sh
+clang -S -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/vla.c -o languages/llvm/examples/clang-vla.ll
+clang -c -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/vla.c -o languages/llvm/examples/clang-vla.bc
+clang -S -emit-llvm -O0 languages/llvm/examples/vla.c \
+  -o languages/llvm/examples/clang-vla-raw.ll
+clang -c -emit-llvm -O0 languages/llvm/examples/vla.c \
+  -o languages/llvm/examples/clang-vla-raw.bc
+~~~
+
+Regenerate object-size and fortified-memory examples:
+
+~~~sh
+clang -S -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/objectsize.c -o languages/llvm/examples/clang-objectsize.ll
+clang -c -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/objectsize.c -o languages/llvm/examples/clang-objectsize.bc
+clang -S -emit-llvm -O0 languages/llvm/examples/objectsize.c \
+  -o languages/llvm/examples/clang-objectsize-raw.ll
+clang -c -emit-llvm -O0 languages/llvm/examples/objectsize.c \
+  -o languages/llvm/examples/clang-objectsize-raw.bc
+~~~
+
+Regenerate odd-width and 128-bit examples:
+
+~~~sh
+clang -S -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/wide.c -o languages/llvm/examples/clang-wide.ll
+clang -c -emit-llvm -O1 -fno-vectorize -fno-slp-vectorize \
+  languages/llvm/examples/wide.c -o languages/llvm/examples/clang-wide.bc
+rustc --crate-type=lib --edition=2021 -C opt-level=1 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/wide.rs -o languages/llvm/examples/rust-wide.ll
+rustc --crate-type=lib --edition=2021 -C opt-level=1 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/wide.rs -o languages/llvm/examples/rust-wide.bc
+~~~
+
+`wide.c` includes `_BitInt(33)`, `unsigned __int128`, and a loop that Clang
+optimizes into an i33 closed-form sum. `wide.rs` uses wrapping/saturating u128
+addition and rotation. Native reference shims use pairs of u64 parts to avoid
+assuming that Python's C ABI can pass a scalar i128 directly.
+
 Font rebuilding uses checked-in IR and needs neither frontend installed.
-The example builder validates outputs, rebuilds forty-seven fonts/manifests, writes
+The example builder validates outputs, rebuilds seventy-one fonts/manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -610,7 +855,43 @@ layout-dependent instructions and calls are gone.
 Startup parsing regressions compare quoted global names and ELF/Mach-O initializer
 tables against a native linked loader. Resource tests check source byte limits
 at the exact boundary and reject oversized scalar/`byval` input interfaces early.
-The forty-seven bundled fonts also execute in the independent browser HarfBuzz build
+Bit/hint tests compare supported-width permutations, integer expectations and
+all ten same-sign predicates against native LLVM and actual HarfBuzz shaping.
+They exhaust all i8 bit-reversal inputs, all i16 byte-swap inputs and all i8
+same-sign unsigned-less-than operand pairs. Clang at `-O1`, Clang with LLVM passes
+disabled, and Rust at `-O1` compile the new examples to `.ll` and `.bc`; each font
+is compared with native shared-library results. Assumption tests cover nested
+calls, inactive branches and false/poison inputs.
+Probability boundary/rejection tests keep floating-point support limited to
+constant hints. Browser tests cover both sides of runtime bit selection and
+the invalid-input diagnostics of the assumption examples.
+Load/call contract tests compare integer range unions, pointer alignment and
+dereferenceability against native LLVM, and exhaust all i8 values for union
+membership. They distinguish unused poison, frozen poison and immediate
+`noundef` violations. Pointer assumption tests cover alignment offsets, inactive
+branches, nulls, poison and explicit rejection of unsupported bundles.
+Clang and Rust boolean/reference examples are tested as `.ll` and `.bc` against
+native shared libraries. Cross-function regressions ensure LLVM's differing
+instruction/module metadata numbers resolve correctly for ranges and `!callees`,
+including quoted identifiers and optional LLVM optimization.
+Native comparisons use defined inputs; poison and undefined-behavior cases
+check the documented font diagnostics or allowed deterministic refinements.
+Dynamic-stack tests compare integer and aggregate arrays, pointer-valued copies,
+zero/maximum counts, nested restoration, selected tokens and bounded allocation
+loops against native LLVM. Diagnostic tests cover logical extent violations,
+overflow-sized counts, poison, invalid/foreign/popped tokens, lifetime behavior,
+and limits before code generation. Clang C99 VLAs are tested as `.ll` and `.bc`
+at `-O0` and `-O1` against native shared libraries. Browser checks include
+multiple runtime array sizes and allocation-cap diagnostics from one font.
+Object-size tests compare static/dynamic modes, null/unknown handling, negative
+and out-of-object offsets, finite select/phi bounds, precision limits and dead
+stack-object queries against native LLVM. Checked-memory tests compare native
+C-library copies, overlapping moves, fills, zero-length calls and return
+pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
+signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
+and `-O1` is tested against native shared libraries; browser tests include
+runtime size queries and checked-call overflow diagnostics.
+The seventy-one bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -631,3 +912,14 @@ ifunc resolvers, destructors, external/library calls and broader ABI handling.
 References: [LLVM 20.1 language reference](https://releases.llvm.org/20.1.0/docs/LangRef.html),
 [LLVM UB manual](https://llvm.org/docs/UndefinedBehavior.html),
 [llvmlite parsing](https://llvmlite.readthedocs.io/en/v0.46.0/user-guide/binding/modules.html).
+
+Odd/wide integer tests compare i3/i7/i33/i65/i128 arithmetic with Clang-linked
+native LLVM wrappers and actual HarfBuzz results, including wide multiply and
+divide. Exhaustive i3 checks cover ordinary overflow, shifts and division faults.
+Additional native checks cover all comparisons, conversions, count/reversal,
+byte swaps and funnel shifts at widths through i128, plus overflow/saturation,
+range promises, memory, aggregate results and byval/sret splitting. No-wrap and
+exact shift flags receive explicit poison checks. Clang `_BitInt(33)` and
+optimized summation, plus Clang/Rust u128 programs, are tested as both `.ll` and
+`.bc` against native shared libraries. Five new fonts run with multiple inputs
+in the independent browser HarfBuzz build.

@@ -247,9 +247,9 @@ def test_bitcode_and_llvm_optimization(tmp_path):
     ('define i32 @f(ptr %p) { %r = call i32 %p()\nret i32 %r }','integer type'),
     ('declare i32 @g(i32)\ndefine i32 @f(i32 %a) { %r = call i32 @g(i32 %a)\nret i32 %r }','external'),
     ('define i32 @f(ptr %p) { %r = load volatile i32, ptr %p\nret i32 %r }','modifier'),
-    ('define i32 @f(i32 %x) { %r = icmp samesign ult i32 %x, 1\nret i32 %x }','modifier'),
-    ('define i32 @f(i32 %x) { %p = alloca i8, i32 %x\nret i32 %x }','dynamic alloca'),
-    ('define i7 @f(i7 %x) { ret i7 %x }','integer type'),
+    ('define i32 @f(ptr %x) { %r = icmp samesign eq ptr %x, null\nret i32 0 }','samesign'),
+    ('define i32 @f(i32 %x) { %p = alloca inalloca i8\nret i32 %x }','modifier'),
+    ('define i129 @f(i129 %x) { ret i129 %x }','integer type'),
 ])
 def test_explicit_rejections(source,match):
     with pytest.raises(LLVMError,match=match): compile_ir(source)
