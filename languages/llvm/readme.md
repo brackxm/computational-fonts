@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-seventy-one executable fonts, paired manifests and benchmark results.
+169 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -150,6 +150,19 @@ use the original LLVM width after reconstruction.
 # 0 1
 ~~~
 
+Fixed-vector parameters and results use lane order. A `<4 x i8>` argument
+becomes four `i8` input registers; wide lanes use the same low/high convention.
+Manifests describe direct vector inputs in `entry_abi.vector_parameters` and
+vector outputs, including nested fields, in `vector_results`. Byval/sret vector
+fields follow the same lane order. The runtime continues to receive scalar
+registers and all lane computations execute through GSUB.
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vector_shuffle.ttf 1 2 3 4
+# 5 5 5 5
+~~~
+
 Python API:
 
 ~~~python
@@ -177,51 +190,75 @@ tests and further backend work.
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates, including `samesign`; pointer `eq`/`ne` |
-| Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg` |
-| Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates and byte strings, `freeze`, `select` |
+| Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/vector `bitcast` with equal total bit width |
+| Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
+| Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
+| Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
 | Control | Blocks, conditional/unconditional `br`, `switch`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
-| Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions; parameters, returns, selects, phis and pointer memory |
+| Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
+| ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
+| COMDATs | Retained `any`/`nodeduplicate` groups, including ODR-associated constructors; named/implicit groups and quoted keys |
 | Callback metadata | `!callees` restricts compatible targets, deduplicating aliases; executed violations produce an invalid-call diagnostic |
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened integer results |
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
+| C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
+| Atomic memory | Atomic load/store, integer `atomicrmw`, integer/pointer `cmpxchg`, pointer exchange and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
-| Addressing | `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions |
+| Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
+| Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
+| Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
+| Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge` |
+| Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
+| Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
+| Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing` |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
+| Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
 | Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
+| Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128 or pointers, default address space, no scalar allocation padding |
+| Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128 or default-space pointers; guarded scalar accesses, including odd widths and padded scalar stride |
+| Vector compaction | `llvm.experimental.vector.compress` at supported fixed integer/pointer types; lane-ordered packing with passthrough suffixes |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
-| Fortified memory | Direct standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
+| Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
+| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local allocation bases and whole-object sizes |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
 
-Explicitly rejected: other external calls and external function addresses, weak/linkonce/available-externally,
+Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
+`weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-indirect branches, floating point, vectors, other
+indirect branches, floating point, scalable vectors, floating-lane vectors,
 integer widths above 128 bits, global declarations without definitions,
 `externally_initialized`/thread-local/absolute-address globals,
 module destructors, unsupported startup-section formats, constant
-expressions other than GEP, ordinary pointer entry parameters/results and pointer
+expressions other than GEP, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts,
-zero-sized allocation element types/static zero-byte allocations, atomics,
+zero-sized allocation element types/static zero-byte allocations, cross-thread
+atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
 varargs, calling conventions other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile/atomic memory intrinsics.
 Lifetime markers on variable-count/non-entry allocas remain unsupported.
+Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
+byte-aligned integer lanes or pointers; sub-byte/odd-bit-width vector loads and stores,
+VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
+unsupported. Scalar and vector floating-point bitcasts remain unsupported.
 General floating-point values remain unsupported; the probability intrinsic's
 constant `double` operand is accepted only as a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
@@ -309,6 +346,147 @@ GEP indices are truncated or sign-extended to the 64-bit pointer index type
 before scaling. `inbounds` checks signed preservation during truncation and
 scaling; `inbounds nuw` additionally checks unsigned preservation. A wrapped
 wide product or zero-sized element cannot hide an invalid index truncation.
+
+GEP indices into a vector use the packed element store size, while array indices
+and the first object index use allocation size. For example, lane one of
+`<2 x i24>` is three bytes after lane zero even when a scalar i24 allocation
+occupies four bytes. Nested arrays/structures retain their own padded strides
+and field offsets. This also applies to constant GEP relocations and vectors
+of over-aligned default-space pointers. Indexing into non-byte-addressable
+vector lanes is explicitly rejected before optional LLVM optimization.
+
+LLVM 20 InstCombine can misfold a scalar load through an indexed vector GEP
+when the element's scalar allocation size differs from its packed store size.
+The native reproducer with i16 ABI alignment 32 bits loads lane one as 11;
+the optional LLVM pass pipeline incorrectly folds it to 7. The compiler
+conservatively skips that pipeline when such a GEP occurs in the used graph.
+The manifest reports `optimized: false` and
+`optimization_skipped: {"reason": "overaligned-vector-gep"}` when optimization
+was requested. Circuit folding and sharing still run. Tests use unoptimized
+native LLVM as the oracle for this upstream optimizer issue.
+
+Vector operations preserve poison per lane. An out-of-range `extractelement`
+returns poison; an out-of-range `insertelement` poisons the whole result vector.
+Shuffle mask `poison`/`undef` entries poison the corresponding output lanes.
+A vector mask selects poison independently in each lane; a scalar condition
+selects a whole vector. `freeze` refines each poison lane to zero. Vector division
+or remainder faults if any executed lane has a zero divisor or signed MIN/-1,
+even when only another lane of the result is consumed. An untaken block does
+not execute its vector operations. Integer reductions wrap at lane width and
+propagate poison from any input lane.
+Integer/vector bitcasts concatenate lane bits in little-endian order and pass
+poison to each destination lane that overlaps a poison source lane. Byte-aligned
+vector memory stores lanes contiguously, preserving their individual poison
+state; vector allocation stride/alignment and padding still follow LLVM's data
+layout. Non-byte-aligned vector memory is rejected before lowering. Scalable
+source types are rejected before LLVM's fixed-size layout APIs are called.
+See the [LLVM 20 vector rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#vector-operations).
+
+Internal pointer vectors carry finite object identities, byte offsets and poison
+per lane. Vector GEPs broadcast scalar operands and operate independently on
+vector operands, retaining the scalar index-truncation and inbounds checks.
+Pointer equality, extraction/insertion, shuffles, selects, phis and internal
+calls preserve these identities. `freeze` refines poison pointers to null.
+Ordinary and masked pointer-vector memory retains opaque pointer-byte
+provenance, including function pointers used for finite indirect dispatch.
+Pointer/integer casts, ordered pointer comparisons, non-default pointer address
+spaces and pointer-valued entry ABI fields remain unsupported.
+
+Atomic instructions execute sequentially within one fresh module instance per
+shape. There are no other LLVM threads, signal handlers or shared external
+memory in this execution model. Default-scope and `syncscope("singlethread")`
+operations are accepted; target-specific scopes and volatile accesses remain
+rejected. Valid LLVM memory orderings are verified by LLVM, and their operations
+retain program order in the glyph computation. Fences have no additional effect
+in this closed single-thread model. This does not implement communication or
+synchronization between threads or shaping invocations. Manifests identify the
+model with `atomic_memory_model: "single-thread-per-shape"`.
+
+Atomic scalar values are i8/i16/i32/i64/i128 or default-space pointers, with
+specified alignment at least their store size. Runtime addresses must satisfy
+the stated alignment and ordinary bounds/lifetime checks. Integer RMWs support
+`xchg`, `add/sub`, `and/nand/or/xor`, signed/unsigned `min/max`, `uinc_wrap`,
+`udec_wrap`, `usub_cond` and `usub_sat`; arithmetic wraps at the operand width.
+RMW returns the original value. Compare-exchange returns `{old, success}` and
+writes only when the compared values match. Weak CAS uses the permitted
+no-spurious-failure refinement. Pointer exchange/CAS retain opaque identities
+and provenance, including pointers later used for finite indirect calls.
+RMW/CAS targets must be writable in this subset, including failed comparisons.
+Executed atomic data operands and observed memory values must be non-poison;
+otherwise shaping reports the support diagnostic `unsupported_poison_atomic`.
+Untaken operations do not access memory or report that diagnostic. Atomic-load
+result metadata still uses the existing promise/poison rules.
+
+Masked vector memory performs one guarded access per enabled lane. Disabled
+lanes do not read or write memory, including outside an allocation, through a
+null/poison base, or to a readonly object. Masked loads use passthrough values
+for disabled lanes; masked stores preserve the corresponding memory. Enabled
+lanes retain ordinary pointer, bounds, readonly
+and stored-poison checks. Contiguous masked load/store alignments must be
+constant positive powers of two; the base alignment is checked when any lane
+is enabled, rather than imposing that alignment on every lane address.
+Expand-load and compress-store use an execution-time prefix count: enabled lanes
+consume/write consecutive scalar slots, skipping disabled lanes without moving
+the memory cursor. These packed operations allow unaligned byte addresses.
+Contiguous/packed masked memory is limited to standard integer widths or
+pointers with no scalar allocation padding. Gather/scatter instead accept all
+supported integer widths and pointers, performing scalar accesses through each
+lane's address. The addresses may refer to different allocations. Alignment
+must be a constant positive power of two and is checked per enabled address;
+zero alignment is explicitly outside this subset. Scatter writes in ascending
+lane order, so the highest enabled lane wins when destinations overlap. All
+existing memory/gate/block budgets still apply.
+
+Poison memory masks are explicitly outside this subset and report
+`WasmTrap: unsupported_poison_mask` when executed. This is a support diagnostic,
+not an LLVM undefined-behavior classification. `freeze` can make a mask
+well-defined; the compiler's fixed-zero refinement then disables poison lanes.
+Call-site `noundef` contracts still apply even when all memory lanes are off.
+The pure vector-compress intrinsic uses no memory: it packs selected values
+into low lanes, fills the suffix from the same output positions in passthrough,
+and poisons the entire result if any mask lane is poison. It accepts all
+supported integer lane widths and default-space pointers. Undefined values retain the compiler's general
+fixed-zero refinement policy.
+See [LLVM masked memory](https://releases.llvm.org/20.1.0/docs/LangRef.html#masked-vector-load-and-store-intrinsics)
+and [vector compress](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vector-compress-intrinsics).
+Indexed accesses follow [LLVM gather/scatter](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-masked-gather-intrinsics).
+
+Standard byte-library declarations lower to bounded byte circuits, using the
+existing memory budget. Copies and fills retain the intrinsic implementation's
+bounds, overlap, poison and pointer-provenance handling, and return the original
+destination pointer. Searches and string comparisons inspect bytes in order,
+stopping at a match, a differing byte, a terminator or the supplied bound.
+`memchr` returns a finite pointer to the first match, usable by later loads or
+pointer equality; a miss returns null. A search or string length can finish
+before a very large bound. A scan that needs an unavailable byte reports invalid
+memory; it never silently truncates. `memcmp`/`bcmp` additionally validate both
+complete requested spans, even if the first pair differs.
+
+Comparison results follow the C library contract: `memcmp`, `strcmp` and
+`strncmp` return the unsigned-byte difference at the first mismatch, with the
+required negative/zero/positive sign. Their exact nonzero magnitude is not
+portable and need not equal the host library's value; differential tests compare
+signs. `bcmp` returns zero for equality and one otherwise. Examined poison bytes
+are explicitly outside the scanning subset and report `unsupported_poison_bytes`;
+unread tail bytes do not cause that diagnostic. Opaque pointer bytes cannot be
+inspected as characters, but plain library copies retain their provenance.
+Direct and finite indirect declarations with the standard signature are recognized; custom
+defined functions with these names execute their bodies. Calls marked
+`nobuiltin` are rejected. A callee's `nobuiltin`, or caller/declaration
+`"no-builtins"` and `"no-builtin-NAME"` attributes, disable builtin recognition
+unless the call explicitly opts in with `builtin`. Declaration and call-site contracts
+still apply, including `noundef` on unused results and arguments. Other external
+calls/addresses outside the supported profile and numeric pointer views remain unsupported.
+If a module defines a recognized byte-library or fortified-memory function,
+the compiler bypasses optional LLVM passes: LLVM's libcall simplifier otherwise
+can replace its custom body with assumed libc behavior. Circuit folding still
+runs. The manifest reports `optimized: false` and `optimization_skipped` with
+the reason and affected definitions when optimization was requested.
+
+Three-way integer comparisons return exactly -1, 0 or 1 at the selected result
+width. Input widths and result widths can differ; vector forms compare each
+lane independently and preserve poison in that lane. Rust's optimized slice
+ordering example emits both `memcmp` and `llvm.scmp.i8.i64`.
 
 Active division/remainder by zero or signed MIN/-1, poison control conditions,
 invalid/unaligned accesses, executed `unreachable`, and poison across supported
@@ -410,10 +588,11 @@ Constructor faults, call limits and block limits invalidate the whole result.
 
 Indirect calls use a fixed-point discovery of address-taken functions reachable
 from the entry, constructors, globals and callback arguments. A call's candidate
-set contains definitions with exactly matching LLVM result/argument types and
+set contains definitions and supported library declarations with exactly matching
+LLVM result/argument types and
 calling convention (`ccc` or `fastcc`). Every candidate is validated before
 lowering. A `!callees` attachment further restricts the candidate set to its
-listed, defined functions (aliases resolve to the underlying code identity).
+listed, supported functions (aliases resolve to the underlying code identity).
 An executed target outside that list is undefined in LLVM and reports
 `trap.invalid_indirect_call` here. Empty lists allow no executed calls. The
 metadata narrows dispatch without executing any host callback. Manifests record
@@ -431,7 +610,8 @@ function addresses and variadic calls are rejected at compile time. The ordinary
 call-depth and block budgets also apply to indirect recursion. Manifests expose
 the function identities, candidate sets and constructor order for inspection.
 
-Strong aliases (`external`/default, `internal`, `private`) are alternate names
+Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases
+(`linkonce_odr`, `weak_odr`) are alternate names
 for existing code or storage. They allocate no new memory or function identity.
 Chains and constant GEPs into data objects are supported, including relocations
 back to an alias from its underlying global. Aliases can name an entry selected
@@ -439,10 +619,27 @@ with `--function`, a callback, or a constructor. Code entries and constructors
 must resolve to a zero-offset function base; an entry alias's declared type must
 match that function's type. Alias chains are limited to 64
 links and use the same closed-module linkage model as ordinary definitions;
-external interposition/linker selection is not simulated. Weak, linkonce,
+external interposition/linker selection is not simulated. Non-ODR weak/linkonce,
 available-externally, thread-local, partitioned and non-default-space aliases
 remain rejected when used. LLVM may already replace `unnamed_addr` aliases
 with their targets while parsing; other used alias names appear in manifests.
+
+ODR definitions use the body and initializer present in the supplied module.
+They retain ordinary SSA, memory, function-pointer and alias behavior, including
+cross-call mutable state. The compiler assumes LLVM's ODR equivalence promise;
+it does not search for definitions in other modules or dynamic libraries.
+`available_externally` bodies cannot stand in for missing emitted definitions.
+Unsupported linkage is checked on used definitions before optional optimization,
+including callbacks and associated constructor symbols.
+
+COMDAT groups with `any` or `nodeduplicate` selection are retained in the single
+input module. No group is discarded by a simulated linker; normal removal of
+unobservable code/storage still applies. `largest`, `samesize` and `exactmatch`
+selection require linker comparisons outside this subset and are rejected when
+used. ODR-associated `llvm.global_ctors` entries run before the selected entry,
+using the existing fresh-per-shape state. Manifests expose `odr_definitions` and
+the used `comdats`. If a program spans translation units, link its LLVM modules
+first with LLVM tooling; the font compiler still accepts one `.ll`/`.bc` input.
 
 Pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
 allocation identity, byte offset, byte lane and validity. It does not encode
@@ -494,7 +691,7 @@ An all-ones unknown destination bound does not bypass actual memory checks.
 `nobuiltin` calls are rejected; a caller's `"no-builtins"` attribute requires an
 explicit `builtin` call. Defined functions with these names use their LLVM
 bodies; the native custom-body test disables optimized library-name rewriting.
-Indirect calls to external checked functions remain unsupported. This support
+Finite indirect calls to these checked declarations use the supported library-callback profile. This support
 does not add a general C runtime or heap allocator.
 
 Lifetime semantics follow **LLVM 20.1**, matching the pinned parser. A local
@@ -782,8 +979,599 @@ optimizes into an i33 closed-form sum. `wide.rs` uses wrapping/saturating u128
 addition and rotation. Native reference shims use pairs of u64 parts to avoid
 assuming that Python's C ABI can pass a scalar i128 directly.
 
+Regenerate fixed-vector examples:
+
+~~~sh
+clang -S -emit-llvm -O2 languages/llvm/examples/vectors.c \
+  -o languages/llvm/examples/clang-vectors.ll
+clang -c -emit-llvm -O2 languages/llvm/examples/vectors.c \
+  -o languages/llvm/examples/clang-vectors.bc
+rustc --crate-type=lib --edition=2021 -C opt-level=3 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/vectors.rs -o languages/llvm/examples/rust-vectors.ll
+rustc --crate-type=lib --edition=2021 -C opt-level=3 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/vectors.rs -o languages/llvm/examples/rust-vectors.bc
+~~~
+
+The Clang example combines explicit four-lane vectors, shuffles, dynamic lane
+selection, integer reduction, and a bounded scalar loop with an optimized vector
+load/reduction. Stable Rust array code emits an eight-lane load/reduction in an
+internal function with pointer parameters. Font entry points retain ordinary
+scalar arguments, while the hand-written `vectors.ll` exposes lane registers
+directly. Tests compare both frontends' `.ll` and `.bc` against native shared
+libraries with optional LLVM optimization on and off.
+
+Regenerate masked/packed examples:
+
+~~~sh
+clang -S -emit-llvm -O2 -target x86_64-unknown-linux-gnu -mavx2 \
+  languages/llvm/examples/masked.c -o languages/llvm/examples/clang-masked.ll
+clang -c -emit-llvm -O2 -target x86_64-unknown-linux-gnu -mavx2 \
+  languages/llvm/examples/masked.c -o languages/llvm/examples/clang-masked.bc
+rustc --crate-type=lib --edition=2021 -C opt-level=3 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/masked.rs -o languages/llvm/examples/rust-masked.ll
+rustc --crate-type=lib --edition=2021 -C opt-level=3 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/masked.rs -o languages/llvm/examples/rust-masked.bc
+~~~
+
+Clang's x86 AVX2 target emits a real four-lane masked load for a bounded,
+predicated tail loop. The font executes the resulting target-independent LLVM
+operations; no AVX2 instructions execute during shaping. Its native reference
+is compiled from the same C source for the host, using the same u32 arithmetic
+and array layout. Rust and C byte-packing/expansion programs provide additional
+native references and frontend IR/bitcode. The Rust unchecked array accesses
+have a documented bound: at lane i, at most i prior lanes were selected.
+The hand-written `masked.ll` computes the same word-packing operations using
+masked byte memory and a runtime prefix counter, plus a two-byte tail-load
+demonstration and pure vector compression.
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/packed_word.ttf 0x11223344 5
+# 8772 (0x2244)
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/masked_tail.ttf 0x1234 2
+# 4660
+~~~
+
+Regenerate indexed-load and callback examples:
+
+~~~sh
+clang -O2 -target x86_64-unknown-linux-gnu -march=skylake -emit-llvm -S \
+  languages/llvm/examples/indirect-vectors.c -o languages/llvm/examples/clang-indirect-vectors.ll
+clang -O2 -target x86_64-unknown-linux-gnu -march=skylake -emit-llvm -c \
+  languages/llvm/examples/indirect-vectors.c -o languages/llvm/examples/clang-indirect-vectors.bc
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-ir languages/llvm/examples/indirect-vectors.rs -o languages/llvm/examples/rust-indirect-vectors.ll
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-bc languages/llvm/examples/indirect-vectors.rs -o languages/llvm/examples/rust-indirect-vectors.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/gather_values.ttf 7 11 13 17 0x00010203 5
+# 17 0 11 0
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/compressed_call.ttf 10 5 1
+# 13
+~~~
+
+The Skylake target emits a genuine masked gather for the portable indexed sum.
+The same C source is compiled for host-native comparison, preserving its u32
+arithmetic and array layout. The hand-written `pointer-vectors.ll` also gathers
+function pointers, copies pointer vectors through memory, compresses callbacks,
+and invokes the runtime-selected callback. Its pure-compress reference is an
+independent native C/Rust callback-selection loop, avoiding the LLVM 20 ARM
+code-generation limitation described below. No x86 machine instructions execute
+during shaping.
+
+Regenerate byte-library examples:
+
+~~~sh
+clang -O2 -emit-llvm -S languages/llvm/examples/bytes.c -o languages/llvm/examples/clang-bytes.ll
+clang -O2 -emit-llvm -c languages/llvm/examples/bytes.c -o languages/llvm/examples/clang-bytes.bc
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-ir languages/llvm/examples/bytes.rs -o languages/llvm/examples/rust-bytes.ll
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-bc languages/llvm/examples/bytes.rs -o languages/llvm/examples/rust-bytes.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_byte_find.ttf 0x0102030405060708 5 8
+# 5 (found byte); 256 represents no match
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/rust_byte_order.ttf 255 128 8
+# 1
+~~~
+
+The C examples retain genuine byte-library calls through noinline helpers.
+Rust slice equality and ordering naturally emit `memcmp`; its byte search and
+length loops provide additional independent native references. Eight new fonts
+exercise comparisons, unsigned bytes, pointer-returning searches, terminators,
+bounded lengths and Rust's three-way comparison intrinsic. The C/Rust sources
+use wrapping unsigned results for negative comparison signs.
+
+Regenerate the C++ template and inline-variable examples:
+
+~~~sh
+clang++ -std=c++17 -O0 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -target x86_64-unknown-linux-gnu -emit-llvm -S \
+  languages/llvm/examples/templates.cpp -o languages/llvm/examples/clang-templates.ll
+clang++ -std=c++17 -O0 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -target x86_64-unknown-linux-gnu -emit-llvm -c \
+  languages/llvm/examples/templates.cpp -o languages/llvm/examples/clang-templates.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/cpp_template_dispatch.ttf 1 10
+# 19
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/cpp_inline_constructor.ttf 5
+# 22
+~~~
+
+Clang emits real ODR globals/functions, COMDATs, and an associated constructor.
+The examples exercise templates, inline variables, callback tables and mutable
+state. The original fonts retain `-fno-threadsafe-statics`;
+`clang-templates-default.ll/.bc` demonstrate the default atomic flag loads and
+`__cxa_guard_*` calls using the single-thread guard runtime described below.
+Exceptions, RTTI runtimes and general C++ library calls remain outside this
+subset. The handwritten `odr.ll` adds ODR aliases and aliased entry dispatch.
+
+Regenerate the atomic examples:
+
+~~~sh
+clang -std=c11 -O1 -emit-llvm -S languages/llvm/examples/atomics.c -o languages/llvm/examples/clang-atomics.ll
+clang -std=c11 -O1 -emit-llvm -c languages/llvm/examples/atomics.c -o languages/llvm/examples/clang-atomics.bc
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-ir languages/llvm/examples/atomics.rs -o languages/llvm/examples/rust-atomics.ll
+rustc --edition=2021 -C opt-level=3 -C panic=abort --crate-type=lib \
+  --emit=llvm-bc languages/llvm/examples/atomics.rs -o languages/llvm/examples/rust-atomics.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_atomic_sequence.ttf 7 5 3
+# 64424509447: old value 7, final value 15 in the high 32 bits
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/atomic_dispatch.ttf 1 10
+# 63
+~~~
+
+C11 and Rust atomic programs retain real atomic instructions: store/load,
+fetch-add/xor, fences, strong CAS and a bounded weak-CAS retry loop. The same
+sources are compiled into native shared libraries for comparison. The font
+chooses no spurious weak-CAS failures; its retry loop therefore succeeds on the
+first uncontended attempt. `atomic-dispatch.ll` exchanges function pointers
+atomically and invokes both the original and current callbacks. Numeric pointer
+casts and atomic floating-point/vector values remain unsupported. No host atomic operations execute during shaping; all state is
+computed through GSUB using the closed single-thread model.
+
+The guard runtime implements the [Itanium one-time construction API](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#once-ctor)
+for standard `ccc` declarations through direct or finite indirect calls: `i32 __cxa_guard_acquire(ptr)` and
+`void __cxa_guard_release/abort(ptr)`. Guard storage must be writable, aligned
+to eight bytes, and contain eight accessible bytes in the existing little-endian,
+64-bit-pointer model. Manifests record `cxx_guard_runtime: "single-thread-guard64"`.
+Acquire returns one for an uninitialized guard and zero after release; abort
+permits a later retry. The completion byte stays zero during initialization and
+becomes one on release. Private state occupies the next byte: canonical i64
+states are 0 (empty), 256 (pending), and 1 (complete). Other encodings report
+`unsupported_guard_state`; observed poison reports `unsupported_poison_guard`.
+Programs inspecting runtime-private guard bytes are outside this ABI subset.
+
+Acquiring the same pending guard reports `recursive_static_initialization`.
+Release/abort require a pending guard, otherwise `invalid_guard_transition`.
+Different pending guards support nested initialization. Addresses, storage
+lifetimes, pointer provenance, declaration/call attributes and predicated side
+effects use the ordinary memory and call machinery. Custom defined guard
+functions execute their bodies and bypass optional LLVM library simplification;
+`nobuiltin` declarations remain explicitly rejected under builtin controls.
+There is no waiting, cross-thread synchronization, exception unwinding,
+destructor registration or host guard runtime during shaping. ARM32 guards and
+MSVC initialization APIs remain unsupported. Default Clang C++ statics with
+trivial destruction work without `-fno-threadsafe-statics`.
+
+Regenerate the default-guard examples (Clang C++17, no thread-safety override):
+
+~~~sh
+clang++ -std=c++17 -O0 -fno-exceptions -fno-rtti \
+  -target x86_64-unknown-linux-gnu -emit-llvm -S \
+  languages/llvm/examples/guards.cpp -o languages/llvm/examples/clang-guards.ll
+clang++ -std=c++17 -O0 -fno-exceptions -fno-rtti \
+  -target x86_64-unknown-linux-gnu -emit-llvm -c \
+  languages/llvm/examples/guards.cpp -o languages/llvm/examples/clang-guards.bc
+# Repeat with templates.cpp and output clang-templates-default.ll/.bc.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/cpp_local_once.ttf 7 99
+# 120259084316: initialization from 7 is reused for the second call.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/guard_retry.ttf 1 1
+# 16842759: abort, retry, release, and selected independent guard.
+~~~
+
+Fixed-point intrinsics operate on encoded integers, without floating-point
+execution. All eight `llvm.[su]{mul,div}.fix[.sat]` families accept scalar i1–i128
+and fixed vectors within the existing lane/gate limits. The i32 scale is a
+compile-time immediate: 0 through N−1 for signed operands, 0 through N for
+unsigned N-bit operands. Invalid scales are rejected before optional LLVM
+optimization. Manifests record `fixed_point_model: "scaled-integer-v1"` when
+fixed-point calls remain in the lowered program.
+
+Multiplication forms an exact 2N-bit product, then discards the scale's low
+bits, selecting rounding toward negative infinity (downward for unsigned).
+Division scales the numerator in 2N bits, divides magnitudes, and restores the
+sign, selecting rounding toward zero. The resulting wide integer is checked
+against the destination range; `.sat` clamps to its signed/unsigned endpoints.
+Unsaturated overflow and zero divisors report `undefined_behavior` on executed
+operations. Saturating division still rejects a zero divisor. Poison payloads
+propagate per lane, with poison divisors reporting undefined behavior; `freeze`
+retains the defined vector lanes. Inactive control-flow paths suppress faults.
+Optional LLVM optimization may remove unused arithmetic or choose a different
+permitted constant-folding result; UB diagnostics are not a promise that all
+undefined inputs will be detected after optimization.
+
+The [LLVM fixed-point contract](https://releases.llvm.org/20.1.0/docs/LangRef.html#fixed-point-arithmetic-intrinsics)
+allows either adjacent rounding result when precision is lost. Native tests
+require exact agreement for exact results and compare inexact results with both
+permitted neighbors. They also assert the backend's selected rounding. Native
+references are never invoked on zero divisors or unsaturated overflow boundaries.
+The ARM LLVM 20 backend cannot generate i128 fixed-point division, so bounded
+wide cases use independent native integer arithmetic whose numerator fits i128.
+Fully dynamic i128 fixed-point operations at scale 64 exceed the current gate
+budget and fail explicitly; constant operands and narrower entries enable
+useful wide specialization. No runtime inputs are used for this specialization.
+
+Regenerate Clang's fixed-point C examples:
+
+~~~sh
+clang -ffixed-point -O1 -emit-llvm -S languages/llvm/examples/fixed.c \
+  -o languages/llvm/examples/clang-fixed.ll
+clang -ffixed-point -O1 -emit-llvm -c languages/llvm/examples/fixed.c \
+  -o languages/llvm/examples/clang-fixed.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_fixed_mul.ttf 128 192
+# 192: signed short _Accum, scale 7, computes 1.0 * 1.5.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_fixed_sat_div.ttf 30000 1
+# 32767: division saturates at the signed endpoint.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/fixed_wide_div.ttf 13
+# 2147483648, 0: low/high parts of the i128 result.
+~~~
+
+`fixed.c` uses integer arguments/results containing raw `_Accum`/`_Fract` bit
+patterns, copied with `__builtin_memcpy` to avoid C aliasing violations. Clang
+emits real fixed-point intrinsics; the font performs scaled arithmetic on new
+runtime values. `fixed.ll` adds signed vector saturation and a bounded i64-entry,
+i128-result division. `fixed.bc` contains the same handwritten program as bitcode.
+
+Runtime checks can terminate execution with `llvm.trap`, `llvm.ubsantrap`,
+or a standard `ccc void @abort()` declaration, through direct or finite indirect
+calls. They report
+`explicit_trap`, `ubsantrap`, or `abort`, respectively. A predicated halt wire
+stops later instructions, caller continuations, subsequent constructors and
+entry execution on that input. Return promises and result-buffer reads are
+suppressed after termination. Other inputs to the same font continue normally;
+no halted state persists between shaping calls. Shaping still runs its lookup
+stages; halt predicates mask subsequent program effects, and decoding reports
+the fault instead of a numerical result. Manifests record
+`termination_model: "trap-stops-shape-v1"` and the used terminating callees.
+UBSan's i8 failure argument must be constant. Its integer codes are retained in
+`ubsantrap_codes`; the shared register ABI reports the common `ubsantrap`
+diagnostic rather than an architecture-specific trap payload. This supports
+Clang sanitizer trap mode without a sanitizer runtime. Debugger traps, exception
+unwinding and resumable traps remain unsupported.
+
+A defined function named `abort` executes its actual body; recognized custom
+library definitions bypass optional LLVM library simplification. Declaration
+`nobuiltin` and caller builtin-control restrictions follow the existing library
+policy. Other external process/runtime functions still require implementations
+or explicit compiler support.
+
+`llvm.prefetch.p0` is a no-op hint. The constant i32 arguments are read/write
+0–1, locality 0–3, and data/instruction cache 0–1. The hint itself introduces no
+memory read, write, pointer validity check or poison fault; call-site promises
+such as `noundef` still apply. Normal loads/stores retain their bounds and
+lifetime checks. `llvm.donothing` also lowers without runtime work.
+`llvm.ssa.copy` preserves the input value and poison at supported scalar/vector
+integer and default-pointer types. Pointer laundering/stripping preserves
+address, aliasing and opaque provenance. LLVM's invariant-group optimization
+identity requires no extra glyph state; the backend executes ordinary memory
+operations. Manifests list these operations in `passthrough_intrinsics`.
+
+Constant GEP `inrange(Start, End)` is accepted as an additional promise about
+pointer uses, without changing the address calculation. Its extra use
+constraints are not tracked by the backend; violations of this promise are not
+guaranteed to be diagnosed. Existing `inbounds` poison and ordinary memory
+bounds checks remain active. Manifests record `inrange_gep: "assumption-only"`.
+This enables Clang's vtable address points. The strict-vtable C++ examples
+exercise real virtual calls, three vtables, placement construction and object
+reconstruction with changed dynamic type. Their two demo fonts use a 128-byte
+memory bank for vtables and stack storage; the other demos retain 64 bytes.
+These demonstrations cover 64-bit Itanium single-inheritance vtables and
+trivial destruction. Nonzero integer-encoded vtable offsets still require
+unsupported pointer/integer casts. RTTI, exceptions, general C++ library runtimes
+and destructor registration remain outside this subset.
+
+Regenerate the runtime-check and strict-vtable examples:
+
+~~~sh
+clang -O1 -fsanitize=signed-integer-overflow,shift,integer-divide-by-zero \
+  -fsanitize-trap=all -emit-llvm -S languages/llvm/examples/checks.c \
+  -o languages/llvm/examples/clang-checks.ll
+# Use -emit-llvm -c with the same flags for clang-checks.bc.
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/checks.rs -o languages/llvm/examples/rust-checks.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/checks.rs -o languages/llvm/examples/rust-checks.bc
+clang++ -std=c++17 -O1 -fstrict-vtable-pointers -fno-exceptions -fno-rtti \
+  -target x86_64-unknown-linux-gnu -emit-llvm -S languages/llvm/examples/objects.cpp \
+  -o languages/llvm/examples/clang-objects.ll
+# Use -emit-llvm -c with the same flags for clang-objects.bc.
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/clang-objects.bc --function virtual_dispatch \
+  --max-memory-bytes 128 -o /tmp/virtual.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py /tmp/virtual.ttf 1 7 10
+# 17
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_ubsan_sum.ttf 2147483647 1
+# Trap: ubsantrap
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/rust_checked_call.ttf 1 7 10
+# 40
+~~~
+
+Supported runtime-library declarations can have their addresses taken and
+participate in the same finite dispatch as supplied definitions. The profile
+covers all ten byte/string operations, the three `__mem*_chk` operations, the
+three `__cxa_guard_*` operations, and `abort`. Every declaration must use its
+standard default-space `ccc` signature, with 64-bit size parameters and no
+variadic or aggregate-ABI parameters. Unknown external and LLVM intrinsic
+addresses remain rejected before optional optimization. Library entries count
+toward `max_indirect_targets`; their implementations lower inline, as for direct
+calls, and do not consume another function-call frame.
+
+Library callbacks retain opaque identities through globals, SSA selects/phis,
+function parameters/returns, pointer memory, full copies and atomics. They can
+share a table with matching supplied bodies. Runtime target guards enable only
+the selected implementation, including its memory effects, declaration
+attributes and return promises. Calls reuse the existing byte scans, copies,
+fortification checks, guard protocol and shape-local termination. No host
+library function executes during shaping. Manifests expose the library subset
+in `library_function_addresses`, alongside `function_addresses` and the complete
+per-site target lists in `indirect_calls`. Library symbols receive nominal font
+identities; host address values and host-linker coalescing are not encoded.
+
+Builtin controls are checked at each potential library call site. A library
+candidate disabled by declaration/call `nobuiltin`, caller `"no-builtins"`, or
+`"no-builtin-NAME"` is rejected before optional optimization. `!callees` can
+exclude such a candidate from an indirect site. Taking an unused address does
+not execute the implementation. Defined functions with library names keep
+their actual bodies and the existing LLVM-optimization protection.
+
+Inert function personality annotations are accepted in the closed supported
+call graph. Rust can leave these after optimizing away exception paths, even
+with `-C panic=abort`. The declared personality routine is not executed by
+ordinary control flow. Actual `invoke`, landing pads, funclets, resumption and
+unknown exception-runtime calls remain rejected before optional optimization;
+exception handling has not been implemented. Manifests list retained
+annotations in `inert_personality_functions`.
+
+Regenerate library callback examples:
+
+~~~sh
+clang -O1 -emit-llvm -S languages/llvm/examples/library-pointers.c \
+  -o languages/llvm/examples/clang-library-pointers.ll
+clang -O1 -emit-llvm -c languages/llvm/examples/library-pointers.c \
+  -o languages/llvm/examples/clang-library-pointers.bc
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/library-pointers.rs \
+  -o languages/llvm/examples/rust-library-pointers.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/library-pointers.rs \
+  -o languages/llvm/examples/rust-library-pointers.bc
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_library_copy.ttf 3 0x0102030405060708 4
+# 84281096: copied low four bytes, selected through a local callback table.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/rust_library_length.ttf 1 66051
+# 99: the same signature can select a supplied custom body instead of strlen.
+~~~
+
+`library-pointers.c/.rs` select `memcpy`/`memmove` through returned and copied
+function pointers, compare through `memcmp`/`bcmp` with portable equality
+normalization, and select standard/custom length and fill routines. Clang -O0
+native comparisons use a 128-byte test bank for unoptimized stack frames; the
+eight bundled -O1 fonts use the existing 64-byte bank. All prior demonstration
+fonts and manifests remain unchanged.
+
+Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
+operations. `reverse`, `splice`, `insert`, `extract`, `interleave2` and
+`deinterleave2` support i1–i128 or default-space pointer lanes. Every source,
+subvector and result must fit the lane limit, including doubled interleave
+results. These operations rewire existing lanes and retain each selected lane's
+poison and pointer provenance; unused poisoned lanes do not taint the result.
+There is no input/output enumeration or runtime host-library call.
+
+`splice` requires a constant i32 immediate in `[-N,N)` and selects N lanes from
+the concatenated inputs at the signed immediate modulo N. Thus `-N` and zero
+both select the first input. Subvector insert/extract require constant i64
+indices that are multiples of the subvector length and keep the entire
+subvector inside its enclosing vector. Validation runs before optional LLVM
+optimization. Scalable vectors remain unsupported. These rules follow the
+[LLVM 20 vector-intrinsic contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-insert-intrinsic).
+
+Fixed `stepvector` produces lane indices starting at zero, with integer elements
+at least 8 bits wide. Under the 16-lane limit, every generated index fits.
+`get.active.lane.mask` accepts equal-width i1–i128 base/bound arguments and
+returns i1 lanes. Its widened unsigned comparisons implement `base + lane < n`
+without machine-integer wraparound. A zero bound or poisoned scalar argument
+poisons every mask lane, following
+[LLVM 20 mask semantics](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-get-active-lane-mask-intrinsics).
+The mask can drive existing select and masked-memory operations. The example
+`active_tail_sum` branches around a zero count before constructing its mask.
+Manifests identify retained operations in `vector_structure_intrinsics`.
+
+Regenerate the vector-structure examples:
+
+~~~sh
+clang -O0 -Xclang -disable-O0-optnone -emit-llvm -S \
+  languages/llvm/examples/vector-structure.c \
+  -o languages/llvm/examples/clang-vector-structure.ll
+clang -O0 -Xclang -disable-O0-optnone -emit-llvm -c \
+  languages/llvm/examples/vector-structure.c \
+  -o languages/llvm/examples/clang-vector-structure.bc
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/vector-structure.rs \
+  -o languages/llvm/examples/rust-vector-structure.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/vector-structure.rs \
+  -o languages/llvm/examples/rust-vector-structure.bc
+/tmp/llvmfont-env/bin/python - <<'PY'
+from pathlib import Path
+from llvmlite import binding as llvm
+path = Path('languages/llvm/examples/vector-structure.ll')
+with llvm.parse_assembly(path.read_text()) as module:
+    module.verify()
+    path.with_suffix('.bc').write_bytes(module.as_bitcode())
+PY
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vector_active_tail.ttf 2 3 5 7 3
+# 13: the first three values plus their lane indices.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_shape_mix.ttf 1 2 3 4
+# 64: reverse/splice/subvector/interleave arithmetic on runtime inputs.
+~~~
+
+The Clang source explicitly names LLVM intrinsics with `__asm__` declarations;
+its -O0 IR retains all five calls, while -O1 can canonicalize them to shuffles.
+The unoptimized bundled Clang font uses 128 memory bytes. The Rust source uses
+portable array/iterator operations and wrapping arithmetic; its native library
+independently checks both the Rust-generated IR and the hand-written mask and
+window programs. These new Rust and hand-written fonts use 64-byte banks.
+
+The fixed-vector VP subset supports 48 intrinsic families, with 1–16 lanes of
+i1–i128 integers:
+
+| VP family | Supported operations after `llvm.vp.` |
+| --- | --- |
+| Arithmetic/bitwise | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem`, `and`, `or`, `xor`, `shl`, `lshr`, `ashr` |
+| Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
+| Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
+| Conversion/comparison | `trunc`, `zext`, `sext`; `icmp` with a literal metadata predicate string for any of the ten integer predicates |
+| Reduction | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
+| Selection | `select` and `merge`, also for internal default-space pointer vectors |
+| Memory | `load`, `store`, `gather`, `scatter`, including typed pointer payloads |
+
+Ordinary VP arithmetic, casts and comparisons produce poison on disabled
+lanes. Only lanes selected by both the mask and explicit vector length execute;
+disabled zero divisors and signed division overflows do not trigger faults.
+Reductions ignore disabled operands and retain the scalar start at length zero.
+`vp.select` tails are undefined; this backend refines them to zero/null.
+`vp.merge` takes its fallback outside the pivot. Selected lanes retain poison
+and pointer provenance. These behaviors follow the
+[LLVM 20 VP contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#vector-predication-intrinsics).
+
+Explicit lengths are unsigned i32 values in `[0,N]`; larger lengths report
+`undefined_behavior`. The supported merge-pivot profile is also `[0,N]`, with
+larger pivots reporting `unsupported_vp_pivot`. A poisoned length, or poison
+in a mask lane below the explicit length, reports the support diagnostic
+`unsupported_poison_vp_control`. Tail mask poison is ignored. Selection
+conditions instead have ordinary per-lane select poison semantics.
+`ctlz`/`cttz` require constant i1 zero-poison flags; `bswap` elements must be
+positive multiples of 16 bits. Integer conversions must strictly shrink or
+grow their elements. Validation precedes optimization. Unlisted VP operations,
+pointer conversions/comparisons, scalable vectors and FP remain unsupported.
+Manifests list retained operations in `vp_intrinsics`.
+
+`vp.ll` composes masked widening, multiplication, division and reductions on
+runtime byte lanes, and merges packed words. Counts are bounded by `n % 5`.
+`vp.c` and `vp.rs` independently implement the same defined inputs using scalar
+loops. Their Clang/Rust IR is compiled separately into fonts; it does not need
+to contain VP intrinsics. Rust uses checked division and returns zero for an
+enabled zero divisor, while the VP/C programs have undefined behavior there;
+native comparisons exclude that case. Zero divisors on disabled lanes are
+included. All nine new demonstration fonts use 64-byte banks.
+
+~~~sh
+clang -O2 -emit-llvm -S languages/llvm/examples/vp.c \
+  -o languages/llvm/examples/clang-vp.ll
+clang -O2 -emit-llvm -c languages/llvm/examples/vp.c \
+  -o languages/llvm/examples/clang-vp.bc
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/vp.rs \
+  -o languages/llvm/examples/rust-vp.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/vp.rs \
+  -o languages/llvm/examples/rust-vp.bc
+/tmp/llvmfont-env/bin/python - <<'PY'
+from pathlib import Path
+from llvmlite import binding as llvm
+path = Path('languages/llvm/examples/vp.ll')
+with llvm.parse_assembly(path.read_text()) as module:
+    module.verify()
+    path.with_suffix('.bc').write_bytes(module.as_bitcode())
+PY
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/vp.bc --function vp_dot -o /tmp/vp-dot.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  /tmp/vp-dot.ttf 0x04030201 0x08070605 5 4 7
+# 33: start 7 plus byte products 1*5 and 3*7.
+~~~
+
+VP memory operations use the existing bounded glyph-memory backend. `load`
+and `store` support fixed lanes of i8/i16/i32/i64/i128 or default-space pointers;
+`gather` and `scatter` also support odd/sub-byte integer widths through i128,
+with independent scalar accesses and ABI-sized GEP strides. Every vector has
+1–16 lanes. Both the mask bit and `lane < evl` must be true for an access.
+Disabled loads/gathers return poison; disabled stores/scatters have no effect.
+Disabled null, poison, out-of-bounds and misaligned addresses are not accessed.
+These operations follow the [LLVM 20 VP memory contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vp-load-intrinsic).
+
+Call-site `align` promises control access alignment. Without an explicit
+alignment, contiguous operations use vector ABI alignment and indexed operations
+use scalar ABI alignment, matching the
+[LLVM 20 SelectionDAG lowering](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp).
+Use `align 1` for byte-aligned accesses. Contiguous alignment applies to the
+base when any lane executes; indexed alignment applies to each enabled pointer.
+Argument promises such as `noundef` apply independently of the mask, including
+empty operations. Contracts are taken from verified call sites and retained
+declaration attributes; LLVM's intrinsic upgrader can canonicalize declarations.
+Unsupported ABI attributes reject before optional optimization.
+
+Typed pointer payloads retain opaque provenance across VP load/store and
+indexed gather/scatter, including function-pointer tables followed by indirect
+calls. Aliasing scatter lanes execute in ascending lane order; the last enabled
+lane wins. Existing bounds, lifetime, readonly and poison checks remain in force
+for enabled accesses. Length/control-poison diagnostics match the arithmetic
+VP profile. Contiguous odd/sub-byte layouts, other address spaces, FP/scalable
+vectors, VP strided/atomic/volatile forms and other unlisted intrinsics remain
+outside this subset.
+
+`vp-memory.ll` demonstrates a tail sum from a masked load, overlapping byte
+scatter, and a copied callback table loaded/stored/gathered through VP memory.
+`vp-memory.c/.rs` supply independent scalar implementations and frontend IR.
+All nine new fonts use 64-byte banks. Reproduce them with:
+
+~~~sh
+clang -O2 -emit-llvm -S languages/llvm/examples/vp-memory.c \
+  -o languages/llvm/examples/clang-vp-memory.ll
+clang -O2 -emit-llvm -c languages/llvm/examples/vp-memory.c \
+  -o languages/llvm/examples/clang-vp-memory.bc
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/vp-memory.rs \
+  -o languages/llvm/examples/rust-vp-memory.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/vp-memory.rs \
+  -o languages/llvm/examples/rust-vp-memory.bc
+/tmp/llvmfont-env/bin/python - <<'PYCODE'
+from pathlib import Path
+from llvmlite import binding as llvm
+path = Path('languages/llvm/examples/vp-memory.ll')
+with llvm.parse_assembly(path.read_text()) as module:
+    module.verify()
+    path.with_suffix('.bc').write_bytes(module.as_bitcode())
+PYCODE
+/tmp/llvmfont-env/bin/python languages/llvm/build_examples.py --iterations 20
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vp_mem_scatter.ttf 0x04030201 0x01010101 15 4
+# 1024: four enabled bytes target slot one; the last byte (4) wins.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vp_mem_call.ttf 10 0x00010203 15 4 1
+# 13: gather callback xor7 through a copied pointer table, then call it with 10.
+~~~
+
 Font rebuilding uses checked-in IR and needs neither frontend installed.
-The example builder validates outputs, rebuilds seventy-one fonts/manifests, writes
+The example builder validates outputs, rebuilds 169 fonts/manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -891,7 +1679,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The seventy-one bundled fonts also execute in the independent browser HarfBuzz build
+The 169 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -904,7 +1692,7 @@ and HarfBuzz version.
 
 Floating point still needs IEEE rounding, exceptional values and LLVM fast-math/
 constrained-FP semantics implemented as circuits. Indirect calls now use closed
-target sets and predicated dispatch; dynamically linked targets, weak aliases
+target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, pointer-byte reinterpretation,
 ifunc resolvers, destructors, external/library calls and broader ABI handling.
@@ -923,3 +1711,226 @@ exact shift flags receive explicit poison checks. Clang `_BitInt(33)` and
 optimized summation, plus Clang/Rust u128 programs, are tested as both `.ll` and
 `.bc` against native shared libraries. Five new fonts run with multiple inputs
 in the independent browser HarfBuzz build.
+
+Fixed-vector validation adds native references with generated i64-buffer shims,
+so tests do not assume a particular host vector calling convention. Arithmetic
+and comparisons include i3/i8/i33/i65 lanes; reductions, elementwise intrinsics,
+conversions and bitcasts cover masks and wide values. Tests exercise dynamic
+lane indices (including i1 and i128), shuffle length changes and splat masks,
+per-lane poison, division faults in unused lanes, vector memory and allocation
+padding, globals, range contracts, phi/indirect calls and byval/sret fields.
+Exhaustive i3 lane-pair checks run through both the circuit evaluator and
+HarfBuzz. Scalable storage-source regressions run in subprocesses so a future
+LLVM layout assertion fails a test rather than terminating the test runner.
+Seven new demo fonts also execute with multiple inputs in browser HarfBuzz.
+
+Masked-memory validation exhausts four-lane masks across negative/positive
+base offsets at i8/i16/i32/i64/i128. Defined cases compare actual shaping with
+native LLVM; invalid accesses check diagnostics. Tests cover short allocations,
+all-off null/poison bases, alignment, readonly destinations, passthrough/stored
+poison, unsupported masks and widths/layouts, and call-site contracts. Clang
+predicated-tail IR/bitcode and Clang/Rust packing programs are compared with
+native shared libraries, with optional LLVM optimization on and off. The
+experimental pure-compress intrinsic is checked against an independent
+compiled C lane-copy loop: LLVM 20's ARM code generator aborts while attempting
+to lower that intrinsic, so it is not used as this operation's native oracle.
+Seven further fonts run with multiple inputs in browser HarfBuzz, including
+an out-of-bounds tail diagnostic.
+
+Pointer-vector validation adds 84 tests for masked gather/scatter at i1/i3/i8/
+i24/i33/i64/i128, all four-lane masks, repeated destinations, enabled-address
+alignment, invalid inactive addresses, padded scalar stride, pointer payloads
+and opaque provenance. Tests compare vector GEPs over different allocations,
+pointer shuffles/selects/phis, function-pointer gathers/compression and real
+Clang/Rust programs against native execution, through text and bitcode with
+optimization on/off. A vector-GEP global initializer uses equivalent scalar
+relocations in its native reference: LLVM 20's ARM object generator cannot emit
+the vector constant relocation. Pointer-valued entry ABI, numeric views,
+ordered comparisons and non-default address spaces receive rejection tests.
+Seven additional fonts execute in browser HarfBuzz, including masked-off bad
+indices and active invalid-memory diagnostics. All 85 preceding font/manifest
+pairs remain byte-identical.
+
+Byte-library validation adds 95 cases for native linked `memcmp/bcmp`,
+`strcmp/strncmp`, `memchr`, `strlen/strnlen` and ordinary memory calls. Sign
+comparisons cover high unsigned bytes and every short length; searches check
+first matches, conversion of the search character, pointer results and bounds.
+Other cases cover overlap, full comparison spans, zero-length invalid bases,
+early termination under huge bounds, unterminated storage, unread poison tails,
+opaque pointer copies/views, declaration contracts, custom defined bodies and
+strict signatures. Builtin controls are checked before optimization, including
+quoted attribute values that must not act as attribute keys or keywords.
+Native regressions also check custom library definitions under requested
+optimization, without requiring explicit builtin-control attributes. A custom
+fortified-memory function uses `nobuiltin` only in its native oracle to prevent
+the native code generator from making the same libc substitution.
+Clang byte/string programs and Rust slice comparisons run as text and bitcode
+against native shared libraries, with optimization on/off. Eight new fonts run
+in browser HarfBuzz, and their checked-in bitcode reproduces the text fonts.
+
+Three-way comparison validation adds 73 native LLVM cases for `scmp`/`ucmp`,
+with independent input/result widths, i1/i3/i8/i32/i64/i65/i128 inputs,
+i2 through i128 results, exhaustive i3 pairs, random vectors, per-lane poison
+and freeze. References use generated integer-buffer shims rather than a host
+vector ABI. All 92 preceding font/manifest pairs remain byte-identical.
+
+ODR/COMDAT validation adds 70 cases for defined ODR functions, mutable globals,
+aliases, callback identity, aliased entries and retained associated constructors.
+Tests cover `any`/`nodeduplicate`, named and implicit group references, quoted
+keys, keyword-like identifiers/data and rejection of unsupported selection or
+linkage before optimization. Native LLVM references use equivalent strong aliases
+and omit COMDAT decorations where Mach-O cannot represent them; the retained
+single-module computations and fresh-invocation guard behavior are unchanged.
+Real Clang C++17 programs at `-O0`/`-O1`, from both host and ELF-target IR/bitcode,
+match native shared libraries with font optimization on/off. Two C++ translation
+units are also linked with LLVM before compilation, then compared with a native
+two-file library: shared ODR state and initialization exactly once must agree.
+Default ABI guards are covered by the subsequent guard-runtime tests. Six ODR fonts
+run in browser HarfBuzz, all four C++ bitcode fonts reproduce their text versions,
+and all 100 preceding font/manifest pairs remain byte-identical.
+
+Atomic validation adds 284 cases using actual LLVM native object code and
+Clang/Rust shared libraries. RMW tests cover all fifteen supported operations
+at i8/i16/i32/i64/i128, unsigned/signed boundaries, reduced exhaustive i8 pairs,
+and random values; they compare both the original and final memory values.
+CAS tests cover success/failure, weak refinement, ordering pairs, text/bitcode
+and optimization. Isolated weak-CAS references use native strong CAS to check
+the chosen no-spurious-failure refinement. Pointer tests cover nulls, provenance,
+pointer comparisons and function-pointer exchange followed by indirect calls.
+Tests also check load/store orderings, fences, scopes, invalid addresses,
+alignment, readonly targets, stack tokens, poison support diagnostics and
+predication. Real C11 and Rust atomic sequences and retry loops match native
+libraries through `.ll` and `.bc`, with optional optimization on/off. Seven new
+fonts execute multiple inputs in browser HarfBuzz. All six frontend bitcodes
+reproduce their bundled text fonts, and all 106 preceding pairs remain unchanged.
+
+
+C++ guard validation adds 84 cases plus four additional two-translation-unit
+ODR cases. Clang C++17 local statics at `-O0`/`-O1`, host and ELF-target text
+and bitcode, match fresh native executable processes with font optimization
+on/off. Fresh processes matter: native statics persist across function calls,
+whereas each shape starts with fresh globals. Tests cover input-dependent
+initialization, repeated access, conditional first access, initialization counts
+and nested distinct guards. Handwritten acquire/release/abort sequences match
+both independent native C++ and the actual LLVM program linked with the system
+ABI runtime; only the ABI completion byte is compared, not runtime-private
+lock bytes. Tests also cover invalid states, recursive initialization,
+transitions, bounds/alignment, readonly/expired storage, opaque pointer bytes,
+poison, declaration/call contracts, builtin controls and custom defined bodies.
+Six checked-in frontend bitcodes reproduce their text fonts; seven new fonts
+run in browser HarfBuzz, and all 113 preceding font/manifest pairs are unchanged.
+
+
+Fixed-point validation adds 200 cases: exhaustive i3 operand pairs, endpoint
+scales including signed/unsigned i1, odd i7/i33/i65 widths, native LLVM i8/i16/
+i32/i64 arithmetic, bounded i128 specialization, fixed vectors, lane poison and
+freeze, predicated UB, scale rejection and explicit gate limits. Random native
+comparisons include deliberately nonoverflowing operands; wide circuits use the
+circuit evaluator across many inputs and selected real HarfBuzz invocations.
+Clang `-ffixed-point` C at `-O0`/`-O1`, text/bitcode and optional optimization
+on/off, is compared with native shared libraries. Eight new fonts run through
+browser HarfBuzz, all eight bitcode demos reproduce their text fonts, and all
+120 preceding font/manifest pairs remain byte-identical. Native inexact results
+are compared against the LLVM-permitted adjacent rounding values rather than
+assuming a universal target rounding mode.
+
+
+Runtime-check, hint and object validation adds 153 cases. Actual native LLVM
+and Clang/Rust child executables check both successful values and trap/abort
+termination; native C signal handlers exit cleanly on intentional traps. Tests
+cover transitive direct/indirect calls, constructors, sret results, poison return
+contracts, post-trap invalid memory and loop limits, fresh subsequent shapes,
+UBSan code recording, all prefetch hint combinations and nonfaulting invalid
+hint addresses. SSA copies use equivalent native returns because they are
+optimizer-temporary intrinsics. Pointer identities retain aliases, callbacks
+and poison; inrange GEPs are checked on defined uses. Clang UBSan trap-mode C at
+-O0/-O1 and Rust FFI abort programs run as text/bitcode with optional optimization
+on/off. Clang strict-vtable C++ host/ELF text/bitcode matches native libraries
+through virtual dispatch and reconstruction. Nine new fonts run in browser
+HarfBuzz and their bitcodes reproduce text fonts; all 128 preceding pairs remain
+byte-identical. A metadata regression verifies that function/module call-site
+attribute-group numbers differ while range and callees still resolve correctly;
+quoted inrange-like names remain literal.
+
+
+Library callback validation adds 125 cases covering all 17 supported library
+declarations in mixed library/definition dispatch. Native LLVM comparisons
+cover byte comparisons/searches, pointer-returning copies/fills, fortified
+operations, C++ guard function tables and indirect abort termination. Tests
+check global/memory/atomic/phi identity, builtin controls, callee constraints,
+selected parameter/return contracts, readonly memory, invalid targets,
+signatures/address spaces, target/call-depth budgets and custom named bodies.
+Normal control flow with a personality matches native code; actual EH
+instructions still reject. Clang -O0/-O1 and Rust -O1 text/bitcode programs match
+native shared libraries with optional LLVM optimization on/off. Eight new fonts
+pass browser HarfBuzz and their bitcodes reproduce text fonts; all 137 preceding
+font/manifest pairs remain byte-identical.
+
+
+Fixed-vector structure adds 197 cases in `tests/test_vector_structure.py`:
+integer lane routing at i1/i3/i8/i33/i65/i128, odd-sized vectors, every positive
+and negative splice immediate at N=1/3/4/7/16, subvector overwrites, local poison
+and dropped poisoned inputs, pointer-vector memory/copies followed by indirect
+calls, step vectors, and active-lane masks. Small mask widths are exhaustively
+checked; i32/i64 boundaries and random cases compare directly with native LLVM
+intrinsic execution. Unusual mask widths use an independent widened scalar
+LLVM reference. Step-vector references use LLVM constant sequences. Native
+vector helpers run LLVM's standard optimization pipeline where fixed subvector
+intrinsics need conversion to shuffles before ARM code generation; the font
+compiler is tested with optimization both off and on. The host ARM selector
+cannot handle a one-lane i128 vector ABI, so native step-vector i128 checks use
+2/3/16 lanes. Invalid immediates, too-small step elements, scalable types and
+lane budgets reject explicitly before optional optimization.
+
+Clang -O0/-O1 and Rust -O1 text/bitcode programs match native shared libraries.
+The Rust array implementations also independently check the hand-written
+intrinsic programs. Six new bitcodes reproduce their text fonts byte-for-byte;
+all 151 fonts run through browser HarfBuzz, and all 145 preceding font/manifest
+pairs remain unchanged. Current measurements and validation runs are recorded
+in `benchmarks/latest.json` and `benchmarks/validation.json`.
+
+
+Vector predication adds 299 cases in `tests/test_vp.py`: 290 operation/semantics
+cases and nine bundled-bitcode reproductions. All 44 supported families are
+covered. Native LLVM comparisons cover arithmetic, integer intrinsics,
+reductions, conversions and all ten comparison predicates across masks and
+explicit lengths. i3 binary operations are exhaustively checked; i64/i128
+lanes, signed division overflow, disabled zero divisors, oversized shifts,
+poison data/controls, undefined select tails, pointer selection through memory
+and indirect calls, invalid widths and resource limits receive focused checks.
+The ARM native selector cannot lower VP select/merge directly, so those tests
+use their ordinary-select LLVM expansions as an independent native reference.
+Other operation tests compile the VP intrinsics themselves to native code.
+
+Clang/Rust -O2 text and bitcode examples, with font optimization on/off, match
+native shared libraries. Their scalar loops also independently check chained
+VP widening/multiplication/reduction, predicated division/reduction, and merge.
+Native references exclude enabled zero divisors; disabled zeros are exercised.
+All nine new bitcodes reproduce their text fonts. The 151 preceding pairs
+remain unchanged; current measurements cover 160 fonts. The previous full LLVM
+suite report remains historical, with current VP and existing vector regression
+runs recorded separately in `benchmarks/validation.json`.
+
+
+VP memory adds 152 cases in `tests/test_vp_memory.py`: 143 native/semantics
+cases and nine bundled-bitcode reproductions. Native LLVM directly executes all
+four VP memory operations, including integer and pointer payloads. Tests vary
+all four-lane masks and lengths, contiguous offsets, indexed aliases, odd and
+wide scalar types through i128, disabled invalid addresses, explicit/default
+alignment, poisoned controls/data, immutable memory, call promises and limits.
+Overlapping pointer scatter followed by gather and indirect calls checks opaque
+provenance; malformed/unimplemented layouts and ABI forms reject explicitly.
+Clang/Rust -O2 .ll/.bc programs and the hand-written VP implementations match
+native shared libraries with font optimization both off and on. Native execution
+excludes undefined memory accesses. All 160 preceding font/manifest pairs are
+unchanged; current measurements cover 169 fonts. Current targeted validation is
+recorded separately from the historical full LLVM run.
+
+
+Review fixes add 40 native regression cases in `tests/test_review_fixes.py`.
+They cover packed GEP load/store at i24/i40/i48/i56/i72/i120, nested structs and
+arrays, constant pointer relocations, over-aligned integer and pointer layouts,
+text/bitcode and optional optimization, plus rejection of sub-byte/odd-bit
+vector-lane GEPs before LLVM passes. The existing 169 font/manifest pairs remain
+unchanged. `benchmarks/review-fixes.xml` records the focused run; the review's
+complete LLVM suite is recorded separately in `benchmarks/review-junit.xml`.

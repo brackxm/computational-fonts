@@ -440,7 +440,7 @@ def test_checked_in_fonts_and_bitcode_reproduce(tmp_path):
     import json
     for name,source,function,args,expected in examples.DEMOS:
         path = tmp_path/f'{name}.ttf'
-        manifest = build(HERE/'examples'/source,path,function=function,limits=Limits(max_steps=32))
+        manifest = build(HERE/'examples'/source,path,function=function,limits=examples.demo_limits(source))
         bundled = HERE/'fonts'/path.name
         assert path.read_bytes()==bundled.read_bytes()
         assert manifest==json.loads(bundled.with_suffix('.json').read_text())

@@ -107,7 +107,19 @@ def array_length(typ):
     return int(re.match(r'\[(\d+) x ',str(typ))[1])
 
 
+def vector_elements(typ):
+    if typ.type_kind.name!='vector': raise LLVMError('only fixed-length integer or pointer vectors are supported')
+    count = typ.element_count
+    if count>16: raise ResourceLimit('vector exceeds 16 lanes')
+    element = next(iter(typ.elements))
+    if element.is_pointer:
+        if str(element)!='ptr': raise LLVMError('non-default pointer vector address space is unsupported')
+    else: integer_width(element)
+    return [element]*count
+
+
 def aggregate_elements(typ):
+    if typ.is_vector: return vector_elements(typ)
     if typ.is_array:
         count = array_length(typ)
         if count>256: raise ResourceLimit('aggregate exceeds 256 elements')
@@ -197,11 +209,47 @@ def calling_convention(text):
     return convention
 
 
+VP_BINARY = frozenset(('add','sub','mul','and','or','xor','shl','lshr','ashr','udiv','sdiv','urem','srem'))
+VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':1,'ctpop':1,'ctlz':2,'cttz':2,
+             'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
+VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
+
+
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
+    vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
+    if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
+               vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
+    if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
+    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0)'
+    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
+    if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
+    if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
+    if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
+    if name in ('llvm.trap','llvm.ubsantrap'): return 'terminate'
+    if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
+    if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
+    if name=='llvm.prefetch.p0': return 'prefetch'
+    if name=='llvm.donothing': return 'noop'
+    fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
+    if fixed and 1<=int(fixed[1])<=128: return 'fixed'
+    if re.fullmatch(r'llvm\.[su]cmp\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',name): return 'threeway'
+    if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'masked_memory'
+    if re.fullmatch(r'llvm\.masked\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'masked_memory'
+    if re.fullmatch(r'llvm\.masked\.(?:expandload|compressstore)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'masked_memory'
+    if re.fullmatch(r'llvm\.experimental\.vector\.compress\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'compress'
     scalar = re.fullmatch(r'llvm\.([su](?:min|max)|ctpop|ctlz|cttz|abs|fshl|fshr|bitreverse|bswap|expect|expect\.with\.probability)\.i([1-9][0-9]*)',name)
     if scalar and 1<=int(scalar[2])<=128:
         if scalar[1]=='bswap' and int(scalar[2])%16: return None
         return {'expect':'expect','expect.with.probability':'expect_probability'}.get(scalar[1],'scalar')
+    vector = re.fullmatch(r'llvm\.(.+)\.v([1-9][0-9]*)i([1-9][0-9]*)',name)
+    if vector:
+        stem,count,width = vector.groups()
+        if stem in ('vector.reduce.add','vector.reduce.mul','vector.reduce.and','vector.reduce.or',
+                    'vector.reduce.xor','vector.reduce.smin','vector.reduce.smax','vector.reduce.umin','vector.reduce.umax'):
+            return 'reduction'
+        if intrinsic_kind('llvm.'+stem+'.i'+width) in ('scalar','overflow','saturation'): return 'vector'
     if name=='llvm.assume': return 'assume'
     if name in ('llvm.stacksave.p0','llvm.stackrestore.p0'): return 'stack'
     if re.fullmatch(r'llvm\.objectsize\.i(?:32|64)\.p0',name): return 'objectsize'
@@ -216,6 +264,34 @@ def intrinsic_kind(name):
 
 
 CHECKED_MEMORY = {'__memcpy_chk':'memcpy','__memmove_chk':'memmove','__memset_chk':'memset'}
+BYTE_LIBRARY = {
+    'memcpy': ('ptr',('ptr','ptr','i64')),
+    'memmove': ('ptr',('ptr','ptr','i64')),
+    'memset': ('ptr',('ptr','i32','i64')),
+    'memcmp': ('i32',('ptr','ptr','i64')),
+    'bcmp': ('i32',('ptr','ptr','i64')),
+    'memchr': ('ptr',('ptr','i32','i64')),
+    'strlen': ('i64',('ptr',)),
+    'strnlen': ('i64',('ptr','i64')),
+    'strcmp': ('i32',('ptr','ptr')),
+    'strncmp': ('i32',('ptr','ptr','i64')),
+}
+GUARD_LIBRARY = {'__cxa_guard_acquire':'i32','__cxa_guard_release':'void','__cxa_guard_abort':'void'}
+TERMINATION_LIBRARY = {'abort'}
+LIBRARY_SIGNATURES = {
+    **BYTE_LIBRARY,
+    **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
+    **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
+    **{name:('void',()) for name in TERMINATION_LIBRARY},
+}
+DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
+ATOMIC_RMW = {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
+              'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
+
+
+def is_atomic(inst):
+    return inst.opcode in ('atomicrmw','cmpxchg','fence') or (inst.opcode in ('load','store') and
+            bool(re.match(r'(?:load|store) atomic\b',rhs_text(inst))))
 
 
 def abi_attribute(parameter):
@@ -261,16 +337,21 @@ class Lowering:
         self.aliases = {}
         self.used_aliases = set()
         self.metadata_nodes = {}
+        self.comdats = {}
+        self.used_comdats = set()
+        self.odr_definitions = {}
         module_text = str(module)
         for line in module_text.splitlines():
+            comdat = re.fullmatch(r'(\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = comdat (\w+)',line)
+            if comdat: self.comdats[comdat[1]] = comdat[2]
             alias = re.fullmatch(r'(@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = ((?:[a-z_]+(?:\([^)]*\))?\s+)*)alias (.*)',line)
             if alias: self.aliases[self.global_name(alias[1])] = (alias[2],split_top(alias[3]))
             node = re.fullmatch(r'!(\d+) = (?:distinct )?!\{(.*)\}',line)
             if node: self.metadata_nodes[node[1]] = split_top(node[2]) if node[2].strip() else []
         # LLVMPrintValueToString assigns metadata slots in a function's scope;
         # those numbers need not match LLVMPrintModuleToString. Match tagged
-        # instructions in order against their module-level spelling, allowing
-        # only metadata numbers to differ. Quoted strings remain literal.
+        # instructions in order against their module-level spelling. Attribute
+        # group slots can differ as well; quoted strings remain literal.
         self.metadata_texts = {}
         bodies = re.findall(r'^define [^\n]*\n(.*?)^}',module_text,re.M|re.S)
         definitions = [f for f in module.functions if not f.is_declaration]
@@ -282,8 +363,8 @@ class Lowering:
                     if not metadata_tags(inst): continue
                     text = str(inst).strip()
                     pattern,position = [],0
-                    for slot in re.finditer(r'!\d+',mask_strings(text)):
-                        pattern.extend((re.escape(text[position:slot.start()]),r'!\d+'))
+                    for slot in re.finditer(r'[!#]\d+',mask_strings(text)):
+                        pattern.extend((re.escape(text[position:slot.start()]),re.escape(slot[0][0])+r'\d+'))
                         position = slot.end()
                     pattern.append(re.escape(text[position:]))
                     match = re.compile(r'^  '+''.join(pattern),re.M).search(body,cursor)
@@ -308,6 +389,20 @@ class Lowering:
         self.global_initializing = set()
         self.mutable_globals = set()
         self.pointer_memory_used = False
+        self.atomic_memory_used = False
+        self.cxx_guards_used = False
+        self.fixed_point_used = False
+        self.halted = 0  # Predicated, shape-local termination shared across frames.
+        self.terminators_used = set()
+        self.ubsantrap_codes = set()
+        self.passthrough_intrinsics = set()
+        self.inrange_gep_used = False
+        self.inert_personality_functions = set()
+        self.vector_structure_intrinsics = set()
+        self.vp_intrinsics = set()
+        self.vp_predicates = {}
+        self.vp_memory_alignments = {}
+        self.overaligned_vector_gep = False
         self.memory = {}  # allocation -> list[Scalar byte]; all values are wires
         self.object_sizes = {}  # Retain bounds after frame deallocation for pointer arithmetic.
         self.stack_live = {}
@@ -333,6 +428,16 @@ class Lowering:
 
     def flag(self, name, condition, active=1):
         self.flags[name] = self.c.OR(self.flags.get(name, 0), self.c.AND(active, condition))
+
+    def live(self, active):
+        return self.c.AND(active,self.c.NOT(self.halted))
+
+    def terminate(self, name, active):
+        active = self.live(active)
+        diagnostic = 'explicit_trap' if name=='llvm.trap' else 'ubsantrap' if name=='llvm.ubsantrap' else 'abort'
+        self.flag('trap.'+diagnostic,1,active)
+        self.halted = self.c.OR(self.halted,active)
+        return ()
 
     def any_poison(self, data):
         if isinstance(data, tuple):
@@ -381,7 +486,7 @@ class Lowering:
         if typ.is_pointer:
             if str(typ) != 'ptr': raise LLVMError('non-default pointer address space')
             return Pointer(self.c.const(0,32), self.c.const(0,64), poison)
-        if typ.is_struct or typ.is_array:
+        if typ.is_struct or typ.is_array or typ.is_vector:
             if typ.is_struct and typ.is_opaque_struct: raise LLVMError('opaque structure')
             elements = aggregate_elements(typ)
             return tuple(self.zero(t, poison, _budget, _depth+1) for t in elements)
@@ -397,7 +502,7 @@ class Lowering:
             return self.zero(operand.type, int(kind == 'poison_value'))
         if kind == 'global_variable': return self.global_pointer(self.symbol_key(operand))
         if kind == 'global_alias': return self.symbol_pointer(self.symbol_key(operand))
-        if kind in ('constant_expr','constant_array','constant_data_array','constant_struct'):
+        if kind in ('constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'):
             return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({kind})')
 
@@ -412,29 +517,37 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
-        if typ.is_pointer:
-            if text.startswith('@'):
+        if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
+            if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
-            match = re.fullmatch(r'getelementptr\s+((?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?\((.*)\)',text,re.S)
+            match = re.fullmatch(r'getelementptr\s+((?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?(?:inrange\(-?\d+, -?\d+\)\s+)?\((.*)\)',text,re.S)
             if match:
+                # inrange constrains defined pointer uses; it does not change
+                # the address or produce poison. Do not exploit that promise.
+                if re.match(r'getelementptr\s+(?:(?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?inrange\(',text):
+                    self.inrange_gep_used = True
                 parts = split_top(match[2])
                 args = []
                 for part in parts[1:]:
-                    # GEP constant indices are integers and the base is a pointer.
-                    match_type = re.match(r'(ptr|i\d+)\s+',part)
+                    # GEP bases and indices may be scalar or fixed vectors.
+                    match_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',part)
                     if not match_type: raise LLVMError(f'unsupported constant GEP operand: {part}')
                     t = self.typed_source(match_type[1])
                     args.append(self.constant(t,part[match_type.end():],alias_path))
-                return self.gep_text('getelementptr '+(match[1] or '')+', '.join(parts),args)
-            raise LLVMError(f'unsupported pointer constant: {text}')
-        if typ.is_array or typ.is_struct:
+                return self.gep_values('getelementptr '+(match[1] or '')+', '.join(parts),args,typ)
+            if typ.is_pointer: raise LLVMError(f'unsupported pointer constant: {text}')
+        if typ.is_array or typ.is_struct or typ.is_vector:
             elements = aggregate_elements(typ)
+            splat = re.fullmatch(r'splat \((.*)\)',text,re.S) if typ.is_vector else None
+            if splat:
+                lane = self.constant(elements[0],self.untyped(elements[0],splat[1]))
+                return (lane,)*len(elements)
             if typ.is_array and text.startswith('c"') and text.endswith('"'):
                 if str(next(iter(typ.elements)))!='i8': raise LLVMError('byte-string initializer requires i8 elements')
                 data = self.llvm_bytes(text[2:-1])
                 if len(data)!=len(elements): raise LLVMError('byte-string initializer has wrong length')
                 return tuple(Scalar(self.c.const(x,8)) for x in data)
-            opening,closing = ('[',']') if typ.is_array else ('<{','}>') if typ.is_packed_struct else ('{','}')
+            opening,closing = ('<','>') if typ.is_vector else ('[',']') if typ.is_array else ('<{','}>') if typ.is_packed_struct else ('{','}')
             if not text.startswith(opening) or not text.endswith(closing):
                 raise LLVMError(f'unsupported aggregate constant: {text}')
             body = text[len(opening):-len(closing)].strip()
@@ -515,8 +628,11 @@ class Lowering:
 
     def function_pointer(self, name):
         function = self.functions[name]
-        if function.is_declaration or name.startswith('llvm.'):
+        if str(function.type)!='ptr': raise LLVMError('only default-space function addresses are supported')
+        if name.startswith('llvm.') or (function.is_declaration and name not in LIBRARY_SIGNATURES):
             raise LLVMError(f'external/intrinsic function addresses are unsupported: {symbol_spelling(name)}')
+        if function.is_declaration: self.check_library_signature(function)
+        else: self.check_definition(function)
         self.address_taken.add(name)
         return Pointer(self.c.const(self.function_ids[name],32),self.c.const(0,64))
 
@@ -525,11 +641,13 @@ class Lowering:
             if name in path: raise LLVMError('cyclic global aliases are unsupported')
             if len(path)>=64: raise ResourceLimit('global alias graph exceeds depth 64')
             qualifiers,parts = self.aliases[name]
-            if re.search(r'\b(?:weak|weak_odr|linkonce|linkonce_odr|available_externally|thread_local)\b',qualifiers):
+            if re.search(r'\b(?:weak|linkonce|available_externally|thread_local)\b',qualifiers):
                 raise LLVMError(f'unsupported alias linkage/storage: {symbol_spelling(name)}')
             if len(parts)!=2 or not parts[1].startswith(('ptr ','getelementptr ')):
                 raise LLVMError(f'only default-space aliases without partitions are supported: {symbol_spelling(name)}')
             self.used_aliases.add(name)
+            odr = re.search(r'\b(linkonce_odr|weak_odr)\b',qualifiers)
+            if odr: self.odr_definitions[name] = odr[1]
             target = parts[1][4:] if parts[1].startswith('ptr ') else parts[1]
             return self.constant(self.typed_source('ptr'),target,path+(name,))
         return self.function_pointer(name) if name in self.functions else self.global_pointer(name)
@@ -550,7 +668,7 @@ class Lowering:
         if not match or match[1] not in self.metadata_nodes: raise LLVMError('unsupported !callees metadata node')
         names = set()
         for item in self.metadata_nodes[match[1]]:
-            if not item.startswith('ptr @'): raise LLVMError('!callees requires defined function references')
+            if not item.startswith('ptr @'): raise LLVMError('!callees requires supported function references')
             function = self.function_symbol(self.global_name(item[4:]))
             name = self.symbol_key(function)
             self.function_pointer(name)
@@ -569,8 +687,9 @@ class Lowering:
         tags = metadata_tags(inst)
         intervals,attributes = [],[]
         if '!range' in tags:
-            integer_width(inst.type)
-            bounds = [self.constant(inst.type,self.untyped(inst.type,x)).value for x in self.metadata_values(inst,'!range')]
+            typ = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+            integer_width(typ)
+            bounds = [self.constant(typ,self.untyped(typ,x)).value for x in self.metadata_values(inst,'!range')]
             intervals = list(zip(bounds[::2],bounds[1::2]))
         for tag in ('!nonnull','!align','!dereferenceable','!dereferenceable_or_null'):
             if tag not in tags: continue
@@ -588,6 +707,8 @@ class Lowering:
     def result_metadata(self, inst, data, active):
         """Apply promises to the loaded/called result, before any noundef check."""
         intervals,attributes,noundef = self.metadata_contracts(inst)
+        if intervals and isinstance(data,tuple):
+            return tuple(self.result_metadata(inst,lane,active) for lane in data)
         if intervals:
             valid = 0
             for lo,hi in intervals:
@@ -653,6 +774,25 @@ class Lowering:
         if value.is_declaration or not match: raise LLVMError(f'only defined globals are supported: {symbol_spelling(self.symbol_key(value))}')
         return text,match,split_top(self.untyped(value.global_value_type,match[2]))[0]
 
+    def check_definition(self, value):
+        """Retain a defined body/group in one closed module, without a linker."""
+        name = self.symbol_key(value)
+        linkage = value.linkage.name
+        if value.is_declaration or linkage not in DEFINED_LINKAGES:
+            raise LLVMError(f'unsupported definition linkage {linkage}: {symbol_spelling(name)}')
+        if linkage.endswith('_odr'): self.odr_definitions[name] = linkage
+        text = self.function_header(value) if value.is_function else str(value)
+        # Preserve offsets while hiding strings and identifiers: names and byte
+        # initializers may themselves contain the word "comdat".
+        syntax = re.sub(r'[@%$][-a-zA-Z$._0-9]+',lambda m:' '*len(m[0]),mask_strings(text))
+        keyword = re.search(r'\bcomdat\b',syntax)
+        if keyword:
+            member = re.match(r'comdat(?:\((\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))\))?',text[keyword.start():])
+            group = member[1] or '$'+symbol_spelling(name)[1:]
+            if self.comdats.get(group) not in ('any','nodeduplicate'):
+                raise LLVMError(f'unsupported COMDAT selection: {group}')
+            self.used_comdats.add(group)
+
     def add_initializer(self, name, priority, source):
         function = self.function_symbol(name)
         result,args,convention,varargs,_ = self.function_signature(function)
@@ -713,10 +853,12 @@ class Lowering:
                             symbol = next((n for n,p in self.global_pointers.items() if self.c.known(p.object)==identity),
                                           next((n for n,code in self.function_ids.items() if code==identity),symbol))
                         definition = self.globals.get(symbol) or self.functions.get(symbol)
-                        if definition is None or definition.is_declaration or definition.linkage.name not in ('external','internal','private'):
+                        if definition is None or definition.is_declaration or definition.linkage.name not in DEFINED_LINKAGES:
                             raise LLVMError('constructor associated symbols must be defined and retained in this module')
+                        self.check_definition(definition)
                     self.add_initializer(self.global_name(callback),priority,name)
             elif section in ('__DATA,__mod_init_func','__DATA_CONST,__mod_init_func') or section=='.init_array' or section.startswith('.init_array.'):
+                self.check_definition(value)
                 definition,qualifier,initializer = self.global_definition(value)
                 if qualifier[1]!='constant' or re.search(r'\b(?:externally_initialized|thread_local|addrspace)\b',definition[:qualifier.start()]):
                     raise LLVMError('initializer sections require immutable, default-space storage')
@@ -751,7 +893,9 @@ class Lowering:
                 if len(candidates)>self.limits.max_indirect_targets:
                     raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
                 self.call_targets[inst] = candidates
-                for candidate in candidates: self.check_function(candidate)
+                for candidate in candidates:
+                    if candidate.is_declaration: self.check_library_call(inst,candidate)
+                    else: self.check_function(candidate)
             if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls)): break
 
     def global_pointer(self, name):
@@ -765,6 +909,7 @@ class Lowering:
         match = re.search(r'\b(constant|global)\s+(.*)',text,re.S)
         if global_value.is_declaration or not match:
             raise LLVMError(f'only defined globals are supported: {symbol_spelling(name)}')
+        self.check_definition(global_value)
         if re.search(r'\b(?:externally_initialized|thread_local|addrspace)\b',text[:match.start()]):
             raise LLVMError(f'unsupported global storage: {symbol_spelling(name)}')
         if any(part.startswith('!absolute_symbol') for part in split_top(text)):
@@ -825,10 +970,15 @@ class Lowering:
         if key in self.validated: return
         self.validated.add(key)
         if function.is_declaration: raise LLVMError(f'external function: {symbol_spelling(key)}')
+        self.check_definition(function)
         if function.global_value_type.is_function_vararg: raise LLVMError('variadic functions are unsupported')
         header = self.function_header(function).rsplit('{',1)[0]
         header = syntax_text(header)
-        if re.search(r'\b(?:personality|gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|nofpclass|alignstack)\b', header):
+        # Frontends can leave a personality after all EH paths are removed.
+        # The closed supported graph cannot unwind: EH instructions and calls
+        # to unknown runtimes are still rejected below and during closure.
+        if re.search(r'\bpersonality\b',header): self.inert_personality_functions.add(key)
+        if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|nofpclass|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         calling_convention(header)
         for arg in function.arguments:
@@ -844,7 +994,8 @@ class Lowering:
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
-                   'call','alloca','load','store','getelementptr','insertvalue','extractvalue'}
+                   'call','alloca','load','store','getelementptr','insertvalue','extractvalue',
+                   'extractelement','insertelement','shufflevector','bitcast','atomicrmw','cmpxchg','fence'}
         for block in blocks:
             for inst in block.instructions:
                 text = str(inst)
@@ -855,6 +1006,11 @@ class Lowering:
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(callee_name)
                 for index,operand in enumerate(operands):
+                    if callee_name.startswith('llvm.vp.icmp.') and index==2 and kind=='vp':
+                        predicate = re.fullmatch(r'!"(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)"',str(operand))
+                        if not predicate: raise LLVMError('vp.icmp requires a constant integer comparison metadata string')
+                        self.vp_predicates[inst] = predicate[1]
+                        continue
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -862,25 +1018,48 @@ class Lowering:
                         continue  # Compile-time branch hint, never a floating-point runtime value.
                     if operand.value_kind.name=='function' and not (inst.opcode=='call' and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
-                    if operand.value_kind.name in {'global_variable','global_alias','constant_expr','constant_array','constant_data_array','constant_struct'}:
+                    if operand.value_kind.name in {'global_variable','global_alias','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'}:
                         self.operand(operand,{})
                         continue
                     if operand.value_kind.name not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand.value_kind.name})')
-                if re.search(r'\b(?:volatile|atomic|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
+                if re.search(r'\b(?:volatile|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
-                if inst.opcode=='icmp' and 'samesign' in syntax.split() and operands[0].type.is_pointer:
-                    raise LLVMError('icmp samesign requires integer operands in this subset')
+                if is_atomic(inst): self.check_atomic(inst,operands)
+                if inst.opcode=='icmp':
+                    compared = operands[0].type
+                    pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
+                    if pointer:
+                        if 'samesign' in syntax.split(): raise LLVMError('icmp samesign requires integer operands in this subset')
+                        if re.search(r'\bicmp\s+(eq|ne)\b',syntax) is None:
+                            raise LLVMError('ordered pointer comparison is unsupported')
                 tags = metadata_tags(inst)
                 if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call')) or (
                         tags & {'!dereferenceable','!dereferenceable_or_null','!align'} and inst.opcode!='load') or (
                         tags & {'!noundef','!nonnull'} and inst.opcode!='load') or ('!callees' in tags and inst.opcode!='call'):
                     raise LLVMError(f'unsupported semantic metadata: {text.strip()}')
                 if inst.opcode in ('load','call'): self.metadata_contracts(inst)
-                if inst.opcode == 'alloca': integer_width(operands[0].type)
+                if inst.opcode == 'alloca':
+                    integer_width(operands[0].type)
+                    self.zero(self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0]))
+                if inst.opcode=='shufflevector': self.shuffle_mask(inst)
+                if inst.opcode=='bitcast':
+                    for typ in (inst.type,operands[0].type):
+                        integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+                if inst.opcode in ('load','store'):
+                    self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
+                if inst.opcode=='getelementptr':
+                    source = re.sub(r'^getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*','',rhs_text(inst))
+                    typ = self.typed_source(split_top(source)[0])
+                    self.zero(typ)
+                    for index in operands[2:]:
+                        if typ.is_struct: typ = list(typ.elements)[index.get_constant_value()]
+                        else:
+                            if typ.is_vector: self.vector_gep_stride(typ)
+                            typ = next(iter(typ.elements))
                 if inst.opcode == 'br' and any(x == blocks[0] for x in inst.operands):
                     raise LLVMError('branches to entry are unsupported')
                 if inst.opcode == 'call':
@@ -905,12 +1084,45 @@ class Lowering:
                         if str(inst.type)!='void': self.zero(inst.type)
                         continue
                     definition = self.functions.get(callee_name)
+                    if definition.is_declaration and definition.linkage.name!='external':
+                        raise LLVMError('unsupported external function declaration linkage')
                     declaration = self.function_header(definition)
                     declaration = declaration[:callee_span(declaration)[0]]
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if callee_name.startswith('llvm.'):
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
+                        if kind=='terminate':
+                            self.terminators_used.add(callee_name)
+                            if callee_name=='llvm.ubsantrap':
+                                if str(operands[0].type)!='i8' or operands[0].value_kind.name!='constant_int':
+                                    raise LLVMError('ubsantrap requires a constant i8 failure code')
+                                self.ubsantrap_codes.add(operands[0].get_constant_value())
+                        if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='prefetch':
+                            for operand,maximum in zip(operands[1:4],(1,3,1)):
+                                if (str(operand.type)!='i32' or operand.value_kind.name!='constant_int' or
+                                        operand.get_constant_value()>maximum):
+                                    raise LLVMError('prefetch requires constant i32 read/write, locality and cache hints')
+                        if kind=='masked_memory': self.check_masked_memory(inst,callee_name,operands)
+                        if kind=='vp_memory':
+                            self.check_vp_memory(inst,callee_name,operands,definition)
+                            self.vp_intrinsics.add(callee_name)
+                        if kind=='vp':
+                            self.check_vp(inst,callee_name,operands)
+                            self.vp_intrinsics.add(callee_name)
+                        if kind in ('vector_shape','stepvector','active_mask'):
+                            self.check_vector_structure(inst,callee_name,operands)
+                            self.vector_structure_intrinsics.add(callee_name)
+                        if kind=='fixed':
+                            scale = operands[2]
+                            typ = operands[0].type
+                            width = integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+                            maximum = width-int(callee_name.startswith('llvm.s'))
+                            if (str(scale.type)!='i32' or scale.value_kind.name!='constant_int' or
+                                    scale.get_constant_value()>maximum):
+                                raise LLVMError('fixed-point scale must be a constant i32 within the operand width')
+                            self.fixed_point_used = True
                         if kind=='objectsize' and any(x.value_kind.name!='constant_int' or str(x.type)!='i1' for x in operands[1:4]):
                             raise LLVMError('objectsize flags must be constant i1 values')
                         if kind=='memory':
@@ -927,8 +1139,8 @@ class Lowering:
                                     (1<<64)-1,self.allocation_size(root)):
                                 raise LLVMError('lifetime markers require the complete allocation size or -1')
                             if '.start.' in callee_name: self.lifetime_allocas.add(root)
-                    elif definition.is_declaration and callee_name in CHECKED_MEMORY:
-                        self.check_checked_memory(inst,definition)
+                    elif definition.is_declaration and callee_name in LIBRARY_SIGNATURES:
+                        self.check_library_call(inst,definition)
                     else:
                         if self.function_signature(definition)!=self.call_signature(inst):
                             raise LLVMError('call/definition signature mismatch')
@@ -944,21 +1156,94 @@ class Lowering:
             value = operands[0]
         return None
 
+    def check_atomic(self, inst, operands):
+        text = rhs_text(inst)
+        scope = re.search(r'\bsyncscope\(',mask_strings(text))
+        if scope:
+            value = re.match(r'syncscope\("((?:[^"\\]|\\.)*)"\)',text[scope.start():])
+            if value is None or self.llvm_bytes(value[1])!=b'singlethread':
+                raise LLVMError('only default and singlethread atomic scopes are supported')
+        self.atomic_memory_used = True
+        if inst.opcode=='fence': return
+        typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
+        width = 64 if str(typ)=='ptr' else integer_width(typ)
+        alignment = re.search(r'\balign (\d+)',syntax_text(text))
+        if width not in (8,16,32,64,128) or alignment is None or int(alignment[1])<width//8:
+            raise LLVMError('atomics require natural alignment and i8/i16/i32/i64/i128 or pointer values')
+        if inst.opcode=='atomicrmw':
+            operation = re.match(r'atomicrmw (\w+)',text)[1]
+            if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
+
+    def atomic_instruction(self, inst, args, active):
+        """Sequential atomic effects in a fresh, closed module instance."""
+        c,op = self.c,inst.opcode
+        if op=='fence': return ()
+        operands = list(inst.operands)
+        typ = inst.type if op=='load' else operands[0].type if op=='store' else operands[1].type
+        alignment = int(re.search(r'\balign (\d+)',syntax_text(str(inst)))[1])
+        pointer = args[-1] if op in ('load','store') else args[0]
+        if op=='store':
+            self.flag('trap.unsupported_poison_atomic',self.any_poison(args[0]),active)
+            return self.memory_access(pointer,typ,active,args[0],alignment)
+        old = self.memory_access(pointer,typ,active,alignment=alignment)
+        poison = self.any_poison(old)
+        for value in args[1:] if op in ('atomicrmw','cmpxchg') else []:
+            poison = c.OR(poison,self.any_poison(value))
+        self.flag('trap.unsupported_poison_atomic',poison,active)
+        if op=='load': return self.result_metadata(inst,old,active)
+        # This subset requires writable RMW/CAS objects even on CAS failure.
+        for identity in self.readonly:
+            self.flag('trap.readonly_memory',c.eq(pointer.object,c.const(identity,32)),active)
+        if op=='cmpxchg':
+            expected,new = args[1:]
+            if isinstance(old,Pointer):
+                tokens = c.OR(self.stack_token(old),self.stack_token(expected))
+                self.flag('trap.stack_token_as_pointer',tokens,active)
+                equal = c.AND(c.eq(old.object,expected.object),c.eq(old.offset,expected.offset))
+            else: equal = c.eq(old.value,expected.value)
+            # Choosing no spurious failures is a valid refinement of weak CAS.
+            self.memory_access(pointer,typ,c.AND(active,equal),new,alignment)
+            return old,Scalar(Value((equal,)))
+        operation = re.match(r'atomicrmw (\w+)',rhs_text(inst))[1]
+        new = args[1]
+        if operation!='xchg':
+            a,b = old.value,new.value
+            width = a.width
+            if operation in ('add','sub'): value = c.add(a,b,operation=='sub')
+            elif operation in ('and','or','xor','nand'):
+                value = c.bitwise('and' if operation=='nand' else operation,a,b)
+                if operation=='nand': value = Value(tuple(c.NOT(bit) for bit in value.bits))
+            elif operation in ('max','min','umax','umin'):
+                less = c.lt(a,b,not operation.startswith('u'))
+                value = c.mux(less,b,a) if operation.endswith('max') else c.mux(less,a,b)
+            elif operation=='uinc_wrap':
+                value = c.mux(c.lt(a,b),c.add(a,c.const(1,width)),c.const(0,width))
+            elif operation=='udec_wrap':
+                wrap = c.OR(c.NOT(c.nonzero(a)),c.lt(b,a))
+                value = c.mux(wrap,b,c.add(a,c.const(1,width),True))
+            else:
+                value = c.mux(c.lt(a,b),a if operation=='usub_cond' else c.const(0,width),c.add(a,b,True))
+            new = Scalar(value)
+        self.memory_access(pointer,typ,active,new,alignment)
+        return old
+
     def allocation_size(self, inst):
         if inst not in self.alloca_sizes:
             parts = split_top(rhs_text(inst)[len('alloca '):])
             typ = self.typed_source(parts[0])
+            self.zero(typ)
             count = list(inst.operands)[0]
             if count.value_kind.name!='constant_int': raise LLVMError('dynamic alloca is unsupported')
             self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
         return self.alloca_sizes[inst]
 
-    def binary(self, inst, a, b, active):
-        c, op = self.c, inst.opcode
+    def binary(self, inst, a, b, active, *, opcode=None):
+        c, op = self.c, opcode or inst.opcode
         x, y = a.value, b.value
         width = x.width
         poison = c.OR(a.poison,b.poison)
-        flags = set(syntax_text(str(inst)).split('=',1)[1].strip().split()[1:]) & {'nsw','nuw','exact'}
+        flags = (set(syntax_text(str(inst)).split('=',1)[1].strip().split()[1:]) & {'nsw','nuw','exact'}
+                 if opcode is None else set())
         if op in ('add','sub','mul'):
             compute = c.mul if op == 'mul' else lambda x,y: c.add(x,y,op == 'sub')
             result = compute(x,y)
@@ -969,7 +1254,7 @@ class Lowering:
                 poison = c.OR(poison,overflow)
         elif op in ('and','or','xor'):
             result = c.bitwise(op,x,y)
-            if op=='or' and re.search(r'\bor disjoint\b',syntax_text(str(inst))):
+            if op=='or' and opcode is None and re.search(r'\bor disjoint\b',syntax_text(str(inst))):
                 poison = c.OR(poison,c.nonzero(c.bitwise('and',x,y)))
         elif op in ('shl','lshr','ashr'):
             invalid = c.NOT(c.lt(y,c.const(width,width))) if width > 1 else c.nonzero(y)
@@ -1001,6 +1286,82 @@ class Lowering:
     def intrinsic(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='vp': return self.vector_predication(name,args,active)
+        if kind=='vp_memory': return self.vp_memory(name,args,active)
+        if kind=='vector_shape':
+            op = name.split('.')[2]
+            if op=='reverse': return args[0][::-1]
+            if op=='interleave2': return tuple(lane for pair in zip(*args) for lane in pair)
+            if op=='deinterleave2': return args[0][::2],args[0][1::2]
+            index = c.known(args[-1].value)
+            if op=='splice':
+                # The signed immediate is validated in [-N,N). -N and zero
+                # both select the complete first input, without touching B.
+                signed = index-(1<<32) if index>>31 else index
+                start = signed%len(args[0])
+                return (args[0]+args[1])[start:start+len(args[0])]
+            if op=='insert': return args[0][:index]+args[1]+args[0][index+len(args[1]):]
+            count = int(re.fullmatch(r'v([0-9]+)(?:i[0-9]+|p0)',name.split('.')[3])[1])
+            return args[0][index:index+count]
+        if kind=='stepvector':
+            count,width = map(int,re.fullmatch(r'v([0-9]+)i([0-9]+)',name.split('.')[2]).groups())
+            return tuple(Scalar(c.const(i,width)) for i in range(count))
+        if kind=='active_mask':
+            base,end = args
+            count = int(re.fullmatch(r'v([0-9]+)i1',name.split('.')[5])[1])
+            # LLVM compares mathematical integers, so lanes past the maximum
+            # machine integer remain inactive instead of wrapping back to zero.
+            width = max(base.value.width+1,count.bit_length()+1)
+            start,stop = self.resize(base.value,width),self.resize(end.value,width)
+            poison = c.OR(c.OR(base.poison,end.poison),c.NOT(c.nonzero(end.value)))
+            return tuple(Scalar(Value((c.lt(c.add(start,c.const(i,width)),stop),)),poison)
+                         for i in range(count))
+        if kind=='terminate':
+            return self.terminate(name,active)
+        if kind=='copy': return args[0]
+        if kind in ('prefetch','noop'): return ()
+        if kind=='fixed':
+            if isinstance(args[0],tuple):
+                return tuple(self.fixed_point(name,[a,b,args[2]],active) for a,b in zip(*args[:2]))
+            return self.fixed_point(name,args,active)
+        if kind=='threeway':
+            width = int(re.fullmatch(r'(?:v[0-9]+)?i([0-9]+)',name.split('.')[2])[1])
+            def compare(a,b):
+                less = c.lt(a.value,b.value,name.startswith('llvm.scmp.'))
+                unequal = c.NOT(c.eq(a.value,b.value))
+                value = c.mux(less,c.const(-1,width),self.resize(Value((unequal,)),width))
+                return Scalar(value,c.OR(a.poison,b.poison))
+            return tuple(compare(a,b) for a,b in zip(*args)) if isinstance(args[0],tuple) else compare(*args)
+        if kind=='masked_memory': return self.masked_memory(name,args,active)
+        if kind=='compress':
+            values,mask,passthrough = args
+            result = list(passthrough)
+            position = c.const(0,len(values).bit_length())
+            for lane,condition in zip(values,mask):
+                for i in range(len(result)):
+                    hit = c.AND(condition.value.bits[0],c.eq(position,c.const(i,position.width)))
+                    result[i] = self.mux(hit,lane,result[i])
+                position = c.add(position,self.resize(condition.value,position.width))
+            return self.add_poison(tuple(result),self.any_poison(mask))
+        if kind=='vector':
+            stem,shape = name[5:].rsplit('.',1)
+            width = re.fullmatch(r'v[0-9]+i([0-9]+)',shape)[1]
+            values = [self.intrinsic('llvm.'+stem+'.i'+width,
+                                    [a[i] if isinstance(a,tuple) else a for a in args],active)
+                      for i in range(len(args[0]))]
+            if intrinsic_kind('llvm.'+stem+'.i'+width)=='overflow': return tuple(map(tuple,zip(*values)))
+            return tuple(values)
+        if kind=='reduction':
+            op = name.split('.')[3]
+            result = args[0][0]
+            for lane in args[0][1:]:
+                if op in ('smin','smax','umin','umax'):
+                    result = self.intrinsic('llvm.'+op+f'.i{result.value.width}',[result,lane],active)
+                else:
+                    value = (c.add(result.value,lane.value) if op=='add' else c.mul(result.value,lane.value)
+                             if op=='mul' else c.bitwise(op,result.value,lane.value))
+                    result = Scalar(value,c.OR(result.poison,lane.poison))
+            return result
         if kind=='objectsize': return self.objectsize(name,args)
         if kind=='stack': return self.stack_intrinsic(name,args,active)
         if kind in ('expect','expect_probability'): return args[0]
@@ -1080,6 +1441,239 @@ class Lowering:
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
 
+    def check_vp(self, inst, name, operands):
+        op = name[8:].rsplit('.v',1)[0]
+        if op.startswith(('trunc.','zext.','sext.')): op = op.split('.')[0]
+        if str(operands[-2].type)!='i32': raise LLVMError('VP length/pivot must be i32')
+        if op in ('select','merge'):
+            vector_elements(inst.type)
+            return
+        for operand in operands[:-1]:
+            if operand.type.is_vector:
+                integer_width(vector_elements(operand.type)[0])
+        if op in ('trunc','zext','sext'):
+            out = integer_width(vector_elements(inst.type)[0])
+            source = integer_width(vector_elements(operands[0].type)[0])
+            if not (out<source if op=='trunc' else out>source):
+                raise LLVMError('VP integer conversion requires strictly decreasing/increasing element widths')
+        if op=='bswap' and integer_width(vector_elements(inst.type)[0])%16:
+            raise LLVMError('VP bswap requires element widths divisible by 16')
+
+    def vector_predication(self, name, args, active):
+        """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
+        c = self.c
+        op,shape = name[8:].rsplit('.v',1)
+        if op.startswith(('trunc.','zext.','sext.')):
+            op = op.split('.')[0]
+            shape = name.split('.')[3][1:]
+        count = int(re.match(r'([0-9]+)',shape)[1])
+        evl = args[-1]
+        self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
+        bad_length = c.lt(c.const(count,32),evl.value)
+        self.flag('trap.unsupported_vp_pivot' if op=='merge' else 'trap.undefined_behavior',
+                  c.AND(c.NOT(evl.poison),bad_length),active)
+        active = c.AND(active,c.NOT(evl.poison))
+        in_range = [c.lt(c.const(i,32),evl.value) for i in range(count)]
+        if op in ('select','merge'):
+            condition,yes,no = args[:3]
+            result = []
+            for within,cond,a,b in zip(in_range,condition,yes,no):
+                chosen = self.add_poison(self.mux(cond.value.bits[0],a,b),cond.poison)
+                zero = Pointer(c.const(0,32),c.const(0,64)) if isinstance(a,Pointer) else Scalar(c.const(0,a.value.width))
+                result.append(self.mux(within,chosen,b if op=='merge' else zero))
+            return tuple(result)
+        mask = args[-2]
+        enabled = []
+        for within,condition in zip(in_range,mask):
+            self.flag('trap.unsupported_poison_vp_control',condition.poison,c.AND(active,within))
+            enabled.append(c.AND(within,c.AND(c.NOT(condition.poison),condition.value.bits[0])))
+        def calculate(operation,values,when):
+            if operation in VP_BINARY: return self.binary(None,*values,when,opcode=operation)
+            return self.intrinsic(f'llvm.{operation}.i{values[0].value.width}',values,when)
+        if op.startswith('reduce.'):
+            result,values = args[:2]
+            for on,lane in zip(enabled,values):
+                if on!=0: result = self.mux(on,calculate(op[7:],[result,lane],c.AND(active,on)),result)
+            return result
+        if op in ('trunc','zext','sext'):
+            width = int(re.fullmatch(r'[0-9]+i([0-9]+)',shape)[1])
+        else: width = 1 if op=='icmp' else args[0][0].value.width
+        result = []
+        for i,on in enumerate(enabled):
+            zero = Scalar(c.const(0,width),1)
+            if on==0:
+                result.append(zero)
+                continue
+            values = [a[i] if isinstance(a,tuple) else a for a in args[:-2]]
+            if op in ('trunc','zext','sext'):
+                value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison)
+            elif op=='icmp':
+                a,b,predicate = values
+                if predicate in ('eq','ne'):
+                    bit = c.eq(a.value,b.value)
+                    if predicate=='ne': bit = c.NOT(bit)
+                else:
+                    x,y = a.value,b.value
+                    if predicate[1:] in ('gt','le'): x,y = y,x
+                    bit = c.lt(x,y,predicate[0]=='s')
+                    if predicate[1:] in ('le','ge'): bit = c.NOT(bit)
+                value = Scalar(Value((bit,)),c.OR(a.poison,b.poison))
+            else: value = calculate(op,values,c.AND(active,on))
+            result.append(self.mux(on,value,zero))
+        return tuple(result)
+
+    def check_vector_structure(self, inst, name, operands):
+        """Validate static lane wiring and immediates before optimization."""
+        kind = intrinsic_kind(name)
+        if kind=='stepvector':
+            if integer_width(vector_elements(inst.type)[0])<8:
+                raise LLVMError('stepvector requires integer elements at least 8 bits wide')
+            return
+        if kind=='active_mask':
+            integer_width(operands[0].type)
+            return
+        op = name.split('.')[2]
+        if op not in ('splice','insert','extract'): return
+        index = operands[-2]
+        bits = 32 if op=='splice' else 64
+        if str(index.type)!=f'i{bits}' or index.value_kind.name!='constant_int':
+            raise LLVMError(f'vector {op} requires a constant i{bits} index')
+        number = index.get_constant_value()
+        count = len(vector_elements(operands[0].type))
+        if op=='splice':
+            signed = number-(1<<32) if number>>31 else number
+            if not -count<=signed<count: raise LLVMError('vector splice index must be in [-N,N)')
+        else:
+            subcount = len(vector_elements(operands[1].type if op=='insert' else inst.type))
+            if number%subcount or number+subcount>count:
+                raise LLVMError(f'vector {op} index must be a subvector-length multiple within the source vector')
+
+    def fixed_point(self, name, args, active):
+        """Exact widened arithmetic followed by one selected LLVM rounding."""
+        c = self.c
+        a,b,scale = args
+        distance = c.known(scale.value)  # Validated immarg, never runtime specialization.
+        signed = name.startswith('llvm.s')
+        width = a.value.width
+        wide = 2*width
+        x,y = self.resize(a.value,wide,signed),self.resize(b.value,wide,signed)
+        poison = c.OR(a.poison,b.poison)
+        if 'mul.fix' in name:
+            product = c.mul(x,y)
+            # Arithmetic right shift chooses rounding toward negative infinity;
+            # unsigned multiplication rounds downward as well.
+            value = Value(product.bits[distance:]+(product.bits[-1] if signed else 0,)*distance)
+        else:
+            x = Value((0,)*distance+x.bits[:wide-distance])
+            zero = c.const(0,wide)
+            self.flag('trap.undefined_behavior',c.OR(b.poison,c.NOT(c.nonzero(b.value))),active)
+            if signed:
+                sign = c.XOR(x.bits[-1],y.bits[-1])
+                x = c.add_subtract(zero,x,x.bits[-1])
+                y = c.add_subtract(zero,y,y.bits[-1])
+            value,_ = c.unsigned_divmod(x,y)
+            if signed: value = c.add_subtract(zero,value,sign)
+            # Division chooses truncation toward zero, another permitted LLVM
+            # rounding. The widened numerator cannot overflow its 2N bits.
+        result = Value(value.bits[:width])
+        overflow = c.NOT(c.eq(value,self.resize(result,wide,signed)))
+        if '.sat.' in name:
+            clamp = (c.mux(value.bits[-1],c.const(1<<(width-1),width),c.const((1<<(width-1))-1,width))
+                     if signed else c.const((1<<width)-1,width))
+            result = c.mux(overflow,clamp,result)
+        else:
+            self.flag('trap.undefined_behavior',c.AND(c.NOT(poison),overflow),active)
+        return Scalar(result,poison)
+
+    def check_vp_memory(self, inst, name, operands, definition):
+        op = name.split('.')[2]
+        typ = inst.type if op in ('load','gather') else operands[0].type
+        element = vector_elements(typ)[0]
+        width = 64 if element.is_pointer else integer_width(element)
+        if op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
+            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128 or pointer lanes without scalar allocation padding')
+        _,parameters,_ = call_parts(inst)
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on VP memory intrinsic')
+        pointer_index = 0 if op in ('load','gather') else 1
+        declaration_attrs = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
+        aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration_attrs))]
+        self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if op in ('gather','scatter') else typ)
+
+    def vp_memory(self, name, args, active):
+        """VP memory is masked memory with a finite, checked length predicate."""
+        c = self.c
+        op = name.split('.')[2]
+        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|p0)',name.split('.')[3])
+        count = int(shape[1]);element = self.typed_source('ptr' if shape[2]=='p0' else shape[2])
+        mask,evl,alignment = args[-3:]
+        self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
+        self.flag('trap.undefined_behavior',c.AND(c.NOT(evl.poison),c.lt(c.const(count,32),evl.value)),active)
+        active = c.AND(active,c.NOT(evl.poison))
+        enabled = []
+        for i,condition in enumerate(mask):
+            within = c.lt(c.const(i,32),evl.value)
+            self.flag('trap.unsupported_poison_vp_control',condition.poison,c.AND(active,within))
+            on = c.AND(within,c.AND(c.NOT(condition.poison),condition.value.bits[0]))
+            enabled.append(Scalar(Value((on,))))
+        # Explicit promises also poison misaligned pointers at the call. With
+        # no alignment attribute, LLVM uses vector ABI alignment for contiguous
+        # accesses and scalar ABI alignment for indexed accesses.
+        if op in ('load','gather'):
+            arguments = [args[0],alignment,tuple(enabled),tuple(self.zero(element,1) for _ in range(count))]
+        else: arguments = [args[0],args[1],alignment,tuple(enabled)]
+        return self.masked_memory('llvm.masked.'+op,arguments,active)
+
+    def check_masked_memory(self, inst, name, operands):
+        op = name.split('.')[2]
+        typ = inst.type if op in ('load','expandload','gather') else operands[0].type
+        element = vector_elements(typ)[0]
+        width = 64 if element.is_pointer else integer_width(element)
+        if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
+            raise LLVMError('masked memory requires i8/i16/i32/i64/i128 or pointer lanes without scalar allocation padding')
+        if op in ('load','store','gather','scatter'):
+            alignment = operands[1 if op in ('load','gather') else 2]
+            if alignment.value_kind.name!='constant_int': raise LLVMError('masked memory alignment must be constant')
+            number = alignment.get_constant_value()
+            if not number or number&(number-1): raise LLVMError('masked memory alignment must be a positive power of two')
+
+    def masked_memory(self, name, args, active):
+        c = self.c
+        op = name.split('.')[2]
+        load = op in ('load','expandload','gather')
+        packed = op in ('expandload','compressstore')
+        if load:
+            pointer = args[0]
+            mask,payload = args[-2:]
+        else:
+            payload,pointer = args[:2]
+            mask = args[-1]
+        indirect = op in ('gather','scatter')
+        element = self.typed_source('ptr' if isinstance(payload[0],Pointer) else f'i{payload[0].value.width}')
+        stride = self.store_size(element)
+        alignment = 1 if packed else c.known(args[1 if load else 2].value)
+        # A poison predicate is outside this bounded memory subset. Diagnose
+        # it explicitly rather than silently choosing which accesses happen.
+        self.flag('trap.unsupported_poison_mask',self.any_poison(mask),active)
+        enabled = 0
+        for lane in mask: enabled = c.OR(enabled,lane.value.bits[0])
+        if not indirect:
+            misaligned = c.nonzero(Value(pointer.offset.bits[:alignment.bit_length()-1]))
+            self.flag('trap.invalid_memory',misaligned,c.AND(active,enabled))
+        position = c.const(0,64)
+        result = []
+        for i,(condition,value) in enumerate(zip(mask,payload)):
+            displacement = position if packed else c.const(i*stride,64)
+            address = pointer[i] if indirect else Pointer(pointer.object,c.add(pointer.offset,displacement),pointer.poison)
+            lane_active = c.AND(active,condition.value.bits[0])
+            # Scatter lanes execute in increasing index order. The highest
+            # enabled lane wins when destinations overlap, as LLVM requires.
+            accessed = self.memory_access(address,element,lane_active,None if load else value,alignment if indirect else 1)
+            if load: result.append(self.mux(condition.value.bits[0],accessed,value))
+            if packed: position = c.add(position,c.mux(condition.value.bits[0],c.const(stride,64),c.const(0,64)))
+        return tuple(result) if load else ()
+
     def objectsize(self, name, args):
         c = self.c
         pointer,minimum,null_unknown,dynamic = args
@@ -1115,17 +1709,26 @@ class Lowering:
         # memory, including when the object's lifetime has already ended.
         return Scalar(c.mux(pointer.poison,c.const(0,width),result))
 
-    def check_checked_memory(self, inst, function):
-        name = self.symbol_key(function)
+    def check_library_signature(self, function, inst=None, message='library function addresses require a standard ccc signature'):
+        if function.linkage.name!='external': raise LLVMError('unsupported external function declaration linkage')
         result,parameters,convention,varargs,abi = self.function_signature(function)
-        expected = ('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')
-        if (str(result)!='ptr' or tuple(map(str,parameters))!=expected or convention!='ccc' or
-                varargs or any(abi) or self.call_signature(inst)!=self.function_signature(function)):
-            raise LLVMError('checked memory calls require the plain ccc pointer/size_t64 signature')
-        call_attributes = ' '.join(x.decode() for x in inst.attributes)
-        attributes = ' '.join(x.decode() for value in (function,inst.function) for x in value.attributes)
-        if 'nobuiltin' in call_attributes or ('no-builtins' in attributes and not re.search(r'\bbuiltin\b',call_attributes)):
-            raise LLVMError('checked memory declarations with nobuiltin are unsupported')
+        expected_result,expected_parameters = LIBRARY_SIGNATURES[self.symbol_key(function)]
+        unsupported = re.search(r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',
+                                syntax_text(self.function_header(function)))
+        if (str(result)!=expected_result or tuple(map(str,parameters))!=expected_parameters or convention!='ccc' or
+                varargs or any(abi) or unsupported or (inst is not None and self.call_signature(inst)!=self.function_signature(function))):
+            raise LLVMError(message)
+
+    def check_library_call(self, inst, function):
+        name = self.symbol_key(function)
+        if name in CHECKED_MEMORY: self.check_checked_memory(inst,function)
+        elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
+        elif name in GUARD_LIBRARY: self.check_guard_library(inst,function)
+        else: self.check_termination_library(inst,function)
+
+    def check_checked_memory(self, inst, function):
+        self.check_library_signature(function,inst,'checked memory calls require the plain ccc pointer/size_t64 signature')
+        self.check_builtin_control(inst,function,'checked memory')
 
     def checked_memory(self, function, args, active):
         c = self.c
@@ -1141,6 +1744,128 @@ class Lowering:
         self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],c.AND(active,c.NOT(overflow)))
         header = self.function_header(function)
         return self.call_argument(dest,header[:callee_span(header)[0]],active)
+
+    def check_byte_library(self, inst, function):
+        self.check_library_signature(function,inst,'byte library calls require the standard ccc signature with size_t64')
+        self.check_builtin_control(inst,function,'byte library')
+
+    def check_builtin_control(self, inst, function, description):
+        name = self.symbol_key(function)
+        call_attributes = ' '.join(x.decode() for x in inst.attributes)
+        attributes = ' '.join(x.decode() for value in (function,inst.function) for x in value.attributes)
+        call_syntax = syntax_text(call_attributes)
+        declaration_syntax = syntax_text(' '.join(x.decode() for x in function.attributes))
+        disabled = (re.search(r'\bnobuiltin\b',declaration_syntax) or
+                    re.search(r'(?<!\S)"(?:no-builtins|no-builtin-'+re.escape(name)+r')"(?:\s|$|=)',attributes))
+        if re.search(r'\bnobuiltin\b',call_syntax) or (disabled and not re.search(r'\bbuiltin\b',call_syntax)):
+            raise LLVMError(description+' declarations with nobuiltin are unsupported')
+
+    def check_guard_library(self, inst, function):
+        self.check_library_signature(function,inst,'C++ guard calls require the standard ccc guard64 signature')
+        self.check_builtin_control(inst,function,'C++ guard')
+        self.cxx_guards_used = True
+
+    def check_termination_library(self, inst, function):
+        self.check_library_signature(function,inst,'abort calls require the standard ccc void(void) signature')
+        self.check_builtin_control(inst,function,'termination library')
+        self.terminators_used.add(self.symbol_key(function))
+
+    def guard_library(self, function, args, active):
+        """Itanium guard64 protocol in closed, single-thread glyph memory.
+
+        Only the completion byte is ABI-visible. Byte one is our private
+        pending flag; no host runtime or process-persistent state is involved.
+        """
+        c = self.c
+        pointer = self.call_argument(args[0],' '.join(x.decode() for x in next(iter(function.arguments)).attributes),active)
+        typ = self.typed_source('i64')
+        old = self.memory_access(pointer,typ,active,alignment=8)
+        self.flag('trap.unsupported_poison_guard',old.poison,active)
+        for identity in self.readonly:
+            self.flag('trap.readonly_memory',c.eq(pointer.object,c.const(identity,32)),active)
+        empty = c.eq(old.value,c.const(0,64))
+        pending = c.eq(old.value,c.const(256,64))
+        done = c.eq(old.value,c.const(1,64))
+        valid = c.OR(empty,c.OR(pending,done))
+        self.flag('trap.unsupported_guard_state',c.NOT(valid),active)
+        name = self.symbol_key(function)
+        if name=='__cxa_guard_acquire':
+            self.flag('trap.recursive_static_initialization',pending,active)
+            self.memory_access(pointer,typ,c.AND(active,empty),Scalar(c.const(256,64)),8)
+            result = Scalar(self.resize(Value((empty,)),32))
+        else:
+            self.flag('trap.invalid_guard_transition',c.AND(valid,c.NOT(pending)),active)
+            value = 1 if name=='__cxa_guard_release' else 0
+            self.memory_access(pointer,typ,c.AND(active,pending),Scalar(c.const(value,64)),8)
+            result = ()
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def byte_library(self, function, args, active):
+        c = self.c
+        name = self.symbol_key(function)
+        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        if name in ('memcpy','memmove','memset'):
+            dest,source,length = args
+            if name=='memset': source = Scalar(self.resize(source.value,8),source.poison)
+            intrinsic = 'llvm.'+name+('.p0.i64' if name=='memset' else '.p0.p0.i64')
+            self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],active)
+            result = dest
+        else:
+            result = self.scan_bytes(name,args,active)
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def scan_bytes(self, name, args, active):
+        c = self.c
+        compare = name in ('memcmp','bcmp','strcmp','strncmp')
+        string = name in ('strlen','strnlen','strcmp','strncmp')
+        bounded = name in ('memcmp','bcmp','memchr','strnlen','strncmp')
+        length = args[-1] if bounded else None
+        if bounded: self.flag('trap.undefined_behavior',length.poison,active)
+        capacity = max((len(cells) for cells in self.memory.values()),default=0)
+        count = min(c.known(length.value),capacity) if bounded and c.known(length.value) is not None else capacity
+        self.lowered += count
+        if self.lowered > self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        if name in ('memcmp','bcmp'):
+            nonempty = c.AND(active,c.nonzero(length.value))
+            for pointer in args[:2]:
+                self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(self.valid_span(pointer,length.value))),nonempty)
+        if name=='memchr': self.flag('trap.undefined_behavior',args[1].poison,c.AND(active,c.nonzero(length.value)))
+        running = active
+        result = self.zero(self.typed_source('ptr' if name=='memchr' else 'i32' if compare else 'i64'))
+        byte_type = self.typed_source('i8')
+        for i in range(count):
+            enabled = c.AND(running,c.lt(c.const(i,64),length.value)) if bounded else running
+            pointer = Pointer(args[0].object,c.add(args[0].offset,c.const(i,64)),args[0].poison)
+            a = self.memory_access(pointer,byte_type,enabled)
+            # Library byte inspection does not expose opaque pointer bytes.
+            # Poison byte values are explicitly outside this library subset.
+            self.flag('trap.unsupported_poison_bytes',a.poison,enabled)
+            if compare:
+                other = Pointer(args[1].object,c.add(args[1].offset,c.const(i,64)),args[1].poison)
+                b = self.memory_access(other,byte_type,enabled)
+                self.flag('trap.unsupported_poison_bytes',b.poison,enabled)
+                different = c.NOT(c.eq(a.value,b.value))
+                difference = c.add(self.resize(a.value,32),self.resize(b.value,32),True)
+                value = Scalar(c.const(1,32) if name=='bcmp' else difference)
+                result = self.mux(c.AND(enabled,different),value,result)
+                done = c.OR(different,c.NOT(c.nonzero(a.value))) if string else different
+            elif name=='memchr':
+                value = args[1]
+                done = c.eq(a.value,self.resize(value.value,8))
+                result = self.mux(c.AND(enabled,done),pointer,result)
+            else:
+                done = c.NOT(c.nonzero(a.value))
+                result = self.mux(c.AND(enabled,c.NOT(done)),Scalar(c.const(i+1,64)),result)
+            running = c.AND(running,c.NOT(c.AND(enabled,done)))
+        # A successful scan may terminate before an enormous bound. Otherwise
+        # every byte of a bounded object was considered and no further byte is
+        # available; never silently truncate the library operation.
+        exhausted = c.lt(c.const(count,64),length.value) if bounded else 1
+        self.flag('trap.invalid_memory',c.AND(running,exhausted),active)
+        return result
 
     def allocate(self, inst):
         return self.allocate_bytes(self.allocation_size(inst),int(inst not in self.lifetime_allocas))
@@ -1247,7 +1972,7 @@ class Lowering:
                     'order':'least-significant-first'})
             return Scalar(Value(tuple(bits)))
         def fields(recurse, typ, name):
-            if typ.is_struct or typ.is_array:
+            if typ.is_struct or typ.is_array or typ.is_vector:
                 elements = aggregate_elements(typ)
                 return tuple(recurse(recurse,t,f'{name}.{i}') for i,t in enumerate(elements))
             return scalar(typ,name)
@@ -1255,13 +1980,19 @@ class Lowering:
             name = parameter.name or str(i)
             attribute = abi_attribute(' '.join(x.decode() for x in parameter.attributes))
             if attribute is None:
-                args.append(scalar(parameter.type,name))
+                if parameter.type.is_vector:
+                    start = len(types)
+                    args.append(fields(fields,parameter.type,name))
+                    adapter.setdefault('vector_parameters',[]).append({
+                        'parameter':i,'name':name,'type':str(parameter.type),
+                        'arguments':list(range(start,len(types))),'order':'lane-first'})
+                else: args.append(scalar(parameter.type,name))
                 continue
             typ = self.abi_type(attribute)
             # The external register ABI cannot supply or decode pointers.
             def integers_only(t):
-                if t.is_struct or t.is_array:
-                    for element in t.elements: integers_only(element)
+                if t.is_struct or t.is_array or t.is_vector:
+                    for element in aggregate_elements(t): integers_only(element)
                 else: integer_width(t)
             integers_only(typ)
             pointer = self.allocate_bytes(self.layout.get_abi_size(typ))
@@ -1292,8 +2023,11 @@ class Lowering:
     def call_argument(self, data, parameter, active):
         c = self.c
         parameter = syntax_text(parameter)
+        if isinstance(data,tuple) and data and all(isinstance(lane,Pointer) for lane in data):
+            return tuple(self.call_argument(lane,parameter,active) for lane in data)
         range_attr = re.search(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)',parameter)
         if range_attr:
+            if isinstance(data,tuple): return tuple(self.call_argument(lane,parameter,active) for lane in data)
             if not isinstance(data,Scalar) or data.value.width!=int(range_attr[1]): raise LLVMError('unsupported range attribute')
             width = data.value.width
             lo,hi = (int(x)&((1<<width)-1) for x in range_attr.groups()[1:])
@@ -1375,6 +2109,14 @@ class Lowering:
             self.memory_access(ptr,byte_type,enabled,value,raw=True)
         return ()
 
+    def validate_memory_type(self, typ):
+        if typ.is_vector:
+            element = vector_elements(typ)[0]
+            if not element.is_pointer and integer_width(element)%8:
+                raise LLVMError('vector memory requires byte-aligned integer lanes')
+        elif typ.is_struct or typ.is_array:
+            for t in aggregate_elements(typ): self.validate_memory_type(t)
+
     def store_size(self, typ):
         """LLVM store span, distinct from allocation/GEP stride including padding.
 
@@ -1386,6 +2128,9 @@ class Lowering:
             if typ.is_pointer:
                 if str(typ)!='ptr': raise LLVMError('non-default pointer address space')
                 size = 8
+            elif typ.is_vector:
+                self.validate_memory_type(typ)
+                size = len(vector_elements(typ))*self.store_size(vector_elements(typ)[0])
             elif typ.is_array:
                 size = array_length(typ)*self.layout.get_abi_size(next(iter(typ.elements)))
             elif typ.is_struct:
@@ -1438,6 +2183,9 @@ class Lowering:
             bits = (nonnull,)+(0,)*63
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
                            PointerByte(data,c.const(i,3))) for i in range(8)]
+        if typ.is_vector:
+            self.validate_memory_type(typ)
+            return [cell for lane,t in zip(data,vector_elements(typ)) for cell in self.pack(lane,t)]
         if typ.is_struct or typ.is_array:
             out = [None]*size
             elements = aggregate_elements(typ)
@@ -1452,6 +2200,11 @@ class Lowering:
 
     def unpack(self, cells, typ, active=1):
         c = self.c
+        if typ.is_vector:
+            self.validate_memory_type(typ)
+            element = vector_elements(typ)[0]
+            stride = self.store_size(element)
+            return tuple(self.unpack(cells[i*stride:(i+1)*stride],element,active) for i in range(len(vector_elements(typ))))
         if typ.is_struct or typ.is_array:
             elements = aggregate_elements(typ)
             out = []
@@ -1486,7 +2239,23 @@ class Lowering:
         return Scalar(Value(bits.bits[:integer_width(typ)]),poison)
 
     def gep(self, inst, args):
-        return self.gep_text(rhs_text(inst),args)
+        return self.gep_values(rhs_text(inst),args,inst.type)
+
+    def vector_gep_stride(self, typ):
+        self.validate_memory_type(typ)
+        element = vector_elements(typ)[0]
+        stride = self.store_size(element)
+        # LLVM 20 InstCombine can misfold an indexed vector load if scalar
+        # allocation padding differs from the packed lane stride. Preserve the
+        # source graph instead of feeding this case to the optional pipeline.
+        if stride!=self.layout.get_abi_size(element): self.overaligned_vector_gep = True
+        return stride
+
+    def gep_values(self, text, args, typ):
+        if typ.is_vector:
+            return tuple(self.gep_text(text,[arg[i] if isinstance(arg,tuple) else arg for arg in args])
+                         for i in range(len(vector_elements(typ))))
+        return self.gep_text(text,args)
 
     def gep_text(self, text, args):
         c = self.c
@@ -1499,6 +2268,7 @@ class Lowering:
             text = text[len('nuw '):]
         if text.startswith('nusw '): raise LLVMError('standalone GEP nusw is unsupported')
         typ = self.typed_source(split_top(text)[0])
+        self.zero(typ)
         pointer = args[0]
         facts = self.pointer_facts(pointer)
         offset = pointer.offset
@@ -1520,10 +2290,14 @@ class Lowering:
                 step = c.const(self.layout.get_element_offset(typ,known),64)
                 typ = list(typ.elements)[known]
             else:
+                vector_index = bool(i and typ.is_vector)
                 if i:
-                    if not typ.is_array: raise LLVMError('GEP index into non-aggregate type')
+                    if not typ.is_array and not typ.is_vector: raise LLVMError('GEP index into non-aggregate type')
+                    if vector_index: vector_stride = self.vector_gep_stride(typ)
                     typ = list(typ.elements)[0]
-                scale = self.layout.get_abi_size(typ)
+                # Vector lanes are tightly packed. Arrays and the initial
+                # object index retain allocation strides, including padding.
+                scale = vector_stride if vector_index else self.layout.get_abi_size(typ)
                 # LLVM truncates to the pointer index width before scaling.
                 # Inbounds requires that truncation to preserve the signed
                 # value; nuw also requires preserving the unsigned value.
@@ -1554,6 +2328,16 @@ class Lowering:
         if facts is not None: self.record_pointer_facts(result,facts)
         return result
 
+    def call_function(self, function, args, active, depth):
+        name = self.symbol_key(function)
+        if name.startswith('llvm.'): return self.intrinsic(name,args,active)
+        if function.is_declaration:
+            if name in CHECKED_MEMORY: return self.checked_memory(function,args,active)
+            if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
+            if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
+            if name in TERMINATION_LIBRARY: return self.terminate(name,active)
+        return self.invoke(function,args,active,depth)
+
     def instruction(self, inst, env, active, depth, allocations):
         c, op = self.c, inst.opcode
         operands = list(inst.operands)
@@ -1566,14 +2350,17 @@ class Lowering:
             # Probability is a validated constant hint. It does not enter the
             # glyph representation or add general floating-point support.
             runtime_operands = operands[:len(parameters)-(1 if intrinsic_kind(name)=='expect_probability' else 0)]
-            args = [self.operand(x,env) for x in runtime_operands]
+            args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
+                    for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
-                result = (self.intrinsic(name,args,active) if name.startswith('llvm.') else
-                          self.checked_memory(definition,args,active) if definition.is_declaration and name in CHECKED_MEMORY else
-                          self.invoke(definition,args,active,depth+1))
+                if intrinsic_kind(name)=='vp_memory':
+                    args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
+                            for arg,parameter in zip(args,definition.arguments)]
+                    args.append(Scalar(c.const(self.vp_memory_alignments[inst],64)))
+                result = self.call_function(definition,args,active,depth+1)
             else:
                 callee = self.operand(operands[-1],env)
                 result = self.zero(inst.type)
@@ -1582,49 +2369,46 @@ class Lowering:
                     hit = c.AND(c.eq(callee.object,c.const(self.function_ids[self.symbol_key(candidate)],32)),
                                 c.NOT(c.nonzero(callee.offset)))
                     hit = c.AND(hit,c.NOT(callee.poison))
-                    value = self.invoke(candidate,args,c.AND(active,hit),depth+1)
+                    target_active = c.AND(active,hit)
+                    if candidate.is_declaration: target_active = self.live(target_active)
+                    value = self.call_function(candidate,args,target_active,depth+1)
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
+            # A terminated callee has no returned value or return contracts.
+            active = self.live(active)
             return self.call_argument(self.result_metadata(inst,result,active),prefix,active)
         args = [self.operand(x,env) for x in operands]
-        if op in {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr'}:
-            return self.binary(inst,*args,active)
-        if op == 'icmp':
-            a,b = args
-            comparison = re.search(r'\bicmp\s+(samesign\s+)?(\w+)',syntax_text(str(inst)))
-            predicate = comparison[2]
-            if isinstance(a,Pointer):
-                opaque = c.OR(self.stack_token(a),self.stack_token(b))
-                if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
-                if predicate not in ('eq','ne'): raise LLVMError('ordered pointer comparison is unsupported')
-                value = c.AND(c.eq(a.object,b.object),c.eq(a.offset,b.offset))
-                if predicate=='ne': value = c.NOT(value)
-            elif predicate in ('eq','ne'):
-                value = c.eq(a.value,b.value)
-                if predicate=='ne': value = c.NOT(value)
-            else:
-                x,y = a.value,b.value
-                if predicate[1:] in ('gt','le'): x,y = y,x
-                value = c.lt(x,y,predicate.startswith('s'))
-                if predicate[1:] in ('le','ge'): value = c.NOT(value)
-            poison = c.OR(a.poison,b.poison)
-            if comparison[1]: poison = c.OR(poison,c.XOR(a.value.bits[-1],b.value.bits[-1]))
-            return Scalar(Value((value,)),poison)
-        if op in ('trunc','sext','zext'):
-            a = args[0]
-            width = integer_width(inst.type)
-            result = self.resize(a.value,width,op=='sext')
-            poison = a.poison
-            if op=='zext' and re.search(r'\bzext nneg\b',syntax_text(str(inst))):
-                poison = c.OR(poison,a.value.bits[-1])
-            if op=='trunc':
-                flags = syntax_text(str(inst)).split('=',1)[1].split()[1:]
-                for flag in sorted(set(flags) & {'nsw','nuw'}):
-                    poison = c.OR(poison,c.NOT(c.eq(a.value,self.resize(result,a.value.width,flag=='nsw'))))
-            return Scalar(result,poison)
+        if is_atomic(inst): return self.atomic_instruction(inst,args,active)
+        arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
+                      'icmp','trunc','sext','zext'}
+        if op in arithmetic:
+            if inst.type.is_vector:
+                elements = vector_elements(inst.type)
+                return tuple(self.integer_instruction(inst,[x[i] for x in args],active,t) for i,t in enumerate(elements))
+            return self.integer_instruction(inst,args,active,inst.type)
+        if op in ('extractelement','insertelement'):
+            vector,index = (args[0],args[-1])
+            size = len(vector)
+            index_value = self.resize(index.value,max(index.value.width,size.bit_length()))
+            if op=='extractelement':
+                result = self.zero(inst.type,1)
+                for i,lane in enumerate(vector): result = self.mux(c.eq(index_value,c.const(i,index_value.width)),lane,result)
+                return self.add_poison(result,index.poison)
+            invalid = c.OR(index.poison,c.NOT(c.lt(index_value,c.const(size,index_value.width))))
+            return tuple(self.add_poison(self.mux(c.eq(index_value,c.const(i,index_value.width)),args[1],lane),invalid)
+                         for i,lane in enumerate(vector))
+        if op=='shufflevector':
+            lanes = args[0]+args[1]
+            element = vector_elements(inst.type)[0]
+            return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
+                         for x in self.shuffle_mask(inst))
+        if op=='bitcast': return self.bitcast(args[0],inst.type)
         if op == 'select':
             condition,a,b = args
+            if isinstance(condition,tuple):
+                return tuple(self.add_poison(self.mux(cond.value.bits[0],yes,no),cond.poison)
+                             for cond,yes,no in zip(condition,a,b))
             result = self.mux(condition.value.bits[0],a,b)
             return self.add_poison(result,condition.poison)
         if op == 'freeze': return self.freeze(args[0])
@@ -1650,6 +2434,62 @@ class Lowering:
             return replace(args[0],indices)
         raise LLVMError(f'unsupported instruction: {inst}')
 
+    def integer_instruction(self, inst, args, active, result_type):
+        c,op = self.c,inst.opcode
+        if op in {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr'}:
+            return self.binary(inst,*args,active)
+        if op == 'icmp':
+            a,b = args
+            comparison = re.search(r'\bicmp\s+(samesign\s+)?(\w+)',syntax_text(str(inst)))
+            predicate = comparison[2]
+            if isinstance(a,Pointer):
+                opaque = c.OR(self.stack_token(a),self.stack_token(b))
+                if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
+                if predicate not in ('eq','ne'): raise LLVMError('ordered pointer comparison is unsupported')
+                value = c.AND(c.eq(a.object,b.object),c.eq(a.offset,b.offset))
+                if predicate=='ne': value = c.NOT(value)
+            elif predicate in ('eq','ne'):
+                value = c.eq(a.value,b.value)
+                if predicate=='ne': value = c.NOT(value)
+            else:
+                x,y = a.value,b.value
+                if predicate[1:] in ('gt','le'): x,y = y,x
+                value = c.lt(x,y,predicate.startswith('s'))
+                if predicate[1:] in ('le','ge'): value = c.NOT(value)
+            poison = c.OR(a.poison,b.poison)
+            if comparison[1]: poison = c.OR(poison,c.XOR(a.value.bits[-1],b.value.bits[-1]))
+            return Scalar(Value((value,)),poison)
+        if op in ('trunc','sext','zext'):
+            a = args[0]
+            width = integer_width(result_type)
+            result = self.resize(a.value,width,op=='sext')
+            poison = a.poison
+            if op=='zext' and re.search(r'\bzext nneg\b',syntax_text(str(inst))):
+                poison = c.OR(poison,a.value.bits[-1])
+            if op=='trunc':
+                flags = syntax_text(str(inst)).split('=',1)[1].split()[1:]
+                for flag in sorted(set(flags) & {'nsw','nuw'}):
+                    poison = c.OR(poison,c.NOT(c.eq(a.value,self.resize(result,a.value.width,flag=='nsw'))))
+            return Scalar(result,poison)
+
+    def shuffle_mask(self, inst):
+        typ = self.typed_source(f'<{len(vector_elements(inst.type))} x i32>')
+        return self.constant(typ,self.untyped(typ,split_top(rhs_text(inst))[2]))
+
+    def bitcast(self, data, typ):
+        lanes = data if isinstance(data,tuple) else (data,)
+        bits = tuple(bit for lane in lanes for bit in lane.value.bits)
+        poisons = tuple(lane.poison for lane in lanes for _ in lane.value.bits)
+        types = vector_elements(typ) if typ.is_vector else [typ]
+        out,offset = [],0
+        for t in types:
+            width = integer_width(t)
+            poison = 0
+            for bit in poisons[offset:offset+width]: poison = self.c.OR(poison,bit)
+            out.append(Scalar(Value(bits[offset:offset+width]),poison))
+            offset += width
+        return tuple(out) if typ.is_vector else out[0]
+
     def add_poison(self, data, poison):
         if isinstance(data,tuple): return tuple(self.add_poison(x,poison) for x in data)
         if isinstance(data,Pointer): return Pointer(data.object,data.offset,self.c.OR(data.poison,poison))
@@ -1663,6 +2503,7 @@ class Lowering:
         return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value))
 
     def invoke(self, function, args, active=1, depth=1, *, copy_byval=True):
+        active = self.live(active)
         c = self.c
         result_type = function.global_value_type.get_function_return()
         result = self.zero(result_type)
@@ -1710,6 +2551,7 @@ class Lowering:
                 incoming = [(src,v) for (src,dst),v in edges.items() if dst==block]
                 enabled = 0
                 for _,v in incoming: enabled = c.OR(enabled,v)
+                enabled = self.live(enabled)
                 if enabled == 0: continue
                 local = dict(previous)
                 phis = {}
@@ -1722,6 +2564,8 @@ class Lowering:
                     phis[inst] = value
                 local.update(phis)
                 for inst in instructions[block]:
+                    enabled = self.live(enabled)
+                    if enabled==0: break
                     self.lowered += 1
                     if self.lowered > self.limits.max_lowered_instructions:
                         raise ResourceLimit('max_lowered_instructions exceeded')
@@ -1756,7 +2600,7 @@ class Lowering:
             edges = next_edges
         remaining = 0
         for v in edges.values(): remaining = c.OR(remaining,v)
-        self.flag('limit.block_steps',remaining)
+        self.flag('limit.block_steps',self.live(remaining))
         for identity in owned:
             del self.memory[identity]
             self.alive.pop(identity,None)
@@ -1809,7 +2653,17 @@ def compile_module(module, function, limits, optimize, lowerings):
     if function in lowering.aliases and lowering.aliases[function][1][0]!=str(entry.global_value_type):
         raise LLVMError('entry alias type must match its resolved function type')
     lowering.prepare(entry)  # Validate initializers and the closed indirect call graph before optimization.
-    if optimize:
+    custom_library_definitions = sorted(lowering.symbol_key(f) for f in definitions
+                                        if lowering.symbol_key(f) in BYTE_LIBRARY or lowering.symbol_key(f) in CHECKED_MEMORY or
+                                        lowering.symbol_key(f) in GUARD_LIBRARY or lowering.symbol_key(f) in TERMINATION_LIBRARY)
+    # LLVM's libcall simplifier can replace even a defined library function
+    # with standard libc behavior. llvmlite exposes no per-module TLI override;
+    # preserve these bodies by bypassing the optional LLVM pass pipeline.
+    optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
+                            if custom_library_definitions else {'reason':'overaligned-vector-gep'}
+                            if lowering.overaligned_vector_gep else None)
+    optimized = bool(optimize and optimization_skipped is None)
+    if optimized:
         llvm.initialize_native_target(); llvm.initialize_native_asmprinter()
         with llvm.Target.from_default_triple().create_target_machine() as machine:
             with llvm.create_pipeline_tuning_options(speed_level=1) as options:
@@ -1830,12 +2684,17 @@ def compile_module(module, function, limits, optimize, lowerings):
     result = lowering.invoke(entry,args,copy_byval=False)
     if result_buffer:
         pointer,typ = result_buffer
-        result = lowering.memory_access(pointer,typ,1)
-    lowering.flag('trap.poison_result',lowering.any_poison(result))
+        result = lowering.memory_access(pointer,typ,lowering.live(1))
+    lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
-    def flatten(value, path=()):
+    def flatten(value, typ, path=()):
         if isinstance(value,tuple):
-            for i,x in enumerate(value): flatten(x,path+(i,))
+            if str(typ)=='void': return
+            start = len(results)
+            for i,(x,t) in enumerate(zip(value,aggregate_elements(typ))): flatten(x,t,path+(i,))
+            if typ.is_vector:
+                adapter.setdefault('vector_results',[]).append({
+                    'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
         else:
             start = len(results)
@@ -1844,20 +2703,38 @@ def compile_module(module, function, limits, optimize, lowerings):
                 adapter.setdefault('wide_results',[]).append({
                     'type':f'i{value.value.width}','path':list(path),'results':list(range(start,len(results))),
                     'order':'least-significant-first'})
-    flatten(result)
+    flatten(result,result_buffer[1] if result_buffer else entry.global_value_type.get_function_return())
     return Program(lowering.c,results,lowering.flags,parameter_types,
                    [f'i{x.width}' for x in results],
                    {'language':'llvm','llvm_subset':'bounded-integer-v1','function':function,
                     'parameters':parameter_names,
-                    'llvm_version':list(llvm.llvm_version_info), 'optimized':bool(optimize),
+                    'llvm_version':list(llvm.llvm_version_info), 'optimized':optimized,
+                    **({'optimization_skipped':optimization_skipped} if optimize and optimization_skipped else {}),
                     'limits':dict(vars(limits)), 'lowered_instructions':lowering.lowered,
                     **({'entry_abi':adapter} if adapter else {}),
                     **({'global_state':'fresh-per-shape','mutable_globals':sorted(lowering.mutable_globals)}
                        if lowering.mutable_globals else {}),
                     **({'pointer_memory':'opaque-provenance-v1'} if lowering.pointer_memory_used else {}),
+                    **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),
+                    **({'cxx_guard_runtime':'single-thread-guard64'} if lowering.cxx_guards_used else {}),
+                    **({'fixed_point_model':'scaled-integer-v1'} if lowering.fixed_point_used else {}),
+                    **({'termination_model':'trap-stops-shape-v1','terminating_calls':sorted(lowering.terminators_used)}
+                       if lowering.terminators_used else {}),
+                    **({'ubsantrap_codes':sorted(lowering.ubsantrap_codes)} if lowering.ubsantrap_codes else {}),
+                    **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
+                    **({'inrange_gep':'assumption-only'} if lowering.inrange_gep_used else {}),
+                    **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
+                       if lowering.inert_personality_functions else {}),
+                    **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
+                       if lowering.vector_structure_intrinsics else {}),
+                    **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),
                     **({'function_addresses':{name:lowering.function_ids[name] for name in sorted(lowering.address_taken)}}
                        if lowering.address_taken else {}),
+                    **({'library_function_addresses':sorted(name for name in lowering.address_taken if lowering.functions[name].is_declaration)}
+                       if any(lowering.functions[name].is_declaration for name in lowering.address_taken) else {}),
                     **({'aliases':sorted(lowering.used_aliases)} if lowering.used_aliases else {}),
+                    **({'odr_definitions':dict(sorted(lowering.odr_definitions.items()))} if lowering.odr_definitions else {}),
+                    **({'comdats':{name:lowering.comdats[name] for name in sorted(lowering.used_comdats)}} if lowering.used_comdats else {}),
                     **({'indirect_calls':[{'function':lowering.symbol_key(inst.function),'instruction':inst.name,'targets':[lowering.symbol_key(f) for f in targets],
                          **({'declared_targets':sorted(lowering.callee_constraints[inst])} if inst in lowering.callee_constraints else {})}
                          for inst,targets in lowering.call_targets.items()]} if lowering.indirect_calls else {}),

@@ -1,24 +1,25 @@
 {
-  "recorded_on": "2026-10-31",
+  "recorded_on": "2026-11-03",
   "checks": [
     {
-      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests -q -x --junitxml=languages/llvm/benchmarks/junit.xml",
-      "passed": 947,
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests -q -x --junitxml=languages/llvm/benchmarks/review-junit.xml",
+      "passed": 3102,
       "skipped": 0,
-      "seconds": 358.32,
-      "notes": "Rust 1.90.0 via RUSTC; PYTHONHASHSEED=1. Native LLVM/Clang/Rust differential execution across the documented subset, plus reproduction of all seventy-one bundled font/manifest pairs. Includes 147 object-size/checked-memory cases: static/dynamic i32/i64 queries, selected-object bounds, null/unknown/negative offsets, finite-analysis limits, ended stack objects, native C-library memory calls, return pointers, bounds/overlap/poison diagnostics and declaration checks. Clang -O0/-O1 text and bitcode are compared with native shared libraries. The custom defined checked-name reference uses code-generation opt=0 to retain the explicit call. Prior arithmetic, memory, control-flow, alias, constructor, ABI, metadata, assumption and dynamic-stack tests remain in the full run. Comparisons use defined inputs; unsupported/UB/poison cases check documented diagnostics or allowed refinements. Includes 162 additional odd/wide integer cases against native LLVM/Clang/Rust, and i128 operations through low/high register adapters. The new five fonts run in browser HarfBuzz and all 66 preceding font/manifest pairs remain byte-identical. Includes 64 review regressions for wide GEP index truncation and bounded assumption-bundle sizes; all 71 bundled font/manifest pairs reproduce byte-for-byte after these fixes."
+      "seconds": 1902.149,
+      "junit": "review-junit.xml",
+      "notes": "Full LLVM suite on the final reviewed compiler. Includes all preceding integer, SSA/CFG, memory, pointer, ABI, frontend, intrinsic, vector/VP, atomic, library, ODR, constructor, C++ guard and runtime-check cases plus 40 new review regressions. Fixes vector-element GEP scaling to use packed store size instead of scalar allocation size; array/object strides retain ABI allocation size. Rejects non-byte-addressable vector-lane GEPs before optional LLVM optimization. A native LLVM 20 InstCombine reproducer independently folds an over-aligned vector lane load to the wrong lane; the compiler now skips its optional LLVM pipeline for affected source graphs and records optimization_skipped reason overaligned-vector-gep, while circuit folding/sharing remain enabled. Tests cover i24/i40/i48/i56/i72/i120 loads/stores, nested arrays/structs, constant relocations, over-aligned integers and pointers, .ll/.bc and requested optimization. Native unoptimized LLVM is the oracle for the upstream optimizer issue. All 169 font/manifest pairs reproduce byte-for-byte in this full run; bundled bitcodes and native Clang/Rust/C++ programs match. No commit or push was performed."
     },
     {
       "command": "python -m pytest languages/shared/tests languages/verilog/tests -q -x",
       "passed": 328,
       "skipped": 216,
-      "seconds": 30.08
+      "seconds": 42.18
     },
     {
       "command": "node --test languages/llvm/tests/test_harfbuzzjs.mjs",
-      "passed": 71,
+      "passed": 169,
       "skipped": 0,
-      "seconds": 0.473866417
+      "seconds": 3.223057209
     },
     {
       "command": "git diff --check",
@@ -27,8 +28,8 @@
     {
       "command": "python languages/llvm/build_examples.py --iterations 20",
       "result": "passed",
-      "fonts": 71,
-      "notes": "Rebuilt all fonts/manifests and refreshed timing/size metrics. Compared saved SHA-256 digests: all 66 prior font/manifest pairs are byte-for-byte unchanged. All 71 metric sets agree with their manifests."
+      "fonts": 169,
+      "notes": "Rebuilt all 169 pairs with 20 warmed shaping samples on 2026-11-03. All metrics, sizes and digests agree with manifests. All 160 pairs preceding VP memory remain byte-identical. Nine new fonts implement VP byte tail loads, overlapping scatter, and copied/gathered function-pointer tables, alongside independent Clang/Rust scalar IR. These nine fonts use 64-byte banks. Three existing fonts (two strict-vtable C++ fonts and the unoptimized Clang vector-structure font) use 128 bytes; the other 166 use 64 bytes. The subsequent compiler review reproduces all 169 font/manifest pairs byte-for-byte; these timing samples predate the review validation change and were not remeasured."
     },
     {
       "command": "build(..., optimize=True) on checked-in Clang/Rust wide bitcode, followed by native HarfBuzz invocation",
@@ -38,6 +39,246 @@
         "rust_wide_rotate",
         "optimized_sum"
       ]
+    },
+    {
+      "command": "build checked-in Clang/Rust indirect-vector bitcode and compare with bundled text fonts, followed by native HarfBuzz invocation",
+      "result": "passed",
+      "programs": [
+        "gather_sum",
+        "rust_gathered_call",
+        "rust_compressed_call"
+      ],
+      "notes": "All three .bc inputs reproduce the corresponding .ll font bytes exactly."
+    },
+    {
+      "command": "build checked-in Clang/Rust byte-library bitcode and compare with bundled text fonts, followed by native HarfBuzz invocation",
+      "result": "passed",
+      "programs": [
+        "byte_order",
+        "byte_find",
+        "byte_length",
+        "byte_bounded_length",
+        "string_order",
+        "rust_byte_equal",
+        "rust_byte_order",
+        "rust_byte_find"
+      ],
+      "notes": "All eight .bc inputs reproduce their corresponding .ll font bytes exactly."
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_threeway.py -q -x -k poison",
+      "passed": 4,
+      "skipped": 0,
+      "deselected": 69,
+      "seconds": 0.28,
+      "notes": "Review strengthens partial-vector-poison checks: freeze preserves each defined lane while refining only its poison lane."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_byte_library.py languages/llvm/tests/test_objectsize.py -q -x --junitxml=/private/tmp/llvm-library-review.xml",
+      "passed": 242,
+      "skipped": 0,
+      "seconds": 126.47,
+      "junit": "library-review.xml",
+      "notes": "Both affected suites rerun on the final compiler after shared builtin-control validation was tightened. Includes declaration nobuiltin, explicit builtin override, quoted attribute values, ordinary and fortified declarations, native Clang/Rust programs and custom defined functions. Rust 1.90.0 via RUSTC."
+    },
+    {
+      "command": "build checked-in Clang C++ template bitcode and compare with bundled text fonts, followed by native HarfBuzz invocation",
+      "result": "passed",
+      "programs": [
+        "template_max",
+        "initialized_value",
+        "template_dispatch",
+        "template_state"
+      ],
+      "notes": "All four .bc inputs reproduce their corresponding .ll font bytes exactly."
+    },
+    {
+      "command": "build checked-in Clang/Rust atomic bitcode and compare with bundled text fonts, followed by native HarfBuzz invocation",
+      "result": "passed",
+      "programs": [
+        "atomic_sequence",
+        "atomic_compare",
+        "atomic_retry",
+        "rust_atomic_sequence",
+        "rust_atomic_compare",
+        "rust_atomic_retry"
+      ],
+      "notes": "All six .bc inputs reproduce their corresponding .ll font bytes exactly."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_guards.py languages/llvm/tests/test_odr.py -q --tb=short",
+      "passed": 158,
+      "skipped": 0,
+      "seconds": 45.49,
+      "notes": "Focused guard/ODR run on the final implementation, including all six new checked-in frontend bitcodes reproducing bundled text fonts. Also included in the full LLVM run."
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_fixed.py -q -k predicated --tb=short",
+      "passed": 16,
+      "deselected": 184,
+      "skipped": 0,
+      "seconds": 0.8,
+      "notes": "Observable arithmetic results keep predication meaningful through optional optimization; unused pure arithmetic may legally be removed. Included again in the full LLVM suite."
+    },
+    {
+      "command": "build checked-in fixed-point bitcode and compare with bundled text fonts",
+      "result": "passed",
+      "programs": [
+        "clang_fixed_mul",
+        "clang_fixed_div",
+        "clang_fixed_sat_mul",
+        "clang_fixed_sat_div",
+        "clang_fixed_fraction_mul",
+        "clang_fixed_unsigned_fraction_mul",
+        "fixed_vector",
+        "fixed_wide_div"
+      ],
+      "notes": "All eight bitcode demos reproduce their text font bytes; these checks are automated in test_fixed.py."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_checks.py -q --tb=short",
+      "passed": 153,
+      "skipped": 0,
+      "seconds": 53.71,
+      "notes": "Focused run on the final compiler and fixtures; included again in the full LLVM suite. Native child signal handlers avoid crash reports/core dumps on deliberate traps. All nine checked-in frontend bitcodes reproduce text fonts."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_library_pointers.py -q --tb=short",
+      "passed": 117,
+      "skipped": 0,
+      "seconds": 96.91,
+      "notes": "Focused final-compiler run before the eight bundled-bitcode cases were appended; all 117 cases are also included in the full suite. Native guard comparisons link the actual platform C++ ABI runtime."
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_library_pointers.py -q -k bundled --tb=short",
+      "passed": 8,
+      "deselected": 117,
+      "skipped": 0,
+      "seconds": 2.75,
+      "notes": "All eight new checked-in Clang/Rust bitcodes reproduce their text font bytes and results; included again in the full LLVM suite."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_library_pointers.py languages/llvm/tests/test_byte_library.py languages/llvm/tests/test_objectsize.py languages/llvm/tests/test_guards.py languages/llvm/tests/test_checks.py -q -x --junitxml=languages/llvm/benchmarks/library-callback-review.xml",
+      "passed": 604,
+      "skipped": 0,
+      "seconds": 373.047,
+      "junit": "library-callback-review.xml",
+      "notes": "All affected suites rerun on the final compiler after declaration-ABI validation was tightened. Includes unsupported nest/inreg/byref/inalloca on addressed declarations and all standard direct/indirect library calls, guard/abort paths, native Clang/Rust/C++ references and bitcode demos."
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_llvm.py::test_checked_in_fonts_and_bitcode_reproduce -q -x",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 30.784,
+      "notes": "Final compiler reproduces all 145 font/manifest pairs byte-for-byte and executes bundled bitcode smoke inputs after the last ABI-validation change."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vector_structure.py -q -x --junitxml=languages/llvm/benchmarks/vector-structure-review.xml",
+      "passed": 197,
+      "skipped": 0,
+      "seconds": 94.44,
+      "junit": "vector-structure-review.xml",
+      "notes": "Current compiler: eight fixed-vector intrinsic families, native LLVM/Clang/Rust differential execution, text/bitcode and font optimization on/off. Includes integer lane routing at i1/i3/i8/i33/i65/i128, odd lane counts, every signed splice immediate at N=1/3/4/7/16, poison-local rewiring and discarded poison, pointer vectors through memory/copies/indirect calls, step vectors and mathematical nonwrapping active-lane masks. Tiny mask widths are exhaustively checked, zero bounds and poisoned arguments poison results, and invalid static indices/types/scalable vectors/lane limits reject explicitly. Standard i32/i64 masks compare with LLVM intrinsic execution; unusual widths use independent widened scalar LLVM, and step vectors use constant-sequence native references to avoid ARM selector limits. Native vector references canonicalize fixed subvector operations with LLVM passes; font lowering runs with optimization on/off. The unsupported host one-lane-i128 vector ABI is avoided in native step tests by using 2/3/16 lanes. Clang explicit intrinsic declarations retain five operations at -O0 and canonicalize at -O1. Portable Rust arrays/iterators also independently validate hand-written intrinsic programs. All six new bitcodes reproduce text font bytes."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vectors.py languages/llvm/tests/test_masked_memory.py languages/llvm/tests/test_pointer_vectors.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_bits_hints.py -q -x --junitxml=languages/llvm/benchmarks/vector-regression.xml",
+      "passed": 522,
+      "skipped": 0,
+      "seconds": 285.729,
+      "junit": "vector-regression.xml",
+      "notes": "Current compiler: all existing vector arithmetic, integer conversions/bitcasts/reductions, scalar bit intrinsics/hints, masked/indexed/pointer-vector memory, frontend native references, parser/semantic validation and resource-limit regressions pass."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_llvm.py::test_checked_in_fonts_and_bitcode_reproduce -q -x --junitxml=languages/llvm/benchmarks/vector-reproduction.xml",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 33.511,
+      "junit": "vector-reproduction.xml",
+      "notes": "Current compiler reproduces all 151 font/manifest pairs byte-for-byte and executes bundled bitcode smoke cases. All 145 pairs preceding this increment are unchanged."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vp.py -q -x -k \"not bundled\" --junitxml=languages/llvm/benchmarks/vp-review.xml",
+      "passed": 290,
+      "deselected": 9,
+      "skipped": 0,
+      "seconds": 150.443,
+      "junit": "vp-review.xml",
+      "notes": "Current compiler: all 44 supported fixed integer VP families; native LLVM arithmetic/bit/minmax/saturation/count/funnel intrinsics, casts, ten comparison predicates and reductions; exhaustive i3 binary semantics; masks and lengths; odd, i64 and i128 lanes; disabled zero divisors and signed overflow; poison data/control profiles; undefined select tail refinement; pointer selection through memory and indirect dispatch; explicit invalid-length/type/cast/scalable/memory/resource rejection. ARM cannot lower VP select/merge directly, so these use independent ordinary-select LLVM expansions. Clang/Rust -O2 .ll/.bc and hand-written chained VP programs match native scalar shared libraries with font optimization off/on. Enabled zero divisors are excluded from native execution; disabled zeros are tested. Rust totalizes an enabled zero divisor to zero in its independent reference, unlike VP/C UB, so that input is excluded from comparisons."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_vp.py -q -x -k bundled --junitxml=languages/llvm/benchmarks/vp-bitcode.xml",
+      "passed": 9,
+      "deselected": 290,
+      "skipped": 0,
+      "seconds": 3.566,
+      "junit": "vp-bitcode.xml",
+      "notes": "All nine new hand-written VP, Clang and Rust bundled bitcodes reproduce their corresponding text font bytes and runtime results."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vectors.py languages/llvm/tests/test_masked_memory.py languages/llvm/tests/test_pointer_vectors.py languages/llvm/tests/test_vector_structure.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_bits_hints.py -q -x --junitxml=languages/llvm/benchmarks/vp-regression.xml",
+      "passed": 719,
+      "skipped": 0,
+      "seconds": 365.429,
+      "junit": "vp-regression.xml",
+      "notes": "Current compiler: all 719 existing vector arithmetic, bitcasts/conversions/reductions, masked/indexed/pointer-vector memory, vector structure and active-lane mask, frontend native reference, parser/semantic validation, bit/hint and resource checks pass. Includes all 197 structure cases from the preceding increment. Scalar binary dispatch retains its original flag behavior; VP arithmetic reuses it with explicit opcodes and lane activity."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_llvm.py::test_checked_in_fonts_and_bitcode_reproduce -q -x --junitxml=languages/llvm/benchmarks/vp-reproduction.xml",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 35.149,
+      "junit": "vp-reproduction.xml",
+      "notes": "All 160 font/manifest pairs reproduce byte-for-byte on the current compiler; existing bundled bitcode smoke cases pass. All 151 pairs preceding this increment remain unchanged."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vp_memory.py -q -x -k \"not bundled\" --junitxml=languages/llvm/benchmarks/vp-memory-review.xml",
+      "passed": 143,
+      "deselected": 9,
+      "skipped": 0,
+      "seconds": 212.11,
+      "junit": "vp-memory-review.xml",
+      "notes": "Current compiler: native LLVM directly compiles VP load/store/gather/scatter with masks and explicit lengths. All four-lane masks/lengths, contiguous offsets and indexed aliases/bounds, integer widths i1/i3/i8/i16/i24/i32/i33/i64/i128 as appropriate, pointer payloads and overlapping callback scatter followed by gather/indirect calls pass. Native execution excludes undefined accesses. Alignment uses explicit call/retained-declaration promises or vector/scalar ABI defaults; tests cover byte alignment, base-vs-indexed promises and inactive bad pointers. Null/poison/out-of-bounds/misaligned inactive addresses, control/data poison, zero/oversized lengths, noundef empty-call promises, readonly memory, unsupported ABI/layouts and lane budgets are checked. Contiguous memory keeps the existing i8/i16/i32/i64/i128/default-pointer profile; indexed memory uses scalar storage and GEP ABI strides. LLVM intrinsic upgrading canonicalizes declarations; tested explicit promises reside on call sites. Clang/Rust -O2 .ll/.bc and the hand-written VP memory programs match native scalar shared libraries with font optimization on/off. All new demo fonts use 64 memory bytes."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_vp_memory.py -q -x -k bundled --junitxml=languages/llvm/benchmarks/vp-memory-bitcode.xml",
+      "passed": 9,
+      "deselected": 143,
+      "skipped": 0,
+      "seconds": 3.818,
+      "junit": "vp-memory-bitcode.xml",
+      "notes": "All nine hand-written VP memory, Clang and Rust bitcodes reproduce corresponding text font bytes and runtime results."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests/test_vectors.py languages/llvm/tests/test_masked_memory.py languages/llvm/tests/test_pointer_vectors.py languages/llvm/tests/test_vector_structure.py languages/llvm/tests/test_vp.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_bits_hints.py -q -x --junitxml=languages/llvm/benchmarks/vp-memory-regression.xml",
+      "passed": 1018,
+      "skipped": 0,
+      "seconds": 749.853,
+      "junit": "vp-memory-regression.xml",
+      "notes": "Current compiler: all existing vector arithmetic, masked/indexed/pointer memory, structure/tail masks, VP integer arithmetic/conversions/comparisons/reductions/selection, parser/semantic validation, bit/hint and resource tests pass. Includes all 299 prior VP cases; the two former blanket VP-memory rejections now reject non-default-space VP memory specifically."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_llvm.py::test_checked_in_fonts_and_bitcode_reproduce -q -x --junitxml=languages/llvm/benchmarks/vp-memory-reproduction.xml",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 42.815,
+      "junit": "vp-memory-reproduction.xml",
+      "notes": "Current compiler reproduces all 169 font/manifest pairs byte-for-byte and executes existing bundled bitcode smoke cases. All 160 preceding pairs are unchanged."
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests -q -x --junitxml=languages/llvm/benchmarks/junit.xml",
+      "passed": 2414,
+      "skipped": 0,
+      "seconds": 1423.325,
+      "notes": "Rust 1.90.0 via RUSTC; PYTHONHASHSEED=1. Full native LLVM/Clang/Rust/C++ differential coverage across the documented bounded subset. Adds 125 library-callback cases covering all 17 supported runtime-library declarations alongside supplied definitions. Shared declaration validation and a common call dispatcher retain standard signatures, builtin controls, selected argument/return contracts, memory effects, guard semantics and shape-local termination. Native references cover normalized byte comparisons/searches, pointer-returning copy/fill operations, fortified bounds, C++ guard function tables and indirect abort; no undefined native memory/bounds inputs are executed. Tests cover global/memory/atomic/phi identities, copied/returned callbacks, !callees exclusions, nobuiltin controls, custom library-name bodies, readonly/poison contracts, null/data/poison/offset targets, unsupported signatures/address spaces and target/call-depth budgets. Inert personalities match native normal control flow; invoke/landingpad/resume remain rejected before optional optimization. Clang -O0/-O1 and Rust -O1 .ll/.bc match native libraries with font optimization on/off. Unoptimized Clang callback tests use 128 memory bytes; all eight new -O1 fonts use 64. All prior integer, memory, vector, atomic, fixed-point, runtime-check, C++ guard/object, ABI, ODR and constructor tests remain in the suite. This full run preceded the final rejection filter for unsupported ABI attributes on library declarations. All 604 affected callback, byte-library, fortified-memory, guard and runtime-check cases were rerun on the final compiler, including nest/inreg/byref/inalloca address rejection; the separate review XML records that run. All 145 font/manifest pairs and bitcode smoke cases were then reproduced again on the final compiler. All 145 font/manifest pairs reproduce byte-for-byte; eight new frontend bitcodes reproduce text fonts; all 137 preceding pairs remain unchanged. This historical full-suite run precedes the fixed-vector structure increment; its 197 focused cases, 522 existing vector/validation regressions and all 151 font reproductions are recorded separately below. The later VP increment is also validated separately: 299 new VP cases, 719 existing vector/validation regressions and all 160 font reproductions. The historical full LLVM suite was not rerun. VP memory is subsequently validated by 152 new cases, 1,018 existing vector/VP/validation regressions and all 169 font reproductions, recorded separately below. No new full-suite run is claimed.",
+      "scope": "historical-full-suite"
+    },
+    {
+      "command": "PYTHONHASHSEED=1 python -m pytest languages/llvm/tests/test_review_fixes.py -q -x --junitxml=languages/llvm/benchmarks/review-fixes.xml",
+      "passed": 40,
+      "skipped": 0,
+      "seconds": 23.354,
+      "junit": "review-fixes.xml",
+      "notes": "Native regression cases for packed vector element GEP load/store offsets, nested aggregate/constant relocations, over-aligned integer/pointer layouts and byte-addressability validation before LLVM passes. These cases also pass in the complete 3,102-test suite. Native original IR returns 0x112233 for the i24 lane where the previous compiler returned 0x1122. For the custom i16 ABI layout, original native code returns lane one (11), while LLVM 20 InstCombine incorrectly folds to lane zero (7); the workaround retains native-equivalent behavior with requested optimization and explicit manifest metadata."
     }
   ],
   "prior_checks": [
@@ -63,7 +304,7 @@
   "prior_checks_note": "Retained from the earlier implementation validation; full Wasm/browser/fontbuild suites were not rerun for these frontend-only expansions.",
   "review": {
     "status": "reviewed",
-    "scope": "LLVM frontend, CLIs, generated examples/fonts/manifests, tests and documentation. Shared executable backend unchanged.",
+    "scope": "LLVM scalar/vector frontend, CLIs, generated examples/fonts/manifests, tests and documentation. Shared executable backend unchanged.",
     "fixes": [
       "Read canonical 64-bit array lengths instead of the truncating llvmlite accessor, and check bounds before expansion.",
       "Sort overflow flags so Python hash randomization cannot change font serialization.",
@@ -78,7 +319,12 @@
       "Bound source-file reads before parsing and check entry input-bit capacity during scalar/byval argument lowering.",
       "Resolve tagged instruction metadata against canonical module text; function-scoped metadata slot numbers can differ from module node numbers.",
       "Normalize GEP indices to the 64-bit pointer index type before multiplication; check signed/unsigned truncation promises separately so scaling cannot hide poison.",
-      "Reject llvm.assume dereferenceability bundle byte counts above uint64 instead of truncating them to a smaller span."
+      "Reject llvm.assume dereferenceability bundle byte counts above uint64 instead of truncating them to a smaller span.",
+      "Decode LLVM 20 canonical fixed-vector splat constants, including repeated shuffle masks.",
+      "Validate allocation and GEP source types before LLVM fixed-size layout queries; reject scalable vectors without LLVM assertions.",
+      "Bypass optional LLVM passes for modules defining recognized library functions so LLVM libcall simplification cannot replace their actual bodies; record the skip in font metadata.",
+      "Share builtin-control validation across ordinary and fortified library declarations; honor declaration nobuiltin with explicit builtin opt-in, and ignore quoted keyword-like attribute values.",
+      "Validate used function/global linkage before optimization, accept defined ODR aliases and associated constructor symbols, and retain supported single-module COMDAT groups with explicit selection diagnostics."
     ],
     "issues": [
       {
@@ -122,6 +368,12 @@
         "title": "Wide dereferenceability assumption sizes silently truncated to uint64",
         "status": "fixed",
         "regression_suite": "tests/test_contracts.py::test_wide_assume_dereferenceability_rejects_unrepresentable_sizes"
+      },
+      {
+        "priority": "P1",
+        "title": "Optional LLVM optimization replaced a custom-defined memcmp with assumed libc behavior",
+        "status": "fixed",
+        "regression_suite": "tests/test_byte_library.py::test_defined_byte_library_name_uses_custom_body_native"
       }
     ]
   },
@@ -137,6 +389,21 @@
     "51 new tests for bounded variable-count/non-entry alloca, logical extents, nested and selected stacksave/stackrestore tokens, pointer-memory round trips, bounded allocation loops, poison and invalid states. Clang C99 VLA .ll/.bc at -O0/-O1 are compared with native libraries. Three new demo fonts include browser allocation-cap checks.",
     "147 tests for llvm.objectsize i32/i64 static/dynamic modes, finite pointer-selection bounds, null/unknown/negative offsets, precision caps and ended stack objects; direct __memcpy_chk/__memmove_chk/__memset_chk standard declarations, native-library results, bounds/overlap/poison diagnostics, strict signatures, no-builtin restrictions and custom defined bodies. Clang -O0/-O1 text and bitcode are compared with native libraries. Four new demonstration fonts run in browser HarfBuzz.",
     "162 odd/wide integer tests: all scalar i1 through i128 are accepted within resource bounds; native LLVM/Clang wrappers and actual HarfBuzz compare i3/i7/i33/i65/i128 arithmetic including wide multiplication/division, all comparison predicates and conversions, non-power-of-two funnel-shift modulo, bit counts/reversal, extended byte swaps and overflow/saturation. Exhaustive i3 and no-wrap/exact shift checks preserve fault/poison semantics. Tests include range promises, aggregate memory/results, byval/sret field splitting and explicit gate/width limits. Clang _BitInt(33), optimized i33 summation and Clang/Rust u128 text/bitcode match native shared libraries. Five new fonts expose low/high register parts and run in browser HarfBuzz without shared-runtime changes.",
-    "64 review regressions for i65/i128 GEP truncation before scaling: signed preservation under inbounds, unsigned preservation under inbounds nuw, ordinary wrapping GEPs, zero-sized elements and large indices whose 128-bit scaled product would wrap to zero. Defined inputs are compared with Clang-linked native execution; poison is checked through HarfBuzz. Wide dereferenceability and dereferenceable_or_null bundle sizes above uint64 are rejected before optimization through text and bitcode; representable wide-typed sizes retain native defined-input results and runtime diagnostics."
+    "64 review regressions for i65/i128 GEP truncation before scaling: signed preservation under inbounds, unsigned preservation under inbounds nuw, ordinary wrapping GEPs, zero-sized elements and large indices whose 128-bit scaled product would wrap to zero. Defined inputs are compared with Clang-linked native execution; poison is checked through HarfBuzz. Wide dereferenceability and dereferenceable_or_null bundle sizes above uint64 are rejected before optimization through text and bitcode; representable wide-typed sizes retain native defined-input results and runtime diagnostics.",
+    "176 fixed-integer-vector tests: 1-16 lanes of i1-i128, scalar/vector register adapters, elementwise integer operations/intrinsics, all comparisons and conversions, integer bitcasts, scalar/vector selects, dynamic extraction/insertion, constant shuffles and LLVM 20 splats, integer reductions, byte-aligned vector memory/globals, ABI padding, range metadata, phi/indirect calls and byval/sret fields. Native references use LLVM-generated i64-buffer shims instead of assuming a host vector ABI. Exhaustive i3 lane-pair checks and explicit poison/UB diagnostics complement random native arithmetic. Clang -O2 and stable Rust 1.90.0 -O3 text/bitcode match native shared libraries, with optional LLVM optimization on/off. Seven additional fonts execute in browser HarfBuzz. Unsupported scalable/floating vectors and pointer-valued entry ABI, vectors above 16 lanes and non-byte-aligned vector memory fail explicitly; allocation/GEP source types are validated before LLVM layout queries.",
+    "119 masked-memory/packing tests: llvm.masked.load/store and expandload/compressstore at standard integer widths through i128 without scalar allocation padding; all four-lane masks across negative/positive offsets, short allocation tails, inactive null/poison bases, base alignment, readonly memory, passthrough/stored poison, call-site noundef and explicit unsupported masks/layouts/widths. Poison memory masks report unsupported_poison_mask, with freeze as a supported refinement. Pure llvm.experimental.vector.compress preserves passthrough suffixes and whole-result mask poison, tested at i1/i3/i8/i33/i65/i128 against an independent native C lane-copy loop; LLVM 20 ARM native code generation aborts on the experimental intrinsic and is not used as that oracle. Clang x86 AVX2 predicated-tail text/bitcode fonts match a host-native build of the same portable C source. Clang/Rust packing program text/bitcode and hand-written intrinsic fonts match native shared libraries, with optimization on/off. Seven new fonts run in browser HarfBuzz, including tail-length access faults.",
+    "84 pointer-vector/indexed-memory tests: llvm.masked.gather/scatter at i1/i3/i8/i24/i33/i64/i128; every four-lane mask, odd widths, padded scalar stride, aliases and highest-enabled-lane overlap ordering, enabled-address alignment, inactive null/poison/out-of-bounds pointers, payload poison and noundef contracts. Default-space pointer vectors retain finite identities through ordinary/masked memory, extraction/insertion, shuffles, equality, selects/phis and scalar/vector GEPs. Function-pointer gathers and pure compression execute runtime-selected callbacks. Native LLVM comparisons plus Clang Skylake masked-gather and portable C/Rust callback programs cover .ll/.bc with optimization on/off. Experimental compression uses independent native callback loops because LLVM 20 ARM cannot lower it; one vector-GEP global initializer uses equivalent scalar native relocations because ARM object generation cannot emit that vector constant relocation. External pointer ABI, numeric views, ordered comparisons and non-default address spaces remain rejected. Seven new browser fonts exercise multiple masks, duplicate destinations and masked-off bad indices; all 85 preceding font/manifest pairs remain byte-identical.",
+    "95 byte-library cases: strict direct standard ccc/size_t64 declarations for memcpy/memmove/memset, memcmp/bcmp, memchr, strlen/strnlen and strcmp/strncmp. Native linked references check comparison signs, unsigned bytes, every short length, first matches and character truncation, pointer-return use, terminators, huge-bound early termination, and ordinary copies/fills. Tests cover overlap, complete comparison spans, zero-length invalid pointers, unterminated storage, explicit unsupported poison bytes, unread poison tails, opaque pointer provenance, declaration noundef contracts, custom defined bodies, no-builtins/nobuiltin controls and quoted attribute spoofing. Clang -O2 and Rust 1.90 -O3 byte/slice programs match native shared libraries through .ll/.bc with optimization on/off. Eight new browser fonts execute multiple inputs; all eight checked-in bitcodes reproduce their text fonts, all 100 font/manifest pairs reproduce in the full suite, and all 92 preceding pairs remain byte-identical. Comparison magnitudes follow the C contract and are not claimed identical to nonportable host nonzero magnitudes. Custom recognized-library definitions bypass optional LLVM passes to prevent LLVM libcall simplification from replacing their actual bodies; manifests report the skip and native regressions check definitions with and without explicit builtin controls. The fortified custom-name native oracle uses nobuiltin to retain the actual native call.",
+    "73 three-way comparison cases: scalar/vector llvm.scmp and llvm.ucmp at independent input/result widths, including i1/i3/i8/i32/i64/i65/i128 arguments and i2-i128 results. Native LLVM integer-buffer wrappers verify exact -1/0/1 values, exhaustive i3 pairs and random wide lanes; poison and freeze diagnostics are checked through HarfBuzz. Rust slice ordering emits genuine llvm.scmp.i8.i64 alongside memcmp.",
+    "70 ODR/COMDAT cases: defined linkonce_odr/weak_odr functions, mutable globals and aliases; shared callback identity, aliased entries and retained associated constructors. Retain any/nodeduplicate groups from one supplied module, record ODR definitions and COMDATs in manifests, and reject other selection kinds, non-ODR weak/linkonce/common/available_externally definitions and extern_weak declarations when used, before optional optimization. Tests include quoted keys, implicit groups and keyword-like identifiers/data. Native LLVM references use equivalent strong aliases and omit COMDAT decorations unsupported by Mach-O while preserving the retained single-module computation. Clang C++17 -O0/-O1 host and ELF-target .ll/.bc programs match native shared libraries with font optimization on/off. Templates, inline variables, callback tables and cross-call state run using explicit single-threaded guards; default ABI guard runtime forms are covered by the subsequent guard-runtime increment. Two C++ translation units linked with LLVM are compared with a native two-file library, verifying shared ODR state and initialization exactly once. Six new browser fonts execute multiple runtime inputs; four C++ bitcodes reproduce bundled text fonts, and all 100 preceding font/manifest pairs remain byte-identical.",
+    "284 atomic cases: closed single-thread-per-shape atomic load/store, all fifteen integer RMW operations at i8/i16/i32/i64/i128, integer/pointer cmpxchg, pointer exchange and fences. Actual native LLVM objects verify old and final memory values, signed extrema, wrapping/clamping, reduced exhaustive i8 pairs and random values. Weak CAS selects no spurious failure, checked against native strong CAS for isolated weak operations. Cases cover legal ordering pairs, default/singlethread scopes, pointer provenance and function-pointer indirect dispatch, predicate guards, invalid addresses, natural/runtime alignment, readonly objects, unsupported poison operands/observed memory, stack-token comparisons, volatile and target-scope rejection before optimization. Clang C11 and Rust atomic sequences, strong compare-exchange and retry loops match native libraries through .ll/.bc with optimization on/off. Seven new fonts run multiple inputs in browser HarfBuzz; six frontend bitcodes reproduce text fonts and all 106 preceding pairs remain byte-identical. These results validate sequential single-thread semantics only; external threads/shared memory, volatile accesses, floating/vector atomic values, target-specific scopes, and numeric pointer casts remain unsupported; C++ guards are covered by the subsequent increment.",
+    "84 C++ guard64 cases plus four additional prelinked two-translation-unit ODR cases: direct standard __cxa_guard_acquire/release/abort declarations lower to ordinary 8-byte glyph memory with completion and private pending states. Acquire returns 1/0, release completes initialization, abort permits retry, and distinct pending guards allow nested initialization. Default Clang C++17 -O0/-O1 host/ELF .ll/.bc local statics match fresh native executable processes with optimization on/off; inline-global constructors and LLVM-prelinked two-file ODR state match native libraries. Handwritten runtime-selected guard sequences match independent native C++ and the actual LLVM object linked with the system ABI runtime, comparing completion bytes rather than private lock bytes. HarfBuzz tests check predicated invalid states, recursive acquisition, invalid transitions, bounds/alignment, readonly/expired memory, opaque pointer bytes, poison, parameter contracts, builtin controls and custom defined guard bodies. Guard storage is aligned, writable, little-endian guard64 with canonical private states 0/256/1; other states and poison are explicit support diagnostics. Manifests record single-thread-guard64. Threads, waiting, exception unwinding, destructor registration, ARM32 guards and MSVC initialization APIs remain unsupported. Seven new fonts run in browser HarfBuzz; six checked-in frontend bitcodes reproduce their text fonts and all 113 preceding font/manifest pairs remain byte-identical.",
+    "200 fixed-point cases: all eight llvm.[su]{mul,div}.fix[.sat] families lower to exact 2N-bit integer intermediates, scaled product slicing, widened division, range checks and saturation. Scalar i1-i128 and fixed vectors use constant i32 scales, with signed scales below N and unsigned scales through N. The backend chooses floor multiplication and toward-zero division; LLVM permits either adjacent result on lost precision. Native LLVM references check exact equality on exact results and allowed-neighbor membership on inexact results. Tests separately assert selected rounding, exhaustive i3 pairs, i1/i7 endpoint scales, random i8/i16/i32/i64 arithmetic, intentionally nonoverflowing random operands, odd i33/i65 and bounded i128 specialization, vectors and defined lanes under freeze, poison, predicated overflow/divide-by-zero, scale rejection and explicit gate limits. Large-width random comparisons use the circuit evaluator and selected real HarfBuzz invocations. LLVM 20 ARM aborts during native i128 fixed-point division legalization; bounded wide tests use independent native integer arithmetic whose numerator fits i128. Fully dynamic i128 operations at scale 64 exceed the gate budget. Clang -ffixed-point C _Accum/_Fract -O0/-O1 .ll/.bc matches native libraries under the permitted rounding contract, with optional optimization on/off. Manifests record scaled-integer-v1. Eight new fonts run through browser HarfBuzz; eight bitcode demos reproduce their text fonts, and all 120 preceding pairs remain unchanged. No floating-point runtime values or whole-program input/output enumeration are introduced.",
+    "153 runtime-check/hint/object cases: llvm.trap, constant-i8 llvm.ubsantrap, and direct standard ccc void abort() lower to predicated shape-local termination shared across calls and constructors. Later instructions, return contracts, sret reads and limit checks are disabled on terminated inputs; subsequent shapes start fresh. Standard abort definitions retain their bodies and bypass optional LLVM libcall simplification; nobuiltin declarations reject explicitly. Manifests retain UBSan codes and terminating callees; the shared ABI uses a common ubsantrap diagnostic. llvm.prefetch.p0 validates constant read/write/locality/cache hints and introduces no memory effects or pointer faults; llvm.donothing is inert. llvm.ssa.copy at supported scalar/vector integer/default-pointer types and launder/strip.invariant.group preserve values, aliases, opaque provenance and poison. Constant GEP inrange promises preserve addresses without backend use-constraint tracking; ordinary bounds and inbounds poison remain checked. Actual native LLVM plus Clang UBSan trap-mode C -O0/-O1 and Rust FFI-abort .ll/.bc compare numeric and terminating outcomes with optimization on/off. C signal handlers exit cleanly on deliberate native trap/abort signals. SSA-copy native references use equivalent values, matching its optimizer-temporary role. Strict-vtable C++ host/ELF .ll/.bc matches native libraries through placement construction, runtime virtual dispatch and reconstruction; two fonts use 128-byte banks. Four metadata regressions cover differing function/module call-attribute slots while resolving range/callees correctly; quoted range-like names stay literal. Nine new fonts pass browser HarfBuzz, all nine bitcodes reproduce text fonts, and all 128 preceding pairs remain byte-identical. Debugger/resumable traps, exceptions, RTTI runtimes and external numeric pointers remain unsupported; the following increment enables supported library callback declarations.",
+    "125 library-callback cases: addresses of all ten standard byte/string declarations, three fortified-memory declarations, three C++ guard declarations and abort can participate in finite signature/CC-checked indirect dispatch with supplied bodies. A shared prototype registry validates default-space ccc/size_t64 signatures before optimization, and one call dispatcher reuses direct-call implementations. Runtime hit guards select argument/return promises, memory effects, bounded guard state and termination. Function pointers retain opaque identity through globals, copies, phis, atomic exchange and internal returns/parameters; library entries count toward target limits but lower inline without another call frame. Builtin-disabled potential library callees reject unless !callees excludes them; custom defined library names retain their bodies and LLVM-optimization protection. Final declaration validation also rejects unsupported nest/inreg/byref/inalloca ABI attributes on addressed library declarations. Tests cover native byte operations with portable comparison normalization, pointer-return use, fortified bounds, actual C++ guard callbacks and native abort termination, selected noundef/nonnull/readonly effects, invalid targets, signatures/address spaces, limits and custom bodies. Function personality annotations can remain inert when the closed supported graph has no exception handling; normal paths match native execution while invoke/landingpad/resume and unknown exception runtimes still reject. Clang -O0/-O1 and Rust -O1 .ll/.bc match native shared libraries with optional optimization on/off. Unoptimized Clang tests use 128 memory bytes; eight new -O1 fonts retain 64. Manifests record library_function_addresses and retained inert personalities. All eight frontend bitcodes reproduce text fonts; 145 fonts pass browser HarfBuzz and all 137 preceding pairs are unchanged. Library symbols have nominal font identities; host address values/linker coalescing, unknown external/intrinsic addresses and numeric pointer views are not encoded. No host library call runs during shaping.",
+    "197 fixed-vector structure cases add llvm.vector.reverse/splice/insert/extract/interleave2/deinterleave2 for 1\u201316 fixed integer/default-pointer lanes, llvm.stepvector for integer lanes at least 8 bits, and llvm.get.active.lane.mask for i1\u2013i128 scalar bounds. Structural operations preserve selected lane poison and opaque pointer provenance without runtime host calls or input/output tables. Constant immediate indices and limits validate before optimization; mask comparisons widen to mathematical unsigned arithmetic, with poison for zero bounds and poison arguments. Native differential tests include unusual widths, complete small masks and splice windows, pointer memory/callback execution, invalid inputs and Clang/Rust .ll/.bc programs. Six new demonstration fonts and bitcodes reproduce, all 151 browser tests pass, 522 existing vector/validation regressions pass and all 145 preceding font/manifest pairs remain byte-identical. The historical 2,414-test full suite was not rerun for this isolated increment; its report remains available separately.",
+    "299 VP cases add 44 fixed-vector families: thirteen integer binary operations, sixteen scalar integer intrinsic forms, three integer conversions, ten-predicate integer comparison, nine starting-value reductions and integer/default-pointer select/merge. Lane masks and i32 explicit lengths guard actual execution, including division UB; disabled ordinary result lanes are poison, reductions ignore inactive inputs, select undefined tails refine to zero/null, and merge retains fallback lanes. Defined length/mask controls are required by the documented profile; poison controls, oversized merge pivots and unsupported VP operations report explicit diagnostics. Length overflow is UB for ordinary VP operations. Static casts/bswap/immarg constraints validate before optimization. Native LLVM and independent C/Rust comparisons cover all operations, masks/lengths, wide/odd integers, selected poison and pointer memory/callback behavior. ARM VP select/merge references use ordinary-select expansions. Nine new demonstration fonts and bitcodes reproduce, all 160 browser tests pass, 719 existing vector/validation cases pass, and all 151 preceding font/manifest pairs remain byte-identical. All 160 fonts were measured with 20 warmed samples. VP memory, FP, scalable vectors, pointer casts/comparisons and unlisted VP forms remain explicitly unsupported. No full LLVM suite rerun is claimed for this isolated increment.",
+    "152 VP-memory cases add four fixed-vector families, raising supported VP coverage to 48: load/store on i8/i16/i32/i64/i128/default-pointer lanes and gather/scatter additionally on scalar odd/sub-byte integers through i128. The mask and checked i32 EVL guard every actual access; inactive loads/gathers are poison and inactive writes have no effects. Existing bounded masked memory supplies byte addressing, overlapping lane order, readonly/lifetime checks and opaque data/function-pointer provenance. Explicit alignment and call promises are retained, with vector/scalar ABI defaults for unannotated contiguous/indexed operations. LLVM canonicalizes intrinsic declarations; contracts are interpreted from verified calls and retained declaration attributes. Invalid layouts/ABI/address spaces/controls reject or report documented diagnostics. Native LLVM directly compiles all four memory operations. Tests cover all four-lane controls, enabled-only bounds/alignment, invalid inactive pointers, poison data/control, empty-call noundef, readonly globals, wide/odd values and overlapping pointer scatter/gather followed by indirect calls. Clang/Rust -O2 text/bitcode programs and handwritten VP equivalents match native shared libraries with font optimization on/off. Nine new fonts/bitcodes reproduce, all 169 browser tests pass, 1,018 existing vector/VP/validation cases pass, and all 160 preceding font/manifest pairs remain byte-identical. All 169 fonts were measured with 20 warmed samples. VP strided/atomic/volatile/FP/scalable forms and unlisted operations remain unsupported. No full LLVM suite rerun is claimed.",
+    "Compiler review fixes packed vector GEP element strides, including integer widths with scalar allocation padding and over-aligned pointer layouts. Arrays and the initial object index retain allocation strides, while vector-lane indices use packed store size; constant relocations share the same lowering. Non-byte-addressable vector lane indexing now rejects before LLVM passes rather than reaching an upstream assertion. A separately reproduced LLVM 20 InstCombine miscompile on over-aligned vector-element GEPs is avoided by skipping optional LLVM optimization for affected source graphs with metadata reason overaligned-vector-gep. Forty regression cases pass against native original LLVM IR, with text/bitcode and requested optimization. The complete final LLVM suite passes 3,102 tests, all 169 font/manifest pairs reproduce, all 169 browser font tests pass, and shared/Verilog checks pass 328 cases with 216 existing skips. All bundled font bytes/manifests and benchmark metrics remain unchanged; compilation/shaping timing samples were not refreshed during this review. No commit or push."
   ]
 }
