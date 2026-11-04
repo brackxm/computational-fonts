@@ -26,7 +26,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 try:
-    from fontbuild import compact_glyphs, compact_contours, compact_layout
+    from fontbuild import compact_glyphs, compact_contours, compact_layout, compact_native_layout
 except ModuleNotFoundError as exc:
     if exc.name != 'fontbuild':
         raise
@@ -35,7 +35,9 @@ except ModuleNotFoundError as exc:
         pass
     def compact_contours(font, **kwargs):
         pass
-    def compact_layout(font, tag="GSUB"):
+    def compact_layout(font, tag="GSUB", **kwargs):
+        return 0
+    def compact_native_layout(font, tag="GSUB"):
         return 0
 
 from fontTools.ttLib import TTFont, TTLibError

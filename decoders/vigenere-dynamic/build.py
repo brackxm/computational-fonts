@@ -88,6 +88,7 @@ from shared.font_metadata import (
     load_base_font,
     mark_modified_font,
     compact_layout,
+    compact_native_layout,
     replace_font_names,
     validate_marker,
     validate_marker_glyph,
@@ -360,6 +361,7 @@ def build_font(
     output.parent.mkdir(parents=True, exist_ok=True)
     mark_modified_font(font, "vigenere-dynamic")
     compact_layout(font)
+    compact_native_layout(font)
     font.save(output)
     font.close()
 

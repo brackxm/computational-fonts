@@ -155,7 +155,7 @@ not a formal proof of a font shaper. One uninterrupted LTR run is required.
 Desktop GSUB extension trees share identical records within bounded offset
 windows. The pure-Python pass retains every lookup and glyph ID; the WOFF2
 keeps its original, smaller Brotli representation. Export dates are pinned for
-reproducibility. The font is **4,653,232 bytes TTF / 1,311,492 bytes WOFF2** (about 1.31 MB
+reproducibility. The font is **4,642,136 bytes TTF / 1,303,028 bytes WOFF2** (about 1.30 MB
 WOFF2). Earlier complete independent builds were about 2.12 MB and 3.58 MB
 WOFF2. See the generated
 [measurements](connect-four-font.json) and [verification](verification.json).

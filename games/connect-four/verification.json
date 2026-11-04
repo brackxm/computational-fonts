@@ -1,5 +1,5 @@
 {
-  "verified_on": "2026-10-25",
+  "verified_on": "2026-11-04",
   "license": "Apache-2.0",
   "strategy": {
     "verified": true,
@@ -34,8 +34,8 @@
     "driver_records": 139,
     "tape_registers": 63,
     "turns": 21,
-    "ttf_bytes": 4653232,
-    "woff2_bytes": 1310896
+    "ttf_bytes": 4642136,
+    "woff2_bytes": 1303028
   },
   "implementation": {
     "tables": {
@@ -59,11 +59,11 @@
       "history_shapes": 3286,
       "complete_games": 500,
       "harfbuzz": "15.0.0",
-      "median_ms": 0.43295801151543856,
-      "max_ms": 4.370540991658345,
+      "median_ms": 0.5311660002007557,
+      "max_ms": 6.7226670003037725,
       "longest_human_history": "b11411123267755752776"
     },
-    "font_sha256": "75ef09b90ff8e00726eeb8a1bdd87f55663bb8212b2b398cf08ef447ff55c6b0",
+    "font_sha256": "612c4cb68f83e06e1b37df72ff5167931b9a8d3bbee1da36b06599a697ddc537",
     "controller_sha256": "a72e1dca6b12e290d34f57e93bd1d651a3ef9b1b7b8bc68ec7cf923b136e93bd",
     "certificate_sha256": "1d0e117ab5417e6a8abdb0105661dee23a2be32ad198071132d28bbc3b8de995"
   },
@@ -71,27 +71,28 @@
     "desktop_web_pixels_identical": true,
     "status": "Red wins. Reset to play again, or undo your last move.",
     "witness": "b11411123267755752776",
-    "woff2_sha256": "faae4fe11b476107ac13d498240c85cec498c12ba2badb36f7e6d3441348dbfc",
-    "screenshot_sha256": "10a01e08b15cf8401301927699d0b8d12a160460f38b33e63ff9cece4dd6e41d",
+    "woff2_sha256": "949d4de9098133e9aaf28b204939bc9ae48f0c8db2d8081a7641c283b5dfc972",
+    "screenshot_sha256": "b2a2b3bd88b31b919a242c6394d3ee0101b014e706f7deb089abfcc788836a31",
     "viewport": {
       "width": 1440,
       "height": 1100
     },
-    "browser": "156.0.8078.48",
-    "verified_on": "2026-10-25",
+    "browser": "156.0.8078.80",
+    "verified_on": "2026-11-04",
     "screenshot": "research/browser-winning.png",
     "woff2_url": "connect-four-font.woff2?v=game-sans-20261024-2",
     "checks": [
       "Initial self-checks for b, b1 and invalid b!",
       "Certified 41-ply longest-game history reports Red wins",
-      "Compacted TTF and WOFF2 with the identical decoded stream preserve verified board pixels"
+      "36 Chrome before/after canvas comparisons preserve pixels, including desktop/web Connect Four",
+      "Standard Brotli 24-bit-window webfonts load and compute in Chrome"
     ]
   },
   "artifacts_sha256": {
-    "connect-four-font.ttf": "75ef09b90ff8e00726eeb8a1bdd87f55663bb8212b2b398cf08ef447ff55c6b0",
-    "connect-four-font.woff2": "faae4fe11b476107ac13d498240c85cec498c12ba2badb36f7e6d3441348dbfc",
-    "connect-four-font.abi.json": "423047fc5574707d3eb6018f5257fad77dfc7d271284b4d3f11b825472f8bb69",
-    "connect-four-font.json": "bdf9e43b961076799a1594de18fc11dd012b70a7b3f0d2064f9ee39ca1a8c4bc"
+    "connect-four-font.ttf": "612c4cb68f83e06e1b37df72ff5167931b9a8d3bbee1da36b06599a697ddc537",
+    "connect-four-font.woff2": "949d4de9098133e9aaf28b204939bc9ae48f0c8db2d8081a7641c283b5dfc972",
+    "connect-four-font.abi.json": "df641027a9f0afa1ccac4cb41aaefa565f9d7a91f4ca77d198357535a2c5dc4b",
+    "connect-four-font.json": "e41782313d4c7afa1e55e6c1094646b13c72b6c02603348b052daac284cd77af"
   },
   "size_optimization": {
     "methods": [
@@ -101,16 +102,17 @@
       "Cross-column order sharing and coalesced same-column priorities",
       "Shared column profiles",
       "Bounded extension-tree sharing in TTF; original WOFF2 table packing",
-      "Brotli stream selection with identical decoded WOFF2 bytes"
+      "Brotli stream selection with identical decoded WOFF2 bytes",
+      "Compare safe 60,000/65,000-byte extension windows and Brotli generic/font modes with standard 24-bit windows"
     ],
     "previous_woff2_bytes": 2119548,
-    "woff2_bytes": 1310896,
-    "bytes_saved": 808652,
-    "reduction_percent": 38.1521,
+    "woff2_bytes": 1303028,
+    "bytes_saved": 816520,
+    "reduction_percent": 38.5233,
     "first_independent_woff2_bytes": 3584808,
-    "reduction_from_first_percent": 63.4319,
+    "reduction_from_first_percent": 63.6514,
     "historical_gpl3_woff2_bytes": 46020,
-    "ratio_to_historical_gpl3": 28.4854,
+    "ratio_to_historical_gpl3": 28.3144,
     "previous_branch_modes": 60424,
     "branch_modes": 51016,
     "previous_priority_maps": 41314,
@@ -121,7 +123,7 @@
       "candidates": 256
     },
     "previous_ttf_bytes": 5159328,
-    "ttf_bytes": 4653232,
-    "ttf_bytes_saved": 506096
+    "ttf_bytes": 4642136,
+    "ttf_bytes_saved": 517192
   }
 }

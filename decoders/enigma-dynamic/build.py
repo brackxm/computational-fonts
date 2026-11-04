@@ -66,6 +66,7 @@ from shared.font_metadata import (
     load_base_font,
     mark_modified_font,
     compact_layout,
+    compact_native_layout,
     replace_font_names,
     validate_marker,
     validate_marker_glyph,
@@ -753,6 +754,7 @@ def build_font(
     out.parent.mkdir(parents=True, exist_ok=True)
     mark_modified_font(font, "enigma-dynamic")
     compact_layout(font)
+    compact_native_layout(font)
     font.save(out)
     font.close()
 

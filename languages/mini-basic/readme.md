@@ -287,8 +287,8 @@ python3 specimens/build.py --project languages/mini-basic
 protects the source font from overwrite. Generated fonts retain the original
 Roboto attribution and add interpreter modification metadata.
 
-The rebuilt font measures 3,594,292 bytes (3.43 MiB), including a
-1,141,784-byte GSUB table, with FontTools 4.66.1. Its serialized size checks are:
+The rebuilt font measures 3,569,260 bytes (3.40 MiB), including a
+1,116,752-byte GSUB table, with FontTools 4.63.0. Its serialized size checks are:
 
 | Measure | Current | Limit |
 | --- | ---: | ---: |
@@ -301,6 +301,12 @@ leave room for 36 more headers and 558 more offset bytes; larger additions need
 further table sharing or a deliberate budget review. File and GSUB byte counts
 are measurements, rather than enforced budgets, and may vary with FontTools
 serialization. The offset's format limit is 65,535 bytes.
+
+The optional repository layout compactor shares extension payloads while
+preserving the existing header prefix. Only extension payload addresses change
+inside that prefix; lookup indices, header offsets, glyph IDs and every logical
+rule remain intact. This saves 25,032 bytes without changing either regression
+budget. Copied builders without `fontbuild` retain their original layout.
 
 The VM uses hidden glyphs for the program counter, variables, operands and
 output-row allocation. Each clock tick activates one numbered statement,

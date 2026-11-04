@@ -13,8 +13,7 @@ def compact_woff2(path):
     Fonts with ancillary metadata/private blocks retain their existing stream.
     Brotli is imported only for webfont builds that already require it.
     """
-    import brotli
-    from fontTools.ttLib.woff2 import WOFF2Reader
+    from fontTools.ttLib.woff2 import WOFF2Reader, brotli
 
     path = Path(path)
     original = path.read_bytes()
@@ -23,7 +22,10 @@ def compact_woff2(path):
         return 0
     directory_end = 48+sum(len(entry.toString()) for entry in reader.tables.values())
     decoded = reader.transformBuffer.getvalue()
-    encoded = brotli.compress(decoded, mode=brotli.MODE_GENERIC)
+    encoded = min((brotli.compress(decoded, mode=brotli.MODE_GENERIC),
+                   brotli.compress(decoded, mode=brotli.MODE_GENERIC, lgwin=24),
+                   brotli.compress(decoded, mode=brotli.MODE_FONT, lgwin=24),
+                   brotli.compress(decoded, mode=brotli.MODE_FONT, lgwin=24, lgblock=20)), key=len)
     result = bytearray(original[:directory_end]+encoded)
     result += b'\0'*(-len(result) % 4)
     if len(result) >= len(original):

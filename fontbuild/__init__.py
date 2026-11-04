@@ -7,6 +7,7 @@ from array import array
 from .layout import compact_layout
 from .web import compact_woff2
 from .runs import compact_runs
+from .native import compact_native_layout
 
 from fontTools.ttLib.tables._g_l_y_f import (
     Glyph, GlyphCoordinates, GlyphComponent, USE_MY_METRICS, OVERLAP_COMPOUND, flagOverlapSimple,

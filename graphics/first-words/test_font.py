@@ -146,6 +146,8 @@ class PictureFontTests(unittest.TestCase):
             rebuilt = Path(directory) / 'pictures.ttf'
             build_font(rebuilt)
             self.assertEqual(rebuilt.read_bytes(), FONT.read_bytes())
+            self.assertEqual(rebuilt.with_suffix('.woff2').read_bytes(),
+                             FONT.with_suffix('.woff2').read_bytes())
 
     def test_font_bundle_contains_current_outputs_and_notices(self):
         with ZipFile(HERE / 'first-words-fonts.zip') as archive:

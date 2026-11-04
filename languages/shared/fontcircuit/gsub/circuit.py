@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 import hashlib
 import json
+import sys
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -357,7 +358,9 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
               parameter_types: list[str], result_types: list[str], path: str | Path,
               *, extra: dict | None = None, lookup_batch_size: int | None = None,
               lookup_coalescing: bool | None = None,
-              font_family: str | None = None) -> dict:
+              font_family: str | None = None,
+              compact_extensions: bool = False,
+              native_layout: bool = False) -> dict:
     """Emit ordered gate lookups and an ABI manifest.
 
     lookup_coalescing=None tries separate subtables before sharing adjacent
@@ -398,6 +401,25 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
     from .tables import attach_tables
     gates,lookup_count,packing=attach_tables(fb.font,circuit,live,names,batch_size=lookup_batch_size,
                                            coalesce=lookup_coalescing)
+    if compact_extensions:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+        try:
+            from fontbuild import compact_layout
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fontbuild':
+                raise
+            # Copied language/shared directories retain their original layout.
+        else:
+            compact_layout(fb.font, preserve_headers=None)
+    if native_layout:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+        try:
+            from fontbuild import compact_native_layout
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fontbuild':
+                raise
+        else:
+            compact_native_layout(fb.font)
     path = Path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
     try:

@@ -74,7 +74,10 @@ the last move.
 
 ## Build
 
-The build script uses `fontTools`.
+The build script uses `fontTools`. Optional native layout packing in this
+repository uses `fonttools[repacker]==4.63.0` and `uharfbuzz==0.57.0`. Missing
+native support, solver failure or timeout retains the existing encoding.
+Board sizes, move limits and glyph IDs stay intact.
 
 ```bash
 python3 build.py

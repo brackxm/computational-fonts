@@ -127,6 +127,58 @@ def test_write_lookups_share_one_complete_scratch_coverage(tmp_path):
             assert font.getGlyphName(gid-1)==font.getGlyphName(gid)[:-1]+'1'
 
 
+def test_optional_extension_sharing_retains_all_layout_records_and_register_behavior(tmp_path):
+    circuit=Circuit()
+    a,b=circuit.argument(0,4),circuit.argument(1,4)
+    results=circuit.unsigned_divmod(a,b)
+    paths={};manifests={}
+    for compact in (False,True):
+        path=tmp_path/f'extensions-{compact}.ttf'
+        manifests[compact]=emit_font(deepcopy(circuit),results,{},['i4','i4'],['i4','i4'],path,
+                                     compact_extensions=compact)
+        paths[compact]=path
+    assert paths[True].stat().st_size<paths[False].stat().st_size
+    for key in ('abi','tape','results','flags','parameter_types','result_types'):
+        assert manifests[False][key]==manifests[True][key]
+    with TTFont(paths[False]) as old,TTFont(paths[True]) as new:
+        assert old.getGlyphOrder()==new.getGlyphOrder()
+        for tag in ('GSUB','GDEF'):
+            assert xml(old[tag].table,old)==xml(new[tag].table,new)
+        for tag in ('glyf','loca','hmtx','cmap','name'):
+            assert old.getTableData(tag)==new.getTableData(tag)
+    with NativeFont(paths[False]) as old,NativeFont(paths[True]) as new:
+        for dividend in range(16):
+            for divisor in range(1,16):
+                assert old.invoke(dividend,divisor)==new.invoke(dividend,divisor)==divmod(dividend,divisor)
+        with pytest.raises(IncompleteShaping):
+            new.decode(new.shaper.shape(new.encode([7,3]),enabled=False))
+
+
+def test_optional_native_pass_retains_the_register_abi_and_every_input_result(tmp_path):
+    pytest.importorskip('uharfbuzz')
+    circuit=Circuit()
+    a,b=circuit.argument(0,4),circuit.argument(1,4)
+    results=circuit.unsigned_divmod(a,b)
+    paths={};manifests={}
+    for native in (False,True):
+        path=tmp_path/f'native-{native}.ttf'
+        manifests[native]=emit_font(deepcopy(circuit),results,{},['i4','i4'],['i4','i4'],path,
+                                    compact_extensions=True,native_layout=native)
+        paths[native]=path
+    assert paths[True].stat().st_size<=paths[False].stat().st_size
+    for key in ('abi','tape','results','flags','parameter_types','result_types'):
+        assert manifests[False][key]==manifests[True][key]
+    with TTFont(paths[False]) as old,TTFont(paths[True]) as new:
+        assert old.getGlyphOrder()==new.getGlyphOrder()
+        assert xml(old['GSUB'].table,old)==xml(new['GSUB'].table,new)
+    with NativeFont(paths[False]) as old,NativeFont(paths[True]) as new:
+        for dividend in range(16):
+            for divisor in range(1,16):
+                assert old.invoke(dividend,divisor)==new.invoke(dividend,divisor)==divmod(dividend,divisor)
+        with pytest.raises(IncompleteShaping):
+            new.decode(new.shaper.shape(new.encode([7,3]),enabled=False))
+
+
 def test_automatic_policy_keeps_the_smaller_valid_layout(tmp_path):
     circuit=Circuit()
     a=circuit.argument(0,4)

@@ -2746,7 +2746,8 @@ def build(source, output, **options):
     program = compile_ir(source,**options)
     manifest = emit_font(program.circuit,program.results,program.flags,
                          program.parameter_types,program.result_types,output,
-                         font_family='LLVM GSUB Registers',extra=program.metadata)
+                         font_family='LLVM GSUB Registers',extra=program.metadata,
+                         compact_extensions=True, native_layout=True)
     # Timing belongs in benchmark reports, keeping paired manifests reproducible.
     build.last_seconds = time.perf_counter()-started
     return manifest

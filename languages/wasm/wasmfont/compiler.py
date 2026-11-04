@@ -639,7 +639,7 @@ def compile_source(source,output,*,export=None,limits=None):
             'source_sha256':hashlib.sha256(data).hexdigest(),'export':export,'function_index':index,
             'limits':settings,'lowered_instructions':compiler.lowered_instructions,
             'execution':'single HarfBuzz shaping invocation; fresh module state',
-        })
+        },compact_extensions=True,native_layout=True)
     except ResourceLimit as exc:raise CompilationCapacity(exc,compiler) from exc
     return manifest
 

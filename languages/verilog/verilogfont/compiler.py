@@ -26,7 +26,7 @@ def build(source, output, *, max_gates=12000, parameters=None, top=None, source_
                          [f'i{s.width}' for s in module.inputs],
                          [f'i{s.width}' for s in module.outputs], Path(output),
                          font_family='Verilog GSUB Registers',
-                         extra=extra)
+                         extra=extra, compact_extensions=True)
     except ResourceLimit as error:
         advice = ('reduce the design or increase --max-gates (maximum 32000)'
                   if 'max_gates=' in str(error) else 'reduce the design to fit OpenType glyph/layout limits')

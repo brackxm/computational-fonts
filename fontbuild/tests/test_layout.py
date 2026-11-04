@@ -47,7 +47,7 @@ def xml(font):
     return output.getvalue()
 
 
-@pytest.mark.parametrize('scope', [512, 1024, 60000])
+@pytest.mark.parametrize('scope', [512, 1024, 60000, 65000])
 def test_shared_extensions_preserve_logical_tables_and_every_clock_tick(scope, tmp_path):
     font = clock_font()
     before = serialized(font)
@@ -81,6 +81,24 @@ def test_compact_layout_keeps_smaller_encoding_and_is_idempotent():
     assert len(font.getTableData('GSUB')) == before-saved
     assert compact_layout(font) == 0
     assert compact_layout(fixture()) == 0
+    assert compact_layout(fixture(), 'name') == 0
+
+
+def test_raw_layout_is_compared_with_its_exact_existing_encoding():
+    font = clock_font()
+    original = font.getTableData('GSUB')
+    expected = xml(font)
+    raw = DefaultTable('GSUB')
+    raw.data = original
+    font['GSUB'] = raw
+    saved = compact_layout(font)
+    assert saved > 0
+    assert len(font.getTableData('GSUB')) == len(original)-saved
+    new = TTFont(BytesIO(serialized(font)))
+    assert xml(new) == expected
+    kept = font['GSUB']
+    assert compact_layout(font) == 0
+    assert font['GSUB'] is kept
 
 
 def test_no_sharing_guard_retains_original_table():
@@ -114,7 +132,24 @@ def test_excessive_reuse_retains_the_existing_shaper_work_budget(monkeypatch):
     before = font.getTableData('GSUB')
     # A candidate can satisfy Offset16 bounds while shrinking the encoded
     # table too far for a shaper's repeated-traversal work budget.
-    monkeypatch.setattr(layout, '_pack_extensions', lambda *args: b'\0'*(len(before)//3))
+    monkeypatch.setattr(layout, '_pack_extensions', lambda *args, **kwargs: b'\0'*(len(before)//3))
     assert compact_layout(font) == 0
     assert font['GSUB'] is original
     assert font.getTableData('GSUB') == before
+
+
+@pytest.mark.parametrize('overflow_scope', [60000, 65000])
+def test_one_overflowing_scope_keeps_the_other_valid_encoding(monkeypatch, overflow_scope):
+    font = clock_font()
+    original = font.getTableData('GSUB')
+    pack = layout._pack_extensions
+    expected = pack(font, 'GSUB', max_scope=65000 if overflow_scope == 60000 else 60000)
+
+    def candidate(font, tag, *, max_scope):
+        if max_scope == overflow_scope:
+            raise OTLOffsetOverflowError(None)
+        return pack(font, tag, max_scope=max_scope)
+
+    monkeypatch.setattr(layout, '_pack_extensions', candidate)
+    assert compact_layout(font) == len(original)-len(expected)
+    assert font.getTableData('GSUB') == expected

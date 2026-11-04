@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from decoders.shared.font_metadata import DEFAULT_BASE, load_base_font, mark_modified_font, replace_font_names
+from fontbuild import compact_woff2
 
 FAMILY = 'First Words Pictures'
 DEFAULT_OUTPUT = HERE / 'first-words-font.ttf'
@@ -164,6 +165,7 @@ def build_font(output=DEFAULT_OUTPUT, *, base=DEFAULT_BASE):
     font.flavor = 'woff2'
     web = output.with_suffix('.woff2')
     font.save(web)
+    compact_woff2(web)
     output.with_suffix('.fea').write_text(source)
     info = dict(family=FAMILY, images=manifest['count'], picture_glyphs=len(colors),
                 plural_images=len(colors)-manifest['count'], glyphs=len(order), palette_colors=len(palette),

@@ -798,6 +798,13 @@ table packing, digest checking and HarfBuzz bindings are reused unchanged.
 Global constructors and checked dispatch lower to this same circuit graph;
 the Python/JavaScript runtime does not execute callbacks or startup functions.
 
+Repository builds additionally use `fontbuild.compact_layout` to share repeated
+data inside bounded extension-subtable windows. The smaller encoding preserves
+every layout record, glyph ID, rule and execution bound. It is retained only
+when all offsets fit and the table shrinks by no more than twofold, preserving
+the compactor's sanitizer-work guard. Copied language directories without the
+optional `fontbuild` package keep the original representation and runtime ABI.
+
 ## Regenerate C and Rust examples
 
 From the repository root, tested with Apple Clang 17 and Rust 1.90.0:
@@ -1687,6 +1694,13 @@ glyphs, gates and lookups. The initial 32-bit maximum uses 98 gates, 426 glyphs,
 99 lookups and 18,024 font bytes. Its 64 input bits represent 2^64 possible
 argument pairs without enumeration. Timing varies with CPU, concurrent work
 and HarfBuzz version.
+
+The four 2026-11-04 storage reviews reduce the maximum font to 17,972 bytes and
+the 169 bundled fonts from 16,305,960 to 16,191,316 bytes. Complete logical
+layout tables, glyph data, manifests' computational metadata and native results
+agree before and after packing. The benchmark timing measurements above remain
+historical; current individual sizes are in the paired manifests and repository
+font-size audit.
 
 ## Further coverage investigations
 

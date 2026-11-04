@@ -14,7 +14,7 @@ from fontTools.ttLib.tables import otTables
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'decoders'))
-from shared.font_metadata import DEFAULT_BASE, load_base_font, mark_modified_font, replace_font_names
+from shared.font_metadata import DEFAULT_BASE, load_base_font, mark_modified_font, replace_font_names, compact_layout
 
 MAX_STEPS, MAX_LINES, OUTPUT_ROWS, STRING_LENGTH = 128, 16, 8, 24
 PRINT_ITEMS = 4
@@ -825,6 +825,7 @@ def build_font(output):
                                 6:'MiniBASIC-Regular',16:'Mini BASIC',17:'Regular'})
         print('Computing font identity...', flush=True)
         mark_modified_font(font, 'mini-basic', kind='interpreter')
+        compact_layout(font, preserve_headers=True)
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
         print('Saving font...', flush=True)

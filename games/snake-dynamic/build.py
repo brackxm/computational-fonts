@@ -23,13 +23,15 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 try:
-    from fontbuild import compact_layout, compact_glyphs
+    from fontbuild import compact_layout, compact_glyphs, compact_native_layout
 except ModuleNotFoundError as exc:
     if exc.name != "fontbuild":
         raise
     def compact_layout(font):
         return 0
     def compact_glyphs(font):
+        return 0
+    def compact_native_layout(font):
         return 0
 
 from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
@@ -351,6 +353,7 @@ def build_font(output):
     out = Path(output)
     out.parent.mkdir(parents=True, exist_ok=True)
     compact_layout(font)
+    compact_native_layout(font)
     compact_glyphs(font)
     font.save(out)
     font.close()

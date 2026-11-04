@@ -1924,7 +1924,7 @@
     "gates": 250,
     "glyphs": 784,
     "lookups": 212,
-    "font_bytes": 41172,
+    "font_bytes": 40280,
     "gate_groups": 210,
     "lookup_batch_size": 1,
     "unpacked_gate_groups": 210,
@@ -1932,7 +1932,7 @@
     "gate_subtables": 210,
     "coalesced_gate_groups": 0
   },
-  "font_sha256": "6e22f2a056dfd20e9124f538a306e1b32fddf8b83977ae3ec702e67ed41e7567",
+  "font_sha256": "e0e39000083a44d42213c65b418db2ebd828d3418f3feebf893bf92ce68728e1",
   "language": "verilog",
   "module": "division",
   "verilog_subset": "combinational-v2",

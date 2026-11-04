@@ -2317,7 +2317,7 @@
     "gates": 258,
     "glyphs": 906,
     "lookups": 197,
-    "font_bytes": 37256,
+    "font_bytes": 37152,
     "gate_groups": 195,
     "lookup_batch_size": 1,
     "unpacked_gate_groups": 195,
@@ -2325,7 +2325,7 @@
     "gate_subtables": 195,
     "coalesced_gate_groups": 0
   },
-  "font_sha256": "349c0248a9eb222ced0f01af11223e84ae72f66eca64d4936255655132a69e50",
+  "font_sha256": "e1bc1508a9e52a86a88bf35424cd0290866c59b7e69d9bbb517cc1fe438a18b6",
   "language": "llvm",
   "llvm_subset": "bounded-integer-v1",
   "function": "rust_abort_guard",

@@ -1,4 +1,5 @@
 # Python 3.10–3.14; a system HarfBuzz shared library is required for execution.
-fonttools==4.63.0
+fonttools[repacker]==4.63.0
+uharfbuzz==0.57.0
 llvmlite==0.46.0
 pytest==9.0.2

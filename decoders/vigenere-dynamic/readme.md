@@ -39,11 +39,15 @@ preserves the ciphertext and any runtime configuration.
 
 ## Build
 
-Install the shared dependency:
+Install the build dependencies:
 
 ```bash
-python -m pip install fonttools
+python -m pip install "fonttools[repacker]==4.63.0" "uharfbuzz==0.57.0"
 ```
+
+In this repository, the builder also compares bounded native layout packing.
+Missing native support, solver failure or timeout retains the existing encoding;
+all machine settings and input limits stay intact.
 
 The default base is the bundled Apache-2.0 [Roboto 2 font](../shared/fonts/roboto-2/).
 No system font is selected automatically. You can supply another TrueType font

@@ -46,18 +46,33 @@ definitions choose Format 1 or 2 by their actual size. Compatibility exceptions
 retain glyph-based rules.
 
 This reduces font bytes while preserving glyph IDs, gate evaluation order,
-operand visibility, truth tables, execution bounds and the ABI. Both language
+operand visibility, truth tables, execution bounds and the ABI. The language
 builders use the same packing pass, including for the bundled playground fonts.
 
+LLVM, WebAssembly and Verilog additionally opt into `fontbuild.compact_layout`
+when building in this repository. It compares bounded extension-subtable sharing
+against the serializer's exact raw bytes and keeps only a smaller encoding
+within its twofold sanitizer-work ceiling. It compares bounded 60,000- and
+65,000-byte windows and both ordinary and original header layouts, retaining
+the smallest valid representation. The original header policy preserves all
+header bytes except extension payload addresses, including the compiler's
+existing placement across offset windows. The circuit emitter defaults to its
+original layout; copied language directories without `fontbuild` also retain it.
+
+LLVM and WebAssembly opt into an additional native repacking comparison using
+their pinned uharfbuzz build dependency. It runs after bounded sharing and
+retains the table on failure, missing native support, excessive compression or
+no reduction in padded SFNT storage. Verilog retains the pure-Python path.
+
 Across the 56 bundled WebAssembly and Verilog fonts, block sharing reduces
-the combined size from 106,231,740 to 29,388,232 bytes (72.3%). Examples:
+the combined size from 106,231,740 to 28,803,092 bytes (72.9%). Examples:
 
 | WebAssembly font | Before (bytes) | After (bytes) | Reduction |
 | --- | ---: | ---: | ---: |
-| `four_divs64` | 25,096,116 | 3,553,948 | 85.8% |
-| `divmul64` | 6,552,468 | 1,841,152 | 71.9% |
-| `expensive64` | 4,255,316 | 1,596,892 | 62.5% |
-| `three_divs64` | 21,770,276 | 2,262,800 | 89.6% |
+| `four_divs64` | 25,096,116 | 3,366,584 | 86.6% |
+| `divmul64` | 6,552,468 | 1,816,168 | 72.3% |
+| `expensive64` | 4,255,316 | 1,572,480 | 63.0% |
+| `three_divs64` | 21,770,276 | 2,225,840 | 89.8% |
 
 Python builds require FontTools; native execution additionally requires the
 system HarfBuzz library. Each language documents its dependencies and tests.

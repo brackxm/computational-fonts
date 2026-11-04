@@ -8,11 +8,17 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'shared'))
 from exactgame import STATUS, LABELS
-from fontgame import GameFont, circle, group
+from fontgame import GameFont, circle, group, compact_layout
 from game_text import NAME_RECORDS, centered_lettering
 import model
 from policy import SimPolicy
 from layout import pack_layout
+
+
+def compact_sim_layout(font):
+    pack_layout(font)
+    compact_layout(font)
+
 
 POINTS = ((900, 980), (1200, 820), (1200, 500), (900, 340), (600, 500), (600, 820))
 
@@ -159,7 +165,7 @@ def build_font(output):
         {'Format': 10, 'Glyph': part, 'Paint': {'Format': 2, 'PaletteIndex': color, 'Alpha': 1.0}}
         for part, color in parts]} for name, parts in layers.items()}
     return f.save(output, ['SPACE', 'TOKENS', 'INIT'], ['ERROR', 'MOVE'], ['ERROR', 'FINISH'], 9,
-                  color_version=1, optimize_layout=pack_layout, compact=True, reuse_color_layers=True)
+                  color_version=1, optimize_layout=compact_sim_layout, compact=True, reuse_color_layers=True)
 
 
 if __name__ == '__main__':
