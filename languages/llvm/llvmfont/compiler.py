@@ -271,6 +271,7 @@ def intrinsic_kind(name):
 
 
 CHECKED_MEMORY = {'__memcpy_chk':'memcpy','__memmove_chk':'memmove','__memset_chk':'memset'}
+CHECKED_STRINGS = {'__'+name+'_chk':name for name in ('strcpy','stpcpy','strncpy','stpncpy','strcat','strncat')}
 BYTE_LIBRARY = {
     'memcpy': ('ptr',('ptr','ptr','i64')),
     'memmove': ('ptr',('ptr','ptr','i64')),
@@ -282,12 +283,21 @@ BYTE_LIBRARY = {
     'strnlen': ('i64',('ptr','i64')),
     'strcmp': ('i32',('ptr','ptr')),
     'strncmp': ('i32',('ptr','ptr','i64')),
+    'strchr': ('ptr',('ptr','i32')),
+    'strrchr': ('ptr',('ptr','i32')),
+    'strcpy': ('ptr',('ptr','ptr')),
+    'stpcpy': ('ptr',('ptr','ptr')),
+    'strncpy': ('ptr',('ptr','ptr','i64')),
+    'stpncpy': ('ptr',('ptr','ptr','i64')),
+    'strcat': ('ptr',('ptr','ptr')),
+    'strncat': ('ptr',('ptr','ptr','i64')),
 }
 GUARD_LIBRARY = {'__cxa_guard_acquire':'i32','__cxa_guard_release':'void','__cxa_guard_abort':'void'}
 TERMINATION_LIBRARY = {'abort'}
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
+    **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
     **{name:('void',()) for name in TERMINATION_LIBRARY},
 }
@@ -1749,6 +1759,9 @@ class Lowering:
     def check_library_call(self, inst, function):
         name = self.symbol_key(function)
         if name in CHECKED_MEMORY: self.check_checked_memory(inst,function)
+        elif name in CHECKED_STRINGS:
+            self.check_library_signature(function,inst,'checked string calls require the standard ccc signature with size_t64')
+            self.check_builtin_control(inst,function,'checked string')
         elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
         elif name in GUARD_LIBRARY: self.check_guard_library(inst,function)
         else: self.check_termination_library(inst,function)
@@ -1771,6 +1784,13 @@ class Lowering:
         self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],c.AND(active,c.NOT(overflow)))
         header = self.function_header(function)
         return self.call_argument(dest,header[:callee_span(header)[0]],active)
+
+    def checked_string(self, function, args, active):
+        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        result = self.copy_string(CHECKED_STRINGS[self.symbol_key(function)],args[:-1],active,bound=args[-1])
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
 
     def check_byte_library(self, inst, function):
         self.check_library_signature(function,inst,'byte library calls require the standard ccc signature with size_t64')
@@ -1839,6 +1859,8 @@ class Lowering:
             intrinsic = 'llvm.'+name+('.p0.i64' if name=='memset' else '.p0.p0.i64')
             self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],active)
             result = dest
+        elif name in ('strcpy','stpcpy','strncpy','stpncpy','strcat','strncat'):
+            result = self.copy_string(name,args,active)
         else:
             result = self.scan_bytes(name,args,active)
         header = self.function_header(function)
@@ -1847,7 +1869,8 @@ class Lowering:
     def scan_bytes(self, name, args, active):
         c = self.c
         compare = name in ('memcmp','bcmp','strcmp','strncmp')
-        string = name in ('strlen','strnlen','strcmp','strncmp')
+        string = name in ('strlen','strnlen','strcmp','strncmp','strchr','strrchr')
+        search = name in ('memchr','strchr','strrchr')
         bounded = name in ('memcmp','bcmp','memchr','strnlen','strncmp')
         length = args[-1] if bounded else None
         if bounded: self.flag('trap.undefined_behavior',length.poison,active)
@@ -1859,9 +1882,12 @@ class Lowering:
             nonempty = c.AND(active,c.nonzero(length.value))
             for pointer in args[:2]:
                 self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(self.valid_span(pointer,length.value))),nonempty)
-        if name=='memchr': self.flag('trap.undefined_behavior',args[1].poison,c.AND(active,c.nonzero(length.value)))
+        if search:
+            self.flag('trap.undefined_behavior',args[1].poison,
+                      c.AND(active,c.nonzero(length.value)) if bounded else active)
         running = active
-        result = self.zero(self.typed_source('ptr' if name=='memchr' else 'i32' if compare else 'i64'))
+        found = 0
+        result = self.zero(self.typed_source('ptr' if search else 'i32' if compare else 'i64'))
         byte_type = self.typed_source('i8')
         for i in range(count):
             enabled = c.AND(running,c.lt(c.const(i,64),length.value)) if bounded else running
@@ -1879,10 +1905,15 @@ class Lowering:
                 value = Scalar(c.const(1,32) if name=='bcmp' else difference)
                 result = self.mux(c.AND(enabled,different),value,result)
                 done = c.OR(different,c.NOT(c.nonzero(a.value))) if string else different
-            elif name=='memchr':
+            elif search:
                 value = args[1]
-                done = c.eq(a.value,self.resize(value.value,8))
-                result = self.mux(c.AND(enabled,done),pointer,result)
+                match = c.AND(enabled,c.eq(a.value,self.resize(value.value,8)))
+                take = c.AND(match,c.NOT(found)) if name=='strchr' else match
+                result = self.mux(take,pointer,result)
+                if name=='strchr': found = c.OR(found,match)
+                # String searches include the NUL in the search and validate
+                # the complete string, even if an earlier character matches.
+                done = c.NOT(c.nonzero(a.value)) if string else c.eq(a.value,self.resize(value.value,8))
             else:
                 done = c.NOT(c.nonzero(a.value))
                 result = self.mux(c.AND(enabled,c.NOT(done)),Scalar(c.const(i+1,64)),result)
@@ -1893,6 +1924,65 @@ class Lowering:
         exhausted = c.lt(c.const(count,64),length.value) if bounded else 1
         self.flag('trap.invalid_memory',c.AND(running,exhausted),active)
         return result
+
+    def copy_string(self, name, args, active, *, bound=None):
+        """Snapshot a bounded source, then copy, pad or append in glyph memory."""
+        c = self.c
+        dest,source = args[:2]
+        original_dest = dest
+        append = name in ('strcat','strncat')
+        prefix_size = c.const(0,64)
+        if append:
+            prefix_size = self.scan_bytes('strlen',[dest],active).value
+            dest = Pointer(dest.object,c.add(dest.offset,prefix_size),dest.poison)
+        bounded = name in ('strncpy','stpncpy','strncat')
+        length = args[2] if bounded else None
+        if bounded: self.flag('trap.undefined_behavior',length.poison,active)
+        capacity = max((len(cells) for cells in self.memory.values()),default=0)
+        count = min(c.known(length.value),capacity) if bounded and c.known(length.value) is not None else capacity
+        self.lowered += 2*count
+        if self.lowered > self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        running,read_size,string_size = active,c.const(0,64),c.const(0,64)
+        byte_type = self.typed_source('i8')
+        copied = []
+        for i in range(count):
+            enabled = c.AND(running,c.lt(c.const(i,64),length.value)) if bounded else running
+            pointer = Pointer(source.object,c.add(source.offset,c.const(i,64)),source.poison)
+            value = self.memory_access(pointer,byte_type,enabled)
+            self.flag('trap.unsupported_poison_bytes',value.poison,enabled)
+            nonzero = c.nonzero(value.value)
+            read_size = c.mux(enabled,c.const(i+1,64),read_size)
+            string_size = c.mux(c.AND(enabled,nonzero),c.const(i+1,64),string_size)
+            copied.append(self.mux(enabled,value,Scalar(c.const(0,8))))
+            running = c.AND(running,c.NOT(c.AND(enabled,c.NOT(nonzero))))
+        exhausted = c.lt(c.const(count,64),length.value) if bounded else 1
+        self.flag('trap.invalid_memory',c.AND(running,exhausted),active)
+        write_size = c.add(string_size,c.const(1,64)) if append else length.value if bounded else read_size
+        if bound is not None:
+            self.flag('trap.undefined_behavior',bound.poison,active)
+            needed = c.add(self.resize(prefix_size,65),self.resize(write_size,65))
+            overflow = c.lt(self.resize(bound.value,65),needed)
+            self.flag('trap.buffer_overflow',overflow,active)
+            active = c.AND(active,c.NOT(c.OR(overflow,bound.poison)))
+        nonempty = c.AND(active,c.nonzero(write_size))
+        self.flag('trap.invalid_memory',c.OR(dest.poison,c.NOT(self.valid_span(dest,write_size))),nonempty)
+        # strncpy's padding is part of its write span. Both copy directions,
+        # identical pointers and overlap confined to padding are undefined.
+        same = c.eq(dest.object,source.object)
+        start_d,start_s = self.resize(dest.offset,65),self.resize(source.offset,65)
+        overlap = c.AND(c.lt(start_d,c.add(start_s,self.resize(read_size,65))),
+                        c.lt(start_s,c.add(start_d,self.resize(write_size,65))))
+        self.flag('trap.string_overlap',c.AND(same,overlap),nonempty)
+        for i,value in enumerate(copied):
+            enabled = c.AND(active,c.lt(c.const(i,64),string_size if append else write_size))
+            pointer = Pointer(dest.object,c.add(dest.offset,c.const(i,64)),dest.poison)
+            self.memory_access(pointer,byte_type,enabled,value)
+        if append:
+            terminator = Pointer(dest.object,c.add(dest.offset,string_size),dest.poison)
+            self.memory_access(terminator,byte_type,active,Scalar(c.const(0,8)))
+        if name in ('stpcpy','stpncpy'):
+            return Pointer(dest.object,c.add(dest.offset,string_size),dest.poison)
+        return original_dest
 
     def allocate(self, inst):
         return self.allocate_bytes(self.allocation_size(inst),int(inst not in self.lifetime_allocas))
@@ -2360,6 +2450,7 @@ class Lowering:
         if name.startswith('llvm.'): return self.intrinsic(name,args,active)
         if function.is_declaration:
             if name in CHECKED_MEMORY: return self.checked_memory(function,args,active)
+            if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
@@ -2681,8 +2772,7 @@ def compile_module(module, function, limits, optimize, lowerings):
         raise LLVMError('entry alias type must match its resolved function type')
     lowering.prepare(entry)  # Validate initializers and the closed indirect call graph before optimization.
     custom_library_definitions = sorted(lowering.symbol_key(f) for f in definitions
-                                        if lowering.symbol_key(f) in BYTE_LIBRARY or lowering.symbol_key(f) in CHECKED_MEMORY or
-                                        lowering.symbol_key(f) in GUARD_LIBRARY or lowering.symbol_key(f) in TERMINATION_LIBRARY)
+                                        if lowering.symbol_key(f) in LIBRARY_SIGNATURES)
     # LLVM's libcall simplifier can replace even a defined library function
     # with standard libc behavior. llvmlite exposes no per-module TLI override;
     # preserve these bodies by bypassing the optional LLVM pass pipeline.

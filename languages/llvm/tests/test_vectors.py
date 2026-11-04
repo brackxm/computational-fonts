@@ -75,7 +75,13 @@ def native_vector(tmp_path,source,function='compute',*,link_flags=(),optimize=Fa
     source+='\ndefine void @__llvmfont_vector_reference(ptr %inputs,ptr %outputs){\n'+'\n'.join(lines)+'\nret void}\n'
     with llvm.parse_assembly(source) as module:
         module.verify(); module.triple=llvm.get_default_triple()
-        with llvm.Target.from_default_triple().create_target_machine(opt=0) as machine:
+        # The reference is one closed module. Bind its supplied bodies locally
+        # rather than interposing a host libc symbol with the same name on ELF.
+        for function in module.functions:
+            if (not function.is_declaration and function.linkage.name not in ('internal','private')
+                    and function.name!='__llvmfont_vector_reference'):
+                function.visibility='hidden'
+        with llvm.Target.from_default_triple().create_target_machine(opt=0,reloc='pic') as machine:
             if optimize:
                 # LLVM's fixed subvector intrinsics need canonicalization to
                 # shuffles before ARM instruction selection for unusual widths.

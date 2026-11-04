@@ -1,0 +1,69 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "8c1d73501ed65fb7562086ba91338462292dbc25",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm with -Xclang -disable-lifetime-markers for LLVM 20 compatibility; static native executable references linked with -no-pie",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_library.py (before six bundled-bitcode cases were appended)",
+      "passed": 110,
+      "skipped": 0,
+      "seconds": 345.874,
+      "junit": "string-library-junit.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_library.py -k bundled",
+      "passed": 6,
+      "skipped": 0,
+      "seconds": 7.623,
+      "junit": "string-library-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_byte_library.py languages/llvm/tests/test_library_pointers.py",
+      "passed": 212,
+      "skipped": 8,
+      "seconds": 378.045,
+      "junit": "string-library-regressions.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 303.618,
+      "junit": "string-library-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 184,
+      "skipped": 0,
+      "seconds": 1.817
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_operations": [
+    "strchr",
+    "strrchr",
+    "strcpy",
+    "stpcpy",
+    "strncpy",
+    "stpncpy"
+  ],
+  "new_fonts": 6,
+  "total_fonts": 184,
+  "preceding_font_manifest_pairs_unchanged": 178,
+  "notes": [
+    "116 new cases cover native libc and actual HarfBuzz execution: first/last/NUL matches, char conversion, copy padding/truncation, returned pointers, text/bitcode, optional optimization, dynamic offsets, closed indirect dispatch, custom library bodies, return contracts, guarded overlap, readonly/invalid memory, poison bytes, resource limits and bitcode reproduction.",
+    "All 184 text fixtures reproduce their bundled fonts and manifests byte-for-byte. The six new bitcode builds also reproduce their text bundles. Six new fonts have 20 warmed native HarfBuzz samples in string-library.json; all 184 fonts pass independent browser HarfBuzz.",
+    "Native shared-library reference objects now use PIC and bind supplied function definitions locally, avoiding ELF libc interposition. Internal/private definitions retain their local linkage.",
+    "Eight existing Rust frontend cases skip because rustc is unavailable. Checked-in Rust bitcode/font bundles still reproduce and pass browser checks. The full LLVM and shared-backend suites were not rerun.",
+    "The first legacy regression attempt used raw Clang 22 and failed on eight changed lifetime intrinsic signatures and four PIE links of static LLVM objects. The final recorded regression run disables lifetime markers and links executable references without PIE. No LLVM 22 lifetime support is claimed."
+  ]
+}

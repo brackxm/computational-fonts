@@ -17,6 +17,20 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_string_concat','clang-string-append.ll','string_concat',(0x6261,0x6463),0x64636261),
+    ('clang_string_nconcat','clang-string-append.ll','string_nconcat',(0x6261,0x6463,1),0x636261),
+    ('clang_checked_string_copy','clang-string-append.ll','checked_string_copy',(0x636261,4),0x636261),
+    ('clang_checked_string_copy_end','clang-string-append.ll','checked_string_copy_end',(0x636261,4),3),
+    ('clang_checked_string_pad','clang-string-append.ll','checked_string_pad',(0x636261,6,6),0xffff000000636261),
+    ('clang_checked_string_pad_end','clang-string-append.ll','checked_string_pad_end',(0x636261,2,2),2),
+    ('clang_checked_string_concat','clang-string-append.ll','checked_string_concat',(0x6261,0x6463,5),0x64636261),
+    ('clang_checked_string_nconcat','clang-string-append.ll','checked_string_nconcat',(0x6261,0x6463,1,4),0x636261),
+    ('clang_string_first','clang-strings.ll','string_first',(0x01020102,2),0),
+    ('clang_string_last','clang-strings.ll','string_last',(0x01020102,2),2),
+    ('clang_string_copy','clang-strings.ll','string_copy',(0x01020102,),0xffffff0001020102),
+    ('clang_string_copy_end','clang-strings.ll','string_copy_end',(0x01020102,),4),
+    ('clang_string_pad','clang-strings.ll','string_pad',(0x01020102,7),0xff00000001020102),
+    ('clang_string_pad_end','clang-strings.ll','string_pad_end',(0x01020102,3),3),
     ('max','max.ll','max',(7,-3),7),
     ('loop','loop.ll','sum',(5,),10),
     ('memory','memory.ll','memory',(3,0xfeedbeef),0xfeedbeef),

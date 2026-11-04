@@ -1,0 +1,94 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "8c1d73501ed65fb7562086ba91338462292dbc25",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, -O1 -Xclang -disable-lifetime-markers; paired fixtures serialized by LLVM 20.1.8. Native executable reference links use -no-pie.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_append.py -k append_and_fortified_copy_native",
+      "passed": 32,
+      "skipped": 0,
+      "seconds": 475.844,
+      "junit": "string-append-native.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_append.py -k clang",
+      "passed": 4,
+      "skipped": 0,
+      "seconds": 95.405,
+      "junit": "string-append-frontend.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_append.py -k truncated_append",
+      "passed": 2,
+      "skipped": 0,
+      "seconds": 5.607,
+      "junit": "string-append-termination.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_append.py -k bundled",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 23.444,
+      "junit": "string-append-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_library.py",
+      "passed": 116,
+      "skipped": 0,
+      "seconds": 362.047,
+      "junit": "string-append-regressions.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 459.333,
+      "junit": "string-append-reproduction.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_string_append.py -k \"not append_and_fortified_copy_native\" -x",
+      "passed": 78,
+      "skipped": 0,
+      "seconds": 207.01,
+      "notes": "This selection ran before four frontend, eight bundled and two termination cases were appended. The current equivalent selection also excludes clang, bundled and truncated_append. No JUnit output was requested for this run."
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 192,
+      "skipped": 0,
+      "seconds": 1.89
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_operations": [
+    "strcat",
+    "strncat",
+    "__strcpy_chk",
+    "__stpcpy_chk",
+    "__strncpy_chk",
+    "__stpncpy_chk",
+    "__strcat_chk",
+    "__strncat_chk"
+  ],
+  "new_fonts": 8,
+  "total_fonts": 192,
+  "preceding_font_manifest_pairs_unchanged": 184,
+  "notes": [
+    "124 new cases cover native libc bytes/return pointers, text/bitcode and optional optimization, zero and enormous bounds, required destination terminators, source/prefix poison, readonly/invalid memory, overlap, instruction limits, strict signatures/builtin controls, closed indirect dispatch and custom bodies protected from LLVM libcall simplification.",
+    "Six native fortified-bound cases compare successful boundary sizes and native SIGABRT with font buffer_overflow, checking terminators, prefix lengths and full padding counts. Circuit tests verify that failed bounds suppress destination writes.",
+    "Four actual Clang frontend cases each cover all eight functions through text/bitcode and optimization on/off, compared with a linked C shared library. Eight bundled bitcodes reproduce text fonts and manifests.",
+    "All 192 font/manifest bundles reproduce. All 184 preceding pairs retain their bytes. All 192 fonts pass independent browser HarfBuzz; the six new fortified fonts include overflow diagnostics. The eight new fonts have 20 warmed native HarfBuzz samples in string-append.json.",
+    "The complete 116-case preceding string suite passes again. The full LLVM, older byte-library callback and shared-backend suites were not rerun for this increment; their earlier results remain historical.",
+    "Changes remain on the existing codex/llvm-libc-strings branch based on 8c1d735. No commit or push was requested."
+  ]
+}

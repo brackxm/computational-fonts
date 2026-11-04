@@ -1,0 +1,166 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, -O1 -Xclang -disable-lifetime-markers; paired bitcode serialized by LLVM 20.1.8",
+  "benchmarks": [
+    {
+      "name": "clang_string_first",
+      "source": "clang-strings.ll",
+      "function": "string_first",
+      "inputs": [
+        16908546,
+        2
+      ],
+      "result": 0,
+      "compile_seconds": 1.0228657590050716,
+      "harfbuzz_median_seconds": 0.00029512698529288173,
+      "iterations": 20,
+      "metrics": {
+        "wires": 599,
+        "gates": 502,
+        "glyphs": 1702,
+        "lookups": 489,
+        "font_bytes": 73040,
+        "gate_groups": 487,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 487,
+        "class_singleton_groups": 487,
+        "gate_subtables": 487,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_last",
+      "source": "clang-strings.ll",
+      "function": "string_last",
+      "inputs": [
+        16908546,
+        2
+      ],
+      "result": 2,
+      "compile_seconds": 1.094899877003627,
+      "harfbuzz_median_seconds": 0.00026022100064437836,
+      "iterations": 20,
+      "metrics": {
+        "wires": 555,
+        "gates": 458,
+        "glyphs": 1570,
+        "lookups": 445,
+        "font_bytes": 66992,
+        "gate_groups": 443,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 443,
+        "class_singleton_groups": 443,
+        "gate_subtables": 443,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_copy",
+      "source": "clang-strings.ll",
+      "function": "string_copy",
+      "inputs": [
+        16908546
+      ],
+      "result": 18446742974214832386,
+      "compile_seconds": 0.8518486589891836,
+      "harfbuzz_median_seconds": 0.0001837164891185239,
+      "iterations": 20,
+      "metrics": {
+        "wires": 436,
+        "gates": 371,
+        "glyphs": 1245,
+        "lookups": 366,
+        "font_bytes": 54928,
+        "gate_groups": 364,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 364,
+        "class_singleton_groups": 364,
+        "gate_subtables": 364,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_copy_end",
+      "source": "clang-strings.ll",
+      "function": "string_copy_end",
+      "inputs": [
+        16908546
+      ],
+      "result": 4,
+      "compile_seconds": 0.991357325023273,
+      "harfbuzz_median_seconds": 0.00013280051643960178,
+      "iterations": 20,
+      "metrics": {
+        "wires": 386,
+        "gates": 321,
+        "glyphs": 1095,
+        "lookups": 308,
+        "font_bytes": 47144,
+        "gate_groups": 306,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 306,
+        "class_singleton_groups": 306,
+        "gate_subtables": 306,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_pad",
+      "source": "clang-strings.ll",
+      "function": "string_pad",
+      "inputs": [
+        16908546,
+        7
+      ],
+      "result": 18374686479688532226,
+      "compile_seconds": 1.413156054011779,
+      "harfbuzz_median_seconds": 0.0006477914866991341,
+      "iterations": 20,
+      "metrics": {
+        "wires": 827,
+        "gates": 730,
+        "glyphs": 2386,
+        "lookups": 667,
+        "font_bytes": 106556,
+        "gate_groups": 665,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 665,
+        "class_singleton_groups": 665,
+        "gate_subtables": 665,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_pad_end",
+      "source": "clang-strings.ll",
+      "function": "string_pad_end",
+      "inputs": [
+        16908546,
+        3
+      ],
+      "result": 3,
+      "compile_seconds": 1.736089312005788,
+      "harfbuzz_median_seconds": 0.0005754055018769577,
+      "iterations": 20,
+      "metrics": {
+        "wires": 796,
+        "gates": 699,
+        "glyphs": 2293,
+        "lookups": 623,
+        "font_bytes": 101248,
+        "gate_groups": 621,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 621,
+        "class_singleton_groups": 621,
+        "gate_subtables": 621,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

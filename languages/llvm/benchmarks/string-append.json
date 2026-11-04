@@ -1,0 +1,226 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, -O1 -Xclang -disable-lifetime-markers; paired bitcode serialized by LLVM 20.1.8",
+  "benchmarks": [
+    {
+      "name": "clang_string_concat",
+      "source": "clang-string-append.ll",
+      "function": "string_concat",
+      "inputs": [
+        25185,
+        25699
+      ],
+      "result": 1684234849,
+      "compile_seconds": 3.2212371549976524,
+      "harfbuzz_median_seconds": 0.0025030214892467484,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1645,
+        "gates": 1516,
+        "glyphs": 4808,
+        "lookups": 1494,
+        "font_bytes": 237652,
+        "gate_groups": 1492,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1492,
+        "class_singleton_groups": 1492,
+        "gate_subtables": 1492,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_string_nconcat",
+      "source": "clang-string-append.ll",
+      "function": "string_nconcat",
+      "inputs": [
+        25185,
+        25699,
+        1
+      ],
+      "result": 6513249,
+      "compile_seconds": 5.0207157710101455,
+      "harfbuzz_median_seconds": 0.003955572014092468,
+      "iterations": 20,
+      "metrics": {
+        "wires": 2122,
+        "gates": 1961,
+        "glyphs": 6207,
+        "lookups": 1877,
+        "font_bytes": 303548,
+        "gate_groups": 1875,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1875,
+        "class_singleton_groups": 1875,
+        "gate_subtables": 1875,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_copy",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_copy",
+      "inputs": [
+        6513249,
+        4
+      ],
+      "result": 6513249,
+      "compile_seconds": 1.1880637989961542,
+      "harfbuzz_median_seconds": 0.00023205250909086317,
+      "iterations": 20,
+      "metrics": {
+        "wires": 511,
+        "gates": 414,
+        "glyphs": 1438,
+        "lookups": 408,
+        "font_bytes": 62352,
+        "gate_groups": 406,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 406,
+        "class_singleton_groups": 406,
+        "gate_subtables": 406,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_copy_end",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_copy_end",
+      "inputs": [
+        6513249,
+        4
+      ],
+      "result": 3,
+      "compile_seconds": 1.1679592060099822,
+      "harfbuzz_median_seconds": 0.00017055148782674223,
+      "iterations": 20,
+      "metrics": {
+        "wires": 453,
+        "gates": 356,
+        "glyphs": 1264,
+        "lookups": 342,
+        "font_bytes": 53236,
+        "gate_groups": 340,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 340,
+        "class_singleton_groups": 340,
+        "gate_subtables": 340,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_pad",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_pad",
+      "inputs": [
+        6513249,
+        6,
+        6
+      ],
+      "result": 18446462598739354209,
+      "compile_seconds": 1.6625208549958188,
+      "harfbuzz_median_seconds": 0.0007144230039557442,
+      "iterations": 20,
+      "metrics": {
+        "wires": 901,
+        "gates": 772,
+        "glyphs": 2576,
+        "lookups": 708,
+        "font_bytes": 114016,
+        "gate_groups": 706,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 706,
+        "class_singleton_groups": 706,
+        "gate_subtables": 706,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_pad_end",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_pad_end",
+      "inputs": [
+        6513249,
+        2,
+        2
+      ],
+      "result": 2,
+      "compile_seconds": 1.9886578930018004,
+      "harfbuzz_median_seconds": 0.0006302790134213865,
+      "iterations": 20,
+      "metrics": {
+        "wires": 861,
+        "gates": 732,
+        "glyphs": 2456,
+        "lookups": 656,
+        "font_bytes": 107112,
+        "gate_groups": 654,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 654,
+        "class_singleton_groups": 654,
+        "gate_subtables": 654,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_concat",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_concat",
+      "inputs": [
+        25185,
+        25699,
+        5
+      ],
+      "result": 1684234849,
+      "compile_seconds": 3.722831471997779,
+      "harfbuzz_median_seconds": 0.0026717294967966154,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1736,
+        "gates": 1575,
+        "glyphs": 5049,
+        "lookups": 1552,
+        "font_bytes": 247764,
+        "gate_groups": 1550,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1550,
+        "class_singleton_groups": 1550,
+        "gate_subtables": 1550,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_checked_string_nconcat",
+      "source": "clang-string-append.ll",
+      "function": "checked_string_nconcat",
+      "inputs": [
+        25185,
+        25699,
+        1,
+        4
+      ],
+      "result": 6513249,
+      "compile_seconds": 5.122302175994264,
+      "harfbuzz_median_seconds": 0.0041884860111167654,
+      "iterations": 20,
+      "metrics": {
+        "wires": 2213,
+        "gates": 2020,
+        "glyphs": 6448,
+        "lookups": 1935,
+        "font_bytes": 313836,
+        "gate_groups": 1933,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1933,
+        "class_singleton_groups": 1933,
+        "gate_subtables": 1933,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-178 executable fonts, paired manifests and benchmark results.
+192 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -233,7 +233,8 @@ tests and further backend work.
 | Vector compaction | `llvm.experimental.vector.compress` at supported fixed integer/pointer types; lane-ordered packing with passthrough suffixes |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
-| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
+| Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
+| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local allocation bases and whole-object sizes |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
@@ -462,6 +463,50 @@ pointer equality; a miss returns null. A search or string length can finish
 before a very large bound. A scan that needs an unavailable byte reports invalid
 memory; it never silently truncates. `memcmp`/`bcmp` additionally validate both
 complete requested spans, even if the first pair differs.
+
+`strchr` and `strrchr` return the first and last matching character pointers,
+respectively, or null on a miss. Both include the terminating NUL in the search,
+convert the character argument to its low byte, and validate the string through
+its terminator. They never search bytes after that terminator.
+
+`strcpy` and `stpcpy` copy through the first NUL. `strncpy` and `stpncpy`
+write exactly the supplied byte count, padding with zeros after a short source;
+if the bound is reached first, no terminator is added. Source bytes after a NUL
+are never inspected, including while padding a larger destination. The complete
+destination span must be live and writable. Overlap between the source bytes
+read and destination bytes written reports `trap.string_overlap`, including
+identical pointers on a nonempty copy and overlap confined to padding.
+`strcpy`/`strncpy` return the original destination; `stpcpy` returns its copied
+terminator; `stpncpy` returns the first padding byte or the destination plus
+the bound when truncated. A zero bounded count performs no memory accesses;
+explicit declaration and call contracts still apply. These operations share
+the existing byte, instruction and gate budgets and diagnose unavailable bytes
+instead of silently truncating. See the Linux man-pages definitions for
+[search](https://man7.org/linux/man-pages/man3/strchr.3.html),
+[copy](https://man7.org/linux/man-pages/man3/strcpy.3.html) and
+[padded copy](https://man7.org/linux/man-pages/man3/strncpy.3.html).
+
+`strcat` and `strncat` first locate the destination's terminating NUL, then
+append source bytes and a new terminator, returning the original destination.
+`strncat`'s count limits source characters; it neither pads to that count nor
+includes the terminator in the count. An early source NUL therefore permits
+a very large count when the actual result fits. Even a zero count requires
+a terminated destination and writes its terminator; it does not read the source.
+Both scans and appended writes retain the ordinary glyph-memory diagnostics.
+See [concatenation](https://man7.org/linux/man-pages/man3/strcat.3.html) and
+[bounded concatenation](https://man7.org/linux/man-pages/man3/strncat.3.html).
+
+The six `__NAME_chk` string variants use the same operations with an additional
+final `i64` destination-size argument. `__strcpy_chk`/`__stpcpy_chk` require
+room for the source and its NUL, `__strncpy_chk`/`__stpncpy_chk` check the entire
+padding count, and `__strcat_chk`/`__strncat_chk` include the existing prefix
+and final terminator. Overflow reports `trap.buffer_overflow` and disables
+all writes of that operation; poison size arguments report undefined behavior.
+The supplied size is an additional check: actual allocation bounds still apply.
+Like the existing fortified memory profile, signatures use `ccc` and 64-bit
+`size_t`; builtin controls, declaration contracts, finite indirect dispatch and
+supplied definitions are retained. No host libc call runs during shaping.
+These entry points follow [glibc fortification](https://sourceware.org/glibc/manual/latest/html_node/Source-Fortification.html).
 
 Comparison results follow the C library contract: `memcmp`, `strcmp` and
 `strncmp` return the unsigned-byte difference at the first mismatch, with the
@@ -1092,6 +1137,55 @@ length loops provide additional independent native references. Eight new fonts
 exercise comparisons, unsigned bytes, pointer-returning searches, terminators,
 bounded lengths and Rust's three-way comparison intrinsic. The C/Rust sources
 use wrapping unsigned results for negative comparison signs.
+
+The six `strings.c` entry points add first/last character positions, copying,
+padding/truncation and end-pointer results. Regenerate their textual fixture:
+
+~~~sh
+clang -O1 -Xclang -disable-lifetime-markers -fno-discard-value-names \
+  -emit-llvm -S languages/llvm/examples/strings.c \
+  -o languages/llvm/examples/clang-strings.ll
+# Serialize with the pinned LLVM parser for a compatible .bc fixture.
+/tmp/llvmfont-env/bin/python - <<'PY'
+from pathlib import Path
+from llvmlite import binding as llvm
+path = Path('languages/llvm/examples/clang-strings.ll')
+with llvm.parse_assembly(path.read_text()) as module:
+    module.verify()
+    path.with_suffix('.bc').write_bytes(module.as_bitcode())
+PY
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_string_last.ttf 0x01020102 2
+# 2
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_string_pad_end.ttf 0x01020102 3
+# 3
+~~~
+
+The checked-in text uses Clang 22.0.0 ROCm at `-O1`; its paired bitcode uses
+LLVM 20.1.8. Disabling frontend lifetime markers avoids Clang 22's changed
+intrinsic signature while retaining real string calls. All computation still
+executes through the existing glyph-memory circuits. Measurements for these
+six fonts are recorded separately in [string-library.json](benchmarks/string-library.json).
+
+`string-append.c` adds eight entry points for concatenation and the six fortified
+string operations. Regenerate `clang-string-append.ll` using the same Clang
+options above, and serialize it to `clang-string-append.bc` with the pinned
+LLVM parser. The destination sizes remain runtime inputs in these examples:
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_checked_string_concat.ttf 0x6261 0x6463 5
+# 1684234849 (the bytes "abcd" and a NUL)
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_checked_string_concat.ttf 0x6261 0x6463 4
+# WasmTrap: buffer_overflow
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/clang_checked_string_pad_end.ttf 0x636261 2 2
+# 2
+~~~
+
+Measurements for these eight fonts are in [string-append.json](benchmarks/string-append.json).
 
 Regenerate the C++ template and inline-variable examples:
 
@@ -2037,3 +2131,41 @@ byte-identical after this compiler change. All 178 fonts also pass browser
 HarfBuzz. Current targeted results are in `benchmarks/validation.json`; the
 previous 3,102-test full-suite report is historical and was not rerun for this
 increment.
+
+String search/copy support adds 116 cases in `tests/test_string_library.py`,
+covering native libc comparisons, text/bitcode, optional optimization, dynamic
+offsets, returned pointers, finite indirect dispatch and supplied custom bodies.
+Diagnostics cover overlap (including padding), invalid/readonly memory,
+unterminated sources, poison bytes, return contracts and resource bounds.
+Clang `strings.c` is checked against a native shared library; its six bundled
+bitcode builds reproduce their text fonts and manifests exactly.
+
+This increment passes 329 targeted Python checks and all 184 browser font tests.
+Eight existing Rust frontend checks skip because `rustc` is unavailable here;
+the checked-in Rust bundles still reproduce and execute in browser HarfBuzz.
+All 184 font/manifest pairs reproduce, and the 178 preceding pairs are unchanged.
+Native shared-object references use PIC and bind supplied function definitions
+locally to avoid ELF libc interposition. The legacy frontend checks use Clang 22
+with lifetime markers disabled for LLVM 20 compatibility; static native
+executable references use non-PIE linking. The full LLVM and shared-backend
+suites were not rerun. Exact commands, environment and JUnit reports are in
+[string-library-validation.json](benchmarks/string-library-validation.json).
+
+Concatenation and fortified strings add 124 cases in `tests/test_string_append.py`.
+Native libc comparisons cover text/bitcode, optional LLVM optimization, returned
+pointers, padding/truncation, zero and enormous source counts, prefix scanning,
+overlap, poison, readonly/invalid memory, builtin controls and finite indirect
+dispatch. Supplied definitions retain their bodies. Native fortified failures
+abort under a signal-catching driver; the corresponding fonts report buffer
+overflow. Tests check exact bounds including terminators, prefixes and padding,
+verify that rejected copies leave the destination unchanged, and ensure that
+truncated concatenation overwrites stale tail bytes with a NUL.
+
+Clang `string-append.c` is checked against a linked native library through `.ll`
+and `.bc`, with optimization on/off. All eight new bitcodes reproduce their
+text fonts and manifests. This increment passes 241 targeted Python checks,
+including the complete 116-case preceding string suite and all-font reproduction,
+plus all 192 browser font tests. All 184 preceding font/manifest pairs remain
+unchanged. The full LLVM and shared-backend suites were not rerun; commands,
+environment and reports are in
+[string-append-validation.json](benchmarks/string-append-validation.json).

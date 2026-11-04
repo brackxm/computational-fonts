@@ -10,6 +10,20 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  clang_string_concat: [[['25185','25699'],'1684234849'],[['0','0'],'0'],[['25185','0'],'25185']],
+  clang_string_nconcat: [[['25185','25699','1'],'6513249'],[['25185','25699','0'],'25185'],[['25185','25699','8'],'1684234849']],
+  clang_checked_string_copy: [[['6513249','4'],'6513249'],[['0','1'],'0']],
+  clang_checked_string_copy_end: [[['6513249','4'],'3'],[['0','1'],'0']],
+  clang_checked_string_pad: [[['6513249','6','6'],'18446462598739354209'],[['0','0','0'],'18446744073709551615']],
+  clang_checked_string_pad_end: [[['6513249','2','2'],'2'],[['6513249','8','8'],'3']],
+  clang_checked_string_concat: [[['25185','25699','5'],'1684234849'],[['25185','0','3'],'25185']],
+  clang_checked_string_nconcat: [[['25185','25699','1','4'],'6513249'],[['25185','25699','0','3'],'25185']],
+  clang_string_first: [[['16908546','2'],'0'],[['16908546','0'],'4'],[['16908546','255'],'256']],
+  clang_string_last: [[['16908546','2'],'2'],[['16908546','0'],'4'],[['16908546','258'],'2']],
+  clang_string_copy: [[['16908546'],'18446742974214832386'],[['0'],'18446744073709551360'],[['18446744073709551615'],'18446744073709551615']],
+  clang_string_copy_end: [[['16908546'],'4'],[['0'],'0'],[['18446744073709551615'],'8']],
+  clang_string_pad: [[['16908546','7'],'18374686479688532226'],[['16908546','0'],'18446744073709551615'],[['0','8'],'0']],
+  clang_string_pad_end: [[['16908546','3'],'3'],[['16908546','8'],'4'],[['0','8'],'0']],
   vp_strided_sum: [[['578437695752307201','1','5','3'],'12'],[['578437695752307201','0','15','4'],'16'],[['18446744073709551615','1','15','0'],'0']],
   clang_strided_sum: [[['578437695752307201','1','5','3'],'12'],[['578437695752307201','0','15','4'],'16'],[['18446744073709551615','1','15','0'],'0']],
   rust_strided_sum: [[['578437695752307201','1','5','3'],'12'],[['578437695752307201','0','15','4'],'16'],[['18446744073709551615','1','15','0'],'0']],
@@ -205,6 +219,11 @@ for (const [name, inputs] of Object.entries(cases)) {
       else assert.equal(results[0].unsigned,expected);
     }
     assert.throws(() => font.invoke(inputs[0][0],false), {name:'IncompleteShaping'});
+    if (name.startsWith('clang_checked_string_')) {
+      const overflowing = [...inputs[0][0]];
+      overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
+      assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
     if (name==='loop') {
       assert.throws(() => font.invoke(['15']), {name:'ExecutionBoundExceeded',message:'block_steps'});
     }
