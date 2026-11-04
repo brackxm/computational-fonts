@@ -17,6 +17,14 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('cpp_nothrow_scalar','clang-nothrow-placement.ll','nothrow_scalar',(3,),6),
+    ('cpp_nothrow_array','clang-nothrow-placement.ll','nothrow_array',(3,),43),
+    ('cpp_nothrow_aligned','clang-nothrow-placement.ll','nothrow_aligned',(3,),6),
+    ('cpp_nothrow_request','clang-nothrow-placement.ll','nothrow_request',(129,),7),
+    ('cpp_placement_local','clang-nothrow-placement.ll','placement_local',(3,),6),
+    ('cpp_placement_reuse','clang-nothrow-placement.ll','placement_reuse',(3,),34),
+    ('llvm_placement_callback','nothrow-placement.ll','placement_callback',(42,1),42),
+    ('llvm_nothrow_alignment','nothrow-placement.ll','nothrow_alignment',(42,64),42),
     ('cpp_new_scalar','clang-new-delete.ll','new_scalar',(3,),6),
     ('cpp_new_array','clang-new-delete.ll','new_array',(3,),43),
     ('cpp_new_values','clang-new-delete.ll','new_values',(10,2),17),
@@ -249,7 +257,7 @@ DEMOS = [
 
 
 def demo_limits(source):
-    if source=='clang-new-delete.ll':
+    if source in ('clang-new-delete.ll','clang-nothrow-placement.ll'):
         return Limits(max_steps=32,max_call_depth=6,max_memory_bytes=256,max_heap_alloc_bytes=128)
     if source in ('clang-destructors.ll','module-destructors.ll','atexit.ll','destructor-dispatch.ll'):
         return Limits(max_steps=32,max_call_depth=6)

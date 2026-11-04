@@ -10,6 +10,14 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  cpp_nothrow_scalar: [[['3'],'6'],[['4294967295'],'4294967294']],
+  cpp_nothrow_array: [[['3'],'43'],[['0'],'10']],
+  cpp_nothrow_aligned: [[['3'],'6'],[['4294967295'],'4294967294']],
+  cpp_nothrow_request: [[['0'],'1'],[['128'],'1'],[['129'],'7'],[['18446744073709551615'],'7']],
+  cpp_placement_local: [[['3'],'6'],[['4294967295'],'4294967294']],
+  cpp_placement_reuse: [[['3'],'34'],[['0'],'1'],[['4294967295'],'4294967286']],
+  llvm_placement_callback: [[['42','1'],'42'],[['4294967295','0'],'4294967295']],
+  llvm_nothrow_alignment: [[['42','64'],'42'],[['42','8589934592'],'7']],
   cpp_new_scalar: [[['3'],'6'],[['0'],'0'],[['4294967295'],'4294967294']],
   cpp_new_array: [[['3'],'43'],[['0'],'10'],[['4294967295'],'4294967295']],
   cpp_new_values: [[['10','2'],'17'],[['10','3'],'4294967285']],
@@ -263,6 +271,14 @@ for (const [name, inputs] of Object.entries(cases)) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
       assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
+    if (name==='llvm_nothrow_alignment') {
+      assert.throws(() => font.invoke(['42','3']), {name:'WasmTrap',message:'undefined_behavior'});
+      assert.equal(font.invoke(['42','64']).results[0].unsigned,'42');
+    }
+    if (name==='cpp_nothrow_request') {
+      assert.equal(font.invoke(['129']).results[0].unsigned,'7');
+      assert.equal(font.invoke(['4']).results[0].unsigned,'1');
     }
     if (name==='llvm_new_access') {
       for (const inputs of [['42','4','0'],['42','0','1']]) {

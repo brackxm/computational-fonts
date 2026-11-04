@@ -1,0 +1,214 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, C++17 -fno-exceptions -fno-rtti -fsized-deallocation -O1 -Xclang -disable-lifetime-markers; paired bitcode serialized by LLVM 20.1.8",
+  "benchmarks": [
+    {
+      "name": "cpp_nothrow_scalar",
+      "source": "clang-nothrow-placement.ll",
+      "function": "nothrow_scalar",
+      "inputs": [
+        3
+      ],
+      "result": 6,
+      "compile_seconds": 0.13677859300514683,
+      "harfbuzz_median_seconds": 8.576505933888257e-06,
+      "iterations": 20,
+      "metrics": {
+        "wires": 70,
+        "gates": 37,
+        "glyphs": 179,
+        "lookups": 36,
+        "font_bytes": 6448,
+        "gate_groups": 34,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 34,
+        "class_singleton_groups": 34,
+        "gate_subtables": 34,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_nothrow_array",
+      "source": "clang-nothrow-placement.ll",
+      "function": "nothrow_array",
+      "inputs": [
+        3
+      ],
+      "result": 43,
+      "compile_seconds": 0.5142890260030981,
+      "harfbuzz_median_seconds": 8.261599577963352e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 248,
+        "gates": 215,
+        "glyphs": 713,
+        "lookups": 127,
+        "font_bytes": 26732,
+        "gate_groups": 125,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 125,
+        "class_singleton_groups": 125,
+        "gate_subtables": 125,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_nothrow_aligned",
+      "source": "clang-nothrow-placement.ll",
+      "function": "nothrow_aligned",
+      "inputs": [
+        3
+      ],
+      "result": 6,
+      "compile_seconds": 0.4294601040019188,
+      "harfbuzz_median_seconds": 8.445989806205034e-06,
+      "iterations": 20,
+      "metrics": {
+        "wires": 70,
+        "gates": 37,
+        "glyphs": 179,
+        "lookups": 36,
+        "font_bytes": 6448,
+        "gate_groups": 34,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 34,
+        "class_singleton_groups": 34,
+        "gate_subtables": 34,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_nothrow_request",
+      "source": "clang-nothrow-placement.ll",
+      "function": "nothrow_request",
+      "inputs": [
+        129
+      ],
+      "result": 7,
+      "compile_seconds": 0.2021705719816964,
+      "harfbuzz_median_seconds": 3.636399924289435e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 184,
+        "gates": 119,
+        "glyphs": 489,
+        "lookups": 104,
+        "font_bytes": 18468,
+        "gate_groups": 102,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 102,
+        "class_singleton_groups": 102,
+        "gate_subtables": 102,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_placement_local",
+      "source": "clang-nothrow-placement.ll",
+      "function": "placement_local",
+      "inputs": [
+        3
+      ],
+      "result": 6,
+      "compile_seconds": 0.10185222199652344,
+      "harfbuzz_median_seconds": 8.225993951782584e-06,
+      "iterations": 20,
+      "metrics": {
+        "wires": 69,
+        "gates": 36,
+        "glyphs": 176,
+        "lookups": 36,
+        "font_bytes": 6400,
+        "gate_groups": 34,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 34,
+        "class_singleton_groups": 34,
+        "gate_subtables": 34,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_placement_reuse",
+      "source": "clang-nothrow-placement.ll",
+      "function": "placement_reuse",
+      "inputs": [
+        3
+      ],
+      "result": 34,
+      "compile_seconds": 0.38325840499601327,
+      "harfbuzz_median_seconds": 8.561101276427507e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 250,
+        "gates": 217,
+        "glyphs": 719,
+        "lookups": 129,
+        "font_bytes": 26820,
+        "gate_groups": 127,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 127,
+        "class_singleton_groups": 127,
+        "gate_subtables": 127,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_placement_callback",
+      "source": "nothrow-placement.ll",
+      "function": "placement_callback",
+      "inputs": [
+        42,
+        1
+      ],
+      "result": 42,
+      "compile_seconds": 0.3178537730127573,
+      "harfbuzz_median_seconds": 3.7400503060780466e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 178,
+        "gates": 113,
+        "glyphs": 471,
+        "lookups": 112,
+        "font_bytes": 18408,
+        "gate_groups": 110,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 110,
+        "class_singleton_groups": 110,
+        "gate_subtables": 110,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_nothrow_alignment",
+      "source": "nothrow-placement.ll",
+      "function": "nothrow_alignment",
+      "inputs": [
+        42,
+        64
+      ],
+      "result": 42,
+      "compile_seconds": 0.6481747120269574,
+      "harfbuzz_median_seconds": 0.00029206099861767143,
+      "iterations": 20,
+      "metrics": {
+        "wires": 591,
+        "gates": 494,
+        "glyphs": 1678,
+        "lookups": 433,
+        "font_bytes": 68912,
+        "gate_groups": 431,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 431,
+        "class_singleton_groups": 431,
+        "gate_subtables": 431,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

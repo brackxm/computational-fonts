@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-228 executable fonts, paired manifests and benchmark results.
+236 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -210,6 +210,7 @@ tests and further backend work.
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
+| Nothrow/placement | Nothrow scalar/array and aligned operators with bounded null failure; imported non-allocating placement new/delete; readonly `std::nothrow` tag |
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
 | Atomic memory | Atomic load/store, integer `atomicrmw`, integer/pointer `cmpxchg`, pointer exchange and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
@@ -250,7 +251,7 @@ Explicitly rejected: external calls/addresses outside the supported library prof
 thread-local, partitioned and non-default-space aliases, ifuncs,
 indirect branches, floating point, scalable vectors, floating-lane vectors,
 integer widths above 128 bits, global declarations without definitions except the
-module's `__dso_handle` token,
+module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/thread-local/absolute-address globals,
 thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
@@ -815,7 +816,7 @@ are serialized from verified text by llvmlite/LLVM 20.1.8.
 
 ### C++ allocation operators
 
-The bounded heap recognizes twelve Itanium ABI declarations with 64-bit
+The bounded heap recognizes twelve ordinary Itanium ABI declarations with 64-bit
 `size_t` and `ccc`: scalar/array `operator new`, ordinary/sized `operator delete`,
 and their `std::align_val_t` forms. LLVM names are `_Znwm`, `_Znam`, `_ZdlPv`,
 `_ZdaPv`, `_ZdlPvm`, `_ZdaPvm`, plus the corresponding `St11align_val_t` suffixes.
@@ -830,8 +831,8 @@ and the C++ allocation/deallocation contracts for
 
 Positive-size requests use `max_heap_alloc_bytes` and the existing memory/gate
 budgets. In-profile requests succeed; oversized requests report
-`limit.heap_alloc_bytes`. Exception throwing, `new_handler` and imported
-nothrow/placement operators remain outside this profile. A zero-size `new`
+`limit.heap_alloc_bytes`. Exception throwing and `new_handler` remain outside
+this profile. Nothrow and placement forms are described below. A zero-size `new`
 returns a unique nonnull identity with zero accessible bytes, reserving one byte
 of circuit capacity; its matching delete remains valid. This differs from the
 C allocation profile's null result for zero bytes.
@@ -876,6 +877,68 @@ python languages/llvm/build.py languages/llvm/examples/clang-new-delete.bc \
   --function new_aligned --max-heap-alloc-bytes 32 -o /tmp/new-aligned.ttf
 python languages/llvm/run.py /tmp/new-aligned.ttf 3
 # 6
+~~~
+
+### Nothrow and placement allocation
+
+Eight additional imported Itanium operators use `const std::nothrow_t&`:
+scalar/array new and delete, with or without `std::align_val_t`. Their LLVM
+names add `RKSt9nothrow_t` to `_Znwm`, `_Znam`, `_ZdlPv`, `_ZdaPv` or their
+aligned forms. A nothrow allocation returns null when its requested size exceeds
+`max_heap_alloc_bytes`, or a valid alignment exceeds the supported 2^32 address
+alignment. These are modeled allocation failures, with no execution-limit flag.
+Zero/non-power-of-two alignment and poison arguments remain undefined behavior.
+Compiler memory, gate and instruction budgets still apply; this does not turn
+all compiler resource failures into null results.
+
+Successful requests use the same storage families as ordinary new, including
+unique nonnull zero-size identities. Either corresponding ordinary or nothrow
+delete can release them. Failure reserves no heap bank and preserves existing
+allocations. No host allocation state, exception unwinding or `new_handler` is
+consulted. These rules implement a bounded allocator consistent with the
+[C++ nothrow contract](https://eel.is/c++draft/new.delete.single); native tests
+compare successes and genuine `SIZE_MAX` failures, while smaller configured
+capacity failures are checked against the explicit font model.
+
+The standard external `_ZSt7nothrow` object is accepted as `i8` or a one-field
+`{ i8 }` tag, including Clang's `external global` spelling. Its ABI storage size must be exactly one byte. It becomes one readonly
+zero byte in module storage, with ordinary address-space/linkage restrictions.
+It does not expose a host-library address. Supplied definitions retain their
+initializer. Other external globals still require existing supported imports.
+
+The four non-allocating placement declarations are `_ZnwmPv`, `_ZnamPv`,
+`_ZdlPvS_` and `_ZdaPvS_`. Placement new returns the supplied pointer with its
+allocation authority and byte offset; placement delete performs no deallocation.
+They neither create storage nor establish authority for raw integer addresses.
+Subsequent constructors, destructor calls and memory accesses use the existing
+LLVM lowering and bounds/lifetime checks. These operations follow the
+[standard non-allocating forms](https://eel.is/c++draft/new.delete.placement).
+Both pointer models and finite indirect calls are supported. Standard `<new>`
+inline definitions also execute normally and can disappear during optimization.
+
+Manifests expose `cxx_nothrow_model: "bounded-null-failure-v1"`,
+`cxx_nothrow_object: "module-local-tag-v1"`, and/or
+`cxx_placement_model: "nonallocating-identity-v1"` when those imports remain.
+The preceding C/C++ heap profiles and font bundles keep their existing format.
+
+`nothrow-placement.cpp` contains six real `<new>` frontend examples: scalar,
+array and aligned construction, recoverable allocation failure, placement in
+local storage, and destruction/reconstruction in existing heap storage.
+`nothrow-placement.ll` adds imported placement callbacks and dynamic nothrow
+alignment. The eight font/manifest pairs reproduce from the two bitcode modules;
+measurements are in [nothrow-placement.json](benchmarks/nothrow-placement.json).
+Generate C++ text with `-std=c++17 -O1 -fno-exceptions -fno-rtti
+-fsized-deallocation -fno-discard-value-names -S -emit-llvm`, adding this host's
+`-Xclang -disable-lifetime-markers` for LLVM 20 compatibility. Paired bitcode is
+serialized from verified text by llvmlite/LLVM 20.1.8.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-nothrow-placement.bc \
+  --function nothrow_request -o /tmp/nothrow-request.ttf
+python languages/llvm/run.py /tmp/nothrow-request.ttf 17
+# 7: allocation failed beyond the default 16-byte per-request capacity
+python languages/llvm/run.py /tmp/nothrow-request.ttf 4
+# 1: allocation succeeded
 ~~~
 
 By default, pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
@@ -2507,3 +2570,20 @@ preceding pairs are unchanged, and all nine new bitcode entry points reproduce
 their text bundles. The full LLVM and shared-backend suites were not rerun.
 Commands, environment, test selections and JUnit reports are in
 [new-delete-validation.json](benchmarks/new-delete-validation.json).
+
+Nothrow and placement validation adds 151 checks in
+`tests/test_nothrow_placement.py`: imported ABI variants, ordinary/nothrow
+delete compatibility, null failure, zero-size success, readonly and custom-layout
+tag imports, poisoned/invalid arguments, resource boundaries, family checks,
+placement callbacks, preserved allocation authority and interior offsets, and
+unchanged heap lifetime after placement delete. Native placement references
+use the actual standard `<new>` inline operators. Eight frontend combinations
+of `-O0`/`-O1`, text/bitcode and font optimization compare six C++ entry functions
+with native libraries.
+
+This increment passes 551 distinct targeted Python checks without skips and all
+236 browser font tests. All 236 font/manifest pairs reproduce, the 228 preceding
+pairs are unchanged, and all eight new bitcode entry points reproduce their
+text bundles. The full LLVM and shared-backend suites were not rerun. Commands,
+environment, selections and JUnit reports are in
+[nothrow-placement-validation.json](benchmarks/nothrow-placement-validation.json).

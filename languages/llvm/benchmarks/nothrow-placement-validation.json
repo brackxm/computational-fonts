@@ -1,0 +1,76 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "90537e5ae003434cd84bedf887a0e77918a1abd4",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm; C++17 <new>, -O0/-O1 -fno-exceptions -fno-rtti -fsized-deallocation, text/bitcode, font optimization on/off.",
+  "native_setup": "Temporary compiler wrappers disable LLVM 22 lifetime markers for the pinned LLVM 20 parser. Native LLVM references link libstdc++ (libc++ on Darwin); placement symbol references come from real <new> inline definitions forced into a C++ object by taking their addresses. Frontend references are Clang C++ shared libraries. System HarfBuzz is 13.2.1; browser tests use bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_nothrow_placement.py -k \"not frontend_native\"",
+      "passed": 143,
+      "skipped": 0,
+      "seconds": 20.248,
+      "junit": "nothrow-placement.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_nothrow_placement.py -k frontend_native",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 21.467,
+      "junit": "nothrow-placement-frontend.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_new_delete.py languages/llvm/tests/test_heap.py languages/llvm/tests/test_pointer_casts.py languages/llvm/tests/test_destructors.py -k \"not clang_new_delete_frontend_native and not dynamic_array\"",
+      "passed": 399,
+      "skipped": 0,
+      "seconds": 204.499,
+      "junit": "nothrow-placement-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 344.166,
+      "junit": "nothrow-placement-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 236,
+      "skipped": 0,
+      "seconds": 2.043
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-nothrow-placement.bc --function nothrow_request -o /tmp/nothrow-request.ttf; python languages/llvm/run.py /tmp/nothrow-request.ttf 17; python languages/llvm/run.py /tmp/nothrow-request.ttf 4",
+      "results": [
+        7,
+        1
+      ]
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 151,
+  "unique_python_passes": 551,
+  "skipped": 0,
+  "new_fonts": 8,
+  "total_fonts": 236,
+  "preceding_font_manifest_pairs_unchanged": 228,
+  "notes": [
+    "Eight Itanium size_t64 nothrow operator declarations are added: scalar/array and aligned allocation plus their corresponding nothrow deallocators. Existing ordinary deletes and matching nothrow deletes share storage families. Four non-allocating placement declarations return the supplied pointer or perform no deallocation. Both pointer models and finite indirect callbacks are supported.",
+    "Nothrow requests beyond max_heap_alloc_bytes or valid alignment beyond 2^32 return null without reserving a heap bank or changing earlier storage. Positive in-profile requests succeed; zero-size requests retain unique nonnull identities. Invalid alignments, poison and mismatched deletes retain diagnostics. Overall compile-time memory/gate/instruction limits remain limits, independently of this modeled allocation-failure policy.",
+    "The external _ZSt7nothrow tag accepts i8 or a one-field {i8} type only when its ABI size is exactly one byte, with ordinary external/default-space storage. It is represented by readonly zero storage in the module, not a host-library address. Defined objects retain their own initializer; other unsupported external objects remain rejected.",
+    "151 new checks include eight matching nothrow/ordinary delete combinations through text/bitcode, both pointer models and optional optimization; full-width SIZE_MAX native failures; configured size/alignment failures; zero-size success; preservation of previous allocations; readonly/invalid/custom-layout tag imports; poison; family/builtin/signature controls; pointer authority and interior-offset preservation; placement callbacks and heap lifetime preservation; and eight bitcode reproductions.",
+    "Eight frontend combinations of O0/O1, text/bitcode and font optimization compare six actual <new> entry functions against native C++ libraries. Examples cover nothrow scalar/array/aligned construction, recoverable failure, stack placement, and explicit destruction/reconstruction in allocated storage. Native success comparisons stay within the configured capacity; native SIZE_MAX failures are also checked. Smaller profile-only failures are tested against the explicit bounded model.",
+    "551 distinct Python checks pass with no skips: 151 new cases, 399 preceding C++/heap/pointer/destructor regressions, and all-font reproduction. All 236 fonts pass browser HarfBuzz, including normal null failure followed by success and invalid-alignment traps followed by fresh calls. All 236 text fixtures reproduce bundled fonts/manifests; all 228 preceding pairs are unchanged. The eight new bitcode entries reproduce text bundles and have twenty warmed native HarfBuzz samples in nothrow-placement.json.",
+    "The complete LLVM and shared-backend suites were not rerun. This increment follows 90537e5 on the existing branch based on origin/master commit 8c1d735."
+  ]
+}

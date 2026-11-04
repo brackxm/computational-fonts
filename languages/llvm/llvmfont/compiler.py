@@ -312,15 +312,23 @@ DESTRUCTOR_LIBRARY = {'__cxa_atexit':('i32',('ptr','ptr','ptr')),
 TERMINATION_LIBRARY = {'abort'}
 HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
                 'realloc':('ptr',('ptr','i64')), 'free':('void',('ptr',))}
-# Itanium ABI, 64-bit size_t. Values describe (allocate, array, sized, aligned).
+# Itanium ABI, 64-bit size_t: (allocate, array, sized, aligned, nothrow).
 CXX_HEAP = {
-    '_Znwm':(True,False,False,False), '_Znam':(True,True,False,False),
-    '_ZdlPv':(False,False,False,False), '_ZdaPv':(False,True,False,False),
-    '_ZdlPvm':(False,False,True,False), '_ZdaPvm':(False,True,True,False),
-    '_ZnwmSt11align_val_t':(True,False,False,True), '_ZnamSt11align_val_t':(True,True,False,True),
-    '_ZdlPvSt11align_val_t':(False,False,False,True), '_ZdaPvSt11align_val_t':(False,True,False,True),
-    '_ZdlPvmSt11align_val_t':(False,False,True,True), '_ZdaPvmSt11align_val_t':(False,True,True,True),
+    '_Znwm':(True,False,False,False,False), '_Znam':(True,True,False,False,False),
+    '_ZdlPv':(False,False,False,False,False), '_ZdaPv':(False,True,False,False,False),
+    '_ZdlPvm':(False,False,True,False,False), '_ZdaPvm':(False,True,True,False,False),
+    '_ZnwmSt11align_val_t':(True,False,False,True,False), '_ZnamSt11align_val_t':(True,True,False,True,False),
+    '_ZdlPvSt11align_val_t':(False,False,False,True,False), '_ZdaPvSt11align_val_t':(False,True,False,True,False),
+    '_ZdlPvmSt11align_val_t':(False,False,True,True,False), '_ZdaPvmSt11align_val_t':(False,True,True,True,False),
+    '_ZnwmRKSt9nothrow_t':(True,False,False,False,True), '_ZnamRKSt9nothrow_t':(True,True,False,False,True),
+    '_ZnwmSt11align_val_tRKSt9nothrow_t':(True,False,False,True,True),
+    '_ZnamSt11align_val_tRKSt9nothrow_t':(True,True,False,True,True),
+    '_ZdlPvRKSt9nothrow_t':(False,False,False,False,True), '_ZdaPvRKSt9nothrow_t':(False,True,False,False,True),
+    '_ZdlPvSt11align_val_tRKSt9nothrow_t':(False,False,False,True,True),
+    '_ZdaPvSt11align_val_tRKSt9nothrow_t':(False,True,False,True,True),
 }
+CXX_PLACEMENT = {'_ZnwmPv':('ptr',('i64','ptr')), '_ZnamPv':('ptr',('i64','ptr')),
+                 '_ZdlPvS_':('void',('ptr','ptr')), '_ZdaPvS_':('void',('ptr','ptr'))}
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
@@ -328,9 +336,10 @@ LIBRARY_SIGNATURES = {
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
     **DESTRUCTOR_LIBRARY,
     **HEAP_LIBRARY,
+    **CXX_PLACEMENT,
     **{name:('ptr' if allocate else 'void',
-             (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned)
-       for name,(allocate,array,sized,aligned) in CXX_HEAP.items()},
+             (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned+('ptr',)*nothrow)
+       for name,(allocate,array,sized,aligned,nothrow) in CXX_HEAP.items()},
     **{name:('void',()) for name in TERMINATION_LIBRARY},
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
@@ -449,6 +458,9 @@ class Lowering:
         self.heap_runtime_used = False
         self.cxx_allocations = {}
         self.cxx_heap_used = False
+        self.cxx_nothrow_used = False
+        self.cxx_nothrow_object_used = False
+        self.cxx_placement_used = False
         self.atomic_memory_used = False
         self.cxx_guards_used = False
         self.fixed_point_used = False
@@ -1067,6 +1079,19 @@ class Lowering:
         if len(self.global_initializing)>=64: raise ResourceLimit('global initializer graph exceeds depth 64')
         if name not in self.globals: raise LLVMError(f'unsupported global/function reference: {symbol_spelling(name)}')
         global_value = self.globals[name]
+        if name=='_ZSt7nothrow' and global_value.is_declaration:
+            typ = global_value.global_value_type
+            byte_tag = str(typ)=='i8' or (typ.is_struct and len(list(typ.elements))==1 and
+                                        str(next(iter(typ.elements)))=='i8')
+            if (not byte_tag or self.layout.get_abi_size(typ)!=1 or global_value.linkage.name!='external' or
+                    re.search(r'\b(?:thread_local|addrspace|externally_initialized)\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('std::nothrow must be an ordinary external one-byte tag declaration')
+            pointer = self.allocate_bytes(1)
+            self.readonly.add(self.c.known(pointer.object))
+            self.global_pointers[name] = pointer
+            self.cxx_nothrow_object_used = True
+            return pointer
         if name=='__dso_handle' and global_value.is_declaration:
             if (str(global_value.global_value_type)!='i8' or global_value.linkage.name!='external' or
                     re.search(r'\b(?:thread_local|addrspace|externally_initialized)\b',syntax_text(str(global_value))) or
@@ -1966,6 +1991,11 @@ class Lowering:
             self.check_library_signature(function,inst,'C++ allocation calls require the Itanium size_t64 ccc signature')
             self.check_builtin_control(inst,function,'C++ allocation')
             self.heap_runtime_used = self.cxx_heap_used = True
+            if CXX_HEAP[name][-1]: self.cxx_nothrow_used = True
+        elif name in CXX_PLACEMENT:
+            self.check_library_signature(function,inst,'placement calls require the Itanium size_t64 ccc signature')
+            self.check_builtin_control(inst,function,'C++ placement')
+            self.cxx_placement_used = True
         elif name in DESTRUCTOR_LIBRARY:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
             self.check_builtin_control(inst,function,'destructor runtime')
@@ -2354,9 +2384,10 @@ class Lowering:
         args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
                 for value,parameter in zip(args,function.arguments)]
         self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
-        allocate,array,sized,aligned = CXX_HEAP[self.symbol_key(function)]
+        allocate,array,sized,aligned,nothrow = CXX_HEAP[self.symbol_key(function)]
+        if nothrow: self.cxx_nothrow_used = True
         null = Pointer(c.const(0,32),c.const(0,64))
-        alignment = args[-1].value if aligned else None
+        alignment = args[-2 if nothrow else -1].value if aligned else None
         if allocate:
             size = args[0].value
             valid_align = 1
@@ -2365,10 +2396,10 @@ class Lowering:
                 power = c.AND(c.nonzero(alignment),c.NOT(c.nonzero(c.bitwise('and',alignment,previous))))
                 excessive = c.lt(c.const(1<<32,64),alignment)
                 self.flag('trap.undefined_behavior',c.NOT(power),active)
-                self.flag('limit.heap_alignment',c.AND(power,excessive),active)
+                if not nothrow: self.flag('limit.heap_alignment',c.AND(power,excessive),active)
                 valid_align = c.AND(power,c.NOT(excessive))
             too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
-            self.flag('limit.heap_alloc_bytes',too_large,active)
+            if not nothrow: self.flag('limit.heap_alloc_bytes',too_large,active)
             success = c.AND(active,c.AND(valid_align,c.NOT(too_large)))
             result = null
             if success!=0:
@@ -2397,6 +2428,15 @@ class Lowering:
         for identity,hit in hits:
             self.alive[identity] = c.AND(self.alive[identity],c.NOT(c.AND(active,hit)))
         return ()
+
+    def cxx_placement(self, function, args, active):
+        self.cxx_placement_used = True
+        args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
+        if LIBRARY_SIGNATURES[self.symbol_key(function)][0]=='void': return ()
+        header = self.function_header(function)
+        return self.call_argument(args[1],header[:callee_span(header)[0]],active)
 
     def allocate_bytes(self, size, alive=1):
         self.reserve_memory(size)
@@ -2876,6 +2916,7 @@ class Lowering:
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in CXX_HEAP: return self.cxx_heap(function,args,active)
+            if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth)
@@ -3300,6 +3341,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.heap_runtime_used else {}),
                     **({'cxx_allocation_model':'itanium-heap-v1','cxx_new_zero_size':'unique-nonnull',
                         'cxx_max_alignment':1<<32} if lowering.cxx_heap_used else {}),
+                    **({'cxx_nothrow_model':'bounded-null-failure-v1'} if lowering.cxx_nothrow_used else {}),
+                    **({'cxx_nothrow_object':'module-local-tag-v1'} if lowering.cxx_nothrow_object_used else {}),
+                    **({'cxx_placement_model':'nonallocating-identity-v1'} if lowering.cxx_placement_used else {}),
                     **({'cxx_guard_runtime':'single-thread-guard64'} if lowering.cxx_guards_used else {}),
                     **({'fixed_point_model':'scaled-integer-v1'} if lowering.fixed_point_used else {}),
                     **({'termination_model':'trap-stops-shape-v1','terminating_calls':sorted(lowering.terminators_used)}
