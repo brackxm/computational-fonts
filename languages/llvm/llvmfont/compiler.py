@@ -215,7 +215,14 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 
 
+def vp_memory_parts(name):
+    parts = name.split('.')
+    strided = parts[1]=='experimental'
+    return parts[4 if strided else 2],parts[5 if strided else 3],strided
+
+
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
@@ -1586,26 +1593,27 @@ class Lowering:
         return Scalar(result,poison)
 
     def check_vp_memory(self, inst, name, operands, definition):
-        op = name.split('.')[2]
+        op,_,strided = vp_memory_parts(name)
         typ = inst.type if op in ('load','gather') else operands[0].type
         element = vector_elements(typ)[0]
         width = 64 if element.is_pointer else integer_width(element)
-        if op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
+        if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
             raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128 or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP memory intrinsic')
         pointer_index = 0 if op in ('load','gather') else 1
+        if strided: integer_width(operands[pointer_index+1].type)
         declaration_attrs = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
         aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration_attrs))]
-        self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if op in ('gather','scatter') else typ)
+        self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if strided or op in ('gather','scatter') else typ)
 
     def vp_memory(self, name, args, active):
         """VP memory is masked memory with a finite, checked length predicate."""
         c = self.c
-        op = name.split('.')[2]
-        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|p0)',name.split('.')[3])
+        op,shape,strided = vp_memory_parts(name)
+        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|p0)',shape)
         count = int(shape[1]);element = self.typed_source('ptr' if shape[2]=='p0' else shape[2])
         mask,evl,alignment = args[-3:]
         self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
@@ -1617,6 +1625,25 @@ class Lowering:
             self.flag('trap.unsupported_poison_vp_control',condition.poison,c.AND(active,within))
             on = c.AND(within,c.AND(c.NOT(condition.poison),condition.value.bits[0]))
             enabled.append(Scalar(Value((on,))))
+        if strided:
+            pointer_index = 0 if op=='load' else 1
+            pointer,stride = args[pointer_index:pointer_index+2]
+            accessing = 0
+            for condition in enabled: accessing = c.OR(accessing,condition.value.bits[0])
+            accessing = c.AND(active,accessing)
+            self.flag('trap.unsupported_poison_vp_stride',stride.poison,accessing)
+            active = c.AND(active,c.NOT(stride.poison))
+            # Alignment describes the base, not every strided address. A byte
+            # stride can reduce the alignment of later lanes to one byte.
+            align = c.known(alignment.value)
+            misaligned = c.nonzero(Value(pointer.offset.bits[:align.bit_length()-1]))
+            self.flag('trap.invalid_memory',misaligned,accessing)
+            step = self.resize(stride.value,64,True)
+            addresses = tuple(Pointer(pointer.object,c.add(pointer.offset,c.mul(step,c.const(i,64))),
+                                      c.OR(pointer.poison,stride.poison)) for i in range(count))
+            args = [addresses] if op=='load' else [args[0],addresses]
+            op = 'gather' if op=='load' else 'scatter'
+            alignment = Scalar(c.const(1,64))
         # Explicit promises also poison misaligned pointers at the call. With
         # no alignment attribute, LLVM uses vector ABI alignment for contiguous
         # accesses and scalar ABI alignment for indexed accesses.

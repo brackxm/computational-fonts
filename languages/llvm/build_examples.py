@@ -186,6 +186,15 @@ DEMOS = [
     ('rust_vp_mem_tail','rust-vp-memory.ll','rust_tail_sum',(0x04030201,5,3),4),
     ('rust_vp_mem_scatter','rust-vp-memory.ll','rust_scatter_word',(0x04030201,0x01010101,15,4),1024),
     ('rust_vp_mem_call','rust-vp-memory.ll','rust_gathered_call',(10,0x00010203,15,4,1),13),
+    ('vp_strided_sum','vp-strided.ll','vp_strided_sum',(0x0807060504030201,1,5,3),12),
+    ('vp_strided_store','vp-strided.ll','vp_strided_store',(0x04030201,2,15,4),1024),
+    ('vp_strided_call','vp-strided.ll','vp_strided_call',(10,1,1),13),
+    ('clang_strided_sum','clang-vp-strided.ll','strided_sum',(0x0807060504030201,1,5,3),12),
+    ('clang_strided_store','clang-vp-strided.ll','strided_store',(0x04030201,2,15,4),1024),
+    ('clang_strided_call','clang-vp-strided.ll','strided_call',(10,1,1),13),
+    ('rust_strided_sum','rust-vp-strided.ll','rust_strided_sum',(0x0807060504030201,1,5,3),12),
+    ('rust_strided_store','rust-vp-strided.ll','rust_strided_store',(0x04030201,2,15,4),1024),
+    ('rust_strided_call','rust-vp-strided.ll','rust_strided_call',(10,1,1),13),
 ]
 
 

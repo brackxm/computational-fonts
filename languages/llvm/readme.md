@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-169 executable fonts, paired manifests and benchmark results.
+178 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -229,6 +229,7 @@ tests and further backend work.
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128 or pointers, default address space, no scalar allocation padding |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128 or default-space pointers; guarded scalar accesses, including odd widths and padded scalar stride |
+| Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer/pointer vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
 | Vector compaction | `llvm.experimental.vector.compress` at supported fixed integer/pointer types; lane-ordered packing with passthrough suffixes |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
@@ -1446,7 +1447,7 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector VP subset supports 48 intrinsic families, with 1–16 lanes of
+The fixed-vector VP subset supports 50 intrinsic families, with 1–16 lanes of
 i1–i128 integers:
 
 | VP family | Supported operations after `llvm.vp.` |
@@ -1458,6 +1459,9 @@ i1–i128 integers:
 | Reduction | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Selection | `select` and `merge`, also for internal default-space pointer vectors |
 | Memory | `load`, `store`, `gather`, `scatter`, including typed pointer payloads |
+
+The two additional families are `llvm.experimental.vp.strided.load/store`,
+described below; their names use the experimental prefix.
 
 Ordinary VP arithmetic, casts and comparisons produce poison on disabled
 lanes. Only lanes selected by both the mask and explicit vector length execute;
@@ -1541,7 +1545,7 @@ calls. Aliasing scatter lanes execute in ascending lane order; the last enabled
 lane wins. Existing bounds, lifetime, readonly and poison checks remain in force
 for enabled accesses. Length/control-poison diagnostics match the arithmetic
 VP profile. Contiguous odd/sub-byte layouts, other address spaces, FP/scalable
-vectors, VP strided/atomic/volatile forms and other unlisted intrinsics remain
+vectors, VP atomic/volatile forms and other unlisted intrinsics remain
 outside this subset.
 
 `vp-memory.ll` demonstrates a tail sum from a masked load, overlapping byte
@@ -1578,7 +1582,68 @@ PYCODE
 ~~~
 
 Font rebuilding uses checked-in IR and needs neither frontend installed.
-The example builder validates outputs, rebuilds 169 fonts/manifests, writes
+Strided VP memory follows the
+[LLVM 20 strided load/store contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vp-strided-load-intrinsic).
+Both operations share the mask/length checks, typed pointer payloads and
+bounded memory backend used by VP gather/scatter. Lane `i` accesses the byte
+address `base + i * stride`. Strides are signed integers of i1–i128, sign
+extended or truncated to the supported 64-bit pointer index width. Arithmetic
+wraps at that width, as ordinary non-inbounds byte GEP arithmetic does.
+Negative strides traverse backward; zero strides broadcast loads or make the
+last enabled stored lane win. Partially overlapping stores also run in lane
+order. Scalar i1–i128 and default-space pointer elements are supported, including
+odd scalar storage widths; these are scalar accesses, not packed vector loads.
+
+Only lanes enabled by both controls access memory. Disabled load results are
+poison and must be selected away or frozen before being returned. A base
+`align` promise applies to the base pointer; later addresses may be less aligned
+because of the stride. Without a promise, the base uses scalar ABI alignment.
+Bounds, lifetimes, readonly storage and pointer representation checks apply to
+enabled accesses. A poison stride with an enabled lane produces
+`trap.unsupported_poison_vp_stride`; an empty operation ignores it unless an
+explicit `noundef` contract applies. FP/scalable lanes, other address spaces and
+unsupported ABI attributes remain rejected. Wide dynamic byte-addressed stores
+can exceed the explicit circuit budget; naturally aligned address calculations
+often reduce the generated circuit substantially.
+
+`vp-strided.ll` contains runtime reverse/interleaved byte traversal, zero-stride
+overlapping stores, and reverse traversal of a function-pointer table followed
+by an indirect call. `vp-strided.c/.rs` implement independent scalar versions.
+The nine new fonts use 64-byte memory budgets. Generate their frontend IR with:
+
+~~~sh
+clang -O2 -emit-llvm -S languages/llvm/examples/vp-strided.c \
+  -o languages/llvm/examples/clang-vp-strided.ll
+clang -O2 -emit-llvm -c languages/llvm/examples/vp-strided.c \
+  -o languages/llvm/examples/clang-vp-strided.bc
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-ir languages/llvm/examples/vp-strided.rs \
+  -o languages/llvm/examples/rust-vp-strided.ll
+rustc --edition=2021 --crate-type=lib -C opt-level=2 -C panic=abort \
+  --emit=llvm-bc languages/llvm/examples/vp-strided.rs \
+  -o languages/llvm/examples/rust-vp-strided.bc
+~~~
+
+The hand-written `.bc` is assembled from its `.ll` with llvmlite, as in the VP
+memory build above. Native tests use ordinary, branch-guarded scalar loads and
+stores because LLVM 20's ARM backend cannot select the strided intrinsics
+directly. Independent native C and Rust libraries check all three program
+versions across masks, lengths and runtime modes, for text and bitcode inputs,
+with optional LLVM optimization enabled and disabled.
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vp_strided_sum.ttf 0x0807060504030201 1 5 3
+# 12: backward lanes zero and two read bytes eight and four.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vp_strided_store.ttf 0x04030201 2 15 4
+# 1024: all four lanes write byte one; the final byte is four.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/vp_strided_call.ttf 10 1 1
+# 13: reverse-table slot one selects xor7.
+~~~
+
+The example builder validates outputs, rebuilds 178 fonts/manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -1587,10 +1652,16 @@ flag handling cannot change font bytes or manifests through set iteration order.
 
 ## Validation
 
+The font packing checks additionally require the FontTools WOFF dependencies
+(including Brotli). Install `fontbuild/requirements.txt` into the same
+environment used for LLVM validation before running `fontbuild/tests`.
+
 ~~~sh
+/tmp/llvmfont-env/bin/python -m pip install -r fontbuild/requirements.txt
 /tmp/llvmfont-env/bin/python -m pytest languages/llvm/tests -q
 /tmp/llvmfont-env/bin/python -m pytest \
   languages/shared/tests languages/verilog/tests languages/wasm/tests -q
+/tmp/llvmfont-env/bin/python -m pytest fontbuild/tests -q
 node --test languages/wasm/tests/test_playground.mjs \
   languages/verilog/tests/test_playground.mjs
 node --test languages/llvm/tests/test_harfbuzzjs.mjs
@@ -1686,7 +1757,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 169 bundled fonts also execute in the independent browser HarfBuzz build
+The 178 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -1937,8 +2008,8 @@ provenance; malformed/unimplemented layouts and ABI forms reject explicitly.
 Clang/Rust -O2 .ll/.bc programs and the hand-written VP implementations match
 native shared libraries with font optimization both off and on. Native execution
 excludes undefined memory accesses. All 160 preceding font/manifest pairs are
-unchanged; current measurements cover 169 fonts. Current targeted validation is
-recorded separately from the historical full LLVM run.
+unchanged; measurements at that stage covered 169 fonts. That increment's
+targeted validation is recorded separately from the historical full LLVM run.
 
 
 Review fixes add 40 native regression cases in `tests/test_review_fixes.py`.
@@ -1948,3 +2019,21 @@ text/bitcode and optional optimization, plus rejection of sub-byte/odd-bit
 vector-lane GEPs before LLVM passes. The existing 169 font/manifest pairs remain
 unchanged. `benchmarks/review-fixes.xml` records the focused run; the review's
 complete LLVM suite is recorded separately in `benchmarks/review-junit.xml`.
+
+
+Strided VP memory adds 99 cases in `tests/test_vp_strided.py`. Reduced-width
+matrix tests cover every four-lane mask, lengths 0–4, forward/reverse/broadcast
+addresses and enabled out-of-bounds accesses. Scalar strides span i1/i3/i8/i32/
+i64/i128, including pointer-width wrapping. Further native cases check odd and
+wide payloads, high bits/random values, base alignment, partial-byte store
+overlap, typed pointer stores/loads, callback tables and fresh mutable memory.
+Poison masks, lengths, strides and data, empty operations, readonly memory,
+explicit `noundef`, unsupported ABI attributes and resource limits are checked.
+Clang/Rust native libraries check all three program versions through `.ll` and
+`.bc`, with optimization on/off. Nine bundled bitcodes reproduce their fonts.
+The 192 preceding VP memory/GEP regressions pass. All 178 font/manifest bundles
+were rebuilt and checked with native HarfBuzz; the 169 preceding pairs remain
+byte-identical after this compiler change. All 178 fonts also pass browser
+HarfBuzz. Current targeted results are in `benchmarks/validation.json`; the
+previous 3,102-test full-suite report is historical and was not rerun for this
+increment.

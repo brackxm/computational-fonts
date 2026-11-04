@@ -1,13 +1,66 @@
 {
-  "recorded_on": "2026-11-03",
+  "recorded_on": "2026-11-04",
   "checks": [
+    {
+      "command": "python -m pytest languages/llvm/tests/test_vp_strided.py -q -x -k masks_lengths_bounds_and_overlap",
+      "passed": 28,
+      "skipped": 0,
+      "seconds": 1361.138,
+      "junit": "vp-strided-memory.xml"
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_vp_strided.py -q -x -k \"not masks_lengths_bounds_and_overlap and not bundled_strided and not high_bits\"",
+      "passed": 56,
+      "skipped": 0,
+      "seconds": 786.124,
+      "junit": "vp-strided-review.xml"
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_vp_strided.py -q -x -k \"bundled_strided or high_bits\"",
+      "passed": 15,
+      "skipped": 0,
+      "seconds": 328.05,
+      "junit": "vp-strided-reproduction.xml"
+    },
+    {
+      "command": "python -m pytest languages/llvm/tests/test_vp_memory.py languages/llvm/tests/test_review_fixes.py -q -x",
+      "passed": 192,
+      "skipped": 0,
+      "seconds": 1529.104,
+      "junit": "vp-strided-regression.xml"
+    },
+    {
+      "setup": "python -m pip install -r languages/llvm/requirements.txt -r fontbuild/requirements.txt",
+      "command": "python -m pytest languages/shared/tests languages/verilog/tests fontbuild/tests -q -x",
+      "passed": 391,
+      "skipped": 216,
+      "seconds": 346.025,
+      "junit": "vp-strided-backends.xml"
+    },
+    {
+      "command": "node --test --test-reporter=tap languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 178,
+      "skipped": 0,
+      "seconds": 12.986
+    },
+    {
+      "command": "python languages/llvm/build_examples.py --iterations 20",
+      "result": "passed",
+      "fonts": 178,
+      "notes": "Rebuilt all 178 font/manifest pairs using the rebased bounded and native layout packing. All 169 preceding pairs remain byte-identical to 095a59f. Every example result was checked through native HarfBuzz before 20 warmed shaping samples."
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    },
     {
       "command": "PYTHONHASHSEED=1 RUSTC=<rust-1.90.0>/bin/rustc python -m pytest languages/llvm/tests -q -x --junitxml=languages/llvm/benchmarks/review-junit.xml",
       "passed": 3102,
       "skipped": 0,
       "seconds": 1902.149,
       "junit": "review-junit.xml",
-      "notes": "Full LLVM suite on the final reviewed compiler. Includes all preceding integer, SSA/CFG, memory, pointer, ABI, frontend, intrinsic, vector/VP, atomic, library, ODR, constructor, C++ guard and runtime-check cases plus 40 new review regressions. Fixes vector-element GEP scaling to use packed store size instead of scalar allocation size; array/object strides retain ABI allocation size. Rejects non-byte-addressable vector-lane GEPs before optional LLVM optimization. A native LLVM 20 InstCombine reproducer independently folds an over-aligned vector lane load to the wrong lane; the compiler now skips its optional LLVM pipeline for affected source graphs and records optimization_skipped reason overaligned-vector-gep, while circuit folding/sharing remain enabled. Tests cover i24/i40/i48/i56/i72/i120 loads/stores, nested arrays/structs, constant relocations, over-aligned integers and pointers, .ll/.bc and requested optimization. Native unoptimized LLVM is the oracle for the upstream optimizer issue. All 169 font/manifest pairs reproduce byte-for-byte in this full run; bundled bitcodes and native Clang/Rust/C++ programs match. No commit or push was performed."
+      "notes": "Full LLVM suite on the final reviewed compiler. Includes all preceding integer, SSA/CFG, memory, pointer, ABI, frontend, intrinsic, vector/VP, atomic, library, ODR, constructor, C++ guard and runtime-check cases plus 40 new review regressions. Fixes vector-element GEP scaling to use packed store size instead of scalar allocation size; array/object strides retain ABI allocation size. Rejects non-byte-addressable vector-lane GEPs before optional LLVM optimization. A native LLVM 20 InstCombine reproducer independently folds an over-aligned vector lane load to the wrong lane; the compiler now skips its optional LLVM pipeline for affected source graphs and records optimization_skipped reason overaligned-vector-gep, while circuit folding/sharing remain enabled. Tests cover i24/i40/i48/i56/i72/i120 loads/stores, nested arrays/structs, constant relocations, over-aligned integers and pointers, .ll/.bc and requested optimization. Native unoptimized LLVM is the oracle for the upstream optimizer issue. All 169 font/manifest pairs reproduce byte-for-byte in this full run; bundled bitcodes and native Clang/Rust/C++ programs match. No commit or push was performed.",
+      "scope": "historical-full-suite-before-vp-strided"
     },
     {
       "command": "python -m pytest languages/shared/tests languages/verilog/tests -q -x",
@@ -405,5 +458,8 @@
     "299 VP cases add 44 fixed-vector families: thirteen integer binary operations, sixteen scalar integer intrinsic forms, three integer conversions, ten-predicate integer comparison, nine starting-value reductions and integer/default-pointer select/merge. Lane masks and i32 explicit lengths guard actual execution, including division UB; disabled ordinary result lanes are poison, reductions ignore inactive inputs, select undefined tails refine to zero/null, and merge retains fallback lanes. Defined length/mask controls are required by the documented profile; poison controls, oversized merge pivots and unsupported VP operations report explicit diagnostics. Length overflow is UB for ordinary VP operations. Static casts/bswap/immarg constraints validate before optimization. Native LLVM and independent C/Rust comparisons cover all operations, masks/lengths, wide/odd integers, selected poison and pointer memory/callback behavior. ARM VP select/merge references use ordinary-select expansions. Nine new demonstration fonts and bitcodes reproduce, all 160 browser tests pass, 719 existing vector/validation cases pass, and all 151 preceding font/manifest pairs remain byte-identical. All 160 fonts were measured with 20 warmed samples. VP memory, FP, scalable vectors, pointer casts/comparisons and unlisted VP forms remain explicitly unsupported. No full LLVM suite rerun is claimed for this isolated increment.",
     "152 VP-memory cases add four fixed-vector families, raising supported VP coverage to 48: load/store on i8/i16/i32/i64/i128/default-pointer lanes and gather/scatter additionally on scalar odd/sub-byte integers through i128. The mask and checked i32 EVL guard every actual access; inactive loads/gathers are poison and inactive writes have no effects. Existing bounded masked memory supplies byte addressing, overlapping lane order, readonly/lifetime checks and opaque data/function-pointer provenance. Explicit alignment and call promises are retained, with vector/scalar ABI defaults for unannotated contiguous/indexed operations. LLVM canonicalizes intrinsic declarations; contracts are interpreted from verified calls and retained declaration attributes. Invalid layouts/ABI/address spaces/controls reject or report documented diagnostics. Native LLVM directly compiles all four memory operations. Tests cover all four-lane controls, enabled-only bounds/alignment, invalid inactive pointers, poison data/control, empty-call noundef, readonly globals, wide/odd values and overlapping pointer scatter/gather followed by indirect calls. Clang/Rust -O2 text/bitcode programs and handwritten VP equivalents match native shared libraries with font optimization on/off. Nine new fonts/bitcodes reproduce, all 169 browser tests pass, 1,018 existing vector/VP/validation cases pass, and all 160 preceding font/manifest pairs remain byte-identical. All 169 fonts were measured with 20 warmed samples. VP strided/atomic/volatile/FP/scalable forms and unlisted operations remain unsupported. No full LLVM suite rerun is claimed.",
     "Compiler review fixes packed vector GEP element strides, including integer widths with scalar allocation padding and over-aligned pointer layouts. Arrays and the initial object index retain allocation strides, while vector-lane indices use packed store size; constant relocations share the same lowering. Non-byte-addressable vector lane indexing now rejects before LLVM passes rather than reaching an upstream assertion. A separately reproduced LLVM 20 InstCombine miscompile on over-aligned vector-element GEPs is avoided by skipping optional LLVM optimization for affected source graphs with metadata reason overaligned-vector-gep. Forty regression cases pass against native original LLVM IR, with text/bitcode and requested optimization. The complete final LLVM suite passes 3,102 tests, all 169 font/manifest pairs reproduce, all 169 browser font tests pass, and shared/Verilog checks pass 328 cases with 216 existing skips. All bundled font bytes/manifests and benchmark metrics remain unchanged; compilation/shaping timing samples were not refreshed during this review. No commit or push."
+  ],
+  "notes": [
+    "Rebased onto 095a59f. Strided VP support has 99 new cases, plus 192 preceding VP memory/GEP review regressions. Native ARM references use independently generated guarded scalar load/store IR because LLVM 20 ARM cannot select strided VP intrinsics directly. Native Clang 17 and Rust 1.90 libraries independently check the hand-written and both frontend versions, text/bitcode and optional optimization. The full 3,102-case result is historical; this increment runs the listed targeted suites. No new implementation commit or push was made."
   ]
 }

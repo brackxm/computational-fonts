@@ -1,9 +1,9 @@
 # LLVM compiler measurements
 
-Measured locally on 2026-11-03: macOS arm64, Python 3.12.16, LLVM 20.1.8,
+Measured locally on 2026-11-04: macOS arm64, Python 3.12.16, LLVM 20.1.8,
 HarfBuzz 15.0.0. Fonts use a 32-block execution budget and three call frames.
 The two strict-vtable C++ fonts and the unoptimized Clang vector-structure
-font use 128 global/frame allocation bytes; the other 166 fonts use 64 bytes.
+font use 128 global/frame allocation bytes; the other 175 fonts use 64 bytes.
 Variable-count/non-entry allocations have
 a 16-byte cap per event. There are at most 16 candidates per indirect
 call and 32 module initializer entries. Shaping times are medians of 20 warmed invocations;
@@ -12,175 +12,184 @@ Timings are indicative and depend on the machine and concurrent work.
 
 | Font | Bytes | Glyphs | Gates | Lookups | Build seconds | Shape ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| max | 18,024 | 426 | 98 | 99 | 0.049 | 0.197 |
-| loop | 268,500 | 5,300 | 1,744 | 1,568 | 0.612 | 7.069 |
-| memory | 62,948 | 1,284 | 384 | 384 | 0.205 | 1.072 |
-| clang_max | 39,036 | 834 | 234 | 234 | 0.097 | 0.520 |
-| clang_mix | 26,164 | 699 | 189 | 128 | 0.083 | 0.473 |
-| clang_indexed | 82,808 | 1,674 | 514 | 483 | 0.862 | 1.391 |
-| clang_loop | 107,396 | 2,234 | 722 | 640 | 0.367 | 2.129 |
-| rust_max | 18,292 | 432 | 100 | 101 | 0.035 | 0.122 |
-| rust_mix | 36,916 | 1,034 | 258 | 196 | 0.089 | 0.576 |
-| clang_lookup | 7,992 | 233 | 55 | 40 | 0.125 | 0.035 |
-| clang_copied | 61,920 | 1,317 | 395 | 362 | 0.745 | 0.677 |
-| clang_checked_add | 17,608 | 531 | 133 | 86 | 0.191 | 0.268 |
-| clang_checked_mul | 523,012 | 12,531 | 4,133 | 2,165 | 1.602 | 62.712 |
-| rust_lookup | 7,992 | 233 | 55 | 40 | 0.069 | 0.038 |
-| rust_checked_add | 17,608 | 531 | 133 | 86 | 0.040 | 0.185 |
-| rust_checked_mul | 523,012 | 12,531 | 4,133 | 2,165 | 1.455 | 63.256 |
-| clang_sat_add | 19,976 | 531 | 133 | 102 | 0.037 | 0.221 |
-| clang_sat_sub | 21,296 | 540 | 136 | 105 | 0.041 | 0.128 |
-| clang_global_calls | 26,376 | 711 | 193 | 132 | 0.062 | 0.292 |
-| clang_pointer_table | 15,068 | 450 | 106 | 77 | 0.250 | 0.074 |
-| clang_pointer_copy | 29,080 | 717 | 195 | 165 | 0.616 | 0.180 |
-| rust_sat_add | 19,976 | 531 | 133 | 102 | 0.047 | 0.169 |
-| rust_sat_sub | 21,296 | 540 | 136 | 105 | 0.044 | 0.130 |
-| rust_global_calls | 26,376 | 711 | 193 | 132 | 0.071 | 0.231 |
-| rust_pointer_table | 26,352 | 660 | 176 | 144 | 0.205 | 0.163 |
-| rust_pointer_copy | 31,096 | 759 | 209 | 177 | 0.749 | 0.303 |
-| clang_dispatch | 105,932 | 2,491 | 765 | 584 | 0.376 | 2.339 |
-| clang_dispatch_twice | 201,544 | 4,480 | 1,428 | 1,093 | 0.617 | 8.412 |
-| clang_copied_dispatch | 102,704 | 2,422 | 742 | 562 | 0.821 | 2.135 |
-| clang_ctor_callback | 12,408 | 348 | 72 | 72 | 0.032 | 0.060 |
-| clang_constructors | 12,844 | 356 | 96 | 67 | 0.045 | 0.061 |
-| rust_dispatch | 106,168 | 2,494 | 766 | 586 | 0.322 | 1.865 |
-| rust_dispatch_twice | 201,348 | 4,483 | 1,429 | 1,095 | 0.544 | 7.610 |
-| rust_copied_dispatch | 78,840 | 1,867 | 557 | 436 | 0.707 | 1.589 |
-| rust_ctor_callback | 12,460 | 351 | 73 | 72 | 0.060 | 0.061 |
-| alias_table | 44,676 | 1,030 | 320 | 260 | 0.210 | 0.504 |
-| rust_aliases | 35,612 | 831 | 233 | 204 | 0.069 | 0.287 |
-| rust_merged_aliases | 13,912 | 426 | 98 | 68 | 0.033 | 0.104 |
-| rust_alias_entry | 12,988 | 359 | 97 | 68 | 0.028 | 0.062 |
-| clang_triple | 66,496 | 1,796 | 512 | 386 | 0.252 | 1.456 |
-| clang_triple_callback | 151,248 | 3,489 | 1,055 | 865 | 0.656 | 6.004 |
-| clang_triple_calls | 83,808 | 2,168 | 636 | 449 | 0.379 | 1.594 |
-| clang_byval | 46,808 | 1,354 | 322 | 260 | 0.193 | 0.625 |
-| clang_byval_calls | 83,916 | 2,171 | 637 | 450 | 1.123 | 2.038 |
-| rust_triple | 66,496 | 1,796 | 512 | 386 | 0.329 | 1.917 |
-| rust_triple_calls | 83,808 | 2,168 | 636 | 449 | 0.385 | 2.198 |
-| rust_triple_callback | 152,296 | 3,510 | 1,062 | 871 | 0.671 | 6.680 |
-| clang_swap64 | 11,052 | 336 | 68 | 68 | 0.029 | 0.110 |
-| clang_hinted_bits | 22,620 | 482 | 138 | 138 | 0.067 | 0.133 |
-| clang_assumed_bits | 12,156 | 326 | 86 | 71 | 0.038 | 0.063 |
-| rust_reverse32 | 6,348 | 173 | 35 | 36 | 0.015 | 0.024 |
-| rust_hinted_bits | 10,248 | 272 | 68 | 53 | 0.026 | 0.047 |
-| rust_assumed_bits | 12,048 | 323 | 85 | 70 | 0.029 | 0.095 |
-| clang_bool_contract | 22,112 | 576 | 148 | 118 | 0.173 | 0.136 |
-| clang_aligned_contract | 10,708 | 312 | 60 | 59 | 0.582 | 0.044 |
-| clang_offset_contract | 21,340 | 576 | 148 | 117 | 0.167 | 0.184 |
-| rust_bool_contract | 22,112 | 576 | 148 | 118 | 0.130 | 0.163 |
-| rust_reference_contract | 20,360 | 555 | 141 | 110 | 0.149 | 0.175 |
-| range_guard | 5,320 | 101 | 27 | 26 | 0.016 | 0.023 |
-| dynamic_stack | 93,792 | 1,854 | 606 | 589 | 0.366 | 1.715 |
-| clang_vla | 20,748 | 564 | 144 | 112 | 0.134 | 0.127 |
-| clang_vla_scoped | 75,080 | 1,596 | 488 | 454 | 0.480 | 0.859 |
-| clang_dynamic_objectsize | 9,792 | 357 | 75 | 41 | 0.112 | 0.074 |
-| clang_checked_copy | 42,972 | 1,081 | 295 | 262 | 0.215 | 0.369 |
-| clang_checked_move | 85,276 | 2,041 | 615 | 520 | 0.352 | 1.523 |
-| clang_checked_set | 46,664 | 1,117 | 307 | 298 | 0.206 | 0.583 |
-| clang_bit33 | 147,804 | 3,294 | 990 | 836 | 0.335 | 4.991 |
-| clang_optimized_sum | 193,496 | 4,472 | 1,468 | 853 | 0.623 | 17.442 |
-| clang_wide_add | 52,788 | 1,674 | 386 | 260 | 0.134 | 1.851 |
-| rust_wide_rotate | 167,408 | 3,405 | 1,027 | 964 | 0.388 | 4.599 |
-| rust_wide_saturate | 73,000 | 2,067 | 517 | 390 | 0.197 | 2.747 |
-| vector_shuffle | 11,784 | 320 | 84 | 64 | 0.038 | 0.055 |
-| vector_lane | 12,732 | 288 | 68 | 70 | 0.027 | 0.043 |
-| clang_vector_mix | 74,172 | 1,893 | 523 | 404 | 0.229 | 1.659 |
-| clang_vector_reduce | 30,768 | 932 | 224 | 132 | 0.074 | 0.301 |
-| clang_vector_loop | 48,100 | 1,283 | 341 | 248 | 1.601 | 0.882 |
-| rust_vector_map | 85,872 | 2,025 | 567 | 448 | 1.185 | 1.183 |
-| rust_vector_sum | 66,836 | 1,874 | 538 | 291 | 0.546 | 1.562 |
-| packed_word | 29,824 | 675 | 181 | 179 | 0.082 | 0.171 |
-| expanded_word | 33,520 | 781 | 195 | 193 | 0.088 | 0.307 |
-| masked_tail | 11,864 | 286 | 78 | 70 | 0.036 | 0.060 |
-| vector_compress | 28,108 | 632 | 164 | 162 | 0.057 | 0.253 |
-| clang_masked_sum | 99,496 | 2,388 | 688 | 564 | 0.425 | 2.515 |
-| rust_packed_word | 116,500 | 2,277 | 715 | 712 | 0.675 | 1.405 |
-| rust_expanded_word | 113,332 | 2,254 | 686 | 686 | 0.619 | 1.729 |
-| gather_values | 142,560 | 3,037 | 883 | 884 | 0.509 | 2.970 |
-| scatter_values | 125,548 | 2,701 | 771 | 772 | 0.440 | 2.518 |
-| gathered_call | 118,052 | 2,651 | 797 | 705 | 0.593 | 2.042 |
-| compressed_call | 97,780 | 2,194 | 666 | 571 | 0.185 | 1.851 |
-| clang_gather_sum | 199,264 | 4,225 | 1,279 | 1,155 | 0.588 | 4.478 |
-| rust_gathered_call | 103,792 | 2,348 | 696 | 606 | 0.200 | 1.494 |
-| rust_compressed_call | 464,392 | 8,911 | 2,905 | 2,811 | 1.649 | 14.402 |
-| clang_byte_order | 135,396 | 3,135 | 937 | 794 | 0.230 | 2.423 |
-| clang_byte_find | 119,456 | 2,675 | 805 | 730 | 0.181 | 1.776 |
-| clang_byte_length | 24,440 | 642 | 170 | 156 | 0.162 | 0.157 |
-| clang_byte_bounded_length | 71,808 | 1,678 | 494 | 447 | 0.216 | 0.920 |
-| clang_string_order | 81,068 | 1,964 | 568 | 488 | 0.356 | 1.000 |
-| rust_byte_equal | 125,596 | 2,946 | 874 | 732 | 0.198 | 4.056 |
-| rust_byte_order | 137,884 | 3,186 | 954 | 811 | 0.204 | 2.344 |
-| rust_byte_find | 630,460 | 12,365 | 4,035 | 3,876 | 1.224 | 21.801 |
-| cpp_template_max | 49,184 | 1,092 | 320 | 286 | 0.240 | 0.301 |
-| cpp_inline_constructor | 13,048 | 362 | 98 | 68 | 0.131 | 0.049 |
-| cpp_template_dispatch | 56,444 | 1,305 | 391 | 330 | 0.250 | 0.439 |
-| cpp_template_state | 12,844 | 356 | 96 | 67 | 0.149 | 0.047 |
-| odr_dispatch | 34,532 | 829 | 253 | 189 | 0.110 | 0.191 |
-| odr_alias_entry | 12,988 | 359 | 97 | 68 | 0.018 | 0.050 |
-| clang_atomic_sequence | 24,308 | 688 | 164 | 133 | 0.038 | 0.184 |
-| clang_atomic_compare | 26,620 | 694 | 166 | 166 | 0.049 | 0.193 |
-| clang_atomic_retry | 14,804 | 432 | 100 | 69 | 0.028 | 0.107 |
-| rust_atomic_sequence | 24,308 | 688 | 164 | 133 | 0.038 | 0.182 |
-| rust_atomic_compare | 26,620 | 694 | 166 | 166 | 0.038 | 0.198 |
-| rust_atomic_retry | 14,804 | 432 | 100 | 69 | 0.025 | 0.110 |
-| atomic_dispatch | 46,604 | 1,045 | 325 | 266 | 0.070 | 0.380 |
-| cpp_guarded_constructor | 13,484 | 377 | 103 | 71 | 0.150 | 0.058 |
-| cpp_guarded_dispatch | 56,852 | 1,320 | 396 | 332 | 0.277 | 0.472 |
-| cpp_local_once | 23,344 | 720 | 196 | 102 | 0.076 | 0.155 |
-| cpp_local_conditional | 399,536 | 7,906 | 2,570 | 2,300 | 0.582 | 12.167 |
-| cpp_local_counts | 6,504 | 257 | 41 | 23 | 0.050 | 0.033 |
-| cpp_local_nested | 29,896 | 906 | 258 | 134 | 0.105 | 0.204 |
-| guard_retry | 52,216 | 1,067 | 353 | 341 | 0.235 | 0.371 |
-| clang_fixed_mul | 128,528 | 3,092 | 1,008 | 550 | 0.199 | 2.761 |
-| clang_fixed_div | 122,768 | 2,246 | 726 | 647 | 0.147 | 1.400 |
-| clang_fixed_sat_mul | 131,756 | 3,143 | 1,025 | 567 | 0.205 | 3.007 |
-| clang_fixed_sat_div | 125,808 | 2,294 | 742 | 663 | 0.152 | 1.387 |
-| clang_fixed_fraction_mul | 32,960 | 756 | 240 | 142 | 0.053 | 0.384 |
-| clang_fixed_unsigned_fraction_mul | 17,784 | 405 | 123 | 75 | 0.032 | 0.184 |
-| fixed_vector | 69,176 | 1,610 | 514 | 311 | 0.103 | 0.915 |
-| fixed_wide_div | 308,520 | 6,948 | 2,272 | 1,805 | 0.377 | 9.426 |
-| clang_ubsan_sum | 20,620 | 546 | 138 | 106 | 0.032 | 0.111 |
-| clang_ubsan_shift | 83,984 | 1,707 | 525 | 500 | 0.108 | 0.788 |
-| clang_guarded_mix | 31,728 | 807 | 225 | 165 | 0.052 | 0.201 |
-| clang_checked_call | 69,680 | 1,690 | 498 | 377 | 0.096 | 0.716 |
-| clang_prefetched | 49,732 | 1,200 | 356 | 270 | 0.213 | 0.366 |
-| rust_abort_guard | 37,256 | 906 | 258 | 197 | 0.056 | 0.272 |
-| rust_checked_call | 72,416 | 1,684 | 496 | 406 | 0.087 | 0.733 |
-| cpp_virtual_dispatch | 57,520 | 1,294 | 366 | 334 | 0.397 | 0.448 |
-| cpp_virtual_reconstruct | 27,704 | 784 | 196 | 133 | 0.460 | 0.197 |
-| clang_library_copy | 155,300 | 3,245 | 995 | 984 | 0.517 | 2.965 |
-| clang_library_equal | 175,204 | 3,880 | 1,164 | 1,073 | 0.478 | 4.395 |
-| clang_library_length | 34,180 | 928 | 244 | 214 | 0.161 | 0.281 |
-| clang_library_fill | 151,348 | 3,192 | 956 | 944 | 0.333 | 3.118 |
-| rust_library_copy | 164,868 | 3,431 | 1,057 | 1,043 | 0.470 | 3.245 |
-| rust_library_equal | 182,384 | 4,021 | 1,211 | 1,119 | 0.437 | 4.487 |
-| rust_library_length | 35,392 | 955 | 253 | 221 | 0.125 | 0.278 |
-| rust_library_fill | 147,208 | 3,117 | 931 | 919 | 0.293 | 3.181 |
-| vector_active_tail | 188,012 | 4,242 | 1,306 | 1,093 | 0.232 | 3.447 |
-| vector_window_checksum | 15,224 | 441 | 103 | 61 | 0.025 | 0.088 |
-| clang_shape_mix | 77,964 | 2,180 | 640 | 343 | 0.188 | 1.325 |
-| rust_shape_mix | 63,892 | 1,805 | 515 | 280 | 0.101 | 0.953 |
-| rust_active_tail | 885,356 | 19,519 | 6,399 | 2,899 | 2.824 | 45.783 |
-| rust_window_checksum | 15,344 | 444 | 104 | 62 | 0.026 | 0.089 |
-| vp_dot | 195,968 | 4,458 | 1,378 | 999 | 0.271 | 4.018 |
-| vp_divsum | 174,200 | 3,780 | 1,152 | 969 | 0.208 | 3.728 |
-| vp_choose | 67,832 | 1,568 | 436 | 404 | 0.083 | 0.810 |
-| clang_vp_dot | 371,040 | 7,734 | 2,470 | 2,030 | 0.664 | 11.714 |
-| clang_vp_divsum | 487,792 | 9,537 | 3,071 | 2,766 | 0.609 | 16.931 |
-| clang_vp_choose | 63,708 | 1,499 | 413 | 384 | 0.079 | 0.656 |
-| rust_vp_dot | 172,024 | 4,047 | 1,241 | 863 | 0.339 | 4.225 |
-| rust_vp_divsum | 581,524 | 11,313 | 3,663 | 3,254 | 0.690 | 23.475 |
-| rust_vp_choose | 66,988 | 1,553 | 431 | 401 | 0.090 | 0.708 |
-| vp_mem_tail | 81,272 | 1,840 | 548 | 479 | 0.104 | 0.805 |
-| vp_mem_scatter | 90,392 | 2,012 | 584 | 552 | 0.228 | 1.010 |
-| vp_mem_call | 170,904 | 3,762 | 1,146 | 1,022 | 0.468 | 3.246 |
-| clang_vp_mem_tail | 88,928 | 1,987 | 597 | 530 | 0.116 | 0.928 |
-| clang_vp_mem_scatter | 249,396 | 4,871 | 1,537 | 1,507 | 0.886 | 4.329 |
-| clang_vp_mem_call | 152,372 | 3,387 | 1,021 | 902 | 0.258 | 2.700 |
-| rust_vp_mem_tail | 69,580 | 1,615 | 473 | 405 | 0.088 | 0.764 |
-| rust_vp_mem_scatter | 190,632 | 3,803 | 1,181 | 1,151 | 0.553 | 2.724 |
-| rust_vp_mem_call | 154,772 | 3,435 | 1,037 | 917 | 0.234 | 2.766 |
+| max | 17,972 | 426 | 98 | 99 | 0.505 | 0.129 |
+| loop | 267,636 | 5,300 | 1,744 | 1,568 | 4.281 | 5.378 |
+| memory | 62,916 | 1,284 | 384 | 384 | 1.153 | 0.719 |
+| clang_max | 38,936 | 834 | 234 | 234 | 0.731 | 0.349 |
+| clang_mix | 26,164 | 699 | 189 | 128 | 0.634 | 0.292 |
+| clang_indexed | 82,656 | 1,674 | 514 | 483 | 1.914 | 0.914 |
+| clang_loop | 107,156 | 2,234 | 722 | 640 | 1.688 | 1.616 |
+| rust_max | 18,240 | 432 | 100 | 101 | 0.413 | 0.076 |
+| rust_mix | 36,916 | 1,034 | 258 | 196 | 0.643 | 0.364 |
+| clang_lookup | 7,960 | 233 | 55 | 40 | 0.351 | 0.031 |
+| clang_copied | 61,772 | 1,317 | 395 | 362 | 1.264 | 0.565 |
+| clang_checked_add | 17,608 | 531 | 133 | 86 | 0.408 | 0.165 |
+| clang_checked_mul | 522,980 | 12,531 | 4,133 | 2,165 | 13.274 | 44.513 |
+| rust_lookup | 7,960 | 233 | 55 | 40 | 0.282 | 0.031 |
+| rust_checked_add | 17,608 | 531 | 133 | 86 | 0.735 | 0.159 |
+| rust_checked_mul | 522,980 | 12,531 | 4,133 | 2,165 | 19.539 | 66.988 |
+| clang_sat_add | 19,944 | 531 | 133 | 102 | 0.846 | 0.220 |
+| clang_sat_sub | 21,224 | 540 | 136 | 105 | 1.544 | 0.128 |
+| clang_global_calls | 26,376 | 711 | 193 | 132 | 1.140 | 0.207 |
+| clang_pointer_table | 15,036 | 450 | 106 | 77 | 0.919 | 0.114 |
+| clang_pointer_copy | 29,048 | 717 | 195 | 165 | 1.735 | 0.257 |
+| rust_sat_add | 19,944 | 531 | 133 | 102 | 0.855 | 0.244 |
+| rust_sat_sub | 21,224 | 540 | 136 | 105 | 0.882 | 0.138 |
+| rust_global_calls | 26,376 | 711 | 193 | 132 | 0.998 | 0.197 |
+| rust_pointer_table | 26,252 | 660 | 176 | 144 | 1.125 | 0.178 |
+| rust_pointer_copy | 30,988 | 759 | 209 | 177 | 1.942 | 0.219 |
+| clang_dispatch | 105,696 | 2,491 | 765 | 584 | 3.772 | 2.685 |
+| clang_dispatch_twice | 200,520 | 4,480 | 1,428 | 1,093 | 7.635 | 8.731 |
+| clang_copied_dispatch | 102,500 | 2,422 | 742 | 562 | 4.222 | 2.819 |
+| clang_ctor_callback | 12,408 | 348 | 72 | 72 | 0.660 | 0.064 |
+| clang_constructors | 12,844 | 356 | 96 | 67 | 0.720 | 0.094 |
+| rust_dispatch | 105,932 | 2,494 | 766 | 586 | 3.746 | 2.726 |
+| rust_dispatch_twice | 200,736 | 4,483 | 1,429 | 1,095 | 4.073 | 6.419 |
+| rust_copied_dispatch | 78,636 | 1,867 | 557 | 436 | 2.079 | 1.213 |
+| rust_ctor_callback | 12,460 | 351 | 73 | 72 | 0.474 | 0.063 |
+| alias_table | 44,612 | 1,030 | 320 | 260 | 1.114 | 0.558 |
+| rust_aliases | 35,548 | 831 | 233 | 204 | 0.867 | 0.326 |
+| rust_merged_aliases | 13,912 | 426 | 98 | 68 | 0.453 | 0.067 |
+| rust_alias_entry | 12,988 | 359 | 97 | 68 | 0.453 | 0.078 |
+| clang_triple | 66,496 | 1,796 | 512 | 386 | 1.509 | 1.357 |
+| clang_triple_callback | 150,928 | 3,489 | 1,055 | 865 | 3.103 | 6.299 |
+| clang_triple_calls | 83,776 | 2,168 | 636 | 449 | 1.964 | 1.672 |
+| clang_byval | 46,808 | 1,354 | 322 | 260 | 1.006 | 0.658 |
+| clang_byval_calls | 83,884 | 2,171 | 637 | 450 | 2.385 | 1.747 |
+| rust_triple | 66,496 | 1,796 | 512 | 386 | 1.469 | 1.560 |
+| rust_triple_calls | 83,776 | 2,168 | 636 | 449 | 1.908 | 1.566 |
+| rust_triple_callback | 151,976 | 3,510 | 1,062 | 871 | 2.852 | 4.797 |
+| clang_swap64 | 11,052 | 336 | 68 | 68 | 0.332 | 0.070 |
+| clang_hinted_bits | 22,620 | 482 | 138 | 138 | 0.475 | 0.119 |
+| clang_assumed_bits | 12,124 | 326 | 86 | 71 | 0.349 | 0.060 |
+| rust_reverse32 | 6,348 | 173 | 35 | 36 | 0.244 | 0.021 |
+| rust_hinted_bits | 10,248 | 272 | 68 | 53 | 0.286 | 0.047 |
+| rust_assumed_bits | 12,016 | 323 | 85 | 70 | 0.321 | 0.056 |
+| clang_bool_contract | 22,028 | 576 | 148 | 118 | 0.496 | 0.126 |
+| clang_aligned_contract | 10,644 | 312 | 60 | 59 | 0.526 | 0.041 |
+| clang_offset_contract | 21,276 | 576 | 148 | 117 | 0.520 | 0.114 |
+| rust_bool_contract | 22,028 | 576 | 148 | 118 | 0.470 | 0.146 |
+| rust_reference_contract | 20,296 | 555 | 141 | 110 | 0.445 | 0.103 |
+| range_guard | 5,308 | 101 | 27 | 26 | 0.243 | 0.011 |
+| dynamic_stack | 93,628 | 1,854 | 606 | 589 | 1.376 | 1.077 |
+| clang_vla | 20,564 | 564 | 144 | 112 | 0.450 | 0.107 |
+| clang_vla_scoped | 74,812 | 1,596 | 488 | 454 | 1.242 | 0.725 |
+| clang_dynamic_objectsize | 9,792 | 357 | 75 | 41 | 0.317 | 0.064 |
+| clang_checked_copy | 42,940 | 1,081 | 295 | 262 | 0.669 | 0.325 |
+| clang_checked_move | 85,208 | 2,041 | 615 | 520 | 1.246 | 1.034 |
+| clang_checked_set | 46,664 | 1,117 | 307 | 298 | 0.702 | 0.372 |
+| clang_bit33 | 147,456 | 3,294 | 990 | 836 | 1.931 | 3.044 |
+| clang_optimized_sum | 192,940 | 4,472 | 1,468 | 853 | 3.773 | 11.178 |
+| clang_wide_add | 52,788 | 1,674 | 386 | 260 | 0.880 | 1.117 |
+| rust_wide_rotate | 167,032 | 3,405 | 1,027 | 964 | 2.444 | 2.638 |
+| rust_wide_saturate | 72,968 | 2,067 | 517 | 390 | 1.110 | 1.869 |
+| vector_shuffle | 11,784 | 320 | 84 | 64 | 0.665 | 0.047 |
+| vector_lane | 12,700 | 288 | 68 | 70 | 0.728 | 0.038 |
+| clang_vector_mix | 74,076 | 1,893 | 523 | 404 | 1.121 | 1.069 |
+| clang_vector_reduce | 30,768 | 932 | 224 | 132 | 0.684 | 0.282 |
+| clang_vector_loop | 48,100 | 1,283 | 341 | 248 | 2.229 | 0.618 |
+| rust_vector_map | 85,804 | 2,025 | 567 | 448 | 3.595 | 1.187 |
+| rust_vector_sum | 66,836 | 1,874 | 538 | 291 | 2.851 | 1.159 |
+| packed_word | 29,792 | 675 | 181 | 179 | 0.912 | 0.184 |
+| expanded_word | 33,384 | 781 | 195 | 193 | 1.052 | 0.408 |
+| masked_tail | 11,864 | 286 | 78 | 70 | 0.501 | 0.060 |
+| vector_compress | 28,024 | 632 | 164 | 162 | 0.994 | 0.253 |
+| clang_masked_sum | 99,252 | 2,388 | 688 | 564 | 2.863 | 1.879 |
+| rust_packed_word | 116,076 | 2,277 | 715 | 712 | 3.548 | 1.368 |
+| rust_expanded_word | 112,928 | 2,254 | 686 | 686 | 3.486 | 2.335 |
+| gather_values | 142,524 | 3,037 | 883 | 884 | 3.808 | 3.424 |
+| scatter_values | 125,548 | 2,701 | 771 | 772 | 3.362 | 3.060 |
+| gathered_call | 117,768 | 2,651 | 797 | 705 | 3.176 | 2.329 |
+| compressed_call | 97,532 | 2,194 | 666 | 571 | 2.560 | 1.697 |
+| clang_gather_sum | 198,672 | 4,225 | 1,279 | 1,155 | 5.709 | 6.553 |
+| rust_gathered_call | 103,392 | 2,348 | 696 | 606 | 3.089 | 1.900 |
+| rust_compressed_call | 463,108 | 8,911 | 2,905 | 2,811 | 15.584 | 22.407 |
+| clang_byte_order | 135,080 | 3,135 | 937 | 794 | 4.478 | 4.067 |
+| clang_byte_find | 119,076 | 2,675 | 805 | 730 | 3.863 | 2.724 |
+| clang_byte_length | 24,408 | 642 | 170 | 156 | 1.167 | 0.222 |
+| clang_byte_bounded_length | 71,568 | 1,678 | 494 | 447 | 2.293 | 1.617 |
+| clang_string_order | 80,940 | 1,964 | 568 | 488 | 2.809 | 1.728 |
+| rust_byte_equal | 125,280 | 2,946 | 874 | 732 | 4.128 | 7.159 |
+| rust_byte_order | 137,520 | 3,186 | 954 | 811 | 4.005 | 4.066 |
+| rust_byte_find | 629,060 | 12,365 | 4,035 | 3,876 | 24.038 | 50.630 |
+| cpp_template_max | 48,976 | 1,092 | 320 | 286 | 2.994 | 0.570 |
+| cpp_inline_constructor | 13,048 | 362 | 98 | 68 | 1.265 | 0.093 |
+| cpp_template_dispatch | 56,344 | 1,305 | 391 | 330 | 2.795 | 0.786 |
+| cpp_template_state | 12,844 | 356 | 96 | 67 | 1.260 | 0.095 |
+| odr_dispatch | 34,452 | 829 | 253 | 189 | 1.844 | 0.347 |
+| odr_alias_entry | 12,988 | 359 | 97 | 68 | 0.865 | 0.092 |
+| clang_atomic_sequence | 24,308 | 688 | 164 | 133 | 1.272 | 0.363 |
+| clang_atomic_compare | 26,588 | 694 | 166 | 166 | 1.329 | 0.370 |
+| clang_atomic_retry | 14,804 | 432 | 100 | 69 | 1.058 | 0.208 |
+| rust_atomic_sequence | 24,308 | 688 | 164 | 133 | 1.239 | 0.367 |
+| rust_atomic_compare | 26,588 | 694 | 166 | 166 | 1.271 | 0.352 |
+| rust_atomic_retry | 14,804 | 432 | 100 | 69 | 1.112 | 0.201 |
+| atomic_dispatch | 46,504 | 1,045 | 325 | 266 | 2.143 | 0.672 |
+| cpp_guarded_constructor | 13,484 | 377 | 103 | 71 | 1.257 | 0.118 |
+| cpp_guarded_dispatch | 56,752 | 1,320 | 396 | 332 | 2.869 | 0.905 |
+| cpp_local_once | 23,344 | 720 | 196 | 102 | 1.393 | 0.274 |
+| cpp_local_conditional | 398,328 | 7,906 | 2,570 | 2,300 | 16.593 | 23.691 |
+| cpp_local_counts | 6,504 | 257 | 41 | 23 | 0.683 | 0.057 |
+| cpp_local_nested | 29,896 | 906 | 258 | 134 | 1.939 | 0.360 |
+| guard_retry | 52,012 | 1,067 | 353 | 341 | 2.156 | 0.656 |
+| clang_fixed_mul | 128,496 | 3,092 | 1,008 | 550 | 7.040 | 4.872 |
+| clang_fixed_div | 121,964 | 2,246 | 726 | 647 | 5.665 | 2.456 |
+| clang_fixed_sat_mul | 131,620 | 3,143 | 1,025 | 567 | 9.485 | 5.277 |
+| clang_fixed_sat_div | 124,808 | 2,294 | 742 | 663 | 6.449 | 2.373 |
+| clang_fixed_fraction_mul | 32,960 | 756 | 240 | 142 | 2.413 | 0.651 |
+| clang_fixed_unsigned_fraction_mul | 17,784 | 405 | 123 | 75 | 1.276 | 0.310 |
+| fixed_vector | 69,040 | 1,610 | 514 | 311 | 4.098 | 1.456 |
+| fixed_wide_div | 307,852 | 6,948 | 2,272 | 1,805 | 11.913 | 19.472 |
+| clang_ubsan_sum | 20,620 | 546 | 138 | 106 | 1.427 | 0.191 |
+| clang_ubsan_shift | 83,708 | 1,707 | 525 | 500 | 3.420 | 1.377 |
+| clang_guarded_mix | 31,592 | 807 | 225 | 165 | 1.689 | 0.337 |
+| clang_checked_call | 69,440 | 1,690 | 498 | 377 | 3.270 | 1.150 |
+| clang_prefetched | 49,668 | 1,200 | 356 | 270 | 2.410 | 0.619 |
+| rust_abort_guard | 37,152 | 906 | 258 | 197 | 1.761 | 0.418 |
+| rust_checked_call | 72,148 | 1,684 | 496 | 406 | 2.901 | 1.286 |
+| cpp_virtual_dispatch | 57,452 | 1,294 | 366 | 334 | 3.349 | 0.705 |
+| cpp_virtual_reconstruct | 27,704 | 784 | 196 | 133 | 2.538 | 0.329 |
+| clang_library_copy | 155,164 | 3,245 | 995 | 984 | 5.759 | 4.972 |
+| clang_library_equal | 174,756 | 3,880 | 1,164 | 1,073 | 6.353 | 8.512 |
+| clang_library_length | 34,148 | 928 | 244 | 214 | 2.163 | 0.453 |
+| clang_library_fill | 151,116 | 3,192 | 956 | 944 | 6.933 | 6.626 |
+| rust_library_copy | 164,556 | 3,431 | 1,057 | 1,043 | 8.348 | 5.328 |
+| rust_library_equal | 182,008 | 4,021 | 1,211 | 1,119 | 8.170 | 10.148 |
+| rust_library_length | 35,360 | 955 | 253 | 221 | 2.094 | 0.469 |
+| rust_library_fill | 147,076 | 3,117 | 931 | 919 | 6.144 | 5.921 |
+| vector_active_tail | 187,696 | 4,242 | 1,306 | 1,093 | 8.024 | 5.916 |
+| vector_window_checksum | 15,224 | 441 | 103 | 61 | 1.320 | 0.121 |
+| clang_shape_mix | 77,964 | 2,180 | 640 | 343 | 4.348 | 2.063 |
+| rust_shape_mix | 63,892 | 1,805 | 515 | 280 | 3.274 | 1.461 |
+| rust_active_tail | 817,204 | 19,519 | 6,399 | 2,899 | 66.139 | 133.957 |
+| rust_window_checksum | 15,344 | 444 | 104 | 62 | 1.475 | 0.158 |
+| vp_dot | 195,276 | 4,458 | 1,378 | 999 | 11.487 | 7.202 |
+| vp_divsum | 172,904 | 3,780 | 1,152 | 969 | 8.327 | 7.520 |
+| vp_choose | 67,588 | 1,568 | 436 | 404 | 3.482 | 1.969 |
+| clang_vp_dot | 368,720 | 7,734 | 2,470 | 2,030 | 19.453 | 23.090 |
+| clang_vp_divsum | 483,692 | 9,537 | 3,071 | 2,766 | 27.405 | 53.622 |
+| clang_vp_choose | 63,544 | 1,499 | 413 | 384 | 3.967 | 1.105 |
+| rust_vp_dot | 170,452 | 4,047 | 1,241 | 863 | 10.824 | 16.940 |
+| rust_vp_divsum | 574,184 | 11,313 | 3,663 | 3,254 | 41.671 | 73.605 |
+| rust_vp_choose | 66,824 | 1,553 | 431 | 401 | 4.642 | 1.270 |
+| vp_mem_tail | 80,940 | 1,840 | 548 | 479 | 4.174 | 1.466 |
+| vp_mem_scatter | 90,148 | 2,012 | 584 | 552 | 4.788 | 1.864 |
+| vp_mem_call | 169,960 | 3,762 | 1,146 | 1,022 | 9.156 | 6.872 |
+| clang_vp_mem_tail | 88,532 | 1,987 | 597 | 530 | 3.885 | 1.671 |
+| clang_vp_mem_scatter | 248,732 | 4,871 | 1,537 | 1,507 | 21.188 | 18.374 |
+| clang_vp_mem_call | 151,692 | 3,387 | 1,021 | 902 | 6.728 | 7.586 |
+| rust_vp_mem_tail | 69,280 | 1,615 | 473 | 405 | 4.261 | 1.556 |
+| rust_vp_mem_scatter | 189,972 | 3,803 | 1,181 | 1,151 | 11.568 | 5.634 |
+| rust_vp_mem_call | 154,036 | 3,435 | 1,037 | 917 | 7.864 | 5.335 |
+| vp_strided_sum | 128,900 | 2,814 | 830 | 761 | 6.610 | 6.056 |
+| vp_strided_store | 172,584 | 3,902 | 1,214 | 1,057 | 12.538 | 6.010 |
+| vp_strided_call | 100,352 | 2,266 | 690 | 589 | 8.185 | 3.527 |
+| clang_strided_sum | 107,940 | 2,409 | 695 | 628 | 6.978 | 2.656 |
+| clang_strided_store | 286,428 | 5,630 | 1,790 | 1,759 | 21.631 | 19.166 |
+| clang_strided_call | 79,780 | 1,834 | 546 | 457 | 5.630 | 1.834 |
+| rust_strided_sum | 113,032 | 2,508 | 728 | 661 | 5.656 | 2.938 |
+| rust_strided_store | 344,328 | 6,743 | 2,161 | 2,123 | 19.521 | 16.727 |
+| rust_strided_call | 80,944 | 1,861 | 555 | 464 | 3.664 | 1.693 |
 
 `max` is the hand-written SSA/select example. `clang_max` retains Clang's
 unoptimized stack memory; `rust_max` uses an optimized integer intrinsic.
@@ -354,7 +363,7 @@ indirect call results, pointer load metadata, supported assume bundles,
 compile-time rejection, and Clang/Rust native differential execution through
 text and bitcode. Cross-function metadata numbering is checked against native
 LLVM for both range and callee constraints, with optimization on and off.
-All 169 demo fonts also run in the independent browser HarfBuzz build.
+All 178 demo fonts also run in the independent browser HarfBuzz build.
 Dynamic-stack coverage adds 51 tests for variable-count and non-entry
 allocations, logical extents, aggregate/pointer copies, nested and selected
 restore tokens, bounded loops, resource limits and explicit unsupported cases.
@@ -613,12 +622,12 @@ wide/odd integer and pointer payloads, overlapping writes, alignment defaults
 and promises, poison controls/data, readonly memory and unsupported ABI/layout
 rejection. Separate native C/Rust shared libraries check the same VP programs
 and their independently compiled frontend IR. Undefined native accesses are
-excluded. The [regression report](vp-memory-regression.xml) records current
+excluded. The [regression report](vp-memory-regression.xml) records that stage's
 existing vector/VP/validation checks, and
 [font reproduction](vp-memory-reproduction.xml) covers all 169 pairs. The
 historical 2,414-test full LLVM suite was not rerun for this increment.
 
-Current VP memory validation passes 1,018 existing vector/VP/validation
+The VP memory validation at that stage passed 1,018 existing vector/VP/validation
 regressions, all 169 browser fonts, and 328 shared/Verilog cases with
 216 existing skips. All 152 new memory cases and all font reproductions
 ran on the final compiler. The historical full LLVM suite was not rerun.
@@ -634,8 +643,38 @@ text/bitcode and early non-byte-addressable-lane rejection. No bundled font or
 manifest needs to change. The review's [full LLVM run](review-junit.xml) is
 recorded separately from the earlier incremental validation reports above.
 
-The final review passes all **3,102 LLVM Python tests** in 1902.149s,
+The 2026-11-03 review passed all **3,102 LLVM Python tests** in 1902.149s,
 including all 40 new regressions and byte-for-byte reproduction of all 169
-font/manifest pairs. Browser HarfBuzz passes 169 fonts; shared/Verilog checks
-pass 328 cases with 216 existing skips. Existing font metrics are unchanged.
-Timing samples in `latest.json` predate this review and were not remeasured.
+font/manifest pairs. Browser HarfBuzz passed 169 fonts; shared/Verilog checks
+passed 328 cases with 216 existing skips. Font metrics were unchanged.
+The timing samples retained at that stage predated the review. They are
+superseded by the 2026-11-04 measurements below.
+
+
+Strided VP memory (2026-11-04) adds nine fonts for signed/interleaved byte
+traversal, zero-stride overlapping stores and reverse callback-table traversal.
+All 178 pairs were rebuilt with 20 warmed shaping samples on the font packing
+backend rebased from `095a59f`; the preceding 169 pairs remain byte-identical.
+The table above and `latest.json` contain the current measured timings and
+verified manifest metrics. All 178 fonts pass browser HarfBuzz execution.
+
+The new instruction coverage has 99 passing cases: 28 mask/length/bounds
+matrices, 56 control/alignment/pointer/frontend cases, and 15 bitcode
+reproductions/random high-bit payload cases. Native references use guarded
+scalar memory instructions because LLVM 20's ARM backend cannot select the
+strided intrinsics. Independent C/Rust libraries check runtime modes and inputs.
+The 192 existing VP memory/GEP cases also pass; the backend report adds
+font packing regressions to shared/Verilog validation. See
+`vp-strided-memory.xml`, `vp-strided-review.xml`,
+`vp-strided-reproduction.xml`, `vp-strided-regression.xml`,
+`vp-strided-backends.xml` and `validation.json`.
+The preceding full 3,102-case LLVM result is retained as historical evidence.
+
+To reproduce the backend/packing report, install both sets of dependencies
+into the same Python environment. The font packing requirements add FontTools'
+WOFF dependencies, including Brotli, which the WOFF2 tests require:
+
+```sh
+python -m pip install -r languages/llvm/requirements.txt -r fontbuild/requirements.txt
+python -m pytest languages/shared/tests languages/verilog/tests fontbuild/tests -q -x
+```
