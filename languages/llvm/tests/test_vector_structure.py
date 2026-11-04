@@ -307,9 +307,11 @@ def test_clang_vector_structure_frontend_native(level,binary,optimize,tmp_path):
     if not compiler: pytest.skip('Clang unavailable')
     base = [compiler,f'-O{level}','-Xclang','-disable-O0-optnone',str(HERE/'examples/vector-structure.c')]
     path = tmp_path/('clang.bc' if binary else 'clang.ll')
-    subprocess.run(base+['-emit-llvm','-c' if binary else '-S','-o',str(path)],check=True,capture_output=True)
+    # AArch64 keeps two-lane i32 vectors as vectors in C calls. The x86 SysV
+    # ABI coerces them to double, invalidating these named intrinsic signatures.
+    subprocess.run(base+['-target','aarch64-unknown-linux-gnu','-emit-llvm','-c' if binary else '-S','-o',str(path)],check=True,capture_output=True)
     library_path = tmp_path/'clang.dylib'
-    subprocess.run(base+['-shared','-fPIC','-o',str(library_path)],check=True,capture_output=True)
+    subprocess.run(base+['-DNATIVE_REFERENCE','-shared','-fPIC','-o',str(library_path)],check=True,capture_output=True)
     library = ctypes.CDLL(str(library_path));native = library.shape_mix
     native.argtypes = [ctypes.c_uint32]*4;native.restype = ctypes.c_uint32
     if level==0:

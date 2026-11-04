@@ -1,0 +1,70 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "87e51bd436110c38e99b7188ccb8ff5a96492bb7",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Verified LLVM 20.1.8 fixed-vector search IR and paired bitcode; independent scalar C references built with Clang 22.0.0 ROCm at -O0/-O1.",
+  "native_setup": "First-search references execute actual LLVM cttz.elts intrinsics at all tested widths/counts. Canonical v4i32/v2i32 membership executes the actual LLVM intrinsic. Other membership cases use a native scalar C oracle comparing uint64_t chunks. Last-active references use native ctlz on packed mask bits followed by element extraction. Four independent scalar C functions also check first/last/membership and callbacks. System HarfBuzz is 13.2.1; browser tests use bundled HarfBuzzJS. Temporary Clang wrappers disable LLVM 22 lifetime markers for LLVM 20 compatibility and disable PIE for executable links.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_search.py -x",
+      "passed": 156,
+      "skipped": 0,
+      "seconds": 162.389,
+      "junit": "vector-search.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_structure.py languages/llvm/tests/test_pointer_vectors.py languages/llvm/tests/test_validation.py",
+      "passed": 296,
+      "skipped": 8,
+      "seconds": 367.64,
+      "junit": "vector-search-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 431.521,
+      "junit": "vector-search-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 254,
+      "skipped": 0,
+      "seconds": 2.318150878
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/vector-search.bc --function search_last -o /tmp/vector-search-cli.ttf; python languages/llvm/run.py /tmp/vector-search-cli.ttf 3 5 7 9 5 42; python languages/llvm/run.py /tmp/vector-search-cli.ttf 3 5 7 9 0 42",
+      "results": [
+        7,
+        42
+      ]
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 156,
+  "unique_python_passes": 453,
+  "skipped": 8,
+  "new_fonts": 5,
+  "total_fonts": 254,
+  "preceding_font_manifest_pairs_unchanged": 249,
+  "notes": [
+    "Added fixed llvm.experimental.cttz.elts, llvm.experimental.vector.match and llvm.experimental.vector.extract.last.active. Data widths are i1-i128 and vectors have 1-16 lanes. Membership allows unequal source/needle counts with matching integer element types. Last-active accepts integer and default-space pointer data.",
+    "First-search returns the lowest nonzero lane or the full source count; a constant zero-poison flag makes an all-zero result poison. Result width must represent the lane count, checked before optional optimization. Masked membership returns zero on inactive lanes. Last-active returns the highest enabled lane or passthrough, retaining only selected poison and pointer authority.",
+    "Poison search masks use the existing trap.unsupported_poison_mask support diagnostic when the call executes, even if its result is ignored. Inactive calls have no effect. Callback, block-label, typed-pointer and selected integer pointer-bit behavior uses the ordinary closed pointer model; unselected pointer bits cannot authorize raw integer inputs.",
+    "The 156 new checks cover native comparisons, odd/wide integer lanes and independently chosen result widths, lane counts, text/bitcode, optional optimization, masked data/control poison, freeze/unobserved poison, callbacks and block labels, raw-address authority rejection, pre-optimization limits, independent scalar C at -O0/-O1 and all five bundled bitcode reproductions.",
+    "The pinned LLVM 20 host backend stalls on last-active extraction and aborts while scalarizing some small vector.match shapes. Initial probes exposed those limitations; the final suite uses the documented independent native references for those cases. Actual first-search and canonical membership intrinsics still provide native coverage.",
+    "An initial existing vector-structure regression run failed eight Clang frontend configurations: x86 SysV coerces two-i32 C vectors to double in named intrinsic calls, causing invalid signatures and a Clang 22 subvector-selector crash. Its IR fixture now targets AArch64, retaining vector parameter types, while its host-native reference uses standard vector shuffles. The final complete 304-case regression rerun passes 296 cases, with eight Rust frontend skips because rustc is unavailable.",
+    "All 254 text fixtures reproduce their bundled font/manifest pairs, and all 254 fonts pass browser HarfBuzz. All 249 preceding font/manifest pairs remain byte-identical. Five new pairs also reproduce from bitcode on the final implementation. Twenty warmed shaping samples per new font are recorded in vector-search.json.",
+    "A manual maximum-shape membership probe (16 by 16 i128 lanes) rejects with max_gates=24000. The full LLVM and shared-backend suites were not rerun. This increment continues the existing branch originally based on origin/master commit 8c1d735."
+  ]
+}

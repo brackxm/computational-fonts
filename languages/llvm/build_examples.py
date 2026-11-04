@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vector_search_first','vector-search.ll','search_first',(0,0,5,0),2),
+    ('vector_search_match','vector-search.ll','search_match',(3,5,7,9,5,9,15),10),
+    ('vector_search_last','vector-search.ll','search_last',(3,5,7,9,5,42),7),
+    ('vector_search_callback','vector-search.ll','search_callback',(10,5),70),
+    ('vector_search_pointer_bits','vector-search-addresses.ll','search_pointer_bits',(42,19,2),19),
     ('clang_computed_table','clang-computed-goto.ll','computed_table',(10,1),15),
     ('clang_computed_copy','clang-computed-goto.ll','computed_copy',(10,2),70),
     ('clang_computed_transfer','clang-computed-goto.ll','computed_transfer',(10,1),19),
@@ -279,7 +284,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll') else 'opaque'}
 
 
 def main():

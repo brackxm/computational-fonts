@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-249 executable fonts, paired manifests and benchmark results.
+254 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -223,6 +223,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector search | Fixed integer `llvm.experimental.cttz.elts` and masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -245,6 +246,38 @@ tests and further backend work.
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
+
+Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
+the first nonzero integer lane, counting from lane zero; an all-zero vector
+returns the lane count, or poison when its constant `is_zero_poison` flag is
+true. Its integer result must represent the full lane count. Input and result
+integer widths can differ and remain within i1–i128.
+
+`llvm.experimental.vector.match` tests each enabled input lane against all
+elements of a second integer vector. Both vectors have the same element type
+and may have different lane counts. Its result is an i1 vector with the input
+lane count; inactive lanes return zero and ignore poisoned input data.
+`llvm.experimental.vector.extract.last.active` returns the highest enabled
+lane, or its scalar passthrough when no lane is enabled. Only the chosen data
+or passthrough value contributes poison and pointer authority. Integer and
+default-space pointer lanes work with callbacks, block labels, typed memory
+and virtual integer pointer representations.
+
+The masked searches follow the existing masked-memory profile: an executed
+call with poison mask controls reports `unsupported_poison_mask`; an inactive
+call has no effect. Ordinary lane, gate and instruction limits apply. Used
+overloads appear in `vector_search_intrinsics`, unless optimization removes
+them. See LLVM's [vector search specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-cttz-elts-intrinsic).
+Five paired text/bitcode examples include pointer and callback selection:
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/vector_search_first.ttf 0 0 5 0
+# 2
+python languages/llvm/run.py languages/llvm/fonts/vector_search_last.ttf 3 5 7 9 5 42
+# 7
+python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 5
+# 70
+~~~
 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
@@ -1881,10 +1914,10 @@ Manifests identify retained operations in `vector_structure_intrinsics`.
 Regenerate the vector-structure examples:
 
 ~~~sh
-clang -O0 -Xclang -disable-O0-optnone -emit-llvm -S \
+clang -target aarch64-unknown-linux-gnu -O0 -Xclang -disable-O0-optnone -emit-llvm -S \
   languages/llvm/examples/vector-structure.c \
   -o languages/llvm/examples/clang-vector-structure.ll
-clang -O0 -Xclang -disable-O0-optnone -emit-llvm -c \
+clang -target aarch64-unknown-linux-gnu -O0 -Xclang -disable-O0-optnone -emit-llvm -c \
   languages/llvm/examples/vector-structure.c \
   -o languages/llvm/examples/clang-vector-structure.bc
 rustc --edition=2021 --crate-type=lib -C opt-level=1 -C panic=abort \
@@ -2699,4 +2732,25 @@ text fonts. Commands, environment and reports are in
 This increment passes 287 distinct targeted Python checks and all 249 browser
 font tests. Three existing Rust frontend checks skip because `rustc` is
 unavailable. All 249 font/manifest pairs reproduce, and all 242 preceding pairs
+remain unchanged. The full LLVM and shared-backend suites were not rerun.
+
+Vector-search validation adds 156 checks in `tests/test_vector_search.py`:
+first-nonzero search, independent result widths and all-zero poison contracts,
+unequal vector lengths in masked membership, last-active passthrough, poison
+data/control, inactive calls, callbacks, block labels and selected pointer
+authority. It covers i1–i128 data, lane counts through 16, text/bitcode,
+optimization and all five bundled bitcode reproductions. Actual native LLVM
+provides first-search and canonical membership references; independent native
+`ctlz`/element extraction and scalar C loops cover host selector limitations.
+
+The existing Clang vector-structure fixture now emits AArch64 IR so its C
+two-lane vector arguments keep the intrinsic signatures. Its host-native
+reference uses standard C vector shuffles; x86 SysV coerces those small vector
+arguments to `double` in the original named calls. The changed native reference
+also avoids Clang 22 subvector-selector crashes. Commands, environment and
+reports are in [vector-search-validation.json](benchmarks/vector-search-validation.json).
+
+This increment passes 453 distinct targeted Python checks and all 254 browser
+font tests. Eight existing Rust frontend checks skip because `rustc` is
+unavailable. All 254 font/manifest pairs reproduce, and all 249 preceding pairs
 remain unchanged. The full LLVM and shared-backend suites were not rerun.

@@ -700,3 +700,24 @@ the frontend matrix also checks its computed goto at `-O0`. All seven entries
 have paired bitcode and manifest reproduction checks. Commands, environment
 and validation reports are recorded in
 [indirect-branches-validation.json](indirect-branches-validation.json).
+
+Vector search (2026-11-04) adds five fonts for first-nonzero search, masked
+membership, last-active extraction and callback/pointer selection.
+[Measurements](vector-search.json) record twenty warmed native HarfBuzz samples
+on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| vector_search_first | 10,284 | 72 | 0.017 |
+| vector_search_match | 82,212 | 555 | 0.486 |
+| vector_search_last | 31,596 | 163 | 0.120 |
+| vector_search_callback | 77,944 | 552 | 0.392 |
+| vector_search_pointer_bits | 24,356 | 139 | 0.055 |
+
+First-search and canonical membership references execute the actual LLVM
+intrinsics. Last-active references use native `ctlz` and element extraction
+because the LLVM 20 host backend stalls on that intrinsic. Broad membership
+cases use a scalar C oracle because LLVM 20 rejects some small vector shapes.
+Independent C loops at `-O0`/`-O1` also check the four main example functions.
+Commands, environment and validation are recorded in
+[vector-search-validation.json](vector-search-validation.json).

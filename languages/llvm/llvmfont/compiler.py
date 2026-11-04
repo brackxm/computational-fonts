@@ -235,6 +235,9 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
+    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'vector_search'
+    if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
@@ -476,6 +479,7 @@ class Lowering:
         self.inrange_gep_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
+        self.vector_search_intrinsics = set()
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -1357,6 +1361,9 @@ class Lowering:
                                         operand.get_constant_value()>maximum):
                                     raise LLVMError('prefetch requires constant i32 read/write, locality and cache hints')
                         if kind=='masked_memory': self.check_masked_memory(inst,callee_name,operands)
+                        if kind=='vector_search':
+                            self.check_vector_search(inst,callee_name,operands)
+                            self.vector_search_intrinsics.add(callee_name)
                         if kind=='vp_memory':
                             self.check_vp_memory(inst,callee_name,operands,definition)
                             self.vp_intrinsics.add(callee_name)
@@ -1542,7 +1549,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vector_shape','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vector_shape','vector_search','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1553,6 +1560,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='vector_search': return self.vector_search(name,args,active)
         if kind=='ptrmask':
             pointer,mask = args
             if isinstance(pointer,tuple):
@@ -1714,6 +1722,56 @@ class Lowering:
         if op != 'ctpop':
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
+
+    def check_vector_search(self, inst, name, operands):
+        elements = vector_elements(operands[0].type)
+        if '.cttz.elts.' in name:
+            integer_width(elements[0])
+            width = integer_width(inst.type)
+            if width<len(elements).bit_length():
+                raise LLVMError('cttz.elts result must represent the source lane count')
+            if str(operands[1].type)!='i1' or operands[1].value_kind.name!='constant_int':
+                raise LLVMError('cttz.elts requires a constant i1 zero-poison flag')
+            return
+        mask = vector_elements(operands[2 if '.vector.match.' in name else 1].type)
+        if len(mask)!=len(elements) or str(mask[0])!='i1':
+            raise LLVMError('vector search requires matching data and mask lane counts')
+        if '.vector.match.' in name:
+            other = vector_elements(operands[1].type)
+            integer_width(elements[0]); integer_width(other[0])
+            if str(elements[0])!=str(other[0]):
+                raise LLVMError('vector.match requires matching integer element types')
+            if str(inst.type)!=str(operands[2].type):
+                raise LLVMError('vector.match result must match its mask type')
+        elif str(inst.type)!=str(elements[0]) or str(operands[2].type)!=str(elements[0]):
+            raise LLVMError('last-active result and passthrough must match the vector element type')
+
+    def vector_search(self, name, args, active):
+        c = self.c
+        values = args[0]
+        if '.cttz.elts.' in name:
+            width = int(name.split('.')[4][1:])
+            result = c.const(len(values),width)
+            for i in reversed(range(len(values))):
+                result = c.mux(c.nonzero(values[i].value),c.const(i,width),result)
+            poison = c.OR(self.any_poison(values),c.AND(args[1].value.bits[0],c.eq(result,c.const(len(values),width))))
+            return Scalar(result,poison,origins=self.value_origins(values))
+        mask = args[-1] if '.vector.match.' in name else args[1]
+        # Follow the masked-memory profile for undefined mask controls.
+        self.flag('trap.unsupported_poison_mask',self.any_poison(mask),active)
+        if '.vector.match.' in name:
+            other = args[1]
+            result = []
+            for lane,condition in zip(values,mask):
+                bit = 0
+                for candidate in other: bit = c.OR(bit,c.eq(lane.value,candidate.value))
+                value = Scalar(Value((bit,)),c.OR(lane.poison,self.any_poison(other)),
+                               origins=self.value_origins((lane,other)))
+                result.append(self.mux(condition.value.bits[0],value,Scalar(c.const(0,1))))
+            return tuple(result)
+        result = args[2]
+        for lane,condition in zip(values,mask): result = self.mux(condition.value.bits[0],lane,result)
+        return result
 
     def check_vp(self, inst, name, operands):
         op = name[8:].rsplit('.v',1)[0]
@@ -3442,6 +3500,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.inert_personality_functions else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
+                    **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
+                       if lowering.vector_search_intrinsics else {}),
                     **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),
                     **({'block_address_model':'function-local-labels-v1',
                         'block_addresses':{name:{label:identity for (owner,label),identity in sorted(lowering.block_ids.items()) if owner==name}
