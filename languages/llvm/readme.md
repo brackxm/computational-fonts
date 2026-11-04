@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-210 executable fonts, paired manifests and benchmark results.
+219 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -209,6 +209,7 @@ tests and further backend work.
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
+| Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
 | Atomic memory | Atomic load/store, integer `atomicrmw`, integer/pointer `cmpxchg`, pointer exchange and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
 | Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
@@ -757,6 +758,59 @@ using the existing fresh-per-shape state. Manifests expose `odr_definitions` and
 the used `comdats`. If a program spans translation units, link its LLVM modules
 first with LLVM tooling; the font compiler still accepts one `.ll`/`.bc` input.
 
+### Bounded heap storage
+
+Standard `ccc` declarations for `malloc(i64)`, `calloc(i64,i64)`,
+`realloc(ptr,i64)` and `free(ptr)` execute inside glyph memory. Both pointer
+models support direct calls and finite indirect library callbacks. Returned
+storage survives internal function returns and stack restores, including
+allocations created by constructors and released during module cleanup.
+Declaration/call attributes and builtin controls apply as for the byte library;
+supplied definitions retain their bodies. C++ allocation operators, aligned
+allocation and host allocator/`errno` state remain outside this profile.
+
+`--max-heap-alloc-bytes` (API: `Limits(max_heap_alloc_bytes=...)`) bounds each
+allocation, default 16 bytes, maximum 4096. A nonzero request beyond that bound
+reports `limit.heap_alloc_bytes`; this is a compiler execution limit. Within
+bounds, allocations succeed with distinct identities and alignment up to 2^32.
+A `calloc` size-product overflow returns null without an allocation. Zero-size
+requests return null; `realloc(p,0)` frees a valid old block and returns null.
+These explicit zero-size choices should not be compared with an arbitrary
+native allocator's choices. The basic operations follow the
+[GNU C allocation](https://sourceware.org/glibc/manual/latest/html_node/Basic-Allocation.html),
+[cleared storage](https://sourceware.org/glibc/manual/latest/html_node/Allocating-Cleared-Space.html)
+and [resize](https://sourceware.org/glibc/manual/latest/html_node/Changing-Block-Size.html)
+contracts within this bounded profile.
+
+`realloc` always moves nonzero storage to a fresh identity, preserves the first
+`min(old_size,new_size)` bytes with their pointer provenance and poison, and
+ends the old lifetime. `calloc` clears its full requested extent. Uninitialized
+`malloc` storage and newly grown bytes use the compiler's zero refinement;
+programs should initialize these bytes before relying on native comparisons.
+`free(null)` is harmless. Freeing an interior, stack/global/code, already freed
+or otherwise unrecognized pointer reports `trap.invalid_free`. Loads/stores
+through released or out-of-bounds pointers report `trap.invalid_memory`.
+Poison allocation/free arguments report undefined behavior when executed.
+
+The memory budget counts reserved circuit storage, including freed banks and
+both old/new reallocation banks. Banks are not reused during circuit lowering;
+loops and conditional allocation sites may require a larger `max_memory_bytes`
+than peak live runtime storage. Existing block, gate and lowered-instruction
+limits still apply; reallocation copies are charged to lowered instructions.
+Every shape starts with a fresh heap. Manifests record
+`heap_memory_model: "bounded-fresh-identities-v1"`, the size limit, and the
+zero-size, resize and initialization choices. Modules without heap calls keep
+their preceding manifest format.
+
+Six C examples in `heap.c` cover escaping allocations, cleared arrays, growing
+and shrinking buffers, allocator/free callbacks and reallocated pointer fields.
+Three `heap.ll` examples expose bounds/liveness checks, multiplication overflow
+and zero-size behavior. Nine font/manifest pairs reproduce from the two bitcode
+modules; timings are in [heap.json](benchmarks/heap.json). Generate the C text with Clang
+`-O1 -fno-discard-value-names -S -emit-llvm`; this host also uses
+`-Xclang -disable-lifetime-markers` for LLVM 20 compatibility. The paired bitcodes
+are serialized from verified text by llvmlite/LLVM 20.1.8.
+
 By default, pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
 allocation identity, byte offset, byte lane and validity. It does not encode
 host memory addresses. Full typed loads/stores and bulk copies preserve these
@@ -871,7 +925,7 @@ An all-ones unknown destination bound does not bypass actual memory checks.
 explicit `builtin` call. Defined functions with these names use their LLVM
 bodies; the native custom-body test disables optimized library-name rewriting.
 Finite indirect calls to these checked declarations use the supported library-callback profile. This support
-does not add a general C runtime or heap allocator.
+uses the same bounded memory as the heap operations described above.
 
 Lifetime semantics follow **LLVM 20.1**, matching the pinned parser. A local
 object with a `lifetime.start` marker begins dead. Starting a dead object makes
@@ -1529,8 +1583,9 @@ reconstruction with changed dynamic type. Their two demo fonts use a 128-byte
 memory bank for vtables and stack storage; the other demos retain 64 bytes.
 These demonstrations cover 64-bit Itanium single-inheritance vtables and
 trivial destruction. Integer-encoded vtable offsets require the opt-in virtual
-pointer model; these demonstrations retain the default opaque model. RTTI, exceptions, allocation/deallocation
-and general C++ library runtimes remain outside this subset. Destructor
+pointer model; these demonstrations retain the default opaque model. RTTI,
+exceptions, C++ allocation/deallocation operators and general C++ library runtimes
+remain outside this subset. Destructor
 registration is covered by the bounded lifecycle profile above.
 
 Regenerate the runtime-check and strict-vtable examples:
@@ -2353,3 +2408,18 @@ and all ten new bitcodes reproduce their text bundles. Native i128 atomic
 references require GCC `libatomic` loaded globally on this host. The complete
 LLVM and shared-backend suites were not rerun. Commands, environment and JUnit
 reports are in [pointer-validation.json](benchmarks/pointer-validation.json).
+
+Bounded heap validation adds 89 checks in `tests/test_heap.py`: escaping and
+selected allocations, pointer/poison preservation through resizing, clearing,
+full-width multiplication overflow, invalid releases, access bounds, zero-size
+choices, resource limits, builtin controls and supplied bodies. Native LLVM/C
+references cover both pointer models; Clang `-O0`/`-O1` text and bitcode cover
+both font optimization modes. Constructor-allocated storage is checked through
+module cleanup against fresh native processes.
+
+This increment passes 427 unique targeted Python checks and all 219 browser
+font tests. Four existing Rust frontend checks skip because `rustc` is unavailable.
+All 219 font/manifest pairs reproduce, the 210 preceding pairs are unchanged,
+and all nine new bitcode entry points reproduce their text bundles. The complete
+LLVM and shared-backend suites were not rerun. Commands, environment and reports
+are in [heap-validation.json](benchmarks/heap-validation.json).

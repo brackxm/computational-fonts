@@ -10,6 +10,15 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  clang_heap_escape: [[['10'],'27'],[['0'],'7'],[['4294967295'],'5']],
+  clang_heap_calloc: [[['3','42'],'42'],[['0','42'],'0'],[['1','4294967295'],'4294967295']],
+  clang_heap_resize: [[['10','1'],'27'],[['42','0'],'42'],[['4294967295','1'],'5']],
+  clang_heap_shrink: [[['42'],'42'],[['4294967295'],'4294967295']],
+  clang_heap_indirect: [[['42','0'],'42'],[['4294967295','1'],'4294967295']],
+  clang_heap_pointer_copy: [[['42'],'42'],[['4294967295'],'4294967295']],
+  llvm_heap_access: [[['42','0','0'],'42'],[['305419896','3','0'],'18']],
+  llvm_heap_overflow: [[['9223372036854775808'],'1'],[['0'],'1'],[['1'],'0']],
+  llvm_heap_zero_size: [[[],'1']],
   clang_tagged_data: [[['100','1'],'107'],[['0','2'],'2779096485'],[['0','3'],'4294967295']],
   clang_tagged_callback: [[['10','0'],'13'],[['10','1'],'5'],[['0','1'],'4294967291']],
   clang_byte_roundtrip: [[['42'],'42'],[['4294967295'],'4294967295']],
@@ -245,6 +254,16 @@ for (const [name, inputs] of Object.entries(cases)) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
       assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
+    if (name==='llvm_heap_access') {
+      for (const inputs of [['42','4','0'],['42','0','1']]) {
+        assert.throws(() => font.invoke(inputs), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.equal(font.invoke(['42','0','0']).results[0].unsigned,'42');
+    }
+    if (name==='llvm_heap_overflow') {
+      assert.throws(() => font.invoke(['2']), {name:'ExecutionBoundExceeded',message:'heap_alloc_bytes'});
+      assert.equal(font.invoke(['1']).results[0].unsigned,'0');
     }
     if (name==='llvm_virtual_offset') {
       for (const offset of ['8','4294967296']) {

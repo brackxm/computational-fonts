@@ -17,6 +17,15 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_heap_escape','clang-heap.ll','heap_escape',(10,),27),
+    ('clang_heap_calloc','clang-heap.ll','heap_calloc',(3,42),42),
+    ('clang_heap_resize','clang-heap.ll','heap_resize',(10,1),27),
+    ('clang_heap_shrink','clang-heap.ll','heap_shrink',(42,),42),
+    ('clang_heap_indirect','clang-heap.ll','heap_indirect',(42,1),42),
+    ('clang_heap_pointer_copy','clang-heap.ll','heap_pointer_copy',(42,),42),
+    ('llvm_heap_access','heap.ll','heap_access',(42,0,0),42),
+    ('llvm_heap_overflow','heap.ll','heap_overflow',(1<<63,),1),
+    ('llvm_heap_zero_size','heap.ll','heap_zero_size',(),1),
     ('clang_tagged_data','clang-pointers.ll','tagged_data',(100,1),107),
     ('clang_tagged_callback','clang-pointers.ll','tagged_callback',(10,1),5),
     ('clang_byte_roundtrip','clang-pointers.ll','byte_roundtrip',(42,),42),

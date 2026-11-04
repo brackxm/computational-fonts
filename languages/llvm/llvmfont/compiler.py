@@ -30,6 +30,7 @@ class Limits:
     max_call_depth: int = 3
     max_memory_bytes: int = 64
     max_dynamic_alloca_bytes: int = 16
+    max_heap_alloc_bytes: int = 16
     max_gates: int = 24000
     max_lowered_instructions: int = 20000
     max_indirect_targets: int = 16
@@ -39,7 +40,8 @@ class Limits:
 
     def __post_init__(self):
         for name, maximum in [('max_steps', 128), ('max_call_depth', 8),
-                              ('max_memory_bytes', 4096), ('max_dynamic_alloca_bytes',4096), ('max_gates', 32000),
+                              ('max_memory_bytes', 4096), ('max_dynamic_alloca_bytes',4096),
+                              ('max_heap_alloc_bytes',4096), ('max_gates', 32000),
                               ('max_lowered_instructions', 1000000), ('max_indirect_targets',256),
                               ('max_initializers',256), ('max_destructors',128), ('max_finalizer_steps',128)]:
             value = getattr(self, name)
@@ -308,12 +310,15 @@ GUARD_LIBRARY = {'__cxa_guard_acquire':'i32','__cxa_guard_release':'void','__cxa
 DESTRUCTOR_LIBRARY = {'__cxa_atexit':('i32',('ptr','ptr','ptr')),
                       '__cxa_finalize':('void',('ptr',)), 'atexit':('i32',('ptr',))}
 TERMINATION_LIBRARY = {'abort'}
+HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
+                'realloc':('ptr',('ptr','i64')), 'free':('void',('ptr',))}
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
     **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
     **DESTRUCTOR_LIBRARY,
+    **HEAP_LIBRARY,
     **{name:('void',()) for name in TERMINATION_LIBRARY},
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
@@ -428,6 +433,8 @@ class Lowering:
         self.global_initializing = set()
         self.mutable_globals = set()
         self.pointer_memory_used = False
+        self.heap_objects = set()
+        self.heap_runtime_used = False
         self.atomic_memory_used = False
         self.cxx_guards_used = False
         self.fixed_point_used = False
@@ -1937,6 +1944,10 @@ class Lowering:
             self.check_builtin_control(inst,function,'checked string')
         elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
         elif name in GUARD_LIBRARY: self.check_guard_library(inst,function)
+        elif name in HEAP_LIBRARY:
+            self.check_library_signature(function,inst,'heap calls require the standard ccc signature with size_t64')
+            self.check_builtin_control(inst,function,'heap')
+            self.heap_runtime_used = True
         elif name in DESTRUCTOR_LIBRARY:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
             self.check_builtin_control(inst,function,'destructor runtime')
@@ -2256,6 +2267,67 @@ class Lowering:
 
     def allocate(self, inst):
         return self.allocate_bytes(self.allocation_size(inst),int(inst not in self.lifetime_allocas))
+
+    def heap_library(self, function, args, active):
+        """Bounded, fresh allocation identities independent of stack frames."""
+        c = self.c
+        self.heap_runtime_used = True
+        args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
+        name = self.symbol_key(function)
+        null = Pointer(c.const(0,32),c.const(0,64))
+        hits = {}
+        if name in ('free','realloc'):
+            pointer = args[0]
+            valid = self.pointer_is_null(pointer)
+            for identity in sorted(self.heap_objects):
+                hit = c.AND(c.eq(pointer.object,c.const(identity,32)),c.NOT(c.nonzero(pointer.offset)))
+                hit = c.AND(hit,self.alive[identity])
+                hits[identity] = hit
+                valid = c.OR(valid,hit)
+            self.flag('trap.invalid_free',c.NOT(valid),active)
+            active = c.AND(active,valid)
+            if name=='free':
+                for identity,hit in hits.items(): self.alive[identity] = c.AND(self.alive[identity],c.NOT(c.AND(active,hit)))
+                return ()
+        size = args[-1].value
+        overflow = 0
+        if name=='calloc':
+            product = c.mul(self.resize(args[0].value,128),self.resize(size,128))
+            overflow = c.nonzero(Value(product.bits[64:]))
+            size = Value(product.bits[:64])
+        allowed = self.limits.max_heap_alloc_bytes
+        too_large = c.lt(c.const(allowed,64),size)
+        self.flag('limit.heap_alloc_bytes',c.AND(c.NOT(overflow),too_large),active)
+        success = c.AND(active,c.AND(c.NOT(overflow),c.AND(c.NOT(too_large),c.nonzero(size))))
+        upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
+        capacity = min(allowed,upper)
+        result = null
+        if capacity and success!=0:
+            result = self.allocate_bytes(capacity,success)
+            identity = c.known(result.object)
+            self.heap_objects.add(identity)
+            self.object_sizes[identity] = size
+            # Reallocation always moves in this implementation. Snapshot the
+            # old bytes before ending their lifetime, preserving pointer tags.
+            if name=='realloc':
+                copied = [Scalar(c.const(0,8)) for _ in range(capacity)]
+                for old,hit in hits.items():
+                    for i,cell in enumerate(self.memory[old][:capacity]):
+                        on = c.AND(hit,c.lt(c.const(i,64),self.object_extent(old)))
+                        copied[i] = self.mux(on,cell,copied[i])
+                        self.lowered += 1
+                        if self.lowered>self.limits.max_lowered_instructions:
+                            raise ResourceLimit('max_lowered_instructions exceeded')
+                self.memory[identity] = copied
+            result = self.mux(success,result,null)
+        if name=='realloc':
+            release = c.AND(active,c.OR(success,c.NOT(c.nonzero(size))))
+            for identity,hit in hits.items():
+                self.alive[identity] = c.AND(self.alive[identity],c.NOT(c.AND(release,hit)))
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
 
     def allocate_bytes(self, size, alive=1):
         self.reserve_memory(size)
@@ -2733,6 +2805,7 @@ class Lowering:
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
+            if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth)
@@ -3127,6 +3200,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     'order':'least-significant-first'})
     flatten(result,result_buffer[1] if result_buffer else entry.global_value_type.get_function_return())
     limit_values = dict(vars(limits))
+    if not lowering.heap_runtime_used: limit_values.pop('max_heap_alloc_bytes')
     lifecycle = bool(lowering.destructors or lowering.destructor_runtime_used or lowering.dso_handle_used)
     if not lifecycle:
         for key in ('max_destructors','max_finalizer_steps'): limit_values.pop(key)
@@ -3151,6 +3225,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
                        if lowering.pointer_memory_used else {}),
                     **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),
+                    **({'heap_memory_model':'bounded-fresh-identities-v1','heap_zero_size':'null',
+                        'heap_realloc':'always-move','heap_uninitialized':'zero-refinement'}
+                       if lowering.heap_runtime_used else {}),
                     **({'cxx_guard_runtime':'single-thread-guard64'} if lowering.cxx_guards_used else {}),
                     **({'fixed_point_model':'scaled-integer-v1'} if lowering.fixed_point_used else {}),
                     **({'termination_model':'trap-stops-shape-v1','terminating_calls':sorted(lowering.terminators_used)}
