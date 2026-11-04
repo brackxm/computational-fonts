@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-219 executable fonts, paired manifests and benchmark results.
+228 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -209,6 +209,7 @@ tests and further backend work.
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
+| C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
 | Atomic memory | Atomic load/store, integer `atomicrmw`, integer/pointer `cmpxchg`, pointer exchange and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
@@ -766,8 +767,9 @@ models support direct calls and finite indirect library callbacks. Returned
 storage survives internal function returns and stack restores, including
 allocations created by constructors and released during module cleanup.
 Declaration/call attributes and builtin controls apply as for the byte library;
-supplied definitions retain their bodies. C++ allocation operators, aligned
-allocation and host allocator/`errno` state remain outside this profile.
+supplied definitions retain their bodies. C++ allocation operators are described
+below. C aligned-allocation APIs and host allocator/`errno` state remain outside
+this profile.
 
 `--max-heap-alloc-bytes` (API: `Limits(max_heap_alloc_bytes=...)`) bounds each
 allocation, default 16 bytes, maximum 4096. A nonzero request beyond that bound
@@ -810,6 +812,71 @@ modules; timings are in [heap.json](benchmarks/heap.json). Generate the C text w
 `-O1 -fno-discard-value-names -S -emit-llvm`; this host also uses
 `-Xclang -disable-lifetime-markers` for LLVM 20 compatibility. The paired bitcodes
 are serialized from verified text by llvmlite/LLVM 20.1.8.
+
+### C++ allocation operators
+
+The bounded heap recognizes twelve Itanium ABI declarations with 64-bit
+`size_t` and `ccc`: scalar/array `operator new`, ordinary/sized `operator delete`,
+and their `std::align_val_t` forms. LLVM names are `_Znwm`, `_Znam`, `_ZdlPv`,
+`_ZdaPv`, `_ZdlPvm`, `_ZdaPvm`, plus the corresponding `St11align_val_t` suffixes.
+Both pointer models and finite indirect calls are supported. Clang's generated
+constructors, destructor loops, array-cookie loads/stores and virtual deleting
+destructors execute as ordinary LLVM code. The compiler does not invent or
+interpret a C++ cookie layout. The examples follow the
+[Itanium array-cookie ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#array-cookies)
+and the C++ allocation/deallocation contracts for
+[single objects](https://eel.is/c++draft/new.delete.single) and
+[arrays](https://eel.is/c++draft/new.delete.array) within this bounded profile.
+
+Positive-size requests use `max_heap_alloc_bytes` and the existing memory/gate
+budgets. In-profile requests succeed; oversized requests report
+`limit.heap_alloc_bytes`. Exception throwing, `new_handler` and imported
+nothrow/placement operators remain outside this profile. A zero-size `new`
+returns a unique nonnull identity with zero accessible bytes, reserving one byte
+of circuit capacity; its matching delete remains valid. This differs from the
+C allocation profile's null result for zero bytes.
+
+Aligned allocation accepts power-of-two alignments through 2^32. Zero or
+non-power-of-two alignments report undefined behavior; larger valid alignments
+report `limit.heap_alignment`. Virtual addresses satisfy these alignments within
+the compiler's address map. They do not reproduce native absolute addresses.
+`delete(null)` is harmless. Deleting a nonnull pointer requires a live allocation
+base from the matching scalar/array and aligned/unaligned family. Sized deletes
+must match the requested byte count, including a cookie when the frontend
+includes it; aligned deletes must match the original alignment. Violations
+report `trap.invalid_delete`. C `free`/`realloc` cannot release these imported
+C++ allocations. Dereferencing deleted storage retains the normal
+`trap.invalid_memory` diagnostic; poison arguments report undefined behavior.
+
+Supplied operator definitions retain their bodies and builtin controls apply to
+imported declarations. For example, a replacement new/delete pair can use the
+C heap through its own bodies. Mixing replacement allocation bodies with an
+imported default deallocator is outside the family-tracked profile. No host C++
+allocator or destructor executes during shaping. Manifests add
+`cxx_allocation_model: "itanium-heap-v1"`,
+`cxx_new_zero_size: "unique-nonnull"`, and `cxx_max_alignment: 4294967296`.
+LLVM may elide allocation/deallocation pairs; metadata describes the remaining
+lowered calls. The C heap's metadata and previous font bundles remain unchanged.
+
+`new-delete.cpp` supplies six Clang examples: scalar construction/destruction,
+array cookies and reverse destruction, integer arrays, aligned objects/arrays,
+and virtual deletion. `new-delete.ll` supplies zero-size, numeric alignment and
+bounds/lifetime examples. All nine fonts reproduce from the two paired bitcode
+modules; measurements are in [new-delete.json](benchmarks/new-delete.json).
+Generate C++ text with `-std=c++17 -O1 -fno-exceptions -fno-rtti
+-fsized-deallocation -fno-discard-value-names -S -emit-llvm`; this host also uses
+`-Xclang -disable-lifetime-markers` for the pinned LLVM 20 parser. Paired bitcode
+is serialized from verified text by llvmlite/LLVM 20.1.8. Tests additionally cover
+unsized deletion and a runtime-length cookie/destructor loop with a smaller
+explicit block budget. Dynamic arrays can exceed gate limits when a large block
+budget unrolls their destructor loops too far.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-new-delete.bc \
+  --function new_aligned --max-heap-alloc-bytes 32 -o /tmp/new-aligned.ttf
+python languages/llvm/run.py /tmp/new-aligned.ttf 3
+# 6
+~~~
 
 By default, pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
 allocation identity, byte offset, byte lane and validity. It does not encode
@@ -1584,8 +1651,8 @@ memory bank for vtables and stack storage; the other demos retain 64 bytes.
 These demonstrations cover 64-bit Itanium single-inheritance vtables and
 trivial destruction. Integer-encoded vtable offsets require the opt-in virtual
 pointer model; these demonstrations retain the default opaque model. RTTI,
-exceptions, C++ allocation/deallocation operators and general C++ library runtimes
-remain outside this subset. Destructor
+exceptions and general C++ library runtimes remain outside this subset. Bounded
+C++ allocation is described above. Destructor
 registration is covered by the bounded lifecycle profile above.
 
 Regenerate the runtime-check and strict-vtable examples:
@@ -2423,3 +2490,20 @@ All 219 font/manifest pairs reproduce, the 210 preceding pairs are unchanged,
 and all nine new bitcode entry points reproduce their text bundles. The complete
 LLVM and shared-backend suites were not rerun. Commands, environment and reports
 are in [heap-validation.json](benchmarks/heap-validation.json).
+
+C++ allocation validation adds 135 checks in `tests/test_new_delete.py`: all
+twelve imported ABI operators, scalar/array and sized/aligned combinations,
+zero-size identities, matching-family/size/alignment checks, null/poison,
+capacity, forged pointers, builtin controls, paired replacements and bitcode
+reproduction. Native LLVM checks cover both pointer models and optimization
+modes. Six generated C++ entry functions are compared with native libraries
+for all sixteen frontend combinations of `-O0`/`-O1`, sized deletion on/off,
+text/bitcode and font optimization. Separate runtime-length array checks cover
+cookies and reverse destruction within an explicit twelve-block budget.
+
+This increment passes 418 distinct targeted Python checks without skips and
+all 228 browser font tests. All 228 font/manifest pairs reproduce, the 219
+preceding pairs are unchanged, and all nine new bitcode entry points reproduce
+their text bundles. The full LLVM and shared-backend suites were not rerun.
+Commands, environment, test selections and JUnit reports are in
+[new-delete-validation.json](benchmarks/new-delete-validation.json).

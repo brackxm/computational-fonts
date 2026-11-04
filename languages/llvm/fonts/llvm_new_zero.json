@@ -1,0 +1,123 @@
+{
+  "abi": "wasm-gsub-registers-v1",
+  "parameter_types": [],
+  "result_types": [
+    "i1"
+  ],
+  "tape": [
+    {
+      "wire": 0,
+      "kind": "constant",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 1,
+      "kind": "constant",
+      "argument": -1,
+      "bit": -1,
+      "constant": 1
+    },
+    {
+      "wire": 2,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 3,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 4,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 5,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 6,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 7,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    }
+  ],
+  "results": [
+    [
+      2
+    ]
+  ],
+  "flags": {
+    "trap.undefined_behavior": 3,
+    "limit.heap_alloc_bytes": 4,
+    "trap.invalid_delete": 5,
+    "limit.block_steps": 6,
+    "trap.poison_result": 7
+  },
+  "metrics": {
+    "wires": 8,
+    "gates": 6,
+    "glyphs": 24,
+    "lookups": 6,
+    "font_bytes": 2072,
+    "gate_groups": 4,
+    "lookup_batch_size": 1,
+    "unpacked_gate_groups": 4,
+    "class_singleton_groups": 0,
+    "gate_subtables": 4,
+    "coalesced_gate_groups": 0
+  },
+  "font_sha256": "75aad3f8b14ca68dfc66fd5f1281c205af60b75bc3befa4d12e5662af99f4186",
+  "language": "llvm",
+  "llvm_subset": "bounded-integer-v1",
+  "function": "new_zero",
+  "parameters": [],
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "optimized": false,
+  "limits": {
+    "max_steps": 32,
+    "max_call_depth": 3,
+    "max_memory_bytes": 64,
+    "max_dynamic_alloca_bytes": 16,
+    "max_heap_alloc_bytes": 16,
+    "max_gates": 24000,
+    "max_lowered_instructions": 20000,
+    "max_indirect_targets": 16,
+    "max_initializers": 32
+  },
+  "lowered_instructions": 10,
+  "pointer_model": "virtual-provenance-v1",
+  "virtual_address_shift": 32,
+  "pointer_origin_limit": 256,
+  "heap_memory_model": "bounded-fresh-identities-v1",
+  "heap_zero_size": "null",
+  "heap_realloc": "always-move",
+  "heap_uninitialized": "zero-refinement",
+  "cxx_allocation_model": "itanium-heap-v1",
+  "cxx_new_zero_size": "unique-nonnull",
+  "cxx_max_alignment": 4294967296
+}

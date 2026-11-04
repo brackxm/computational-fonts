@@ -10,6 +10,15 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  cpp_new_scalar: [[['3'],'6'],[['0'],'0'],[['4294967295'],'4294967294']],
+  cpp_new_array: [[['3'],'43'],[['0'],'10'],[['4294967295'],'4294967295']],
+  cpp_new_values: [[['10','2'],'17'],[['10','3'],'4294967285']],
+  cpp_new_aligned: [[['3'],'6'],[['4294967295'],'4294967294']],
+  cpp_new_aligned_array: [[['3'],'43'],[['0'],'10']],
+  cpp_new_virtual_delete: [[['3','1'],'43'],[['3','0'],'3'],[['4294967295','1'],'4294967295']],
+  llvm_new_zero: [[[],'1']],
+  llvm_new_alignment: [[['42','64'],'42'],[['4294967295','4294967296'],'4294967295']],
+  llvm_new_access: [[['42','0','0'],'42'],[['305419896','3','0'],'18']],
   clang_heap_escape: [[['10'],'27'],[['0'],'7'],[['4294967295'],'5']],
   clang_heap_calloc: [[['3','42'],'42'],[['0','42'],'0'],[['1','4294967295'],'4294967295']],
   clang_heap_resize: [[['10','1'],'27'],[['42','0'],'42'],[['4294967295','1'],'5']],
@@ -254,6 +263,17 @@ for (const [name, inputs] of Object.entries(cases)) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
       assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
+    if (name==='llvm_new_access') {
+      for (const inputs of [['42','4','0'],['42','0','1']]) {
+        assert.throws(() => font.invoke(inputs), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.equal(font.invoke(['42','0','0']).results[0].unsigned,'42');
+    }
+    if (name==='llvm_new_alignment') {
+      assert.throws(() => font.invoke(['42','3']), {name:'WasmTrap',message:'undefined_behavior'});
+      assert.throws(() => font.invoke(['42','8589934592']), {name:'ExecutionBoundExceeded',message:'heap_alignment'});
+      assert.equal(font.invoke(['42','64']).results[0].unsigned,'42');
     }
     if (name==='llvm_heap_access') {
       for (const inputs of [['42','4','0'],['42','0','1']]) {

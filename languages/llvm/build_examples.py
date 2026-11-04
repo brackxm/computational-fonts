@@ -17,6 +17,15 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('cpp_new_scalar','clang-new-delete.ll','new_scalar',(3,),6),
+    ('cpp_new_array','clang-new-delete.ll','new_array',(3,),43),
+    ('cpp_new_values','clang-new-delete.ll','new_values',(10,2),17),
+    ('cpp_new_aligned','clang-new-delete.ll','new_aligned',(3,),6),
+    ('cpp_new_aligned_array','clang-new-delete.ll','new_aligned_array',(3,),43),
+    ('cpp_new_virtual_delete','clang-new-delete.ll','new_virtual_delete',(3,1),43),
+    ('llvm_new_zero','new-delete.ll','new_zero',(),1),
+    ('llvm_new_alignment','new-delete.ll','new_alignment',(42,64),42),
+    ('llvm_new_access','new-delete.ll','new_access',(42,0,0),42),
     ('clang_heap_escape','clang-heap.ll','heap_escape',(10,),27),
     ('clang_heap_calloc','clang-heap.ll','heap_calloc',(3,42),42),
     ('clang_heap_resize','clang-heap.ll','heap_resize',(10,1),27),
@@ -240,6 +249,8 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='clang-new-delete.ll':
+        return Limits(max_steps=32,max_call_depth=6,max_memory_bytes=256,max_heap_alloc_bytes=128)
     if source in ('clang-destructors.ll','module-destructors.ll','atexit.ll','destructor-dispatch.ll'):
         return Limits(max_steps=32,max_call_depth=6)
     return Limits(max_steps=32,max_memory_bytes=128 if source in ('clang-objects.ll','clang-vector-structure.ll') else 64)
@@ -247,7 +258,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll') else 'opaque'}
 
 
 def main():

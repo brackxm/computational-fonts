@@ -1,0 +1,89 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "1c17642e5faa2ccb8dcfecf47d9f6f15ce776049",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm; C++17 -O0/-O1 -fno-exceptions -fno-rtti, sized deletion on/off, text and bitcode, font optimization on/off.",
+  "native_setup": "Temporary compiler wrappers disable LLVM 22 lifetime markers for the pinned LLVM 20 parser. Native LLVM operator references link libstdc++ on this Linux host (libc++ on Darwin); Clang C++ frontend references are shared libraries. System HarfBuzz is 13.2.1; browser tests use bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_new_delete.py -k \"not clang_new_delete_frontend_native and not dynamic_array\"",
+      "passed": 117,
+      "skipped": 0,
+      "seconds": 21.51,
+      "junit": "new-delete.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_new_delete.py -k \"clang_new_delete_frontend_native and unsized\"",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 74.908,
+      "junit": "new-delete-unsized.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_new_delete.py -k \"clang_new_delete_frontend_native and sized and not unsized\"",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 84.365,
+      "junit": "new-delete-sized.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_new_delete.py -k dynamic_array",
+      "passed": 2,
+      "skipped": 0,
+      "seconds": 41.15,
+      "junit": "new-delete-dynamic.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_heap.py languages/llvm/tests/test_destructors.py languages/llvm/tests/test_pointer_casts.py",
+      "passed": 282,
+      "skipped": 0,
+      "seconds": 185.575,
+      "junit": "new-delete-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 346.936,
+      "junit": "new-delete-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 228,
+      "skipped": 0,
+      "seconds": 1.962
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-new-delete.bc --function new_aligned --max-heap-alloc-bytes 32 -o /tmp/new-aligned.ttf; python languages/llvm/run.py /tmp/new-aligned.ttf 3",
+      "result": 6
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 135,
+  "unique_python_passes": 418,
+  "skipped": 0,
+  "new_fonts": 9,
+  "total_fonts": 228,
+  "preceding_font_manifest_pairs_unchanged": 219,
+  "notes": [
+    "Twelve standard Itanium size_t64 ccc operator declarations are recognized: scalar/array new, unsized/sized delete, and their align_val_t forms. Both opaque and virtual pointers and finite indirect dispatch use the existing closed glyph heap. Frontend constructors, destructors, array cookies and deleting destructors remain ordinary LLVM code.",
+    "Imported C++ allocations have family, requested-size and alignment records. Delete requires null or a live matching allocation base; sized/aligned hints must match. C free/realloc cannot release imported C++ allocations. Invalid pairs report invalid_delete/invalid_free; deleted storage reports invalid_memory.",
+    "New uses max_heap_alloc_bytes and existing memory/gate limits. Zero-size new returns a unique nonnull identity with zero accessible bytes while reserving one byte of capacity. Aligned new accepts powers of two through 2^32; invalid alignments are undefined behavior and larger valid powers report heap_alignment execution limits. Requests within the finite profile succeed; exception throwing, new_handler, imported nothrow/placement operators and mixing replacement allocators with imported default deallocators are outside the profile.",
+    "135 new checks cover all twelve imported ABI signatures through eight matching allocator/deallocator combinations, both pointer models, text/bitcode and optional optimization; zero-size allocation, size/alignment/family errors, null/poison, bounds, capacity, forged pointers, builtin controls, paired replacement bodies and bitcode reproduction.",
+    "Six actual C++ frontend entries are compared natively for all sixteen O0/O1, sized/unsized, text/bitcode and optimization combinations. Examples include scalar/array cleanup, cookies, aligned arrays and virtual deletion. Two additional O1 runtime-length array cases compare cookie contents and reverse destructor execution under a twelve-block budget.",
+    "A larger block budget initially exhausted the gate budget on the dynamic-array example. Shipped array examples use fixed lengths, and separate dynamic-array checks use an explicit smaller block budget. LLVM can legally elide allocation/deallocation pairs; manifests omit C++ allocation metadata if optimization removes all such calls.",
+    "The first combined operator/frontend run was terminated before producing its final report. Core and frontend checks were rerun in disjoint selections. The six saved JUnit reports contain 418 distinct testcase identities with no failures or skips, including all 135 new checks and 282 preceding heap/destructor/pointer checks.",
+    "All 228 text fixtures reproduce bundled fonts/manifests; all 219 preceding pairs remain unchanged. Nine new bitcode entry points reproduce their text bundles and have twenty warmed native HarfBuzz samples in new-delete.json. All 228 fonts pass independent browser HarfBuzz, including invalid bounds/lifetime/alignment and fresh successful calls after faults.",
+    "The complete LLVM and shared-backend suites were not rerun. This increment follows 1c17642 on the existing branch based on origin/master commit 8c1d735."
+  ]
+}

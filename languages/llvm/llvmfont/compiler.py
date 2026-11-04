@@ -312,6 +312,15 @@ DESTRUCTOR_LIBRARY = {'__cxa_atexit':('i32',('ptr','ptr','ptr')),
 TERMINATION_LIBRARY = {'abort'}
 HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
                 'realloc':('ptr',('ptr','i64')), 'free':('void',('ptr',))}
+# Itanium ABI, 64-bit size_t. Values describe (allocate, array, sized, aligned).
+CXX_HEAP = {
+    '_Znwm':(True,False,False,False), '_Znam':(True,True,False,False),
+    '_ZdlPv':(False,False,False,False), '_ZdaPv':(False,True,False,False),
+    '_ZdlPvm':(False,False,True,False), '_ZdaPvm':(False,True,True,False),
+    '_ZnwmSt11align_val_t':(True,False,False,True), '_ZnamSt11align_val_t':(True,True,False,True),
+    '_ZdlPvSt11align_val_t':(False,False,False,True), '_ZdaPvSt11align_val_t':(False,True,False,True),
+    '_ZdlPvmSt11align_val_t':(False,False,True,True), '_ZdaPvmSt11align_val_t':(False,True,True,True),
+}
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
@@ -319,6 +328,9 @@ LIBRARY_SIGNATURES = {
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
     **DESTRUCTOR_LIBRARY,
     **HEAP_LIBRARY,
+    **{name:('ptr' if allocate else 'void',
+             (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned)
+       for name,(allocate,array,sized,aligned) in CXX_HEAP.items()},
     **{name:('void',()) for name in TERMINATION_LIBRARY},
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
@@ -435,6 +447,8 @@ class Lowering:
         self.pointer_memory_used = False
         self.heap_objects = set()
         self.heap_runtime_used = False
+        self.cxx_allocations = {}
+        self.cxx_heap_used = False
         self.atomic_memory_used = False
         self.cxx_guards_used = False
         self.fixed_point_used = False
@@ -1948,6 +1962,10 @@ class Lowering:
             self.check_library_signature(function,inst,'heap calls require the standard ccc signature with size_t64')
             self.check_builtin_control(inst,function,'heap')
             self.heap_runtime_used = True
+        elif name in CXX_HEAP:
+            self.check_library_signature(function,inst,'C++ allocation calls require the Itanium size_t64 ccc signature')
+            self.check_builtin_control(inst,function,'C++ allocation')
+            self.heap_runtime_used = self.cxx_heap_used = True
         elif name in DESTRUCTOR_LIBRARY:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
             self.check_builtin_control(inst,function,'destructor runtime')
@@ -2282,6 +2300,7 @@ class Lowering:
             pointer = args[0]
             valid = self.pointer_is_null(pointer)
             for identity in sorted(self.heap_objects):
+                if identity in self.cxx_allocations: continue
                 hit = c.AND(c.eq(pointer.object,c.const(identity,32)),c.NOT(c.nonzero(pointer.offset)))
                 hit = c.AND(hit,self.alive[identity])
                 hits[identity] = hit
@@ -2328,6 +2347,56 @@ class Lowering:
                 self.alive[identity] = c.AND(self.alive[identity],c.NOT(c.AND(release,hit)))
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def cxx_heap(self, function, args, active):
+        c = self.c
+        self.heap_runtime_used = self.cxx_heap_used = True
+        args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
+        allocate,array,sized,aligned = CXX_HEAP[self.symbol_key(function)]
+        null = Pointer(c.const(0,32),c.const(0,64))
+        alignment = args[-1].value if aligned else None
+        if allocate:
+            size = args[0].value
+            valid_align = 1
+            if aligned:
+                previous = c.add(alignment,c.const(1,64),True)
+                power = c.AND(c.nonzero(alignment),c.NOT(c.nonzero(c.bitwise('and',alignment,previous))))
+                excessive = c.lt(c.const(1<<32,64),alignment)
+                self.flag('trap.undefined_behavior',c.NOT(power),active)
+                self.flag('limit.heap_alignment',c.AND(power,excessive),active)
+                valid_align = c.AND(power,c.NOT(excessive))
+            too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+            self.flag('limit.heap_alloc_bytes',too_large,active)
+            success = c.AND(active,c.AND(valid_align,c.NOT(too_large)))
+            result = null
+            if success!=0:
+                upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
+                capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+                result = self.allocate_bytes(capacity,success)
+                identity = c.known(result.object)
+                self.heap_objects.add(identity)
+                self.object_sizes[identity] = size
+                self.cxx_allocations[identity] = array,size,alignment
+                result = self.mux(success,result,null)
+            header = self.function_header(function)
+            return self.call_argument(result,header[:callee_span(header)[0]],active)
+        pointer = args[0]
+        valid = self.pointer_is_null(pointer)
+        hits = []
+        for identity,(old_array,old_size,old_alignment) in sorted(self.cxx_allocations.items()):
+            if array!=old_array or aligned!=(old_alignment is not None): continue
+            hit = c.AND(c.eq(pointer.object,c.const(identity,32)),c.NOT(c.nonzero(pointer.offset)))
+            hit = c.AND(hit,self.alive[identity])
+            if sized: hit = c.AND(hit,c.eq(args[1].value,old_size))
+            if aligned: hit = c.AND(hit,c.eq(alignment,old_alignment))
+            valid = c.OR(valid,hit)
+            hits.append((identity,hit))
+        self.flag('trap.invalid_delete',c.NOT(valid),active)
+        for identity,hit in hits:
+            self.alive[identity] = c.AND(self.alive[identity],c.NOT(c.AND(active,hit)))
+        return ()
 
     def allocate_bytes(self, size, alive=1):
         self.reserve_memory(size)
@@ -2806,6 +2875,7 @@ class Lowering:
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
+            if name in CXX_HEAP: return self.cxx_heap(function,args,active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth)
@@ -3228,6 +3298,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'heap_memory_model':'bounded-fresh-identities-v1','heap_zero_size':'null',
                         'heap_realloc':'always-move','heap_uninitialized':'zero-refinement'}
                        if lowering.heap_runtime_used else {}),
+                    **({'cxx_allocation_model':'itanium-heap-v1','cxx_new_zero_size':'unique-nonnull',
+                        'cxx_max_alignment':1<<32} if lowering.cxx_heap_used else {}),
                     **({'cxx_guard_runtime':'single-thread-guard64'} if lowering.cxx_guards_used else {}),
                     **({'fixed_point_model':'scaled-integer-v1'} if lowering.fixed_point_used else {}),
                     **({'termination_model':'trap-stops-shape-v1','terminating_calls':sorted(lowering.terminators_used)}
