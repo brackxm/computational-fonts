@@ -721,3 +721,11 @@ cases use a scalar C oracle because LLVM 20 rejects some small vector shapes.
 Independent C loops at `-O0`/`-O1` also check the four main example functions.
 Commands, environment and validation are recorded in
 [vector-search-validation.json](vector-search-validation.json).
+
+The vector-search review prevents poisoned label pointers from enabling
+indirect-branch destinations. This adds 45 gates to `llvm_indirect_loop`, which
+now uses 1,887 gates and 287,444 bytes. Its twenty warmed native HarfBuzz samples
+have a median of 3.418 ms on the same Linux host. These
+[review measurements](indirect-branch-review-font.json) supersede that font's
+earlier row above. Validation is recorded in
+[vector-search-review-validation.json](vector-search-review-validation.json).

@@ -772,6 +772,8 @@ in its destination list. Null, foreign or unlisted labels, data/function
 pointers and changed label offsets report `trap.invalid_indirect_branch`.
 Inactive invalid branches have no effect. Duplicate destinations count once;
 an executed empty destination list always traps.
+Rejected targets enable no successor blocks, including poison pointers whose
+underlying label identity and offset would otherwise match a destination.
 
 Both pointer models support this dispatch. The opt-in virtual model also
 supports integer round trips that restore the original label address and
@@ -2754,3 +2756,22 @@ This increment passes 453 distinct targeted Python checks and all 254 browser
 font tests. Eight existing Rust frontend checks skip because `rustc` is
 unavailable. All 254 font/manifest pairs reproduce, and all 249 preceding pairs
 remain unchanged. The full LLVM and shared-backend suites were not rerun.
+
+The vector-search review fixes poisoned computed-goto targets that still
+enabled matching destination blocks. A conditional invalid branch could expand
+an unreachable i128 multiplication loop past the default gate budget, rejecting
+the entire program even for valid inputs. Branch matching now checks poison
+before enabling successors, as finite indirect calls already do.
+
+Forty new regressions cover constant and dynamic poisoned labels transported
+directly or through last-active extraction, rejected aborts/writes, a 1,024-gate
+budget, fresh calls after traps, both pointer models and text/bitcode. They also
+check first-search priority with multiple nonzero lanes and membership lists
+longer than the input vector. The indirect-loop bundle now uses 1,887 gates and
+287,444 bytes; its paired bitcode reproduces the corrected font and manifest.
+Review commands and results are in
+[vector-search-review-validation.json](benchmarks/vector-search-review-validation.json).
+
+The review passes 292 distinct targeted Python checks without skips and all
+254 browser font checks. All 254 pairs reproduce; the 253 other font/manifest
+pairs remain byte-identical. The full LLVM and shared-backend suites were not rerun.

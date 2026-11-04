@@ -104,6 +104,18 @@ def test_first_nonzero_lane_native(width,count,binary,optimize,tmp_path):
         assert machine.manifest.get('vector_search_intrinsics') or optimize
 
 
+@pytest.mark.parametrize('width',[1,8,65])
+@pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
+def test_first_search_prefers_lowest_of_multiple_nonzero_lanes_native(width,binary,optimize,tmp_path):
+    source=first_source(width=width)
+    high=1<<(width-1)
+    cases=[[high,high,0,0],[0,high,high,0],[0,0,high,high],[high,high,high,high]]
+    with native_vector(tmp_path,source) as native,font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize) as machine:
+        for values in cases:
+            args=encode(values,width)
+            assert machine.invoke(*args)==native(*args)==next(i for i,x in enumerate(values) if x)
+
+
 @pytest.mark.parametrize('result,count',[(1,1),(2,3),(5,16),(33,3),(65,3),(128,3)])
 @pytest.mark.parametrize('zero_poison',[False,True])
 def test_first_result_width_and_zero_contract_native(result,count,zero_poison,tmp_path):
@@ -129,7 +141,7 @@ ret {m} %r}}'''
 
 
 @pytest.mark.parametrize('width',[1,8,33,65,128])
-@pytest.mark.parametrize('count,needles',[(1,1),(3,2),(4,3),(16,1)])
+@pytest.mark.parametrize('count,needles',[(1,1),(2,5),(3,2),(4,3),(16,1)])
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
 def test_masked_membership_native(width,count,needles,binary,optimize,tmp_path,membership_reference):
     source=match_source(width,count,needles)

@@ -3336,6 +3336,7 @@ class Lowering:
                         for target in targets:
                             address = self.block_pointer(self.symbol_key(function),self.block_key(target))
                             hit = c.AND(c.eq(pointer.object,address.object),c.NOT(c.nonzero(pointer.offset)))
+                            hit = c.AND(hit,c.NOT(pointer.poison))
                             valid = c.OR(valid,hit)
                             edge(target,hit)
                         self.flag('trap.invalid_indirect_branch',c.OR(pointer.poison,c.NOT(valid)),enabled)

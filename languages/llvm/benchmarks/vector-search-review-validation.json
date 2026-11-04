@@ -1,0 +1,67 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "a520bfa2f20d813747b4da6aac0633944a51332e",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "finding": {
+    "priority": "P2",
+    "problem": "Poisoned indirect-branch targets still enabled blocks whose label identity and offset matched, allowing rejected destinations to generate side effects and consume circuit resources.",
+    "reproducer": "A conditionally executed poisoned label dispatch into an i128 multiplication loop exceeded the default 24000-gate cap, preventing valid run=false inputs from compiling. The same problem occurred after last-active vector extraction.",
+    "fix": "Include non-poison status in each destination guard before adding successor edges, matching finite indirect-call dispatch."
+  },
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_indirect_branch_review.py -x",
+      "passed": 24,
+      "skipped": 0,
+      "seconds": 11.857,
+      "junit": "vector-search-review.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_search.py languages/llvm/tests/test_indirect_branches.py -k \"not frontend_native\" -x",
+      "passed": 267,
+      "skipped": 0,
+      "seconds": 312.476,
+      "junit": "vector-search-review-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 389.652,
+      "junit": "vector-search-review-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 254,
+      "skipped": 0,
+      "seconds": 2.347200884
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 40,
+  "unique_python_passes": 292,
+  "skipped": 0,
+  "total_fonts": 254,
+  "unchanged_font_manifest_pairs": 253,
+  "updated_font_manifest_pairs": [
+    "llvm_indirect_loop"
+  ],
+  "notes": [
+    "24 new guard regressions cover constant/dynamic poison, direct and last-active transport, both pointer models, text/bitcode, abort/readonly-write suppression, valid dispatch and fresh calls after traps. Constant-poison loop cases now compile within 1024 gates and reject the branch at shaping time. Invalid native branches are not executed by references.",
+    "Six new first-search checks compare multiple nonzero lanes with actual LLVM at i1/i8/i65, checking lowest-lane priority. Ten new membership cases use a longer needle vector than the input across i1/i8/i33/i65/i128, text/bitcode and optimization, against the existing independent C oracle.",
+    "The 267-case regression selection covers the complete updated 172-case vector-search suite and 95 existing computed-goto checks. It excludes eight existing Clang computed-goto frontend configurations, which were validated in the computed-goto increment. No tests skip in this selection. The full LLVM and shared-backend suites were not rerun.",
+    "The corrected indirect-loop font has 1887 gates and 287444 bytes, up from 1842 gates and 281120 bytes. It reproduces from paired bitcode and has twenty warmed native HarfBuzz samples in indirect-branch-review-font.json. The initial all-font check identified this expected stale bundle; the final all-font run passes after updating both font and manifest.",
+    "All 254 text fixtures reproduce their bundled font/manifest pairs and all 254 browser font checks pass. All 253 other pairs remain byte-identical to the review base commit. The five vector-search and seven computed-goto bitcode reproductions also pass in the targeted suite.",
+    "Review checked the latest vector-search changes and their computed-goto integration, including validation, poison, masks, pointer authority, native references and generated bundles. No other actionable correctness findings were identified in the reviewed paths."
+  ]
+}

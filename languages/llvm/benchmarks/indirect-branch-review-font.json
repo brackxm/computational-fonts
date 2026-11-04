@@ -1,0 +1,38 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "font": "llvm_indirect_loop",
+  "old_metrics": {
+    "wires": 1875,
+    "gates": 1842,
+    "glyphs": 5594,
+    "lookups": 1666,
+    "font_bytes": 281120,
+    "gate_groups": 1664,
+    "lookup_batch_size": 1,
+    "unpacked_gate_groups": 1664,
+    "class_singleton_groups": 1664,
+    "gate_subtables": 1664,
+    "coalesced_gate_groups": 0
+  },
+  "metrics": {
+    "wires": 1920,
+    "gates": 1887,
+    "glyphs": 5729,
+    "lookups": 1711,
+    "font_bytes": 287444,
+    "gate_groups": 1709,
+    "lookup_batch_size": 1,
+    "unpacked_gate_groups": 1709,
+    "class_singleton_groups": 1709,
+    "gate_subtables": 1709,
+    "coalesced_gate_groups": 0
+  },
+  "iterations": 20,
+  "harfbuzz_median_seconds": 0.0034176049957750365
+}
