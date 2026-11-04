@@ -17,6 +17,16 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_tagged_data','clang-pointers.ll','tagged_data',(100,1),107),
+    ('clang_tagged_callback','clang-pointers.ll','tagged_callback',(10,1),5),
+    ('clang_byte_roundtrip','clang-pointers.ll','byte_roundtrip',(42,),42),
+    ('clang_pointer_distance','clang-pointers.ll','pointer_distance',(19,),3),
+    ('clang_alignment_offset','clang-pointers.ll','alignment_offset',(19,),3),
+    ('clang_numeric_bits','clang-pointers.ll','numeric_bits',((1<<64)-1,),(1<<64)-1),
+    ('clang_pointer_patch','clang-pointers.ll','pointer_patch',(255,),255),
+    ('llvm_virtual_offset','pointer-addresses.ll','virtual_offset',(42,3),42),
+    ('llvm_pointer_mask','pointer-addresses.ll','pointer_mask',(42,),42),
+    ('llvm_vector_roundtrip','pointer-addresses.ll','vector_roundtrip',(1,2),(1,2)),
     ('cpp_local_cleanup','clang-destructors.ll','local_cleanup',(3,7),73),
     ('cpp_conditional_cleanup','clang-destructors.ll','conditional_cleanup',(0,3,7),3),
     ('cpp_scoped_cleanup','clang-destructors.ll','scoped_cleanup',(1,3,7),3),
@@ -226,6 +236,11 @@ def demo_limits(source):
     return Limits(max_steps=32,max_memory_bytes=128 if source in ('clang-objects.ll','clang-vector-structure.ll') else 64)
 
 
+def demo_options(source):
+    return {'limits':demo_limits(source),
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll') else 'opaque'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--iterations',type=int,default=20)
@@ -234,7 +249,7 @@ def main():
     reports = []
     for name,source,function,inputs,expected in DEMOS:
         output = HERE/'fonts'/f'{name}.ttf'
-        manifest = build(HERE/'examples'/source,output,function=function,limits=demo_limits(source))
+        manifest = build(HERE/'examples'/source,output,function=function,**demo_options(source))
         compile_seconds = build.last_seconds
         with NativeFont(output) as machine:
             assert machine.invoke(*inputs)==expected,(name,inputs)

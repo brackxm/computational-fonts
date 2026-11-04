@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-200 executable fonts, paired manifests and benchmark results.
+210 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -214,6 +214,7 @@ tests and further backend work.
 | Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
+| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, little-endian pointer bytes and 64-bit `llvm.ptrmask`; allocation provenance retained |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
@@ -250,8 +251,8 @@ integer widths above 128 bits, global declarations without definitions except th
 module's `__dso_handle` token,
 `externally_initialized`/thread-local/absolute-address globals,
 thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
-expressions other than GEP, ordinary scalar/vector pointer entry parameters/results and pointer
-fields in entry `byval`/`sret` storage, pointer/integer casts,
+expressions outside GEP and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
+fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
@@ -525,7 +526,8 @@ defined functions with these names execute their bodies. Calls marked
 `"no-builtins"` and `"no-builtin-NAME"` attributes, disable builtin recognition
 unless the call explicitly opts in with `builtin`. Declaration and call-site contracts
 still apply, including `noundef` on unused results and arguments. Other external
-calls/addresses outside the supported profile and numeric pointer views remain unsupported.
+calls/addresses outside the supported profile remain unsupported. Numeric pointer views require
+the virtual pointer mode described below.
 If a module defines a recognized byte-library or fortified-memory function,
 the compiler bypasses optional LLVM passes: LLVM's libcall simplifier otherwise
 can replace its custom body with assumed libc behavior. Circuit folding still
@@ -755,7 +757,7 @@ using the existing fresh-per-shape state. Manifests expose `odr_definitions` and
 the used `comdats`. If a program spans translation units, link its LLVM modules
 first with LLVM tooling; the font compiler still accepts one `.ll`/`.bc` input.
 
-Pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
+By default, pointer-valued memory uses opaque 8-byte cells plus glyph-encoded provenance:
 allocation identity, byte offset, byte lane and validity. It does not encode
 host memory addresses. Full typed loads/stores and bulk copies preserve these
 fields through dynamic addressing and predication. Arrays/structures can mix
@@ -769,6 +771,69 @@ and nonzero integer-to-pointer memory reinterpretation report
 representation is accepted as null; a partially overwritten tagged pointer is
 not silently converted to null. This preserves pointer identity for the
 supported operations without claiming arbitrary pointer-byte/ABI compatibility.
+
+### Virtual pointer addresses
+
+Use `--pointer-model virtual` on `build.py`, or
+`compile_ir(..., pointer_model='virtual')` / `build(..., pointer_model='virtual')`,
+for numeric pointer programs. The default remains `opaque` and preserves the
+existing opaque-mode fonts and representation diagnostics.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-pointers.bc \
+  --function tagged_data --pointer-model virtual -o /tmp/tagged-data.ttf
+python languages/llvm/run.py /tmp/tagged-data.ttf 100 1
+# 107
+~~~
+
+The supported casts and masks follow the
+[LLVM 20 conversion](https://releases.llvm.org/20.1.0/docs/LangRef.html#conversion-operations)
+and [pointer mask](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ptrmask-intrinsic)
+contracts within this finite model. Virtual addresses are 64-bit, little-endian values computed as
+`(object_identity << 32) + byte_offset` modulo 2^64. Null is zero; defined
+data objects and function targets have distinct identities. These values are
+chosen by the compiler and do not expose native process addresses. Alignment,
+relative offsets and portable callback behavior can be compared with native
+execution; absolute addresses and ordering between unrelated objects depend
+on this model. Register entry arguments/results still carry integer leaves;
+ordinary pointer entry parameters/results remain unsupported.
+
+Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation or
+zero extension at the 64-bit pointer boundary. All integer-style pointer
+`icmp` predicates compare address bits. Scalar/fixed-vector `llvm.ptrmask`
+supports 64-bit masks. Global initializers accept pointer casts and the supported
+`add`, `sub`, `and`, `or`, `xor` constant expressions, including integer-encoded
+function tables. Non-default address spaces and non-integral pointer layouts
+remain unsupported; VP pointer conversion/comparison intrinsics are not added.
+`inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
+
+Allocation authority travels alongside integer values and memory bytes.
+Arithmetic and byte reconstruction retain contributing origins; selections
+and phis retain only the chosen arm, and elementwise vector operations retain
+only the contributing lanes. Integer/pointer memory views, partial pointer
+writes, bulk copies, internal calls and single-thread atomics preserve this
+authority. An integer-to-pointer cast resolves its address against its valid
+origins. An oversized offset cannot acquire a different allocation simply by
+landing in its address bank. Bounds, liveness, readonly storage, alignment,
+poison and indirect-call signatures continue to apply. An arbitrary integer
+input can round-trip through a pointer as bits, but cannot authorize a load,
+store or callback. This is a bounded provenance model, not a native address
+space or a promise to support every integer-forged pointer program.
+
+Each value is limited to 256 provenance origins. Cast resolution is charged
+to the lowered-instruction budget; the existing gate and memory limits also
+apply. Manifests record `pointer_model: "virtual-provenance-v1"`,
+`virtual_address_shift: 32`, and `pointer_origin_limit: 256`.
+
+Seven Clang examples in `pointers.c` cover tagged data/callbacks, pointer-byte
+reconstruction and editing, pointer distance/alignment and numeric round trips.
+Three entries in `pointer-addresses.ll` cover dynamic offsets, pointer masking
+and vector casts. The ten fonts and their manifests are checked against paired
+bitcode; timings and sizes are in [pointer-casts.json](benchmarks/pointer-casts.json).
+Regenerate the C text with Clang `-O1 -fno-discard-value-names -S -emit-llvm`.
+This host's Clang 22 also needs `-Xclang -disable-lifetime-markers` for the pinned
+LLVM 20 parser; both new `.bc` fixtures are serialized from verified text by
+llvmlite/LLVM 20.1.8.
 
 Bulk copies support runtime lengths up to the finite allocation capacity.
 `memmove` snapshots all source bytes before guarded writes. Ordinary `memcpy`
@@ -1317,7 +1382,8 @@ sources are compiled into native shared libraries for comparison. The font
 chooses no spurious weak-CAS failures; its retry loop therefore succeeds on the
 first uncontended attempt. `atomic-dispatch.ll` exchanges function pointers
 atomically and invokes both the original and current callbacks. Numeric pointer
-casts and atomic floating-point/vector values remain unsupported. No host atomic operations execute during shaping; all state is
+casts require virtual pointer mode; atomic floating-point/vector values remain
+unsupported. No host atomic operations execute during shaping; all state is
 computed through GSUB using the closed single-thread model.
 
 The guard runtime implements the [Itanium one-time construction API](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#once-ctor)
@@ -1462,8 +1528,8 @@ exercise real virtual calls, three vtables, placement construction and object
 reconstruction with changed dynamic type. Their two demo fonts use a 128-byte
 memory bank for vtables and stack storage; the other demos retain 64 bytes.
 These demonstrations cover 64-bit Itanium single-inheritance vtables and
-trivial destruction. Nonzero integer-encoded vtable offsets still require
-unsupported pointer/integer casts. RTTI, exceptions, allocation/deallocation
+trivial destruction. Integer-encoded vtable offsets require the opt-in virtual
+pointer model; these demonstrations retain the default opaque model. RTTI, exceptions, allocation/deallocation
 and general C++ library runtimes remain outside this subset. Destructor
 registration is covered by the bounded lifecycle profile above.
 
@@ -1956,8 +2022,8 @@ Floating point still needs IEEE rounding, exceptional values and LLVM fast-math/
 constrained-FP semantics implemented as circuits. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
-Next frontend extensions include additional widths, pointer-byte reinterpretation,
-ifunc resolvers, external/library calls and broader ABI handling.
+Next frontend extensions include additional widths, ifunc resolvers,
+external/library calls and broader ABI handling.
 
 References: [LLVM 20.1 language reference](https://releases.llvm.org/20.1.0/docs/LangRef.html),
 [LLVM UB manual](https://llvm.org/docs/UndefinedBehavior.html),
@@ -2271,3 +2337,19 @@ All 200 font/manifest pairs reproduce, all 192 preceding pairs are unchanged,
 and eight new bitcodes reproduce their text bundles. The full LLVM and shared
 backend suites were not rerun. Exact selections, environment and JUnit reports
 are in [destructor-validation.json](benchmarks/destructor-validation.json).
+
+Virtual pointer validation adds 108 checks in `tests/test_pointer_casts.py`:
+scalar/vector casts and relocations, integer and byte memory views, tagging and
+masking, partial pointer writes, callbacks, lane isolation, selected origins,
+poison/freeze, atomics, dereferenceability and provenance budgets. Native LLVM
+and Clang `-O0`/`-O1` text/bitcode references cover both font optimization modes.
+Absolute native addresses are not compared with the compiler's virtual map;
+checks use relative offsets, alignment and portable observable results.
+
+This increment passes 642 unique targeted Python checks and all 210 browser
+font tests. Ten existing Rust frontend checks skip because `rustc` is unavailable.
+All 210 font/manifest pairs reproduce, the 200 preceding pairs are unchanged,
+and all ten new bitcodes reproduce their text bundles. Native i128 atomic
+references require GCC `libatomic` loaded globally on this host. The complete
+LLVM and shared-backend suites were not rerun. Commands, environment and JUnit
+reports are in [pointer-validation.json](benchmarks/pointer-validation.json).

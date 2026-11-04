@@ -10,6 +10,16 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  clang_tagged_data: [[['100','1'],'107'],[['0','2'],'2779096485'],[['0','3'],'4294967295']],
+  clang_tagged_callback: [[['10','0'],'13'],[['10','1'],'5'],[['0','1'],'4294967291']],
+  clang_byte_roundtrip: [[['42'],'42'],[['4294967295'],'4294967295']],
+  clang_pointer_distance: [[['19'],'3'],[['15'],'15'],[['0'],'0']],
+  clang_alignment_offset: [[['19'],'3'],[['15'],'15']],
+  clang_numeric_bits: [[['18446744073709551615'],'18446744073709551615'],[['4294967296'],'4294967296']],
+  clang_pointer_patch: [[['255'],'255'],[['65555'],'19']],
+  llvm_virtual_offset: [[['42','3'],'42'],[['42','0'],'0']],
+  llvm_pointer_mask: [[['42'],'42'],[['4294967295'],'4294967295']],
+  llvm_vector_roundtrip: [[['1','2'],['1','2']],[['4294967295','0'],['4294967295','0']]],
   cpp_local_cleanup: [[['3','7'],'73'],[['0','2'],'20'],[['4294967295','1'],'9']],
   cpp_conditional_cleanup: [[['0','3','7'],'3'],[['1','3','7'],'73'],[['1','0','2'],'20']],
   cpp_scoped_cleanup: [[['1','3','7'],'3'],[['0','3','7'],'7'],[['1','4294967295','2'],'4294967295']],
@@ -235,6 +245,12 @@ for (const [name, inputs] of Object.entries(cases)) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
       assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
+    if (name==='llvm_virtual_offset') {
+      for (const offset of ['8','4294967296']) {
+        assert.throws(() => font.invoke(['42',offset]), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.equal(font.invoke(['42','3']).results[0].unsigned,'42');
     }
     if (name==='loop') {
       assert.throws(() => font.invoke(['15']), {name:'ExecutionBoundExceeded',message:'block_steps'});

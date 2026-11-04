@@ -52,6 +52,7 @@ class Scalar:
     value: Value
     poison: int = 0
     provenance: PointerByte | None = None
+    origins: tuple[PointerOrigin,...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,14 @@ class Pointer:
     object: Value  # finite allocation identity; zero is null
     offset: Value  # signed, 64-bit byte offset
     poison: int = 0
+    origins: tuple[PointerOrigin,...] = ()
+
+
+@dataclass(frozen=True)
+class PointerOrigin:
+    """Allocation authority carried alongside virtual address bits."""
+    object: Value
+    valid: int = 1
 
 
 @dataclass(frozen=True)
@@ -224,6 +233,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
@@ -347,8 +357,9 @@ def parse(source):
 
 
 class Lowering:
-    def __init__(self, module, limits):
+    def __init__(self, module, limits, pointer_model='opaque'):
         self.module, self.limits = module, limits
+        self.virtual_pointers = pointer_model=='virtual'
         self.c = Circuit(limits.max_gates)
         self.flags = {}
         self.symbol_keys = {}
@@ -482,7 +493,10 @@ class Lowering:
         poison = c.MUX(condition, yes.poison, no.poison)
         if isinstance(yes, Pointer):
             pointer = Pointer(c.mux(condition, yes.object, no.object),
-                              c.mux(condition, yes.offset, no.offset), poison)
+                              c.mux(condition, yes.offset, no.offset), poison,
+                              self.merge_origins(self.guard_origins(self.pointer_origins(yes),condition),
+                                                 self.guard_origins(self.pointer_origins(no),c.NOT(condition)))
+                              if self.virtual_pointers else ())
             a,b = self.pointer_facts(yes),self.pointer_facts(no)
             if a is not None and b is not None: self.record_pointer_facts(pointer,a|b)
             return pointer
@@ -492,7 +506,79 @@ class Lowering:
             a,b = yes.provenance or empty,no.provenance or empty
             provenance = PointerByte(self.mux(condition,a.pointer,b.pointer),
                                      c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid))
-        return Scalar(c.mux(condition, yes.value, no.value), poison,provenance)
+        origins = (self.merge_origins(self.guard_origins(yes.origins,condition),
+                                      self.guard_origins(no.origins,c.NOT(condition))) if self.virtual_pointers else ())
+        return Scalar(c.mux(condition, yes.value, no.value), poison,provenance,origins)
+
+    def merge_origins(self, *groups):
+        merged = {}
+        for origins in groups:
+            for origin in origins:
+                if origin.valid==0 or self.c.known(origin.object)==0: continue
+                key = origin.object.bits
+                merged[key] = PointerOrigin(origin.object,self.c.OR(merged[key].valid,origin.valid) if key in merged else origin.valid)
+                if len(merged)>256: raise ResourceLimit('pointer provenance exceeds 256 origins')
+        return tuple(merged.values())
+
+    def guard_origins(self, origins, condition):
+        if condition==0: return ()
+        if condition==1: return origins
+        return tuple(PointerOrigin(o.object,self.c.AND(o.valid,condition)) for o in origins)
+
+    def pointer_origins(self, pointer):
+        return pointer.origins or (PointerOrigin(pointer.object,self.c.nonzero(pointer.object)),)
+
+    def value_origins(self, data):
+        if not self.virtual_pointers: return ()
+        if isinstance(data,tuple): return self.merge_origins(*(self.value_origins(x) for x in data))
+        return self.pointer_origins(data) if isinstance(data,Pointer) else data.origins if isinstance(data,Scalar) else ()
+
+    def with_origins(self, data, origins):
+        if not origins: return data
+        if isinstance(data,tuple): return tuple(self.with_origins(x,origins) for x in data)
+        if isinstance(data,Pointer): return data
+        return Scalar(data.value,data.poison,data.provenance,self.merge_origins(data.origins,origins))
+
+    def pointer_address(self, pointer):
+        base = Value((0,)*32+pointer.object.bits)
+        return self.c.add(base,pointer.offset)
+
+    def pointer_equal(self, a, b):
+        if self.virtual_pointers: return self.c.eq(self.pointer_address(a),self.pointer_address(b))
+        return self.c.AND(self.c.eq(a.object,b.object),self.c.eq(a.offset,b.offset))
+
+    def pointer_is_null(self, pointer):
+        if self.virtual_pointers: return self.c.NOT(self.c.nonzero(self.pointer_address(pointer)))
+        return self.c.AND(self.c.eq(pointer.object,self.c.const(0,32)),self.c.eq(pointer.offset,self.c.const(0,64)))
+
+    def pointer_cast(self, data, typ):
+        if not self.virtual_pointers: raise LLVMError("pointer casts require pointer_model='virtual'")
+        if isinstance(data,tuple):
+            return tuple(self.pointer_cast(lane,t) for lane,t in zip(data,vector_elements(typ)))
+        if isinstance(data,Pointer):
+            return Scalar(self.resize(self.pointer_address(data),integer_width(typ)),data.poison,
+                          origins=self.value_origins(data))
+        if str(typ)!='ptr': raise LLVMError('only default-space pointer casts are supported')
+        c = self.c
+        address = self.resize(data.value,64)
+        origins = self.merge_origins(data.origins)
+        self.lowered += len(origins)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        identity = c.const(0,32)
+        seen = 0
+        # Keep an originating object even for out-of-object arithmetic, so an
+        # oversized offset cannot silently turn into authority for another bank.
+        for origin in origins:
+            take = c.AND(origin.valid,c.NOT(seen))
+            identity = c.mux(take,origin.object,identity)
+            seen = c.OR(seen,origin.valid)
+        for origin in origins:
+            take = c.AND(origin.valid,c.eq(Value(address.bits[32:]),origin.object))
+            identity = c.mux(take,origin.object,identity)
+        nonnull = c.nonzero(address)
+        identity = c.mux(nonnull,identity,c.const(0,32))
+        offset = c.add(address,Value((0,)*32+identity.bits),True)
+        return Pointer(identity,offset,data.poison,self.guard_origins(origins,nonnull))
 
     def pointer_facts(self, pointer):
         if pointer.poison==1: return frozenset()
@@ -545,6 +631,21 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
+        cast = re.fullmatch(r'(ptrtoint|inttoptr)\s*\((.*) to ([^()]*)\)',text,re.S)
+        if cast and self.virtual_pointers:
+            source_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',cast[2])
+            if not source_type: raise LLVMError('unsupported constant pointer cast')
+            source = self.typed_source(source_type[1])
+            value = self.constant(source,cast[2][source_type.end():],alias_path)
+            return self.pointer_cast(value,typ)
+        operation = re.fullmatch(r'(add|sub|and|or|xor)\s*\((.*)\)',text,re.S)
+        if operation and self.virtual_pointers:
+            fields = split_top(operation[2])
+            if len(fields)!=2: raise LLVMError('unsupported integer constant expression')
+            args = [self.constant(typ,self.untyped(typ,field),alias_path) for field in fields]
+            if typ.is_vector:
+                return tuple(self.binary(None,a,b,0,opcode=operation[1]) for a,b in zip(*args))
+            return self.binary(None,*args,0,opcode=operation[1])
         if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
             if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
@@ -1045,11 +1146,14 @@ class Lowering:
                    'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','alloca','load','store','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','atomicrmw','cmpxchg','fence'}
+        if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
                 text = str(inst)
                 syntax = syntax_text(text)
-                if inst.opcode not in allowed: raise LLVMError(f'unsupported instruction: {text.strip()}')
+                if inst.opcode not in allowed:
+                    hint = " (use --pointer-model virtual)" if inst.opcode in ('ptrtoint','inttoptr') else ''
+                    raise LLVMError(f'unsupported instruction{hint}: {text.strip()}')
                 operands = list(inst.operands)
                 callee_name = (self.symbol_key(operands[-1]) if inst.opcode=='call' and
                                operands[-1].value_kind.name=='function' else '')
@@ -1081,21 +1185,29 @@ class Lowering:
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
                     if pointer:
                         if 'samesign' in syntax.split(): raise LLVMError('icmp samesign requires integer operands in this subset')
-                        if re.search(r'\bicmp\s+(eq|ne)\b',syntax) is None:
+                        if not self.virtual_pointers and re.search(r'\bicmp\s+(eq|ne)\b',syntax) is None:
                             raise LLVMError('ordered pointer comparison is unsupported')
                 tags = metadata_tags(inst)
                 if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call')) or (
-                        tags & {'!dereferenceable','!dereferenceable_or_null','!align'} and inst.opcode!='load') or (
+                        tags & {'!dereferenceable','!dereferenceable_or_null'} and inst.opcode not in ('load','inttoptr')) or (
+                        '!align' in tags and inst.opcode!='load') or (
                         tags & {'!noundef','!nonnull'} and inst.opcode!='load') or ('!callees' in tags and inst.opcode!='call'):
                     raise LLVMError(f'unsupported semantic metadata: {text.strip()}')
-                if inst.opcode in ('load','call'): self.metadata_contracts(inst)
+                if inst.opcode in ('load','call','inttoptr'): self.metadata_contracts(inst)
                 if inst.opcode == 'alloca':
                     integer_width(operands[0].type)
                     self.zero(self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0]))
                 if inst.opcode=='shufflevector': self.shuffle_mask(inst)
                 if inst.opcode=='bitcast':
                     for typ in (inst.type,operands[0].type):
-                        integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+                        lane = vector_elements(typ)[0] if typ.is_vector else typ
+                        if not (self.virtual_pointers and str(lane)=='ptr'): integer_width(lane)
+                if inst.opcode in ('ptrtoint','inttoptr'):
+                    for typ in (inst.type,operands[0].type):
+                        lane = vector_elements(typ)[0] if typ.is_vector else typ
+                        if lane.is_pointer:
+                            if str(lane)!='ptr': raise LLVMError('only default-space pointer casts are supported')
+                        else: integer_width(lane)
                 if inst.opcode in ('load','store'):
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
@@ -1141,6 +1253,8 @@ class Lowering:
                     if callee_name.startswith('llvm.'):
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
+                        if kind=='ptrmask' and not self.virtual_pointers:
+                            raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
                         if kind=='terminate':
                             self.terminators_used.add(callee_name)
                             if callee_name=='llvm.ubsantrap':
@@ -1248,7 +1362,8 @@ class Lowering:
             if isinstance(old,Pointer):
                 tokens = c.OR(self.stack_token(old),self.stack_token(expected))
                 self.flag('trap.stack_token_as_pointer',tokens,active)
-                equal = c.AND(c.eq(old.object,expected.object),c.eq(old.offset,expected.offset))
+                equal = (c.eq(self.pointer_address(old),self.pointer_address(expected)) if self.virtual_pointers else
+                         c.AND(c.eq(old.object,expected.object),c.eq(old.offset,expected.offset)))
             else: equal = c.eq(old.value,expected.value)
             # Choosing no spurious failures is a valid refinement of weak CAS.
             self.memory_access(pointer,typ,c.AND(active,equal),new,alignment)
@@ -1272,7 +1387,7 @@ class Lowering:
                 value = c.mux(wrap,b,c.add(a,c.const(1,width),True))
             else:
                 value = c.mux(c.lt(a,b),a if operation=='usub_cond' else c.const(0,width),c.add(a,b,True))
-            new = Scalar(value)
+            new = Scalar(value,origins=self.value_origins((old,args[1])))
         self.memory_access(pointer,typ,active,new,alignment)
         return old
 
@@ -1330,11 +1445,32 @@ class Lowering:
             self.flag('trap.undefined_behavior',bad,active)
             if 'exact' in flags: poison = c.OR(poison,c.nonzero(r))
             result = r if op.endswith('rem') else q
-        return Scalar(result,poison)
+        return Scalar(result,poison,origins=self.merge_origins(a.origins,b.origins))
 
     def intrinsic(self, name, args, active):
+        result = self.intrinsic_value(name,args,active)
+        if not self.virtual_pointers: return result
+        kind = intrinsic_kind(name)
+        # Recursive lane lowering and structural/memory operations already
+        # carry their own provenance. Never merge unrelated vector lanes here.
+        if kind in ('vector','vp','vector_shape','stepvector','active_mask','masked_memory','vp_memory',
+                    'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
+                    'assume','expect','expect_probability','ptrmask'): return result
+        if kind in ('fixed','threeway') and isinstance(result,tuple):
+            return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
+                         for i,value in enumerate(result))
+        return self.with_origins(result,self.value_origins(tuple(args)))
+
+    def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='ptrmask':
+            pointer,mask = args
+            if isinstance(pointer,tuple):
+                return tuple(self.intrinsic('llvm.ptrmask.p0.i64',[p,m],active) for p,m in zip(pointer,mask))
+            bits = c.bitwise('and',self.pointer_address(pointer),mask.value)
+            return self.pointer_cast(Scalar(bits,c.OR(pointer.poison,mask.poison),origins=self.value_origins(pointer)),
+                                     self.typed_source('ptr'))
         if kind=='vp': return self.vector_predication(name,args,active)
         if kind=='vp_memory': return self.vp_memory(name,args,active)
         if kind=='vector_shape':
@@ -1555,7 +1691,7 @@ class Lowering:
                 continue
             values = [a[i] if isinstance(a,tuple) else a for a in args[:-2]]
             if op in ('trunc','zext','sext'):
-                value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison)
+                value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
             elif op=='icmp':
                 a,b,predicate = values
                 if predicate in ('eq','ne'):
@@ -1566,7 +1702,7 @@ class Lowering:
                     if predicate[1:] in ('gt','le'): x,y = y,x
                     bit = c.lt(x,y,predicate[0]=='s')
                     if predicate[1:] in ('le','ge'): bit = c.NOT(bit)
-                value = Scalar(Value((bit,)),c.OR(a.poison,b.poison))
+                value = Scalar(Value((bit,)),c.OR(a.poison,b.poison),origins=self.value_origins((a,b)))
             else: value = calculate(op,values,c.AND(active,on))
             result.append(self.mux(on,value,zero))
         return tuple(result)
@@ -1750,12 +1886,14 @@ class Lowering:
         width = int(name.split('.')[2][1:])
         unknown = c.const(0 if minimum else -1,width)
         if not dynamic:
+            if self.virtual_pointers and c.known(self.pointer_address(pointer))==0:
+                return Scalar(c.mux(pointer.poison,c.const(0,width),unknown if null_unknown else c.const(0,width)))
             facts = self.pointer_facts(pointer)
             sizes = []
             if facts is not None:
                 for identity,offset in sorted(facts):
                     if identity==0:
-                        if null_unknown: break
+                        if null_unknown or (self.virtual_pointers and offset!=0): break
                         sizes.append(0)
                         continue
                     if identity not in self.object_sizes or offset>>(64-1): break
@@ -1768,12 +1906,15 @@ class Lowering:
             return Scalar(c.mux(pointer.poison,c.const(0,width),unknown))
         result = unknown
         if not null_unknown:
-            result = c.mux(c.eq(pointer.object,c.const(0,32)),c.const(0,width),result)
+            null = self.pointer_is_null(pointer) if self.virtual_pointers else c.eq(pointer.object,c.const(0,32))
+            result = c.mux(null,c.const(0,width),result)
         for identity in self.object_sizes:
             size = self.object_extent(identity)
             remaining = c.add(size,pointer.offset,True)
             remaining = c.mux(c.lt(size,pointer.offset),c.const(0,64),remaining)
             result = c.mux(c.eq(pointer.object,c.const(identity,32)),self.resize(remaining,width),result)
+        if self.virtual_pointers:
+            result = c.mux(self.pointer_is_null(pointer),unknown if null_unknown else c.const(0,width),result)
         # LLVM may refine objectsize(poison) to zero. This query never accesses
         # memory, including when the object's lifetime has already ended.
         return Scalar(c.mux(pointer.poison,c.const(0,width),result))
@@ -1816,7 +1957,7 @@ class Lowering:
         overflow = c.lt(bound.value,length.value)
         self.flag('trap.buffer_overflow',overflow,active)
         operation = CHECKED_MEMORY[self.symbol_key(function)]
-        if operation=='memset': source = Scalar(self.resize(source.value,8),source.poison)
+        if operation=='memset': source = Scalar(self.resize(source.value,8),source.poison,origins=source.origins)
         intrinsic = 'llvm.'+operation+('.p0.i64' if operation=='memset' else '.p0.p0.i64')
         self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],c.AND(active,c.NOT(overflow)))
         header = self.function_header(function)
@@ -1922,8 +2063,9 @@ class Lowering:
 
     def matching_destructor(self, entry, handle):
         c = self.c
-        all_handles = c.NOT(c.OR(c.nonzero(handle.object),c.nonzero(handle.offset)))
-        same = c.AND(c.eq(entry['handle'].object,handle.object),c.eq(entry['handle'].offset,handle.offset))
+        all_handles = (self.pointer_is_null(handle) if self.virtual_pointers else
+                       c.NOT(c.OR(c.nonzero(handle.object),c.nonzero(handle.offset))))
+        same = self.pointer_equal(entry['handle'],handle)
         return c.AND(entry['pending'],c.OR(all_handles,same))
 
     def finalize_destructors(self, handle, active, depth=1):
@@ -1982,7 +2124,7 @@ class Lowering:
                 for value,parameter in zip(args,function.arguments)]
         if name in ('memcpy','memmove','memset'):
             dest,source,length = args
-            if name=='memset': source = Scalar(self.resize(source.value,8),source.poison)
+            if name=='memset': source = Scalar(self.resize(source.value,8),source.poison,origins=source.origins)
             intrinsic = 'llvm.'+name+('.p0.i64' if name=='memset' else '.p0.p0.i64')
             self.memory_intrinsic(intrinsic,[dest,source,length,Scalar(c.const(0,1))],active)
             result = dest
@@ -2018,7 +2160,7 @@ class Lowering:
         byte_type = self.typed_source('i8')
         for i in range(count):
             enabled = c.AND(running,c.lt(c.const(i,64),length.value)) if bounded else running
-            pointer = Pointer(args[0].object,c.add(args[0].offset,c.const(i,64)),args[0].poison)
+            pointer = Pointer(args[0].object,c.add(args[0].offset,c.const(i,64)),args[0].poison,args[0].origins)
             a = self.memory_access(pointer,byte_type,enabled)
             # Library byte inspection does not expose opaque pointer bytes.
             # Poison byte values are explicitly outside this library subset.
@@ -2029,7 +2171,8 @@ class Lowering:
                 self.flag('trap.unsupported_poison_bytes',b.poison,enabled)
                 different = c.NOT(c.eq(a.value,b.value))
                 difference = c.add(self.resize(a.value,32),self.resize(b.value,32),True)
-                value = Scalar(c.const(1,32) if name=='bcmp' else difference)
+                value = Scalar(c.const(1,32) if name=='bcmp' else difference,
+                               origins=self.merge_origins(a.origins,b.origins))
                 result = self.mux(c.AND(enabled,different),value,result)
                 done = c.OR(different,c.NOT(c.nonzero(a.value))) if string else different
             elif search:
@@ -2061,7 +2204,7 @@ class Lowering:
         prefix_size = c.const(0,64)
         if append:
             prefix_size = self.scan_bytes('strlen',[dest],active).value
-            dest = Pointer(dest.object,c.add(dest.offset,prefix_size),dest.poison)
+            dest = Pointer(dest.object,c.add(dest.offset,prefix_size),dest.poison,dest.origins)
         bounded = name in ('strncpy','stpncpy','strncat')
         length = args[2] if bounded else None
         if bounded: self.flag('trap.undefined_behavior',length.poison,active)
@@ -2108,7 +2251,7 @@ class Lowering:
             terminator = Pointer(dest.object,c.add(dest.offset,string_size),dest.poison)
             self.memory_access(terminator,byte_type,active,Scalar(c.const(0,8)))
         if name in ('stpcpy','stpncpy'):
-            return Pointer(dest.object,c.add(dest.offset,string_size),dest.poison)
+            return Pointer(dest.object,c.add(dest.offset,string_size),dest.poison,dest.origins)
         return original_dest
 
     def allocate(self, inst):
@@ -2281,7 +2424,7 @@ class Lowering:
             data = self.add_poison(data,c.NOT(valid))
         if isinstance(data,Pointer):
             bad = 0
-            null = c.AND(c.eq(data.object,c.const(0,32)),c.eq(data.offset,c.const(0,64)))
+            null = self.pointer_is_null(data)
             if re.search(r'\bnonnull\b',parameter): bad = c.OR(bad,null)
             align = re.search(r'\balign (\d+)\b',parameter)
             if align:
@@ -2421,6 +2564,10 @@ class Lowering:
         size = self.store_size(typ)
         if typ.is_pointer:
             self.pointer_memory_used = True
+            if self.virtual_pointers:
+                address = self.pointer_address(data)
+                origins = self.value_origins(data)
+                return [Scalar(Value(address.bits[i*8:(i+1)*8]),data.poison,origins=origins) for i in range(8)]
             # Pointer bytes are opaque payloads: provenance carries the actual
             # allocation and offset. Scalar reinterpretation is diagnosed.
             nonnull = c.OR(c.nonzero(data.object),c.nonzero(data.offset))
@@ -2440,7 +2587,7 @@ class Lowering:
             return out
         width = integer_width(typ)
         bits = data.value.bits+(0,)*(size*8-width)
-        return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison) for i in range(size)]
+        return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,origins=data.origins) for i in range(size)]
 
     def unpack(self, cells, typ, active=1):
         c = self.c
@@ -2458,6 +2605,12 @@ class Lowering:
             return tuple(out)
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         poison = self.any_poison(tuple(cells))
+        if self.virtual_pointers:
+            origins = self.merge_origins(*(cell.origins for cell in cells))
+            if typ.is_pointer:
+                self.pointer_memory_used = True
+                return self.pointer_cast(Scalar(bits,poison,origins=origins),typ)
+            return Scalar(Value(bits.bits[:integer_width(typ)]),poison,origins=origins)
         any_tag = 0
         for cell in cells:
             if cell.provenance is not None: any_tag = c.OR(any_tag,cell.provenance.valid)
@@ -2568,7 +2721,7 @@ class Lowering:
                 inbounds_bad = c.OR(inbounds_bad,c.NOT(valid_offset(offset)))
         # An all-zero GEP is inbounds even for a non-allocated base address.
         if inbounds: poison = c.OR(poison,c.AND(c.NOT(all_zero),inbounds_bad))
-        result = Pointer(pointer.object,offset,poison)
+        result = Pointer(pointer.object,offset,poison,pointer.origins)
         if facts is not None: self.record_pointer_facts(result,facts)
         return result
 
@@ -2650,6 +2803,9 @@ class Lowering:
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
         if op=='bitcast': return self.bitcast(args[0],inst.type)
+        if op in ('ptrtoint','inttoptr'):
+            result = self.pointer_cast(args[0],inst.type)
+            return self.result_metadata(inst,result,active) if op=='inttoptr' else result
         if op == 'select':
             condition,a,b = args
             if isinstance(condition,tuple):
@@ -2691,9 +2847,19 @@ class Lowering:
             if isinstance(a,Pointer):
                 opaque = c.OR(self.stack_token(a),self.stack_token(b))
                 if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
-                if predicate not in ('eq','ne'): raise LLVMError('ordered pointer comparison is unsupported')
-                value = c.AND(c.eq(a.object,b.object),c.eq(a.offset,b.offset))
-                if predicate=='ne': value = c.NOT(value)
+                if self.virtual_pointers:
+                    x,y = self.pointer_address(a),self.pointer_address(b)
+                    if predicate in ('eq','ne'):
+                        value = c.eq(x,y)
+                        if predicate=='ne': value = c.NOT(value)
+                    else:
+                        if predicate[1:] in ('gt','le'): x,y = y,x
+                        value = c.lt(x,y,predicate.startswith('s'))
+                        if predicate[1:] in ('le','ge'): value = c.NOT(value)
+                else:
+                    if predicate not in ('eq','ne'): raise LLVMError('ordered pointer comparison is unsupported')
+                    value = c.AND(c.eq(a.object,b.object),c.eq(a.offset,b.offset))
+                    if predicate=='ne': value = c.NOT(value)
             elif predicate in ('eq','ne'):
                 value = c.eq(a.value,b.value)
                 if predicate=='ne': value = c.NOT(value)
@@ -2704,7 +2870,7 @@ class Lowering:
                 if predicate[1:] in ('le','ge'): value = c.NOT(value)
             poison = c.OR(a.poison,b.poison)
             if comparison[1]: poison = c.OR(poison,c.XOR(a.value.bits[-1],b.value.bits[-1]))
-            return Scalar(Value((value,)),poison)
+            return Scalar(Value((value,)),poison,origins=self.value_origins(tuple(args)))
         if op in ('trunc','sext','zext'):
             a = args[0]
             width = integer_width(result_type)
@@ -2716,7 +2882,7 @@ class Lowering:
                 flags = syntax_text(str(inst)).split('=',1)[1].split()[1:]
                 for flag in sorted(set(flags) & {'nsw','nuw'}):
                     poison = c.OR(poison,c.NOT(c.eq(a.value,self.resize(result,a.value.width,flag=='nsw'))))
-            return Scalar(result,poison)
+            return Scalar(result,poison,origins=a.origins)
 
     def shuffle_mask(self, inst):
         typ = self.typed_source(f'<{len(vector_elements(inst.type))} x i32>')
@@ -2724,6 +2890,7 @@ class Lowering:
 
     def bitcast(self, data, typ):
         lanes = data if isinstance(data,tuple) else (data,)
+        if self.virtual_pointers and isinstance(lanes[0],Pointer): return data
         bits = tuple(bit for lane in lanes for bit in lane.value.bits)
         poisons = tuple(lane.poison for lane in lanes for _ in lane.value.bits)
         types = vector_elements(typ) if typ.is_vector else [typ]
@@ -2732,21 +2899,28 @@ class Lowering:
             width = integer_width(t)
             poison = 0
             for bit in poisons[offset:offset+width]: poison = self.c.OR(poison,bit)
-            out.append(Scalar(Value(bits[offset:offset+width]),poison))
+            position = 0
+            origins = []
+            for lane in lanes:
+                if position<offset+width and position+lane.value.width>offset: origins.append(lane.origins)
+                position += lane.value.width
+            out.append(Scalar(Value(bits[offset:offset+width]),poison,origins=self.merge_origins(*origins)))
             offset += width
         return tuple(out) if typ.is_vector else out[0]
 
     def add_poison(self, data, poison):
         if isinstance(data,tuple): return tuple(self.add_poison(x,poison) for x in data)
-        if isinstance(data,Pointer): return Pointer(data.object,data.offset,self.c.OR(data.poison,poison))
-        return Scalar(data.value,self.c.OR(data.poison,poison))
+        if isinstance(data,Pointer): return Pointer(data.object,data.offset,self.c.OR(data.poison,poison),data.origins)
+        return Scalar(data.value,self.c.OR(data.poison,poison),data.provenance,data.origins)
 
     def freeze(self, data):
         if isinstance(data,tuple): return tuple(self.freeze(x) for x in data)
         if isinstance(data,Pointer):
             return Pointer(self.c.mux(data.poison,self.c.const(0,32),data.object),
-                           self.c.mux(data.poison,self.c.const(0,64),data.offset))
-        return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value))
+                           self.c.mux(data.poison,self.c.const(0,64),data.offset),
+                           origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
+        return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value),
+                      origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
 
     def invoke(self, function, args, active=1, depth=1, *, copy_byval=True):
         active = self.live(active)
@@ -2865,12 +3039,14 @@ class Program:
     metadata: dict
 
 
-def compile_ir(source, *, function=None, limits=None, optimize=False):
+def compile_ir(source, *, function=None, limits=None, optimize=False, pointer_model='opaque'):
+    """Lower a closed module; virtual pointers enable numeric casts and byte views."""
+    if pointer_model not in ('opaque','virtual'): raise LLVMError("pointer_model must be 'opaque' or 'virtual'")
     limits = limits or Limits()
     module = parse(source)
     lowerings = []
     try:
-        return compile_module(module,function,limits,optimize,lowerings)
+        return compile_module(module,function,limits,optimize,lowerings,pointer_model)
     finally:
         # LLVM contexts must outlive their modules, including on exceptions
         # retained by Python tracebacks/GC. Dispose modules explicitly in order.
@@ -2880,8 +3056,8 @@ def compile_ir(source, *, function=None, limits=None, optimize=False):
         module.close()
 
 
-def compile_module(module, function, limits, optimize, lowerings):
-    lowering = Lowering(module,limits)
+def compile_module(module, function, limits, optimize, lowerings, pointer_model='opaque'):
+    lowering = Lowering(module,limits,pointer_model)
     lowerings.append(lowering)
     definitions = [f for f in module.functions if not f.is_declaration]
     if function is None:
@@ -2919,7 +3095,7 @@ def compile_module(module, function, limits, optimize, lowerings):
                         passes.add_simplify_cfg_pass()
                         passes.run(module,builder)
         module.verify()
-        lowering = Lowering(module,limits)
+        lowering = Lowering(module,limits,pointer_model)
         lowerings.append(lowering)
         entry = lowering.function_symbol(function)
         lowering.prepare(entry)
@@ -2970,7 +3146,10 @@ def compile_module(module, function, limits, optimize, lowerings):
                     **({'entry_abi':adapter} if adapter else {}),
                     **({'global_state':'fresh-per-shape','mutable_globals':sorted(lowering.mutable_globals)}
                        if lowering.mutable_globals else {}),
-                    **({'pointer_memory':'opaque-provenance-v1'} if lowering.pointer_memory_used else {}),
+                    **({'pointer_model':'virtual-provenance-v1','virtual_address_shift':32,
+                        'pointer_origin_limit':256} if lowering.virtual_pointers else {}),
+                    **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
+                       if lowering.pointer_memory_used else {}),
                     **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),
                     **({'cxx_guard_runtime':'single-thread-guard64'} if lowering.cxx_guards_used else {}),
                     **({'fixed_point_model':'scaled-integer-v1'} if lowering.fixed_point_used else {}),
