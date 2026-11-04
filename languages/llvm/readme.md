@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-236 executable fonts, paired manifests and benchmark results.
+242 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -223,7 +223,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge` |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing` |
@@ -988,7 +988,8 @@ zero extension at the 64-bit pointer boundary. All integer-style pointer
 supports 64-bit masks. Global initializers accept pointer casts and the supported
 `add`, `sub`, `and`, `or`, `xor` constant expressions, including integer-encoded
 function tables. Non-default address spaces and non-integral pointer layouts
-remain unsupported; VP pointer conversion/comparison intrinsics are not added.
+remain unsupported. Fixed VP pointer casts and numeric comparisons use this same
+virtual address map and lane-local provenance; equality also works in opaque mode.
 `inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
 
 Allocation authority travels alongside integer values and memory bytes.
@@ -1875,15 +1876,16 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector VP subset supports 50 intrinsic families, with 1–16 lanes of
-i1–i128 integers:
+The fixed-vector subset supports 50 `llvm.vp.*` families plus two experimental
+strided families. Vectors have 1–16 lanes; supported elements are i1–i128 integers
+and default-space pointers for the operations below:
 
 | VP family | Supported operations after `llvm.vp.` |
 | --- | --- |
 | Arithmetic/bitwise | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem`, `and`, `or`, `xor`, `shl`, `lshr`, `ashr` |
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
-| Conversion/comparison | `trunc`, `zext`, `sext`; `icmp` with a literal metadata predicate string for any of the ten integer predicates |
+| Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
 | Reduction | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Selection | `select` and `merge`, also for internal default-space pointer vectors |
 | Memory | `load`, `store`, `gather`, `scatter`, including typed pointer payloads |
@@ -1909,8 +1911,46 @@ conditions instead have ordinary per-lane select poison semantics.
 `ctlz`/`cttz` require constant i1 zero-poison flags; `bswap` elements must be
 positive multiples of 16 bits. Integer conversions must strictly shrink or
 grow their elements. Validation precedes optimization. Unlisted VP operations,
-pointer conversions/comparisons, scalable vectors and FP remain unsupported.
+scalable vectors and FP remain unsupported.
 Manifests list retained operations in `vp_intrinsics`.
+
+`llvm.vp.ptrtoint.vNiW.vNp0` and `llvm.vp.inttoptr.vNp0.vNiW` support integer
+widths i1–i128 with `--pointer-model virtual`. They use the same 64-bit truncation,
+zero extension and allocation authority as ordinary pointer casts. Source,
+result and mask lane counts must match. Disabled results remain poison until
+selected away or frozen. Origins stay with their contributing lanes through
+integer operations, byte views and memory; casts cannot acquire another
+allocation by stepping into its virtual address bank. The operations follow the
+[LLVM 20 pointer-to-integer](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vp-ptrtoint-intrinsics)
+and [integer-to-pointer](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vp-inttoptr-intrinsics)
+VP rules within the virtual-pointer profile.
+
+`llvm.vp.icmp.vNp0` supports `eq`/`ne` in opaque mode and all ten predicates in
+virtual mode. Pointer comparison follows the selected pointer model; ordered
+native comparisons are validated within one live allocation. Disabled pointer
+comparisons do not inspect poison data or stack-save tokens. Enabled token
+comparisons keep the `stack_token_as_pointer` diagnostic. The pointer overload
+is validated against the
+[LLVM 20 intrinsic definition](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/include/llvm/IR/Intrinsics.td#L2094)
+and native LLVM lowering. Pointer entry parameters/results, other address spaces
+and scalable pointer vectors remain outside the profile.
+
+`vp-pointer-casts.ll` adds four virtual-mode fonts: pointer round trips through
+VP gathers/reduction, runtime offsets with allocation checks, ordered comparisons,
+and masked poisoned pointers. `vp-pointer-equality.ll` adds two opaque-mode
+fonts: identity comparisons and conditional callback dispatch. Results that may
+contain inactive poison are sanitized before scalar observation. All six
+font/manifest pairs reproduce from paired LLVM 20.1.8 bitcodes; native HarfBuzz
+measurements are in [vp-pointers.json](benchmarks/vp-pointers.json).
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/vp-pointer-casts.bc \
+  --function pointer_roundtrip --pointer-model virtual -o /tmp/vp-pointers.ttf
+python languages/llvm/run.py /tmp/vp-pointers.ttf 10 20 3 2
+# 30: both lanes are enabled
+python languages/llvm/run.py /tmp/vp-pointers.ttf 10 20 2 1
+# 0: lane zero is masked and lane one is beyond the explicit length
+~~~
 
 `vp.ll` composes masked widening, multiplication, division and reductions on
 runtime byte lanes, and merges packed words. Counts are bounded by `n % 5`.
@@ -2587,3 +2627,21 @@ pairs are unchanged, and all eight new bitcode entry points reproduce their
 text bundles. The full LLVM and shared-backend suites were not rerun. Commands,
 environment, selections and JUnit reports are in
 [nothrow-placement-validation.json](benchmarks/nothrow-placement-validation.json).
+
+VP pointer validation adds 108 checks in `tests/test_vp_pointers.py`: masked
+pointer/integer conversions at i1–i128, integer-memory and byte-view round trips,
+all pointer comparison predicates, opaque equality and callback filtering,
+mask/length guards, poison/freeze, source/result shape validation, and rejection
+of raw-address and cross-lane allocation forgery. Native LLVM VP operations
+provide the reference; comparison outputs and disabled lanes are sanitized
+before scalar observation. The callback example uses ordinary conditional
+dispatch after VP comparison to avoid LLVM 20's pointer `vp.select` code-generation
+limitation.
+
+This increment passes 466 distinct targeted Python checks and all 242 browser
+font tests. Eight existing Rust frontend checks skip because `rustc` is unavailable.
+All 242 font/manifest pairs reproduce, the 236 preceding pairs are unchanged,
+and all six new bitcode entry points reproduce their text bundles. The full
+LLVM and shared-backend suites were not rerun. Commands, environment, exact
+regression selections and JUnit reports are in
+[vp-pointers-validation.json](benchmarks/vp-pointers-validation.json).

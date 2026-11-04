@@ -243,6 +243,8 @@ def intrinsic_kind(name):
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
     if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
+    if re.fullmatch(r'llvm\.vp\.ptrtoint\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*p0',name): return 'vp'
+    if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0)'
     if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
@@ -1674,10 +1676,25 @@ class Lowering:
 
     def check_vp(self, inst, name, operands):
         op = name[8:].rsplit('.v',1)[0]
-        if op.startswith(('trunc.','zext.','sext.')): op = op.split('.')[0]
+        if op.startswith(('trunc.','zext.','sext.','ptrtoint.','inttoptr.')): op = op.split('.')[0]
         if str(operands[-2].type)!='i32': raise LLVMError('VP length/pivot must be i32')
         if op in ('select','merge'):
             vector_elements(inst.type)
+            return
+        if op in ('ptrtoint','inttoptr'):
+            if not self.virtual_pointers: raise LLVMError('VP pointer casts require --pointer-model virtual')
+            source = vector_elements(operands[0].type)
+            target = vector_elements(inst.type)
+            mask = vector_elements(operands[-3].type)
+            if len(source)!=len(target) or len(mask)!=len(target):
+                raise LLVMError('VP pointer casts require matching source, result and mask lane counts')
+            if ((op=='ptrtoint' and (not source[0].is_pointer or target[0].is_pointer)) or
+                    (op=='inttoptr' and (source[0].is_pointer or not target[0].is_pointer))):
+                raise LLVMError('VP pointer cast has incompatible source/result types')
+            return
+        if op=='icmp' and vector_elements(operands[0].type)[0].is_pointer:
+            if self.vp_predicates[inst] not in ('eq','ne') and not self.virtual_pointers:
+                raise LLVMError('ordered VP pointer comparisons require --pointer-model virtual')
             return
         for operand in operands[:-1]:
             if operand.type.is_vector:
@@ -1694,7 +1711,7 @@ class Lowering:
         """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
         c = self.c
         op,shape = name[8:].rsplit('.v',1)
-        if op.startswith(('trunc.','zext.','sext.')):
+        if op.startswith(('trunc.','zext.','sext.','ptrtoint.','inttoptr.')):
             op = op.split('.')[0]
             shape = name.split('.')[3][1:]
         count = int(re.match(r'([0-9]+)',shape)[1])
@@ -1726,6 +1743,11 @@ class Lowering:
             for on,lane in zip(enabled,values):
                 if on!=0: result = self.mux(on,calculate(op[7:],[result,lane],c.AND(active,on)),result)
             return result
+        if op in ('ptrtoint','inttoptr'):
+            typ = self.typed_source('ptr' if op=='inttoptr' else 'i'+shape.split('i')[1])
+            zero = self.zero(typ,1)
+            return tuple(self.mux(on,self.pointer_cast(lane,typ),zero) if on!=0 else zero
+                         for on,lane in zip(enabled,args[0]))
         if op in ('trunc','zext','sext'):
             width = int(re.fullmatch(r'[0-9]+i([0-9]+)',shape)[1])
         else: width = 1 if op=='icmp' else args[0][0].value.width
@@ -1740,7 +1762,18 @@ class Lowering:
                 value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
             elif op=='icmp':
                 a,b,predicate = values
-                if predicate in ('eq','ne'):
+                if isinstance(a,Pointer):
+                    opaque = c.OR(self.stack_token(a),self.stack_token(b))
+                    if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,c.AND(active,on))
+                    if predicate in ('eq','ne'):
+                        bit = self.pointer_equal(a,b)
+                        if predicate=='ne': bit = c.NOT(bit)
+                    else:
+                        x,y = self.pointer_address(a),self.pointer_address(b)
+                        if predicate[1:] in ('gt','le'): x,y = y,x
+                        bit = c.lt(x,y,predicate[0]=='s')
+                        if predicate[1:] in ('le','ge'): bit = c.NOT(bit)
+                elif predicate in ('eq','ne'):
                     bit = c.eq(a.value,b.value)
                     if predicate=='ne': bit = c.NOT(bit)
                 else:

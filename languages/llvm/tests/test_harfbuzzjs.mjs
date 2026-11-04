@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  vp_pointer_roundtrip: [[['10','20','3','2'],'30'],[['10','20','2','1'],'0'],[['4294967295','1','3','2'],'0']],
+  vp_pointer_offset: [[['42','0','1','2'],'42'],[['42','4294967296','2','2'],'19']],
+  vp_pointer_ordered: [[['3','5','3','2'],'1'],[['5','3','3','2'],'2'],[['3','5','3','0'],'0']],
+  vp_pointer_poison_tail: [[['42','1','2'],'42'],[['42','3','1'],'42'],[['42','0','2'],'0']],
+  vp_pointer_equality: [[['3','3','3','2'],'3'],[['3','5','3','2'],'0'],[['3','3','3','1'],'1']],
+  vp_pointer_callback: [[['10','1','3','2'],'5'],[['10','0','3','2'],'13'],[['10','1','1','2'],'0']],
   cpp_nothrow_scalar: [[['3'],'6'],[['4294967295'],'4294967294']],
   cpp_nothrow_array: [[['3'],'43'],[['0'],'10']],
   cpp_nothrow_aligned: [[['3'],'6'],[['4294967295'],'4294967294']],
@@ -271,6 +277,20 @@ for (const [name, inputs] of Object.entries(cases)) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);
       assert.throws(() => font.invoke(overflowing), {name:'WasmTrap',message:'buffer_overflow'});
+    }
+    if (name==='vp_pointer_offset') {
+      for (const offset of ['4','4294967296']) {
+        assert.throws(() => font.invoke(['42',offset,'3','2']), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.equal(font.invoke(['42','0','1','2']).results[0].unsigned,'42');
+    }
+    if (name==='vp_pointer_poison_tail') {
+      assert.throws(() => font.invoke(['42','3','2']), {name:'WasmTrap',message:'invalid_memory'});
+      assert.equal(font.invoke(['42','1','2']).results[0].unsigned,'42');
+    }
+    if (name==='vp_pointer_roundtrip') {
+      assert.throws(() => font.invoke(['10','20','3','3']), {name:'WasmTrap',message:'undefined_behavior'});
+      assert.equal(font.invoke(['10','20','3','2']).results[0].unsigned,'30');
     }
     if (name==='llvm_nothrow_alignment') {
       assert.throws(() => font.invoke(['42','3']), {name:'WasmTrap',message:'undefined_behavior'});
