@@ -678,3 +678,25 @@ WOFF dependencies, including Brotli, which the WOFF2 tests require:
 python -m pip install -r languages/llvm/requirements.txt -r fontbuild/requirements.txt
 python -m pytest languages/shared/tests languages/verilog/tests fontbuild/tests -q -x
 ```
+
+Computed goto (2026-11-04) adds seven fonts from GNU C label tables, a bounded
+threaded interpreter and LLVM indirect SSA joins, loops and integer-restored
+label addresses. [Measurements](indirect-branches.json) record twenty warmed
+native HarfBuzz samples on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and
+HarfBuzz 13.2.1. The original measurement table above retains its own environment.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| clang_computed_table | 90,736 | 638 | 0.516 |
+| clang_computed_copy | 90,764 | 638 | 0.499 |
+| clang_computed_transfer | 15,196 | 100 | 0.034 |
+| clang_threaded_code | 1,130,680 | 9,022 | 67.054 |
+| llvm_indirect_phi | 42,916 | 278 | 0.120 |
+| llvm_indirect_loop | 281,120 | 1,842 | 3.322 |
+| llvm_indirect_label_bits | 30,164 | 207 | 0.068 |
+
+Clang `-O1` simplifies the transferred-label example to ordinary control flow;
+the frontend matrix also checks its computed goto at `-O0`. All seven entries
+have paired bitcode and manifest reproduction checks. Commands, environment
+and validation reports are recorded in
+[indirect-branches-validation.json](indirect-branches-validation.json).

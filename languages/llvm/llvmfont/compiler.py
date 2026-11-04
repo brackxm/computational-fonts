@@ -441,6 +441,9 @@ class Lowering:
         self.frames = [[]]  # The outer ABI adapter owns entry/result storage.
         self.address_taken = set()
         self.indirect_calls = {}
+        self.block_ids = {}
+        self.block_lookups = {}
+        self.indirect_branches = {}
         self.call_targets = {}
         self.callee_constraints = {}
         self.result_contracts = {}
@@ -651,7 +654,7 @@ class Lowering:
             return self.zero(operand.type, int(kind == 'poison_value'))
         if kind == 'global_variable': return self.global_pointer(self.symbol_key(operand))
         if kind == 'global_alias': return self.symbol_pointer(self.symbol_key(operand))
-        if kind in ('constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'):
+        if kind in ('block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'):
             return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({kind})')
 
@@ -684,6 +687,12 @@ class Lowering:
         if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
             if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
+            address = re.fullmatch(r'blockaddress\((.*)\)',text,re.S)
+            if typ.is_pointer and address:
+                fields = split_top(address[1])
+                if len(fields)!=2 or not fields[1].startswith('%'): raise LLVMError('unsupported blockaddress spelling')
+                label = '%'+symbol_spelling(self.global_name('@'+fields[1][1:]))[1:]
+                return self.block_pointer(self.global_name(fields[0]),label)
             match = re.fullmatch(r'getelementptr\s+((?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?(?:inrange\(-?\d+, -?\d+\)\s+)?\((.*)\)',text,re.S)
             if match:
                 # inrange constrains defined pointer uses; it does not change
@@ -765,6 +774,31 @@ class Lowering:
         if key not in self.function_headers:
             self.function_headers[key] = next(line for line in str(function).splitlines() if line.startswith(('define ','declare ')))
         return self.function_headers[key]
+
+    @staticmethod
+    def block_key(block):
+        if block.name: return '%'+symbol_spelling(named_symbol_key(block.name))[1:]
+        label = re.match(r'\s*([0-9]+):',str(block))
+        if not label: raise LLVMError('blockaddress requires an identifiable non-entry block')
+        return '%'+label[1]
+
+    def block_pointer(self, function, label):
+        if function not in self.block_lookups:
+            definition = self.functions.get(function)
+            if definition is None or definition.is_declaration or str(definition.type)!='ptr':
+                raise LLVMError('blockaddress requires a defined default-space function')
+            self.check_definition(definition)
+            blocks = list(definition.blocks)
+            if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
+            self.block_lookups[function] = {self.block_key(b):b for b in blocks[1:]}
+        if label not in self.block_lookups[function]: raise LLVMError('blockaddress requires a non-entry block in its function')
+        key = function,label
+        if key not in self.block_ids:
+            self.lowered += 1
+            if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+            # Code labels occupy a separate identity bank and outlive frames.
+            self.block_ids[key] = 0x10000000+len(self.block_ids)+1
+        return Pointer(self.c.const(self.block_ids[key],32),self.c.const(0,64))
 
     def function_signature(self, function):
         key = self.symbol_key(function)
@@ -1192,7 +1226,7 @@ class Lowering:
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
-                   'call','alloca','load','store','getelementptr','insertvalue','extractvalue',
+                   'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
@@ -1219,7 +1253,7 @@ class Lowering:
                         continue  # Compile-time branch hint, never a floating-point runtime value.
                     if operand.value_kind.name=='function' and not (inst.opcode=='call' and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
-                    if operand.value_kind.name in {'global_variable','global_alias','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'}:
+                    if operand.value_kind.name in {'global_variable','global_alias','block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'}:
                         self.operand(operand,{})
                         continue
                     if operand.value_kind.name not in {'argument','instruction','constant_int','poison_value',
@@ -1271,6 +1305,13 @@ class Lowering:
                             typ = next(iter(typ.elements))
                 if inst.opcode == 'br' and any(x == blocks[0] for x in inst.operands):
                     raise LLVMError('branches to entry are unsupported')
+                if inst.opcode=='indirectbr':
+                    targets = tuple(dict.fromkeys(operands[1:]))
+                    if len(targets)>self.limits.max_indirect_targets:
+                        raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+                    if blocks[0] in targets: raise LLVMError('branches to entry are unsupported')
+                    for target in targets: self.block_pointer(key,self.block_key(target))
+                    self.indirect_branches[inst] = targets
                 if inst.opcode == 'call':
                     callee = operands[-1]
                     callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
@@ -3227,6 +3268,19 @@ class Lowering:
                             hit = c.eq(condition.value,self.operand(constant,local).value)
                             edge(dst,hit); taken = c.OR(taken,hit)
                         edge(operands[1],c.NOT(taken))
+                    elif op=='indirectbr':
+                        pointer = self.operand(operands[0],local)
+                        targets = self.indirect_branches[inst]
+                        self.lowered += len(targets)
+                        if self.lowered>self.limits.max_lowered_instructions:
+                            raise ResourceLimit('max_lowered_instructions exceeded')
+                        valid = 0
+                        for target in targets:
+                            address = self.block_pointer(self.symbol_key(function),self.block_key(target))
+                            hit = c.AND(c.eq(pointer.object,address.object),c.NOT(c.nonzero(pointer.offset)))
+                            valid = c.OR(valid,hit)
+                            edge(target,hit)
+                        self.flag('trap.invalid_indirect_branch',c.OR(pointer.poison,c.NOT(valid)),enabled)
                     elif op == 'ret':
                         value = self.operand(operands[0],local) if operands else ()
                         value = self.call_argument(value,return_attributes,enabled)
@@ -3389,6 +3443,14 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
                     **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),
+                    **({'block_address_model':'function-local-labels-v1',
+                        'block_addresses':{name:{label:identity for (owner,label),identity in sorted(lowering.block_ids.items()) if owner==name}
+                                           for name in sorted({owner for owner,_ in lowering.block_ids})}}
+                       if lowering.block_ids else {}),
+                    **({'indirect_branches':[{'function':lowering.symbol_key(inst.function),
+                                              'targets':[lowering.block_key(b) for b in targets]}
+                                             for inst,targets in lowering.indirect_branches.items()]}
+                       if lowering.indirect_branches else {}),
                     **({'function_addresses':{name:lowering.function_ids[name] for name in sorted(lowering.address_taken)}}
                        if lowering.address_taken else {}),
                     **({'library_function_addresses':sorted(name for name in lowering.address_taken if lowering.functions[name].is_declaration)}

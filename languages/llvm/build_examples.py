@@ -17,6 +17,13 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_computed_table','clang-computed-goto.ll','computed_table',(10,1),15),
+    ('clang_computed_copy','clang-computed-goto.ll','computed_copy',(10,2),70),
+    ('clang_computed_transfer','clang-computed-goto.ll','computed_transfer',(10,1),19),
+    ('clang_threaded_code','clang-computed-goto.ll','threaded_code',(10,36,2),56),
+    ('llvm_indirect_phi','indirect-branch.ll','indirect_phi',(11,20,1),18),
+    ('llvm_indirect_loop','indirect-branch.ll','indirect_loop',(5,),10),
+    ('llvm_indirect_label_bits','indirect-label-bits.ll','indirect_label_bits',(10,1),17),
     ('vp_pointer_roundtrip','vp-pointer-casts.ll','pointer_roundtrip',(10,20,3,2),30),
     ('vp_pointer_offset','vp-pointer-casts.ll','pointer_offset',(42,0,1,2),42),
     ('vp_pointer_ordered','vp-pointer-casts.ll','pointer_ordered',(3,5,3,2),1),
@@ -272,7 +279,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll') else 'opaque'}
 
 
 def main():

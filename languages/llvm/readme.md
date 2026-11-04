@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-242 executable fonts, paired manifests and benchmark results.
+249 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -194,7 +194,7 @@ tests and further backend work.
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
-| Control | Blocks, conditional/unconditional `br`, `switch`, parallel `phi`, `ret`, `unreachable` |
+| Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
@@ -249,12 +249,12 @@ tests and further backend work.
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-indirect branches, floating point, scalable vectors, floating-lane vectors,
+`callbr`, floating point, scalable vectors, floating-lane vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/thread-local/absolute-address globals,
 thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
-expressions outside GEP and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
+expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
@@ -729,6 +729,46 @@ function addresses and variadic calls are rejected at compile time. The ordinary
 call-depth and block budgets also apply to indirect recursion. Manifests expose
 the function identities, candidate sets and constructor order for inspection.
 
+`blockaddress(@function, %label)` and `indirectbr` support GNU C computed goto.
+Each non-entry label has a private identity scoped to its defining function;
+it is independent of stack frames and differs from data and function identities.
+Label pointers can pass through selects, parallel phis, helper calls, pointer
+tables, vectors and byte copies. An executed indirect branch requires an
+unpoisoned, zero-offset label pointer belonging to that function and appearing
+in its destination list. Null, foreign or unlisted labels, data/function
+pointers and changed label offsets report `trap.invalid_indirect_branch`.
+Inactive invalid branches have no effect. Duplicate destinations count once;
+an executed empty destination list always traps.
+
+Both pointer models support this dispatch. The opt-in virtual model also
+supports integer round trips that restore the original label address and
+provenance. Arbitrary integers cannot forge labels, and integer arithmetic
+cannot acquire another label's identity. These addresses are private compiler
+tokens, without a native code-address ABI. LLVM permits comparisons against
+null; other comparisons and observations of label addresses are outside the
+supported defined behavior. Label tokens provide neither readable data nor
+callable functions. See LLVM's [block-address rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#addresses-of-basic-blocks)
+and [indirect branch semantics](https://releases.llvm.org/20.1.0/docs/LangRef.html#indirectbr-instruction).
+
+Indirect branches use the ordinary predicated block machine, including SSA
+joins, backward edges and the executed-block bound. `max_indirect_targets`
+also bounds the unique destinations of each branch, checked before optional
+optimization. Label identities and expanded branch comparisons consume the
+lowered-instruction budget. Manifests expose `block_addresses` and
+`indirect_branches` when used; optimization may eliminate dispatch entirely.
+`computed-goto.c` adds Clang label tables, copied tables transported through a
+helper and a bounded threaded interpreter. `indirect-branch.ll` adds indirect
+SSA joins and loops, and `indirect-label-bits.ll` restores integer-converted
+labels before branching. Their seven paired text/bitcode fonts execute in
+native and browser HarfBuzz. For example:
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/clang_threaded_code.ttf 10 36 2
+# 56
+python languages/llvm/run.py languages/llvm/fonts/llvm_indirect_loop.ttf 5
+# 10
+~~~
+
 Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases
 (`linkonce_odr`, `weak_odr`) are alternate names
 for existing code or storage. They allocate no new memory or function identity.
@@ -1075,7 +1115,7 @@ forms are rejected. Ending a lifetime does not reclaim the frame's byte budget.
 | Bytes per variable-count/non-entry alloca | 16 | 4,096 |
 | Boolean gates, including output copies | 24,000 | 32,000 |
 | Lowered instruction instances | 20,000 | 1,000,000 |
-| Candidates per indirect call | 16 | 256 |
+| Candidates per indirect call / unique destinations per indirect branch | 16 | 256 |
 | Module initializer entries | 32 | 256 |
 | Module destructors / pending exit callbacks | 16 | 128 |
 | Callback executions per finalization | 16 | 128 |
@@ -2645,3 +2685,18 @@ and all six new bitcode entry points reproduce their text bundles. The full
 LLVM and shared-backend suites were not rerun. Commands, environment, exact
 regression selections and JUnit reports are in
 [vp-pointers-validation.json](benchmarks/vp-pointers-validation.json).
+
+Computed-goto validation adds 103 checks in `tests/test_indirect_branches.py`:
+native label-table dispatch, SSA joins and loops, pointer memory/copies/vectors,
+quoted and numeric symbols, alias entries, null checks, virtual integer round
+trips, guarded invalid labels, forgery rejection and resource limits. The matrix
+covers both pointer models, text/bitcode and optional compiler optimization.
+Eight frontend configurations compare four GNU C entry functions against native
+Clang libraries at `-O0`/`-O1`. Seven bitcode entries reproduce their bundled
+text fonts. Commands, environment and reports are in
+[indirect-branches-validation.json](benchmarks/indirect-branches-validation.json).
+
+This increment passes 287 distinct targeted Python checks and all 249 browser
+font tests. Three existing Rust frontend checks skip because `rustc` is
+unavailable. All 249 font/manifest pairs reproduce, and all 242 preceding pairs
+remain unchanged. The full LLVM and shared-backend suites were not rerun.

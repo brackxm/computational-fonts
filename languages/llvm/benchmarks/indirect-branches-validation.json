@@ -1,0 +1,69 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "5cb0be9caf89ff9f914ce7a36f96b17c1bad2e91",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm GNU C11 -O0/-O1; checked-in IR uses -O1 -fno-discard-value-names. Paired bitcode is serialized by LLVM 20.1.8.",
+  "native_setup": "Handwritten IR references use LLVM 20 host object generation and ABI-independent scalar wrappers. Frontend references are actual Clang shared libraries. Temporary Clang wrappers disable LLVM 22 lifetime markers for LLVM 20 compatibility and disable PIE for executable links. Native references execute only defined indirect branches. System HarfBuzz is 13.2.1; browser tests use bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_indirect_branches.py -k \"not frontend_native\" -x",
+      "passed": 95,
+      "skipped": 0,
+      "seconds": 141.47,
+      "junit": "indirect-branches.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_indirect_branches.py -k frontend_native -x",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 265.515,
+      "junit": "indirect-branches-frontend.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_aliases.py languages/llvm/tests/test_symbols_layout.py languages/llvm/tests/test_pointer_casts.py languages/llvm/tests/test_dispatch.py",
+      "passed": 183,
+      "skipped": 3,
+      "seconds": 80.473,
+      "junit": "indirect-branches-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 411.432,
+      "junit": "indirect-branches-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 249,
+      "skipped": 0,
+      "seconds": 2.300088565
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 103,
+  "unique_python_passes": 287,
+  "skipped": 3,
+  "new_fonts": 7,
+  "total_fonts": 249,
+  "preceding_font_manifest_pairs_unchanged": 242,
+  "notes": [
+    "LLVM blockaddress constants use private, function-scoped, non-entry label identities distinct from data, functions and stack tokens. indirectbr enables only listed destinations matching the label identity and zero offset; active poison, null, data/function pointers, foreign/unlisted labels and changed offsets report trap.invalid_indirect_branch.",
+    "Both pointer models support SSA, helper calls, pointer tables, memory copies and vectors. Explicit virtual mode supports integer arithmetic that restores the original address and provenance. Raw matching integers and arithmetic rebasing to another label cannot acquire dispatch authority. Null comparison is tested; other observations/comparisons of label addresses are outside defined LLVM blockaddress usage.",
+    "The 103 new checks cover text/bitcode, both pointer models, optional optimization, native dispatch, SSA joins/loops, alias entries, quoted/numeric labels, invalid inactive/executed targets, trap recovery and resource limits. Eight Clang frontend configurations check four entry functions at -O0/-O1 with text/bitcode and optimization on/off. Seven new bitcode entries reproduce the bundled text fonts.",
+    "The existing alias, symbol/layout, pointer-cast and callback suites pass 183 checks. Three existing Rust frontend checks skip because rustc is unavailable. The full LLVM and shared-backend suites were not rerun.",
+    "All 249 fonts reproduce their bundled manifests and pass browser HarfBuzz. All 242 preceding font/manifest pairs remain byte-identical. Twenty warmed shaping samples for each new font are in indirect-branches.json. Clang -O1 folds computed_transfer to direct control flow; its -O0 frontend case retains label-pointer transfer.",
+    "Unique indirect branch destinations share max_indirect_targets with finite calls (default 16, maximum 256), checked before optional optimization. Label creation and expanded comparisons consume lowered-instruction budget; ordinary block-step, gate and memory limits apply. Label dispatch executes entirely through the existing shaping runtime.",
+    "This increment continues the existing branch based on origin/master commit 8c1d735."
+  ]
+}

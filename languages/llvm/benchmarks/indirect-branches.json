@@ -1,0 +1,195 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, GNU C11 -O1 -fno-discard-value-names -Xclang -disable-lifetime-markers; bitcode serialized by LLVM 20.1.8",
+  "benchmarks": [
+    {
+      "name": "clang_computed_table",
+      "source": "clang-computed-goto.ll",
+      "function": "computed_table",
+      "inputs": [
+        10,
+        1
+      ],
+      "result": 15,
+      "compile_seconds": 1.051223021990154,
+      "harfbuzz_median_seconds": 0.0005164945032447577,
+      "iterations": 20,
+      "metrics": {
+        "wires": 703,
+        "gates": 638,
+        "glyphs": 2046,
+        "lookups": 520,
+        "font_bytes": 90736,
+        "gate_groups": 518,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 518,
+        "class_singleton_groups": 518,
+        "gate_subtables": 518,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_computed_copy",
+      "source": "clang-computed-goto.ll",
+      "function": "computed_copy",
+      "inputs": [
+        10,
+        2
+      ],
+      "result": 70,
+      "compile_seconds": 1.0510080220119562,
+      "harfbuzz_median_seconds": 0.0004989309964003041,
+      "iterations": 20,
+      "metrics": {
+        "wires": 703,
+        "gates": 638,
+        "glyphs": 2046,
+        "lookups": 520,
+        "font_bytes": 90764,
+        "gate_groups": 518,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 518,
+        "class_singleton_groups": 518,
+        "gate_subtables": 518,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_computed_transfer",
+      "source": "clang-computed-goto.ll",
+      "function": "computed_transfer",
+      "inputs": [
+        10,
+        1
+      ],
+      "result": 19,
+      "compile_seconds": 0.2505804160027765,
+      "harfbuzz_median_seconds": 3.4144482924602926e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 165,
+        "gates": 100,
+        "glyphs": 432,
+        "lookups": 70,
+        "font_bytes": 15196,
+        "gate_groups": 68,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 68,
+        "class_singleton_groups": 68,
+        "gate_subtables": 68,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_threaded_code",
+      "source": "clang-computed-goto.ll",
+      "function": "threaded_code",
+      "inputs": [
+        10,
+        36,
+        2
+      ],
+      "result": 56,
+      "compile_seconds": 39.28248614098993,
+      "harfbuzz_median_seconds": 0.06705368499387987,
+      "iterations": 20,
+      "metrics": {
+        "wires": 9118,
+        "gates": 9022,
+        "glyphs": 27260,
+        "lookups": 3922,
+        "font_bytes": 1130680,
+        "gate_groups": 7839,
+        "lookup_batch_size": 2,
+        "unpacked_gate_groups": 1,
+        "class_singleton_groups": 0,
+        "gate_subtables": 3920,
+        "coalesced_gate_groups": 7838
+      }
+    },
+    {
+      "name": "llvm_indirect_phi",
+      "source": "indirect-branch.ll",
+      "function": "indirect_phi",
+      "inputs": [
+        11,
+        20,
+        1
+      ],
+      "result": 18,
+      "compile_seconds": 0.4040868539887015,
+      "harfbuzz_median_seconds": 0.00012012101069558412,
+      "iterations": 20,
+      "metrics": {
+        "wires": 344,
+        "gates": 278,
+        "glyphs": 968,
+        "lookups": 248,
+        "font_bytes": 42916,
+        "gate_groups": 246,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 246,
+        "class_singleton_groups": 246,
+        "gate_subtables": 246,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_indirect_loop",
+      "source": "indirect-branch.ll",
+      "function": "indirect_loop",
+      "inputs": [
+        5
+      ],
+      "result": 10,
+      "compile_seconds": 3.277489155996591,
+      "harfbuzz_median_seconds": 0.003322091492009349,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1875,
+        "gates": 1842,
+        "glyphs": 5594,
+        "lookups": 1666,
+        "font_bytes": 281120,
+        "gate_groups": 1664,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1664,
+        "class_singleton_groups": 1664,
+        "gate_subtables": 1664,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_indirect_label_bits",
+      "source": "indirect-label-bits.ll",
+      "function": "indirect_label_bits",
+      "inputs": [
+        10,
+        1
+      ],
+      "result": 17,
+      "compile_seconds": 0.2948370070080273,
+      "harfbuzz_median_seconds": 6.765249418094754e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 241,
+        "gates": 207,
+        "glyphs": 691,
+        "lookups": 173,
+        "font_bytes": 30164,
+        "gate_groups": 171,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 171,
+        "class_singleton_groups": 171,
+        "gate_subtables": 171,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

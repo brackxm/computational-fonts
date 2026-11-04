@@ -10,6 +10,13 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  clang_computed_table: [[['10','0'],'13'],[['10','1'],'15'],[['10','2'],'70'],[['10','3'],'6']],
+  clang_computed_copy: [[['10','0'],'13'],[['10','1'],'15'],[['10','2'],'70'],[['10','3'],'6']],
+  clang_computed_transfer: [[['10','1'],'19'],[['10','0'],'6']],
+  clang_threaded_code: [[['10','36','2'],'56'],[['10','3','3'],'10'],[['10','0','3'],'22']],
+  llvm_indirect_phi: [[['11','20','1'],'18'],[['11','20','0'],'17']],
+  llvm_indirect_loop: [[['5'],'10'],[['0'],'0'],[['3'],'3']],
+  llvm_indirect_label_bits: [[['10','1'],'17'],[['10','0'],'15']],
   vp_pointer_roundtrip: [[['10','20','3','2'],'30'],[['10','20','2','1'],'0'],[['4294967295','1','3','2'],'0']],
   vp_pointer_offset: [[['42','0','1','2'],'42'],[['42','4294967296','2','2'],'19']],
   vp_pointer_ordered: [[['3','5','3','2'],'1'],[['5','3','3','2'],'2'],[['3','5','3','0'],'0']],
@@ -329,6 +336,10 @@ for (const [name, inputs] of Object.entries(cases)) {
     }
     if (name==='loop') {
       assert.throws(() => font.invoke(['15']), {name:'ExecutionBoundExceeded',message:'block_steps'});
+    }
+    if (name==='llvm_indirect_loop') {
+      assert.throws(() => font.invoke(['20']), {name:'ExecutionBoundExceeded',message:'block_steps'});
+      assert.equal(font.invoke(['5']).results[0].unsigned,'10');
     }
     if (name.endsWith('_assumed_bits')) {
       assert.throws(() => font.invoke(['0']), {name:'WasmTrap',message:'undefined_behavior'});
