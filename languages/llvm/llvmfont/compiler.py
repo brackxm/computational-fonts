@@ -34,12 +34,14 @@ class Limits:
     max_lowered_instructions: int = 20000
     max_indirect_targets: int = 16
     max_initializers: int = 32
+    max_destructors: int = 16
+    max_finalizer_steps: int = 16
 
     def __post_init__(self):
         for name, maximum in [('max_steps', 128), ('max_call_depth', 8),
                               ('max_memory_bytes', 4096), ('max_dynamic_alloca_bytes',4096), ('max_gates', 32000),
                               ('max_lowered_instructions', 1000000), ('max_indirect_targets',256),
-                              ('max_initializers',256)]:
+                              ('max_initializers',256), ('max_destructors',128), ('max_finalizer_steps',128)]:
             value = getattr(self, name)
             if type(value) is not int or not 1 <= value <= maximum:
                 raise LLVMError(f'{name} must be between 1 and {maximum}')
@@ -293,12 +295,15 @@ BYTE_LIBRARY = {
     'strncat': ('ptr',('ptr','ptr','i64')),
 }
 GUARD_LIBRARY = {'__cxa_guard_acquire':'i32','__cxa_guard_release':'void','__cxa_guard_abort':'void'}
+DESTRUCTOR_LIBRARY = {'__cxa_atexit':('i32',('ptr','ptr','ptr')),
+                      '__cxa_finalize':('void',('ptr',)), 'atexit':('i32',('ptr',))}
 TERMINATION_LIBRARY = {'abort'}
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
     **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
+    **DESTRUCTOR_LIBRARY,
     **{name:('void',()) for name in TERMINATION_LIBRARY},
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
@@ -402,6 +407,12 @@ class Lowering:
         self.result_contracts = {}
         self.assumptions = {}
         self.initializers = []
+        self.destructors = []
+        self.destructor_kinds = set()
+        self.destructor_targets = {}
+        self.exit_entries = []
+        self.destructor_runtime_used = False
+        self.dso_handle_used = False
         self.global_pointers = {}
         self.global_initializing = set()
         self.mutable_globals = set()
@@ -810,14 +821,16 @@ class Lowering:
                 raise LLVMError(f'unsupported COMDAT selection: {group}')
             self.used_comdats.add(group)
 
-    def add_initializer(self, name, priority, source):
+    def add_initializer(self, name, priority, source, *, destructor=False):
         function = self.function_symbol(name)
         result,args,convention,varargs,_ = self.function_signature(function)
-        if function.is_declaration or str(result)!='void' or args or convention!='ccc' or varargs:
-            raise LLVMError('constructors must be defined void() functions using ccc')
-        self.initializers.append({'function':self.symbol_key(function),'priority':priority,'source':source})
-        if len(self.initializers)>self.limits.max_initializers:
-            raise ResourceLimit(f'max_initializers={self.limits.max_initializers} exceeded')
+        if function.is_declaration or str(function.type)!='ptr' or str(result)!='void' or args or convention!='ccc' or varargs:
+            raise LLVMError(('destructors' if destructor else 'constructors')+' must be defined default-space void() functions using ccc')
+        collection = self.destructors if destructor else self.initializers
+        collection.append({'function':self.symbol_key(function),'priority':priority,'source':source})
+        maximum = self.limits.max_destructors if destructor else self.limits.max_initializers
+        if len(collection)>maximum:
+            raise ResourceLimit(f'{"max_destructors" if destructor else "max_initializers"}={maximum} exceeded')
 
     def discover_initializers(self):
         for name,value in self.globals.items():
@@ -839,26 +852,25 @@ class Lowering:
                 raise LLVMError(f'unsupported module initialization section: {section}')
             if section.startswith(('.ctors','.dtors','.preinit_array','.CRT$X')) or '__init_offsets' in section:
                 raise LLVMError(f'unsupported module initialization section: {section}')
-            if name=='llvm.global_dtors' or section in ('__DATA,__mod_term_func','__DATA_CONST,__mod_term_func') or section.startswith('.fini_array'):
-                typ = value.global_value_type
-                if not typ.is_array or array_length(typ): raise LLVMError('module destructors are unsupported')
-                continue
-            if name=='llvm.global_ctors':
+            destructor = (name=='llvm.global_dtors' or section in ('__DATA,__mod_term_func','__DATA_CONST,__mod_term_func')
+                          or section=='.fini_array' or section.startswith('.fini_array.'))
+            kind = 'destructor' if destructor else 'constructor'
+            if name in ('llvm.global_ctors','llvm.global_dtors'):
                 _,_,initializer = self.global_definition(value)
                 typ = value.global_value_type
-                if not typ.is_array: raise LLVMError('unsupported constructor array')
+                if not typ.is_array: raise LLVMError(f'unsupported {kind} array')
                 if not array_length(typ): continue
                 element = next(iter(typ.elements))
                 fields = list(element.elements)
                 if len(fields)!=3 or str(fields[0])!='i32' or any(str(t)!='ptr' for t in fields[1:]):
-                    raise LLVMError('unsupported constructor entry type')
-                if not initializer.startswith('[') or not initializer.endswith(']'): raise LLVMError('unsupported constructor initializer')
+                    raise LLVMError(f'unsupported {kind} entry type')
+                if not initializer.startswith('[') or not initializer.endswith(']'): raise LLVMError(f'unsupported {kind} initializer')
                 for entry in split_top(initializer[1:-1]):
                     body = self.untyped(element,entry)
-                    if not body.startswith('{') or not body.endswith('}'): raise LLVMError('unsupported constructor entry')
+                    if not body.startswith('{') or not body.endswith('}'): raise LLVMError(f'unsupported {kind} entry')
                     pieces = split_top(body[1:-1])
                     raw_priority = self.untyped(fields[0],pieces[0])
-                    if not re.fullmatch(r'-?\d+',raw_priority): raise LLVMError('constructor priorities must be literal integers')
+                    if not re.fullmatch(r'-?\d+',raw_priority): raise LLVMError(f'{kind} priorities must be literal integers')
                     priority = int(raw_priority)&0xffffffff
                     callback = self.untyped(fields[1],pieces[1])
                     associated = self.untyped(fields[2],pieces[2])
@@ -871,18 +883,18 @@ class Lowering:
                                           next((n for n,code in self.function_ids.items() if code==identity),symbol))
                         definition = self.globals.get(symbol) or self.functions.get(symbol)
                         if definition is None or definition.is_declaration or definition.linkage.name not in DEFINED_LINKAGES:
-                            raise LLVMError('constructor associated symbols must be defined and retained in this module')
+                            raise LLVMError(f'{kind} associated symbols must be defined and retained in this module')
                         self.check_definition(definition)
-                    self.add_initializer(self.global_name(callback),priority,name)
-            elif section in ('__DATA,__mod_init_func','__DATA_CONST,__mod_init_func') or section=='.init_array' or section.startswith('.init_array.'):
+                    self.add_initializer(self.global_name(callback),priority,name,destructor=destructor)
+            elif section in ('__DATA,__mod_init_func','__DATA_CONST,__mod_init_func') or section=='.init_array' or section.startswith('.init_array.') or destructor:
                 self.check_definition(value)
                 definition,qualifier,initializer = self.global_definition(value)
                 if qualifier[1]!='constant' or re.search(r'\b(?:externally_initialized|thread_local|addrspace)\b',definition[:qualifier.start()]):
                     raise LLVMError('initializer sections require immutable, default-space storage')
                 typ = value.global_value_type
                 priority = 65535
-                if section.startswith('.init_array.'):
-                    suffix = section[len('.init_array.'):]
+                if section.startswith(('.init_array.','.fini_array.')):
+                    suffix = section.rsplit('.',1)[1]
                     if not suffix.isdecimal() or int(suffix)>0xffffffff: raise LLVMError('unsupported initializer section priority')
                     priority = int(suffix)
                 if typ.is_pointer: callbacks = [initializer]
@@ -891,18 +903,22 @@ class Lowering:
                     if not initializer.startswith('['): raise LLVMError('unsupported initializer pointer array')
                     callbacks = [self.untyped(next(iter(typ.elements)),x) for x in split_top(initializer[1:-1])]
                 else: raise LLVMError('initializer sections require function-pointer cells or arrays')
-                for callback in callbacks: self.add_initializer(self.global_name(callback),priority,section)
+                for callback in callbacks: self.add_initializer(self.global_name(callback),priority,section,destructor=destructor)
         self.initializers.sort(key=lambda item:item['priority'])
+        # Finalizer arrays run backwards; equal-priority global_dtors order is
+        # unspecified by LLVM, so use the same deterministic reverse tie order.
+        self.destructors.reverse()
+        self.destructors.sort(key=lambda item:item['priority'],reverse=True)
 
     def prepare(self, entry):
         self.discover_initializers()
-        for item in self.initializers: self.check_function(self.functions[item['function']])
+        for item in self.initializers+self.destructors: self.check_function(self.functions[item['function']])
         self.check_function(entry)
         # Address-taken functions and indirect call sites can introduce each
         # other through tables, parameters, globals and callbacks. Reach closure
         # before emitting any execution stages.
         while True:
-            before = len(self.validated),len(self.address_taken),len(self.indirect_calls)
+            before = len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds)
             for inst,signature in list(self.indirect_calls.items()):
                 candidates = [self.functions[name] for name in self.functions if name in self.address_taken
                               and self.function_signature(self.functions[name])==signature
@@ -913,7 +929,14 @@ class Lowering:
                 for candidate in candidates:
                     if candidate.is_declaration: self.check_library_call(inst,candidate)
                     else: self.check_function(candidate)
-            if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls)): break
+            for arity in sorted(self.destructor_kinds):
+                candidates = [f for name,f in self.functions.items() if name in self.address_taken and not f.is_declaration
+                              and self.destructor_signature(f,arity)]
+                if len(candidates)>self.limits.max_indirect_targets:
+                    raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+                self.destructor_targets[arity] = candidates
+                for candidate in candidates: self.check_function(candidate)
+            if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds)): break
 
     def global_pointer(self, name):
         if name in ('llvm.global_ctors','llvm.global_dtors','llvm.used','llvm.compiler.used'):
@@ -922,6 +945,15 @@ class Lowering:
         if len(self.global_initializing)>=64: raise ResourceLimit('global initializer graph exceeds depth 64')
         if name not in self.globals: raise LLVMError(f'unsupported global/function reference: {symbol_spelling(name)}')
         global_value = self.globals[name]
+        if name=='__dso_handle' and global_value.is_declaration:
+            if (str(global_value.global_value_type)!='i8' or global_value.linkage.name!='external' or
+                    re.search(r'\b(?:thread_local|addrspace|externally_initialized)\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('__dso_handle must be an ordinary external i8 declaration')
+            self.dso_handle_used = True
+            pointer = Pointer(self.c.const(0x20000000,32),self.c.const(0,64))
+            self.global_pointers[name] = pointer
+            return pointer
         text = re.sub(r'^@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(global_value))
         match = re.search(r'\b(constant|global)\s+(.*)',text,re.S)
         if global_value.is_declaration or not match:
@@ -1764,6 +1796,11 @@ class Lowering:
             self.check_builtin_control(inst,function,'checked string')
         elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
         elif name in GUARD_LIBRARY: self.check_guard_library(inst,function)
+        elif name in DESTRUCTOR_LIBRARY:
+            self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
+            self.check_builtin_control(inst,function,'destructor runtime')
+            self.destructor_runtime_used = True
+            if name!='__cxa_finalize': self.destructor_kinds.add(int(name=='__cxa_atexit'))
         else: self.check_termination_library(inst,function)
 
     def check_checked_memory(self, inst, function):
@@ -1847,6 +1884,96 @@ class Lowering:
             result = ()
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def destructor_signature(self, function, arity):
+        result,parameters,convention,varargs,abi = self.function_signature(function)
+        return (str(result)=='void' and tuple(map(str,parameters))==('ptr',)*arity and
+                convention=='ccc' and not varargs and not any(abi))
+
+    def destructor_library(self, function, args, active, depth):
+        c = self.c
+        name = self.symbol_key(function)
+        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        if name=='__cxa_finalize':
+            self.finalize_destructors(args[0],active,depth)
+            return ()
+        arity = int(name=='__cxa_atexit')
+        callback = args[0]
+        argument,handle = args[1:] if arity else (None,Pointer(c.const(0,32),c.const(0,64)))
+        self.lowered += len(self.exit_entries)+len(self.destructor_targets.get(arity,[]))+1
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        valid = 0
+        for target in self.destructor_targets.get(arity,[]):
+            valid = c.OR(valid,c.eq(callback.object,c.const(self.function_ids[self.symbol_key(target)],32)))
+        valid = c.AND(valid,c.NOT(c.OR(callback.poison,c.nonzero(callback.offset))))
+        self.flag('trap.invalid_destructor',c.NOT(valid),active)
+        self.flag('trap.undefined_behavior',handle.poison,active)
+        width = self.limits.max_destructors.bit_length()+1
+        pending = c.const(0,width)
+        for entry in self.exit_entries: pending = c.add(pending,self.resize(Value((entry['pending'],)),width))
+        full = c.NOT(c.lt(pending,c.const(self.limits.max_destructors,width)))
+        self.flag('limit.destructors',full,active)
+        enabled = c.AND(active,c.AND(valid,c.NOT(c.OR(full,handle.poison))))
+        self.exit_entries.append(dict(callback=callback,argument=argument,handle=handle,arity=arity,pending=enabled))
+        result = Scalar(self.resize(Value((full,)),32))
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def matching_destructor(self, entry, handle):
+        c = self.c
+        all_handles = c.NOT(c.OR(c.nonzero(handle.object),c.nonzero(handle.offset)))
+        same = c.AND(c.eq(entry['handle'].object,handle.object),c.eq(entry['handle'].offset,handle.offset))
+        return c.AND(entry['pending'],c.OR(all_handles,same))
+
+    def finalize_destructors(self, handle, active, depth=1):
+        """Pop before calling; nested finalization cannot run an entry twice."""
+        c = self.c
+        active = self.live(active)
+        if handle.poison!=0: self.flag('trap.undefined_behavior',handle.poison,active)
+        if active==0 or not self.exit_entries: return
+        active = c.AND(active,c.NOT(handle.poison))
+        width = self.limits.max_finalizer_steps.bit_length()+1
+        steps = c.const(0,width)
+        def drain(entries, generation=0):
+            nonlocal steps
+            # Compile events are already in registration order, including
+            # predicated events. Visit each once instead of redispatching every
+            # old event at every step of a synthetic runtime selection loop.
+            for entry in reversed(entries):
+                self.lowered += 1
+                if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+                match = self.matching_destructor(entry,handle)
+                hit = c.AND(self.live(active),match)
+                if hit==0: continue
+                full = c.NOT(c.lt(steps,c.const(self.limits.max_finalizer_steps,width)))
+                if generation>=self.limits.max_finalizer_steps: full = 1
+                self.flag('limit.finalizer_steps',full,hit)
+                hit = c.AND(hit,c.NOT(full))
+                if hit==0: continue
+                steps = c.add(steps,self.resize(Value((hit,)),width))
+                entry['pending'] = c.AND(entry['pending'],c.NOT(hit))
+                previous_count = len(self.exit_entries)
+                for target in self.destructor_targets.get(entry['arity'],[]):
+                    chosen = c.eq(entry['callback'].object,c.const(self.function_ids[self.symbol_key(target)],32))
+                    enabled = self.live(c.AND(hit,chosen))
+                    if enabled==0: continue
+                    args = [entry['argument']] if entry['arity'] else []
+                    self.invoke(target,args,enabled,depth)
+                # New registrations take precedence over older pending events.
+                # An explicit nested finalize may already have consumed them.
+                drain(self.exit_entries[previous_count:],generation+1)
+        drain(list(self.exit_entries))
+        pending = 0
+        for entry in self.exit_entries: pending = c.OR(pending,self.matching_destructor(entry,handle))
+        self.flag('limit.finalizer_steps',pending,self.live(active))
+
+    def finish_module(self):
+        c = self.c
+        null = Pointer(c.const(0,32),c.const(0,64))
+        self.finalize_destructors(null,self.live(1))
+        for item in self.destructors: self.invoke(self.functions[item['function']],[],self.live(1))
+        if self.destructors: self.finalize_destructors(null,self.live(1))
 
     def byte_library(self, function, args, active):
         c = self.c
@@ -2453,6 +2580,7 @@ class Lowering:
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
+            if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth)
 
@@ -2802,6 +2930,7 @@ def compile_module(module, function, limits, optimize, lowerings):
     if result_buffer:
         pointer,typ = result_buffer
         result = lowering.memory_access(pointer,typ,lowering.live(1))
+    lowering.finish_module()
     lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
     def flatten(value, typ, path=()):
@@ -2821,13 +2950,23 @@ def compile_module(module, function, limits, optimize, lowerings):
                     'type':f'i{value.value.width}','path':list(path),'results':list(range(start,len(results))),
                     'order':'least-significant-first'})
     flatten(result,result_buffer[1] if result_buffer else entry.global_value_type.get_function_return())
+    limit_values = dict(vars(limits))
+    lifecycle = bool(lowering.destructors or lowering.destructor_runtime_used or lowering.dso_handle_used)
+    if not lifecycle:
+        for key in ('max_destructors','max_finalizer_steps'): limit_values.pop(key)
     return Program(lowering.c,results,lowering.flags,parameter_types,
                    [f'i{x.width}' for x in results],
                    {'language':'llvm','llvm_subset':'bounded-integer-v1','function':function,
                     'parameters':parameter_names,
                     'llvm_version':list(llvm.llvm_version_info), 'optimized':optimized,
                     **({'optimization_skipped':optimization_skipped} if optimize and optimization_skipped else {}),
-                    'limits':dict(vars(limits)), 'lowered_instructions':lowering.lowered,
+                    'limits':limit_values, 'lowered_instructions':lowering.lowered,
+                    **({'destructor_runtime':'bounded-shape-local-v1','destructor_order':'reverse-registration-then-module-priority',
+                        'destructor_targets':{str(arity):[lowering.symbol_key(f) for f in targets]
+                                              for arity,targets in sorted(lowering.destructor_targets.items())}}
+                       if lifecycle else {}),
+                    **({'destructors':lowering.destructors} if lowering.destructors else {}),
+                    **({'dso_handle':'shape-local-token'} if lowering.dso_handle_used else {}),
                     **({'entry_abi':adapter} if adapter else {}),
                     **({'global_state':'fresh-per-shape','mutable_globals':sorted(lowering.mutable_globals)}
                        if lowering.mutable_globals else {}),

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-192 executable fonts, paired manifests and benchmark results.
+200 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -203,6 +203,8 @@ tests and further backend work.
 | COMDATs | Retained `any`/`nodeduplicate` groups, including ODR-associated constructors; named/implicit groups and quoted keys |
 | Callback metadata | `!callees` restricts compatible targets, deduplicating aliases; executed violations produce an invalid-call diagnostic |
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
+| Module cleanup | Descending-priority `llvm.global_dtors`, immutable ELF `.fini_array[.N]` and Mach-O finalizer cells/arrays; cleanup after the entry result is captured |
+| C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened integer results |
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
@@ -244,9 +246,10 @@ Explicitly rejected: external calls/addresses outside the supported library prof
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
 indirect branches, floating point, scalable vectors, floating-lane vectors,
-integer widths above 128 bits, global declarations without definitions,
+integer widths above 128 bits, global declarations without definitions except the
+module's `__dso_handle` token,
 `externally_initialized`/thread-local/absolute-address globals,
-module destructors, unsupported startup-section formats, constant
+thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions other than GEP, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
@@ -624,13 +627,78 @@ Rust-style initializer tables are also recognized in `.init_array`,
 `.init_array.N` (numeric priority), `__DATA,__mod_init_func` and
 `__DATA_CONST,__mod_init_func`. These must be immutable, default-space pointer
 cells or pointer arrays naming defined `void()` functions. Unsuffixed sections
-use priority 65535. Known unsupported families such as legacy `.ctors`,
+use priority 65535. Known unsupported families such as legacy `.ctors`/`.dtors`,
 `.preinit_array`, `.CRT$X*` and initializer-offset tables are rejected instead of
-being silently ignored. Destructors/finalizer tables remain unsupported.
+being silently ignored.
 Mach-O startup/finalizer sections with extra type flags are explicitly rejected.
 Section attributes are parsed outside quoted global names and initializer data.
 LLVM linker metadata globals cannot be accessed as ordinary runtime storage.
 Constructor faults, call limits and block limits invalidate the whole result.
+
+After a normal entry return, the font captures its SSA or `sret` output, drains
+pending exit callbacks, runs module destructors, and drains callbacks registered
+by those module destructors. Cleanup shares glyph memory with the entry, while
+its later stores cannot change the captured return value. An executed trap or
+`abort` stops cleanup and suppresses the output; a subsequent shape starts fresh.
+`llvm.global_dtors` uses the same retained-symbol and defined `void()`/`ccc`
+requirements as constructors, with descending unsigned priorities. Equal
+priorities use reverse discovery order. Immutable `.fini_array`, `.fini_array.N`,
+`__DATA,__mod_term_func` and `__DATA_CONST,__mod_term_func` cells/arrays follow
+the same profile; pointer arrays run backwards. Native section tables should
+use pointer alignment (8 bytes) to avoid linker padding being treated as callbacks.
+See [LLVM module destructors](https://releases.llvm.org/20.1.0/docs/LangRef.html#the-llvm-global-dtors-global-variable).
+
+The runtime declarations are `i32 @__cxa_atexit(ptr callback, ptr argument,
+ptr dso)`, `void @__cxa_finalize(ptr dso)` and `i32 @atexit(ptr callback)`, using
+`ccc`. Registration returns zero on success. Callbacks must be address-taken,
+defined `ccc void(ptr)` or `ccc void()` bodies respectively; aliases share the
+resolved function identity. Invalid, poison, data, offset, wrong-signature or
+external callbacks report `trap.invalid_destructor` when registered. All callback
+bodies are validated before optimization. The supported runtime declarations
+can themselves participate in ordinary finite indirect calls; custom definitions
+retain their bodies and bypass LLVM library simplification.
+
+Finalization selects the matching DSO, or every pending entry for a null handle,
+in reverse registration order. Entries are consumed before invocation, so
+repeated or nested finalization cannot call an entry twice. New matching
+registrations run before older pending entries. Other DSOs remain pending.
+Plain `atexit` registrations use a null handle in this profile. Poison handles
+report undefined behavior; argument lifetime and callback parameter promises
+use the existing memory and contract checks.
+The ordinary external `i8 @__dso_handle` declaration is accepted as a distinct
+module token, without readable/writable bytes or a host address. Other external
+data still requires a definition. Manifests record `bounded-shape-local-v1`,
+callback targets, module destructor order and the token when used. This follows
+the [Itanium termination APIs](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#dso-dtor-runtime-api)
+within one fresh module instance per shape. Exception unwinding, TLS destructors,
+dynamic loading and general process/runtime teardown remain unsupported.
+
+`destructors.cpp` exercises local statics, conditional construction, selected
+DSOs, nested finalization and automatic cleanup traps. The three handwritten
+fixtures add priority-ordered module cleanup, plain C exit callbacks and
+indirect calls to the registration runtime. Rebuild the C++ fixture with:
+
+~~~sh
+clang++ -std=c++17 -O1 -fno-exceptions -fno-rtti \
+  -Xclang -disable-lifetime-markers -fno-discard-value-names -emit-llvm -S \
+  languages/llvm/examples/destructors.cpp -o languages/llvm/examples/clang-destructors.ll
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/clang-destructors.ll --function local_cleanup \
+  --max-steps 32 --max-call-depth 6 -o /tmp/cleanup.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py /tmp/cleanup.ttf 3 7
+# 73: the second object is destroyed first.
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/cpp_nested_cleanup.ttf 3 7
+# 373
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/cpp_automatic_cleanup.ttf 4294967295
+# WasmTrap: explicit_trap (during cleanup)
+~~~
+
+The checked-in Clang text uses 22.0.0 ROCm with lifetime markers disabled for
+LLVM 20 compatibility. All four paired `.bc` files are serialized with the
+pinned LLVM parser, as in the string examples. Eight new font measurements
+are recorded separately in [destructors.json](benchmarks/destructors.json).
 
 Indirect calls use a fixed-point discovery of address-taken functions reachable
 from the entry, constructors, globals and callback arguments. A call's candidate
@@ -759,6 +827,8 @@ forms are rejected. Ending a lifetime does not reclaim the frame's byte budget.
 | Lowered instruction instances | 20,000 | 1,000,000 |
 | Candidates per indirect call | 16 | 256 |
 | Module initializer entries | 32 | 256 |
+| Module destructors / pending exit callbacks | 16 | 128 |
+| Callback executions per finalization | 16 | 128 |
 
 Also bounded: source 1 MiB (text counts UTF-8 bytes; file reads are capped before parsing),
 256 blocks/function, 256 direct aggregate elements,
@@ -776,6 +846,18 @@ rejected explicitly; supported widths do not promise every program fits.
 Constructor invocations each count as a root call at depth one and use their
 own block budget; all startup and entry stages share the gate, memory and
 lowered-instruction budgets.
+
+`--max-destructors` bounds both static module cleanup entries and the runtime
+pending callback count. Registration above the pending cap reports
+`ExecutionBoundExceeded: destructors`; consumed entries free pending capacity.
+`--max-finalizer-steps` bounds callback executions in one finalization, including
+new registrations drained by it. Exhaustion reports
+`ExecutionBoundExceeded: finalizer_steps`. Explicit nested finalization has its
+own step counter and consumes the ordinary call-depth budget. Module destructors
+and implicit cleanup callbacks are root calls; explicit finalization callbacks
+use the next definition-call depth. Registration/scan work counts toward lowered
+instructions, and all stages share the existing gate and memory budgets. The
+new limits appear in manifests only for programs using the lifecycle profile.
 
 Variable-count allocations and fixed-size allocations outside the entry block
 reserve bounded glyph byte banks. Their logical byte extent is computed from
@@ -1257,10 +1339,10 @@ lifetimes, pointer provenance, declaration/call attributes and predicated side
 effects use the ordinary memory and call machinery. Custom defined guard
 functions execute their bodies and bypass optional LLVM library simplification;
 `nobuiltin` declarations remain explicitly rejected under builtin controls.
-There is no waiting, cross-thread synchronization, exception unwinding,
-destructor registration or host guard runtime during shaping. ARM32 guards and
-MSVC initialization APIs remain unsupported. Default Clang C++ statics with
-trivial destruction work without `-fno-threadsafe-statics`.
+There is no waiting, cross-thread synchronization, exception unwinding or host
+guard runtime during shaping. ARM32 guards and MSVC initialization APIs remain
+unsupported. Default Clang C++ statics work without `-fno-threadsafe-statics`;
+nontrivial destructors use the bounded registration/finalization profile above.
 
 Regenerate the default-guard examples (Clang C++17, no thread-safety override):
 
@@ -1381,8 +1463,9 @@ reconstruction with changed dynamic type. Their two demo fonts use a 128-byte
 memory bank for vtables and stack storage; the other demos retain 64 bytes.
 These demonstrations cover 64-bit Itanium single-inheritance vtables and
 trivial destruction. Nonzero integer-encoded vtable offsets still require
-unsupported pointer/integer casts. RTTI, exceptions, general C++ library runtimes
-and destructor registration remain outside this subset.
+unsupported pointer/integer casts. RTTI, exceptions, allocation/deallocation
+and general C++ library runtimes remain outside this subset. Destructor
+registration is covered by the bounded lifecycle profile above.
 
 Regenerate the runtime-check and strict-vtable examples:
 
@@ -1874,7 +1957,7 @@ constrained-FP semantics implemented as circuits. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, pointer-byte reinterpretation,
-ifunc resolvers, destructors, external/library calls and broader ABI handling.
+ifunc resolvers, external/library calls and broader ABI handling.
 
 References: [LLVM 20.1 language reference](https://releases.llvm.org/20.1.0/docs/LangRef.html),
 [LLVM UB manual](https://llvm.org/docs/UndefinedBehavior.html),
@@ -2169,3 +2252,22 @@ plus all 192 browser font tests. All 184 preceding font/manifest pairs remain
 unchanged. The full LLVM and shared-backend suites were not rerun; commands,
 environment and reports are in
 [string-append-validation.json](benchmarks/string-append-validation.json).
+
+Bounded C/C++ cleanup adds 85 cases in `tests/test_destructors.py`: reverse
+registration order, selective/repeated/nested finalization, callback-created
+registrations, module priorities/aliases and reverse finalizer arrays, return
+and `sret` snapshots, cleanup-time termination, success codes, invalid callbacks,
+expired arguments, builtin controls, supplied bodies and capacity/step/depth
+bounds. Native Clang C++17 `-O0`/`-O1` text and bitcode are compared with fresh
+processes under both font optimization modes. Signal-catching drivers test
+native abort/trap behavior without leaving callbacks registered in Python.
+Native module references use Clang's init/fini-array configuration; Mach-O tables
+are checked against equivalent ELF tables. A teardown-created callback test
+verifies that registrations made by module destructors also run before exit.
+
+This increment passes 348 unique targeted Python checks and all 200 browser
+font tests. Eight existing Rust cases skip because `rustc` is unavailable.
+All 200 font/manifest pairs reproduce, all 192 preceding pairs are unchanged,
+and eight new bitcodes reproduce their text bundles. The full LLVM and shared
+backend suites were not rerun. Exact selections, environment and JUnit reports
+are in [destructor-validation.json](benchmarks/destructor-validation.json).

@@ -10,6 +10,14 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  cpp_local_cleanup: [[['3','7'],'73'],[['0','2'],'20'],[['4294967295','1'],'9']],
+  cpp_conditional_cleanup: [[['0','3','7'],'3'],[['1','3','7'],'73'],[['1','0','2'],'20']],
+  cpp_scoped_cleanup: [[['1','3','7'],'3'],[['0','3','7'],'7'],[['1','4294967295','2'],'4294967295']],
+  cpp_nested_cleanup: [[['3','7'],'373'],[['0','2'],'20'],[['4294967295','1'],'4294967205']],
+  cpp_automatic_cleanup: [[['3'],'4'],[['0'],'7'],[['7'],'0']],
+  llvm_dtor_order: [[['7'],'8'],[['0'],'1'],[['4294967295'],'0']],
+  llvm_exit_order: [[['3','7'],'73'],[['0','2'],'20'],[['4294967295','1'],'9']],
+  llvm_register_cleanup: [[['1','7'],'7'],[['0','7'],'0'],[['1','4294967295'],'4294967295']],
   clang_string_concat: [[['25185','25699'],'1684234849'],[['0','0'],'0'],[['25185','0'],'25185']],
   clang_string_nconcat: [[['25185','25699','1'],'6513249'],[['25185','25699','0'],'25185'],[['25185','25699','8'],'1684234849']],
   clang_checked_string_copy: [[['6513249','4'],'6513249'],[['0','1'],'0']],
@@ -219,6 +227,10 @@ for (const [name, inputs] of Object.entries(cases)) {
       else assert.equal(results[0].unsigned,expected);
     }
     assert.throws(() => font.invoke(inputs[0][0],false), {name:'IncompleteShaping'});
+    if (name==='cpp_automatic_cleanup') {
+      assert.throws(() => font.invoke(['4294967295']), {name:'WasmTrap',message:'explicit_trap'});
+      assert.equal(font.invoke(['3']).results[0].unsigned,'4');
+    }
     if (name.startsWith('clang_checked_string_')) {
       const overflowing = [...inputs[0][0]];
       overflowing[overflowing.length-1] = String(BigInt(overflowing.at(-1))-1n);

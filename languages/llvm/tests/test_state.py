@@ -275,7 +275,8 @@ define void @init() { store i32 7,ptr @g
  ret void }
 define i32 @f() { %v = load i32,ptr @g
  ret i32 %v }'''
-    with pytest.raises(LLVMError,match='destructors'): compile_ir(source,function='f')
+    # Cleanup runs after the entry has captured its return value.
+    assert evaluate(compile_ir(source,function='f'),[])==((0,),set())
     source = 'define fastcc i32 @helper(i32 %x) {ret i32 %x}\ndefine i32 @f(i32 %x) {%r = call i32 @helper(i32 %x)\nret i32 %r}'
     with pytest.raises(LLVMError,match='mismatch'): compile_ir(source,function='f')
 

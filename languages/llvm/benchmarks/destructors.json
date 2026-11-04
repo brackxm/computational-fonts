@@ -1,0 +1,220 @@
+{
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm, -O1 -Xclang -disable-lifetime-markers; paired bitcode serialized by LLVM 20.1.8",
+  "benchmarks": [
+    {
+      "name": "cpp_local_cleanup",
+      "source": "clang-destructors.ll",
+      "function": "local_cleanup",
+      "inputs": [
+        3,
+        7
+      ],
+      "result": 73,
+      "compile_seconds": 0.3145393750164658,
+      "harfbuzz_median_seconds": 6.96809875080362e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 227,
+        "gates": 162,
+        "glyphs": 618,
+        "lookups": 100,
+        "font_bytes": 21644,
+        "gate_groups": 98,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 98,
+        "class_singleton_groups": 98,
+        "gate_subtables": 98,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_conditional_cleanup",
+      "source": "clang-destructors.ll",
+      "function": "conditional_cleanup",
+      "inputs": [
+        0,
+        3,
+        7
+      ],
+      "result": 3,
+      "compile_seconds": 0.9076829469995573,
+      "harfbuzz_median_seconds": 0.00040316999366041273,
+      "iterations": 20,
+      "metrics": {
+        "wires": 617,
+        "gates": 520,
+        "glyphs": 1756,
+        "lookups": 402,
+        "font_bytes": 75132,
+        "gate_groups": 400,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 400,
+        "class_singleton_groups": 400,
+        "gate_subtables": 400,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_scoped_cleanup",
+      "source": "clang-destructors.ll",
+      "function": "scoped_cleanup",
+      "inputs": [
+        1,
+        3,
+        7
+      ],
+      "result": 3,
+      "compile_seconds": 1.0939328100066632,
+      "harfbuzz_median_seconds": 0.0005082885181764141,
+      "iterations": 20,
+      "metrics": {
+        "wires": 684,
+        "gates": 587,
+        "glyphs": 1957,
+        "lookups": 412,
+        "font_bytes": 80952,
+        "gate_groups": 410,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 410,
+        "class_singleton_groups": 410,
+        "gate_subtables": 410,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_nested_cleanup",
+      "source": "clang-destructors.ll",
+      "function": "nested_cleanup",
+      "inputs": [
+        3,
+        7
+      ],
+      "result": 373,
+      "compile_seconds": 0.5142344909836538,
+      "harfbuzz_median_seconds": 0.00014884599659126252,
+      "iterations": 20,
+      "metrics": {
+        "wires": 336,
+        "gates": 271,
+        "glyphs": 945,
+        "lookups": 156,
+        "font_bytes": 34492,
+        "gate_groups": 154,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 154,
+        "class_singleton_groups": 154,
+        "gate_subtables": 154,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "cpp_automatic_cleanup",
+      "source": "clang-destructors.ll",
+      "function": "automatic_cleanup",
+      "inputs": [
+        3
+      ],
+      "result": 4,
+      "compile_seconds": 0.17681394101236947,
+      "harfbuzz_median_seconds": 3.0186987714841962e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 144,
+        "gates": 111,
+        "glyphs": 401,
+        "lookups": 78,
+        "font_bytes": 13820,
+        "gate_groups": 76,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 76,
+        "class_singleton_groups": 76,
+        "gate_subtables": 76,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_dtor_order",
+      "source": "module-destructors.ll",
+      "function": "dtor_order",
+      "inputs": [
+        7
+      ],
+      "result": 8,
+      "compile_seconds": 0.1605306770070456,
+      "harfbuzz_median_seconds": 2.1866493625566363e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 131,
+        "gates": 98,
+        "glyphs": 362,
+        "lookups": 68,
+        "font_bytes": 12916,
+        "gate_groups": 66,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 66,
+        "class_singleton_groups": 66,
+        "gate_subtables": 66,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_exit_order",
+      "source": "atexit.ll",
+      "function": "exit_order",
+      "inputs": [
+        3,
+        7
+      ],
+      "result": 73,
+      "compile_seconds": 0.3282563599932473,
+      "harfbuzz_median_seconds": 6.665549881290644e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 222,
+        "gates": 157,
+        "glyphs": 603,
+        "lookups": 98,
+        "font_bytes": 21264,
+        "gate_groups": 96,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 96,
+        "class_singleton_groups": 96,
+        "gate_subtables": 96,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "llvm_register_cleanup",
+      "source": "destructor-dispatch.ll",
+      "function": "register_cleanup",
+      "inputs": [
+        1,
+        7
+      ],
+      "result": 7,
+      "compile_seconds": 0.2510405119974166,
+      "harfbuzz_median_seconds": 3.73505026800558e-05,
+      "iterations": 20,
+      "metrics": {
+        "wires": 181,
+        "gates": 116,
+        "glyphs": 480,
+        "lookups": 115,
+        "font_bytes": 18324,
+        "gate_groups": 113,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 113,
+        "class_singleton_groups": 113,
+        "gate_subtables": 113,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

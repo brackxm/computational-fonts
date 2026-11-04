@@ -17,6 +17,14 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('cpp_local_cleanup','clang-destructors.ll','local_cleanup',(3,7),73),
+    ('cpp_conditional_cleanup','clang-destructors.ll','conditional_cleanup',(0,3,7),3),
+    ('cpp_scoped_cleanup','clang-destructors.ll','scoped_cleanup',(1,3,7),3),
+    ('cpp_nested_cleanup','clang-destructors.ll','nested_cleanup',(3,7),373),
+    ('cpp_automatic_cleanup','clang-destructors.ll','automatic_cleanup',(3,),4),
+    ('llvm_dtor_order','module-destructors.ll','dtor_order',(7,),8),
+    ('llvm_exit_order','atexit.ll','exit_order',(3,7),73),
+    ('llvm_register_cleanup','destructor-dispatch.ll','register_cleanup',(1,7),7),
     ('clang_string_concat','clang-string-append.ll','string_concat',(0x6261,0x6463),0x64636261),
     ('clang_string_nconcat','clang-string-append.ll','string_nconcat',(0x6261,0x6463,1),0x636261),
     ('clang_checked_string_copy','clang-string-append.ll','checked_string_copy',(0x636261,4),0x636261),
@@ -213,6 +221,8 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source in ('clang-destructors.ll','module-destructors.ll','atexit.ll','destructor-dispatch.ll'):
+        return Limits(max_steps=32,max_call_depth=6)
     return Limits(max_steps=32,max_memory_bytes=128 if source in ('clang-objects.ll','clang-vector-structure.ll') else 64)
 
 

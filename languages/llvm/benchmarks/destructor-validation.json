@@ -1,0 +1,84 @@
+{
+  "recorded_on": "2026-11-04",
+  "base_commit": "65f54926f5d9c31ee4367ff3142485a1c7983e84",
+  "branch": "codex/llvm-libc-strings",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm; C++17 -O0/-O1 -fno-exceptions -fno-rtti -Xclang -disable-lifetime-markers; text and bitcode with optional font optimization on/off.",
+  "native_setup": "Temporary compiler wrappers disable LLVM 22 lifetime markers for the pinned LLVM 20 parser and use non-PIE linking for static LLVM executable references. Module ctor/dtor references use Clang -O0 -fuse-init-array, since llvmlite native targets default to legacy ELF .ctors/.dtors on this host.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_destructors.py -x",
+      "passed": 81,
+      "skipped": 0,
+      "seconds": 65.756,
+      "junit": "destructors.xml",
+      "notes": "81 cases ran before the four final registration/address-space/module-teardown validation cases were appended. The four additional cases are recorded separately, with no overlap."
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_destructors.py -k \"registration_success or startup_function_address_space or module_teardown_registration\" -x",
+      "passed": 4,
+      "skipped": 0,
+      "seconds": 0.851,
+      "junit": "destructor-validation.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_dispatch.py languages/llvm/tests/test_startup_limits.py languages/llvm/tests/test_aliases.py -x",
+      "passed": 67,
+      "skipped": 3,
+      "seconds": 25.382,
+      "junit": "destructor-startup-regressions.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_checks.py languages/llvm/tests/test_state.py -x",
+      "passed": 195,
+      "skipped": 5,
+      "seconds": 166.046,
+      "junit": "destructor-runtime-regressions.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 319.001,
+      "junit": "destructor-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 200,
+      "skipped": 0,
+      "seconds": 1.916
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 85,
+  "new_fonts": 8,
+  "total_fonts": 200,
+  "preceding_font_manifest_pairs_unchanged": 192,
+  "operations": [
+    "__cxa_atexit",
+    "__cxa_finalize",
+    "atexit",
+    "llvm.global_dtors",
+    ".fini_array[.N]",
+    "Mach-O __mod_term_func"
+  ],
+  "notes": [
+    "One fresh module lifecycle per shape: constructors, entry, return/sret capture, reverse-order exit callbacks, descending-priority module destructors, and callbacks registered by module destructors. Traps/abort suppress later cleanup and output. Nothing calls a host cleanup runtime while shaping.",
+    "Registered callbacks are closed, address-taken, defined ccc void(ptr)/void() bodies; aliases share identity. DSO filtering, repeated/nested finalization and callbacks registered during cleanup preserve once-only reverse order. External i8 __dso_handle is an opaque module token without memory bytes.",
+    "max_destructors bounds static module entries and runtime pending capacity (default 16, maximum 128). max_finalizer_steps bounds callback executions per finalization (default 16, maximum 128); nested explicit finalization also uses definition call-depth limits. Registration and scanning are charged to lowered instructions. Capacity/step exhaustion reports explicit execution-limit diagnostics.",
+    "85 new cases include native fresh-process LLVM/C++ comparisons, Clang -O0/-O1 text/bitcode with optimization on/off, conditional local statics, DSO selection, reentrant/new registrations, module priority and reverse fini arrays, captured sret results, automatic cleanup faults, success return values, invalid callbacks, expired arguments, builtin controls, custom bodies, DSO import restrictions, budgets and module-teardown-created cleanup. Mach-O tables are compared with equivalent native ELF tables.",
+    "The native LLVM/module pipeline uses real init/fini ordering. All C++ comparisons run in separate processes so native callbacks cannot leak into the Python host and local statics match the font fresh-state model. Deliberate abort/trap signals are caught by C drivers.",
+    "All 200 text fixtures reproduce bundled fonts and manifests byte-for-byte, including the 192 preceding pairs. The eight new bitcodes reproduce text bundles and include 20 warmed native HarfBuzz samples in destructors.json. All 200 fonts pass independent browser HarfBuzz, including cleanup-time trap and fresh subsequent invocation.",
+    "348 unique Python cases pass; eight older Rust frontend cases skip because rustc is unavailable. The complete LLVM and shared-backend suites were not rerun.",
+    "The completed string/library work was committed separately as 65f5492 before this lifecycle increment. The branch still starts from origin/master commit 8c1d735."
+  ]
+}
