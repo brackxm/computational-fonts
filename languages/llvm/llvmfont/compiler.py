@@ -189,7 +189,12 @@ def call_parts(inst):
                     if not match: raise LLVMError('unsupported call operand bundle syntax')
                     bundles.append((match[1],split_top(match[2]) if match[2].strip() else []))
             prefix = text[:callee_start]
-            if '...' in syntax_text(prefix): raise LLVMError('variadic call sites are unsupported')
+            if '...' in syntax_text(prefix):
+                callee = list(inst.operands)[-1]
+                # fake.use is variadic solely to accept a single value of any
+                # supported type. It never uses the ordinary varargs ABI.
+                if callee.value_kind.name!='function' or callee.name!='llvm.fake.use':
+                    raise LLVMError('variadic call sites are unsupported')
             return prefix,split_top(text[start:end]) if text[start:end].strip() else [],bundles
     raise LLVMError('unsupported call syntax')
 
@@ -267,7 +272,7 @@ def intrinsic_kind(name):
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
     if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
     if name=='llvm.prefetch.p0': return 'prefetch'
-    if name in ('llvm.donothing','llvm.sideeffect'): return 'noop'
+    if name in ('llvm.donothing','llvm.sideeffect','llvm.fake.use'): return 'noop'
     if name=='llvm.threadlocal.address.p0': return 'threadlocal'
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
@@ -1395,6 +1400,15 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if definition.name=='llvm.fake.use':
+                            typ = definition.global_value_type
+                            if (str(inst.type)!='void' or str(typ.get_function_return())!='void' or
+                                    not typ.is_function_vararg or tuple(typ.get_function_parameters()) or
+                                    len(parameters)!=1 or len(operands)!=2):
+                                raise LLVMError('fake.use requires void (...) and exactly one operand')
+                            # Validate even unused or poison operands before
+                            # optional LLVM normalization can erase their use.
+                            self.zero(operands[0].type)
                         if kind=='constant_query':
                             value = operands[0]
                             self.zero(value.type)

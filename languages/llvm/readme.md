@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-309 executable fonts, paired manifests and benchmark results.
+314 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -232,7 +232,7 @@ tests and further backend work.
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
-| Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects |
+| Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
 | Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
@@ -411,6 +411,42 @@ python languages/llvm/run.py languages/llvm/fonts/clang_constant_dispatch.ttf 5
 # 8
 python languages/llvm/run.py languages/llvm/fonts/sideeffect_spin.ttf 1
 # ExecutionBoundExceeded: block_steps
+~~~
+
+`llvm.fake.use(...)` accepts exactly one value through its `void (...)`
+declaration. The variadic spelling lets LLVM accept different operand types;
+ordinary variadic functions and indirect intrinsic calls remain unsupported.
+Integer i1–i128 values, default-space pointers, bounded fixed vectors and
+aggregates follow the usual operand limits, checked before normalization.
+Constant operands are accepted as well, including values left by folding.
+Floating point, scalable vectors and unbound external references are rejected.
+The single-operand rule is checked explicitly because LLVM 20's verifier also
+accepts empty and multi-operand calls despite the documented restriction.
+
+The [fake-use intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fake-use-intrinsic)
+keeps a value live through LLVM optimization and emits no data operation in the
+font. It does not load or store pointer memory, grant pointer authority, or
+consume operand poison. Partially poison aggregates and unused overflowing
+results can be hinted without poisoning the function result. Explicit call-site
+contracts still apply, and actual loads or other executed instructions keep
+their own checks. Marked loops retain the block-step budget. Used hints appear
+in `passthrough_intrinsics`; debug records and debugger state are not exposed
+through the font runtime.
+
+`fake-use.ll` demonstrates aggregate poison, out-of-range pointers used only as
+hints, and a guarded `noundef` failure. `fake-use.c` and its paired
+`clang-fake-use.ll`/`.bc` demonstrate actual Clang
+`-O1 -fextend-variable-liveness` output with scalar and selected local-pointer
+hints. Compile the C file without `-g` to avoid unnecessary frontend debug
+metadata; the liveness intrinsics are still emitted.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-fake-use.bc \
+  --function live_pointer --optimize -o /tmp/live.ttf
+python languages/llvm/run.py /tmp/live.ttf 42 1
+# 49
+python languages/llvm/run.py languages/llvm/fonts/fake_use_aggregate.ttf 42
+# 51
 ~~~
 
 `llvm.experimental.get.vector.length` chooses a chunk length for fixed-vector
@@ -3376,3 +3412,18 @@ font tests, with no skips. Existing symbol/layout, validation, expect/probabilit
 SSA-copy and pointer-identity regressions pass. All 309 bundled font/manifest
 pairs reproduce; the 303 preceding pairs remain byte-identical. The complete
 LLVM and shared-backend suites were not rerun.
+
+Single-value liveness hints add 78 tests covering six integer widths,
+text/bitcode and normalization, partially poison aggregates, quoted types,
+local/global/function pointers, both pointer models, unused out-of-range
+pointers, pointer authority, guarded contracts, actual load faults, marked
+infinite loops, rejected profiles and Clang variable-liveness output at
+`-O0`/`-O1`. Five bitcode bundles reproduce their fonts and manifests. Commands,
+environment and measurements are in
+[fake-use-validation.json](benchmarks/fake-use-validation.json).
+
+This increment passes 208 distinct targeted Python checks and all 314 browser
+font tests, with no skips. Existing validation, constant-query and side-effect
+regressions pass. All 314 bundled font/manifest pairs reproduce; the 309
+preceding pairs remain byte-identical. The complete LLVM and shared-backend
+suites were not rerun.

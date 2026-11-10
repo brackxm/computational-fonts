@@ -947,3 +947,25 @@ fixture retains frontend intrinsics with -O1 -Xclang -disable-llvm-passes;
 independent native C uses ordinary -O0/-O1 compilation. Infinite native paths
 are not run. Commands, scope and optimization caveats are recorded in
 [constant-queries-validation.json](constant-queries-validation.json).
+
+Single-value liveness hints (2026-11-10) add five fonts for partially poison
+aggregates, unused pointers, guarded contracts and actual Clang
+`-fextend-variable-liveness` output. [Measurements](fake-use.json) record twenty
+warmed native HarfBuzz samples per font on Linux x86-64, Python 3.13.17,
+LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| fake_use_aggregate | 12,888 | 96 | 0.022 |
+| fake_use_pointer | 7,228 | 35 | 0.011 |
+| fake_use_guard | 16,640 | 100 | 0.030 |
+| clang_live_scalar | 13,480 | 101 | 0.023 |
+| clang_live_pointer | 35,936 | 261 | 0.102 |
+
+Native references execute the actual LLVM 20 intrinsic for defined cases,
+including unused poison and pointers that are never dereferenced. Clang C
+references independently check scalar and local-pointer results at -O0/-O1.
+Malformed signatures, unsupported types, contract violations, invalid loads and
+infinite paths run only through compiler/font checks. The hint emits no data
+operation; argument expressions and explicit contracts retain their checks.
+Commands and scope are recorded in [fake-use-validation.json](fake-use-validation.json).

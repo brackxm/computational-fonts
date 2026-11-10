@@ -10,6 +10,11 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  fake_use_aggregate: [[['42'],'51'],[['0'],'9'],[['4294967295'],'8']],
+  fake_use_pointer: [[['42','4294967295'],'42'],[['19','2'],'19'],[['0','0'],'0']],
+  fake_use_guard: [[['42','0'],'42'],[['19','0'],'19']],
+  clang_live_scalar: [[['42'],'120'],[['0'],'86'],[['4294967295'],'87']],
+  clang_live_pointer: [[['42','1'],'49'],[['42','0'],'43'],[['4294967295','1'],'6']],
   constant_flags: [[['42'],'31'],[['0'],'53'],[['4294967295'],'4294967242']],
   sideeffect_count: [[['7'],'7'],[['0'],'7'],[['4294967295'],'7']],
   sideeffect_spin: [[['0'],'7']],
@@ -432,6 +437,10 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='sideeffect_spin') {
       assert.throws(() => font.invoke(['1']), {name:'ExecutionBoundExceeded',message:'block_steps'});
       assert.equal(font.invoke(['0']).results[0].unsigned,'7');
+    }
+    if (name==='fake_use_guard') {
+      assert.throws(() => font.invoke(['42','1']), {name:'WasmTrap',message:'undefined_behavior'});
+      assert.equal(font.invoke(['19','0']).results[0].unsigned,'19');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {
