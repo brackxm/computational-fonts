@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-272 executable fonts, paired manifests and benchmark results.
+277 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -235,6 +235,7 @@ tests and further backend work.
 | Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
 | Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
+| Atomic bulk memory | Element-wise unordered atomic `memcpy`, `memmove`, `memset`; 1/2/4/8/16-byte elements, explicit alignment and positive i32/i64 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128 or pointers, default address space, no scalar allocation padding |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128 or default-space pointers; guarded scalar accesses, including odd widths and padded scalar stride |
 | Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
@@ -1761,6 +1762,48 @@ casts require virtual pointer mode; atomic floating-point/vector values remain
 unsupported. No host atomic operations execute during shaping; all state is
 computed through GSUB using the closed single-thread model.
 
+`llvm.memcpy.element.unordered.atomic`, `llvm.memmove.element.unordered.atomic`
+and `llvm.memset.element.unordered.atomic` use the same model. They accept
+default-space pointers, i32/i64 byte counts and a constant i32 element size of
+1, 2, 4, 8 or 16 bytes. Every pointer needs an explicit call-site `align`
+attribute at least as large as the element. These contracts are checked before
+optional optimization.
+
+The byte count must be a positive multiple of the element size. An executed
+zero/non-multiple count or poison count/element control reports
+`undefined_behavior` and suppresses the transfer. Pointer poison and alignment
+violations report `invalid_memory`. The full source and destination spans must
+be in bounds before an atomic transfer can begin. Readonly checks still apply.
+Atomic `memcpy` rejects all overlap, including identical nonempty pointers;
+`memmove` snapshots the source to preserve overlapping moves. This follows
+LLVM's [element-wise atomic memory contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#element-wise-atomic-memory-intrinsics).
+
+Copies preserve typed pointer payloads in opaque and virtual modes, including
+whole 16-byte elements. As with scalar atomics, copied/fill poison bytes are
+outside this profile: `unsupported_poison_atomic` reports them before writes.
+No concurrent invocation can observe intermediate bytes because each shape
+owns fresh memory. The font executes no host atomic calls. Retained operations
+appear in `atomic_memory_intrinsics` alongside the existing
+`atomic_memory_model: "single-thread-per-shape"`.
+
+In opaque mode, optional LLVM normalization is bypassed for modules using these
+intrinsics: SROA can turn pointer payloads into integer loads and `inttoptr`,
+which require virtual-pointer mode. Manifests record
+`optimization_skipped: {"reason":"atomic-memory-pointer-payloads"}`. Virtual
+mode permits normalization; circuit folding and sharing are always enabled.
+Clang fixtures use `-O1`/`-O2` so its alignment inference adds the mandatory
+intrinsic argument attributes:
+
+~~~sh
+clang -std=c11 -O1 -Xclang -disable-lifetime-markers -fno-discard-value-names \
+  -S -emit-llvm languages/llvm/examples/atomic-memory.c \
+  -o languages/llvm/examples/clang-atomic-memory.ll
+python languages/llvm/run.py languages/llvm/fonts/atomic_copy_pointer.ttf 42
+# 42
+python languages/llvm/run.py languages/llvm/fonts/atomic_copy_wide.ttf 42 19
+# 42 19
+~~~
+
 The guard runtime implements the [Itanium one-time construction API](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#once-ctor)
 for standard `ccc` declarations through direct or finite indirect calls: `i32 __cxa_guard_acquire(ptr)` and
 `void __cxa_guard_release/abort(ptr)`. Guard storage must be writable, aligned
@@ -2962,3 +3005,26 @@ font tests, with no skips. All 272 font/manifest pairs reproduce, and all 268
 preceding pairs remain byte-identical. The full LLVM and shared-backend suites
 were not rerun. Commands, review evidence and reports are in
 [histograms-validation.json](benchmarks/histograms-validation.json).
+
+Element-wise atomic bulk memory adds 113 checks in `tests/test_atomic_memory.py`.
+Native LLVM lowering and libc-backed runtime helpers check final copy/move/set
+bytes for all five element sizes and both count widths. Further circuit and
+HarfBuzz checks cover positive/multiple counts, alignment, bounds, strict copy
+overlap, overlapping moves, poison controls/payloads, readonly storage, inactive
+calls, pointer authority in both modes, whole 16-byte elements and resource
+bounds. Eight Clang `-O1`/`-O2` text/bitcode and requested-normalization
+configurations pass, and all five new bitcodes reproduce their text bundles.
+
+This increment passes 297 distinct targeted Python checks and all 277 browser
+font tests. Five existing Rust frontend checks skip because `rustc` is
+unavailable. Eight native i128 CAS regression cases initially could not resolve
+`__atomic_store_16`; loading the installed `libatomic` resolved all eight.
+The final regression XML combines the original passing/skipped cases with that
+focused retry and identifies both preserved source reports.
+
+All 277 font/manifest pairs reproduce; the 272 preceding pairs remain
+byte-identical. Native checks validate the closed single-thread result and do
+not test concurrent atomicity. The large scalar atomic RMW grid and full
+LLVM/shared-backend suites were not rerun. Commands, environment, retry details
+and measurements are in
+[atomic-memory-validation.json](benchmarks/atomic-memory-validation.json).

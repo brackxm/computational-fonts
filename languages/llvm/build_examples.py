@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('atomic_copy_pointer','atomic-memory.ll','atomic_copy_pointer',(42,),42),
+    ('atomic_copy_wide','atomic-memory.ll','atomic_copy_wide',(42,19),(42,19)),
+    ('clang_atomic_copy_word','clang-atomic-memory.ll','atomic_copy_word',(0x0706050403020100,0),0x1111111103020100),
+    ('clang_atomic_move_word','clang-atomic-memory.ll','atomic_move_word',(0x0706050403020100,0),0x0302010003020100),
+    ('clang_atomic_set_word','clang-atomic-memory.ll','atomic_set_word',(0x0706050403020100,255,0),0x07060504ffffffff),
     ('histogram_counts','histograms.ll','histogram_counts',(7,11,13,17,1,1,3,1,5,1,0,1,1),(7,21,13,22)),
     ('histogram_wrap','histograms.ll','histogram_wrap',(7,1,2,3,0,0,0,3,3,1,1,1,1),(0,1,2,6)),
     ('histogram_pointer_bytes','histogram-addresses.ll','histogram_pointer_bytes',(42,19,1,0),19),

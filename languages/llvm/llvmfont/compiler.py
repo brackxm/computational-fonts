@@ -235,6 +235,8 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
+    if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*i[1-9][0-9]*\.i[1-9][0-9]*',name): return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
@@ -474,6 +476,7 @@ class Lowering:
         self.cxx_nothrow_object_used = False
         self.cxx_placement_used = False
         self.atomic_memory_used = False
+        self.atomic_memory_intrinsics = set()
         self.cxx_guards_used = False
         self.fixed_point_used = False
         self.halted = 0  # Predicated, shape-local termination shared across frames.
@@ -1404,6 +1407,10 @@ class Lowering:
                             volatile = operands[-2]
                             if volatile.value_kind.name!='constant_int' or volatile.get_constant_value()!=0:
                                 raise LLVMError('volatile memory intrinsics are unsupported')
+                        if kind=='atomic_memory':
+                            self.check_atomic_memory(inst,callee_name,operands,definition)
+                            self.atomic_memory_intrinsics.add(callee_name)
+                            self.atomic_memory_used = True
                         if kind=='lifetime':
                             root = self.lifetime_root(operands[1],instruction_map)
                             if root is None: raise LLVMError('lifetime markers require a local alloca base (or all-zero GEP)')
@@ -1566,7 +1573,7 @@ class Lowering:
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
-                    'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
+                    'compress','copy','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
@@ -1671,6 +1678,7 @@ class Lowering:
             self.flag('trap.undefined_behavior',c.OR(condition.poison,c.NOT(condition.value.bits[0])),active)
             return ()
         if kind=='memory': return self.memory_intrinsic(name,args,active)
+        if kind=='atomic_memory': return self.atomic_memory_intrinsic(name,args,active)
         if kind=='lifetime': return self.lifetime(name,args,active)
         if kind=='saturation':
             a,b = args
@@ -2971,7 +2979,35 @@ class Lowering:
         else: self.alive[identity] = c.MUX(active,0,alive)
         return ()
 
-    def memory_intrinsic(self, name, args, active):
+    def check_atomic_memory(self, inst, name, operands, definition):
+        size = operands[3]
+        if str(size.type)!='i32' or size.value_kind.name!='constant_int' or size.get_constant_value() not in (1,2,4,8,16):
+            raise LLVMError('atomic memory element size must be a constant i32 in 1,2,4,8,16')
+        _,parameters,_ = call_parts(inst)
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on atomic memory intrinsic')
+        for i in range(1 if name.startswith('llvm.memset.') else 2):
+            align = re.search(r'\balign (\d+)\b',syntax_text(parameters[i]))
+            if align is None or int(align[1])<size.get_constant_value():
+                raise LLVMError('atomic memory pointers require explicit alignment at least the element size')
+
+    def atomic_memory_intrinsic(self, name, args, active):
+        c = self.c
+        dest,source,length,element = args
+        size = c.known(element.value)
+        remainder = c.nonzero(Value(length.value.bits[:size.bit_length()-1]))
+        bad = c.OR(self.any_poison((length,element)),c.OR(c.NOT(c.nonzero(length.value)),remainder))
+        self.flag('trap.undefined_behavior',bad,active)
+        active = c.AND(active,c.NOT(bad))
+        pointers = (dest,) if name.startswith('llvm.memset.') else (dest,source)
+        poison = self.any_poison(pointers)
+        self.flag('trap.invalid_memory',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        if active==0: return ()
+        return self.memory_intrinsic(name,args,active,atomic=True)
+
+    def memory_intrinsic(self, name, args, active, *, atomic=False):
         c = self.c
         dest,source,length,_ = args
         known = c.known(length.value)
@@ -2986,16 +3022,24 @@ class Lowering:
         nonempty = c.nonzero(length.value)
         access = c.AND(active,nonempty)
         is_set = name.startswith('llvm.memset.')
-        self.flag('trap.invalid_memory',c.OR(dest.poison,c.NOT(self.valid_span(dest,length.value))),access)
+        invalid_dest = c.OR(dest.poison,c.NOT(self.valid_span(dest,length.value)))
+        self.flag('trap.invalid_memory',invalid_dest,access)
+        invalid_source = 0
         if not is_set:
-            self.flag('trap.invalid_memory',c.OR(source.poison,c.NOT(self.valid_span(source,length.value))),access)
+            invalid_source = c.OR(source.poison,c.NOT(self.valid_span(source,length.value)))
+            self.flag('trap.invalid_memory',invalid_source,access)
+        if atomic:
+            spans_valid = c.NOT(c.OR(invalid_dest,invalid_source))
+            active = c.AND(active,spans_valid)
+            access = c.AND(access,spans_valid)
         if name.startswith('llvm.memcpy.'):
             same = c.eq(dest.object,source.object)
             start_d,start_s = self.resize(dest.offset,65),self.resize(source.offset,65)
             size = self.resize(length.value,65)
             overlap = c.AND(c.lt(start_d,c.add(start_s,size)),c.lt(start_s,c.add(start_d,size)))
-            if '.inline.' not in name: overlap = c.AND(overlap,c.NOT(c.eq(dest.offset,source.offset)))
+            if not atomic and '.inline.' not in name: overlap = c.AND(overlap,c.NOT(c.eq(dest.offset,source.offset)))
             self.flag('trap.memcpy_overlap',c.AND(same,overlap),access)
+            if atomic: active = c.AND(active,c.NOT(c.AND(same,overlap)))
         byte_type = self.typed_source('i8')
         copied = []
         for i in range(count):
@@ -3005,10 +3049,16 @@ class Lowering:
                 ptr = Pointer(source.object,c.add(source.offset,c.const(i,64)),source.poison)
                 value = self.memory_access(ptr,byte_type,enabled,raw=True)
             copied.append((enabled,value))
+        payload_poison = 0
+        if atomic:
+            for enabled,value in copied:
+                payload_poison = c.OR(payload_poison,c.AND(enabled,self.any_poison(value)))
+            # Each enabled byte already includes the call's execution predicate.
+            self.flag('trap.unsupported_poison_atomic',payload_poison)
         # Snapshot the complete source before any write; memmove may overlap.
         for i,(enabled,value) in enumerate(copied):
             ptr = Pointer(dest.object,c.add(dest.offset,c.const(i,64)),dest.poison)
-            self.memory_access(ptr,byte_type,enabled,value,raw=True)
+            self.memory_access(ptr,byte_type,c.AND(enabled,c.NOT(payload_poison)),value,raw=True)
         return ()
 
     def validate_memory_type(self, typ):
@@ -3288,10 +3338,10 @@ class Lowering:
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
                 memory_kind = intrinsic_kind(name)
-                if memory_kind in ('vp_memory','matrix_memory','histogram'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
-                    if memory_kind!='histogram':
+                    if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
                 result = self.call_function(definition,args,active,depth+1)
@@ -3630,10 +3680,12 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # with standard libc behavior. llvmlite exposes no per-module TLI override;
     # preserve these bodies by bypassing the optional LLVM pass pipeline.
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
+    # SROA can expose atomic-copy pointer payloads as integer views in opaque mode.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
-                            if lowering.histogram_intrinsics else None)
+                            if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
+                            if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
         # Passes must use the same fallback layout as circuit lowering. LLVM's
@@ -3706,6 +3758,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
                        if lowering.pointer_memory_used else {}),
                     **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),
+                    **({'atomic_memory_intrinsics':sorted(lowering.atomic_memory_intrinsics)}
+                       if lowering.atomic_memory_intrinsics else {}),
                     **({'heap_memory_model':'bounded-fresh-identities-v1','heap_zero_size':'null',
                         'heap_realloc':'always-move','heap_uninitialized':'zero-refinement'}
                        if lowering.heap_runtime_used else {}),

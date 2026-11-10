@@ -1,0 +1,151 @@
+{
+  "recorded_on": "2026-11-11",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "atomic_copy_pointer",
+      "source": "atomic-memory.ll",
+      "function": "atomic_copy_pointer",
+      "inputs": [
+        42
+      ],
+      "result": 42,
+      "compile_seconds": 0.219640752999112,
+      "harfbuzz_median_seconds": 1.2819000403396785e-05,
+      "invoke_median_seconds": 0.00011811249714810401,
+      "iterations": 20,
+      "metrics": {
+        "wires": 72,
+        "gates": 39,
+        "glyphs": 185,
+        "lookups": 38,
+        "font_bytes": 6668,
+        "gate_groups": 36,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 36,
+        "class_singleton_groups": 36,
+        "gate_subtables": 36,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "atomic_copy_wide",
+      "source": "atomic-memory.ll",
+      "function": "atomic_copy_wide",
+      "inputs": [
+        42,
+        19
+      ],
+      "result": [
+        42,
+        19
+      ],
+      "compile_seconds": 0.3881151640089229,
+      "harfbuzz_median_seconds": 6.023900641594082e-05,
+      "invoke_median_seconds": 0.0003112765116384253,
+      "iterations": 20,
+      "metrics": {
+        "wires": 263,
+        "gates": 134,
+        "glyphs": 662,
+        "lookups": 133,
+        "font_bytes": 20656,
+        "gate_groups": 131,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 131,
+        "class_singleton_groups": 131,
+        "gate_subtables": 131,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_atomic_copy_word",
+      "source": "clang-atomic-memory.ll",
+      "function": "atomic_copy_word",
+      "inputs": [
+        506097522914230528,
+        0
+      ],
+      "result": 1229782938011435264,
+      "compile_seconds": 0.28614787600236014,
+      "harfbuzz_median_seconds": 5.677698936779052e-05,
+      "invoke_median_seconds": 0.0002915594959631562,
+      "iterations": 20,
+      "metrics": {
+        "wires": 248,
+        "gates": 151,
+        "glyphs": 649,
+        "lookups": 149,
+        "font_bytes": 24192,
+        "gate_groups": 147,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 147,
+        "class_singleton_groups": 147,
+        "gate_subtables": 147,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_atomic_move_word",
+      "source": "clang-atomic-memory.ll",
+      "function": "atomic_move_word",
+      "inputs": [
+        506097522914230528,
+        0
+      ],
+      "result": 216736831629295872,
+      "compile_seconds": 1.7698913630156312,
+      "harfbuzz_median_seconds": 0.0012040044966852292,
+      "invoke_median_seconds": 0.0023225680051837116,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1199,
+        "gates": 1102,
+        "glyphs": 3502,
+        "lookups": 921,
+        "font_bytes": 155260,
+        "gate_groups": 919,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 919,
+        "class_singleton_groups": 919,
+        "gate_subtables": 919,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_atomic_set_word",
+      "source": "clang-atomic-memory.ll",
+      "function": "atomic_set_word",
+      "inputs": [
+        506097522914230528,
+        255,
+        0
+      ],
+      "result": 506097527158734847,
+      "compile_seconds": 0.288987840001937,
+      "harfbuzz_median_seconds": 9.682749805506319e-05,
+      "invoke_median_seconds": 0.00036191199615132064,
+      "iterations": 20,
+      "metrics": {
+        "wires": 278,
+        "gates": 149,
+        "glyphs": 707,
+        "lookups": 148,
+        "font_bytes": 25960,
+        "gate_groups": 146,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 146,
+        "class_singleton_groups": 146,
+        "gate_subtables": 146,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

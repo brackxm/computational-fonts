@@ -797,3 +797,24 @@ Review found and fixed inconsistent fallback layouts during optimization, and
 bypasses LLVM 20 optimization for histogram modules to preserve writes through
 pointer vectors. Commands and validation are recorded in
 [histograms-validation.json](histograms-validation.json).
+
+Element-wise atomic memory (2026-11-10) adds five fonts for pointer payloads,
+whole 16-byte elements, and actual Clang atomic copy/move/set calls.
+[Measurements](atomic-memory.json) record twenty warmed native HarfBuzz samples
+per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| atomic_copy_pointer | 6,668 | 39 | 0.013 |
+| atomic_copy_wide | 20,656 | 134 | 0.060 |
+| clang_atomic_copy_word | 24,192 | 151 | 0.057 |
+| clang_atomic_move_word | 155,260 | 1,102 | 1.204 |
+| clang_atomic_set_word | 25,960 | 149 | 0.097 |
+
+Native references execute actual LLVM intrinsic lowering, supplying its runtime
+helper entry points through native libc for the closed single-thread model.
+They validate final memory states rather than concurrency. Clang -O1/-O2
+fixtures provide mandatory alignment annotations. Opaque mode bypasses optional
+LLVM normalization to preserve typed pointer payloads; virtual mode permits it.
+Commands, limitations and validation are in
+[atomic-memory-validation.json](atomic-memory-validation.json).
