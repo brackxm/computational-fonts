@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('invariant_local','invariant-regions.ll','invariant_local',(42,19),(42,19)),
+    ('invariant_branch','invariant-regions.ll','invariant_branch',(42,1),45),
+    ('invariant_pointer_copy','invariant-regions.ll','invariant_pointer_copy',(42,),42),
+    ('cpp_invariant_static','clang-invariant-regions.ll','invariant_static',(42,19),4949),
+    ('cpp_invariant_record','clang-invariant-regions.ll','invariant_record',(42,19),4219),
     ('scope_shift','noalias-scopes.ll','scope_shift',(42,),44),
     ('scope_branch','noalias-scopes.ll','scope_branch',(42,1),45),
     ('scope_callback','noalias-scopes.ll','scope_callback',(42,1),49),
@@ -357,6 +362,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)
     if source=='noalias-scopes.ll': return Limits(max_steps=4)
     if source=='clang-noalias-scopes.ll': return Limits(max_steps=10,max_memory_bytes=128)
     if source=='clang-annotations.ll': return Limits(max_steps=8,max_memory_bytes=128)

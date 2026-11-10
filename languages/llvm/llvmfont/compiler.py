@@ -240,6 +240,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
@@ -510,6 +511,10 @@ class Lowering:
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
         self.annotation_intrinsics = set()
+        self.invariant_intrinsics = set()
+        self.invariant_regions = set()
+        self.invariant_ends = set()
+        self.next_invariant_token = 0x60000000
         self.noalias_scope_declarations = {}
         self.noalias_scopes = set()
         self.noalias_domains = set()
@@ -1343,6 +1348,9 @@ class Lowering:
         self.zero(result_type)
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
+        invariant_starts = {inst:tuple(inst.operands)[:-1] for inst in instruction_map if inst.opcode=='call' and
+                            list(inst.operands)[-1].value_kind.name=='function' and
+                            list(inst.operands)[-1].name=='llvm.invariant.start.p0'}
         static_allocas = {inst for inst in blocks[0].instructions if inst.opcode=='alloca' and
                           list(inst.operands)[0].value_kind.name=='constant_int'}
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
@@ -1363,6 +1371,9 @@ class Lowering:
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
+                    if operand in invariant_starts and not (kind=='invariant' and
+                            operands[-1].name=='llvm.invariant.end.p0' and index==0):
+                        raise LLVMError('invariant descriptors may only be used directly by invariant.end')
                     if kind=='noalias_scope' and index==0:
                         self.noalias_scope(inst)
                         continue
@@ -1480,6 +1491,29 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='invariant':
+                            start = definition.name=='llvm.invariant.start.p0'
+                            expected = ('i64','ptr') if start else ('ptr','i64','ptr')
+                            typ = definition.global_value_type
+                            if (str(inst.type)!=('ptr' if start else 'void') or typ.is_function_vararg or
+                                    tuple(map(str,typ.get_function_parameters()))!=expected or
+                                    tuple(str(x.type) for x in operands[:-1])!=expected):
+                                raise LLVMError('invariant markers require their standard default-space signatures')
+                            size = operands[0 if start else 1]
+                            if size.value_kind.name!='constant_int': raise LLVMError('invariant sizes must be constant i64 values or -1')
+                            if not start:
+                                region = invariant_starts.get(operands[0])
+                                if region is None: raise LLVMError('invariant.end requires a direct matching invariant.start')
+                                if size!=region[0] or operands[2]!=region[1]:
+                                    raise LLVMError('invariant.end requires the same size and pointer operand as invariant.start')
+                            descriptor = prefix if start else parameters[0]
+                            if re.search(r'\b(?:nonnull|align|dereferenceable(?:_or_null)?)\b',syntax_text(descriptor)):
+                                raise LLVMError('invariant descriptors support only noundef contracts')
+                            attributes = ' '.join(parameters)+' '+self.function_header(definition)
+                            if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+                                raise LLVMError('unsupported ABI attribute on invariant marker')
+                            self.invariant_intrinsics.add(definition.name)
+                            (self.invariant_regions if start else self.invariant_ends).add(inst)
                         if kind=='noalias_scope':
                             typ = definition.global_value_type
                             if (str(inst.type)!='void' or typ.is_function_vararg or
@@ -1763,7 +1797,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1772,6 +1806,13 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='invariant':
+            poison = self.any_poison(tuple(args))
+            if poison!=0: self.flag('trap.unsupported_poison_invariant',poison,active)
+            if name=='llvm.invariant.end.p0': return ()
+            token = self.next_invariant_token
+            self.next_invariant_token += 1
+            return Pointer(c.const(token,32),c.const(0,64))
         if kind=='annotation': return () if name.startswith('llvm.var.annotation.') else args[0]
         if kind=='check_control': return Scalar(c.const(1,1))
         if kind=='constant_query': return args[-1]
@@ -3621,7 +3662,7 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4070,6 +4111,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
                     **({'annotation_model':'identity-and-local-marker-v1','annotation_intrinsics':sorted(lowering.annotation_intrinsics)}
                        if lowering.annotation_intrinsics else {}),
+                    **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
+                        'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
+                       if lowering.invariant_intrinsics else {}),
                     **({'noalias_scope_model':'conservative-noop-v1',
                         'noalias_scope_declarations':len(lowering.noalias_scope_declarations),
                         'noalias_scopes':len(lowering.noalias_scopes),'noalias_domains':len(lowering.noalias_domains)}

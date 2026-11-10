@@ -80,7 +80,8 @@ return first|(second<<1)|(third<<2)|(fourth<<3)|(during<<8)|(unsigned(*(unsigned
     llvm.initialize_native_target();llvm.initialize_native_asmprinter()
     with llvm.parse_assembly(source) as module:
         module.triple=llvm.get_default_triple();module.verify()
-        with llvm.Target.from_default_triple().create_target_machine(opt=0) as target:
+        # Native executables may default to PIE, so the LLVM object must be PIC.
+        with llvm.Target.from_default_triple().create_target_machine(opt=0,reloc='pic') as target:
             obj=tmp_path/'guard.o';obj.write_bytes(target.emit_object(module))
     driver=tmp_path/'driver.cpp';executable=tmp_path/'native'
     driver.write_text('''#include <cstdio>

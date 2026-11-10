@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-336 executable fonts, paired manifests and benchmark results.
+341 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -254,6 +254,7 @@ tests and further backend work.
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
 | Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local alloca bases, including bounded variable counts and non-entry allocations; whole-object sizes |
+| Immutable regions | `llvm.invariant.start/end.p0`; constant sizes or `-1`, opaque direct-use descriptors and matching end validation |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
@@ -569,6 +570,57 @@ python languages/llvm/run.py /tmp/scoped.ttf 42
 # 44
 python languages/llvm/run.py languages/llvm/fonts/scope_branch.ttf 42 0
 # 127
+~~~
+
+`llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
+express immutable-memory regions. Sizes must be constant i64 values, including
+`-1` for variable-size storage; zero-size, interior and overlapping regions
+are supported. A start descriptor may be unused for a permanent region, or
+used directly as the first argument of matching ends in the same function.
+An end must use the same size and canonical LLVM pointer operand as its start.
+General alias tracing for equivalent pointer expressions is outside this
+profile. Pairing and descriptor uses are checked before optional normalization.
+See LLVM's [invariant start/end specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-invariant-start-intrinsic).
+
+Descriptors are opaque compiler tokens with no byte storage or allocation
+authority. They cannot be returned, loaded through, stored, converted to
+integers, merged with select/phi or passed to other functions/intrinsics.
+At call sites, `noundef` is supported on descriptors; nonnull/alignment/
+dereferenceability contracts on descriptor positions are rejected. Ordinary contracts on the
+memory pointer remain effective. An executed marker with poison pointer data
+reports `unsupported_poison_invariant`; inactive calls suppress that support
+diagnostic. Retained explicit `noundef` contracts still report undefined
+behavior for poison arguments.
+
+Region promises are lowered conservatively: markers do not read or write the
+memory, change allocation lifetimes, mark mutable objects as checked readonly
+storage or transfer pointer authority into their descriptors. Valid programs
+can read within a region and write after its matching end. Actual memory
+operations retain their existing bounds, lifetime and readonly-global checks;
+selected infinite paths retain the block budget. The compiler does not provide
+a runtime checker for writes that violate an active immutability promise.
+Such violations remain LLVM undefined behavior, and optional LLVM passes may
+exploit the promises or remove markers before circuit lowering.
+
+Manifests record `invariant_model: "conservative-regions-v1"`, retained
+`invariant_intrinsics`, and static `invariant_regions` / `invariant_ends` counts.
+The counts describe checked IR sites, including permanent starts; they are not
+runtime token or loop counts. Fields are absent when no markers remain.
+`invariant-regions.ll` demonstrates local snapshots, branch-specific ends and
+typed pointer storage that becomes writable after an end. The C++ source and
+paired Clang text/bitcode exercise dynamically initialized local-static const
+scalars and records. Clang `-O1` emits permanent invariant starts alongside
+ordinary `__cxa_guard_*` operations. Both lazy initialization and constant values
+are shared within a shape; the next shape starts with fresh module state.
+Native C++ comparisons use a fresh process for every invocation.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-invariant-regions.bc \
+  --function invariant_static --max-steps 12 --optimize -o /tmp/invariant.ttf
+python languages/llvm/run.py /tmp/invariant.ttf 42 19
+# 4949: the first call initializes 49; both calls read that same constant.
+python languages/llvm/run.py languages/llvm/fonts/invariant_local.ttf 42 19
+# 42 19: snapshot before the end, then a valid write after it.
 ~~~
 
 Optional check controls use a fixed compiler policy: `llvm.allow.runtime.check`
@@ -3696,3 +3748,19 @@ font tests, with no skips. Existing symbol/layout, validation and runtime-check
 control regressions pass. All 336 font/manifest bundles reproduce; the 331
 preceding pairs remain byte-identical. The complete LLVM and shared-backend
 suites were not rerun.
+
+Immutable-region markers add 97 tests for six integer widths, text/bitcode and
+normalization, both pointer models, snapshots and post-end writes, branch ends,
+pointer storage, variable/empty/interior/overlapping/loop regions, poison and
+memory diagnostics, block bounds, invalid descriptor profiles and actual Clang
+C++ const statics in fresh processes at `-O0`/`-O1`. Five new bitcode bundles
+reproduce their fonts and manifests. The existing native guard test now emits
+PIC objects so its LLVM reference can link into PIE executables. Commands,
+environment and measurements are in
+[invariant-regions-validation.json](benchmarks/invariant-regions-validation.json).
+
+This increment passes 217 distinct targeted Python checks and all 341 browser
+font tests, with no skips. Existing guard-runtime, validation and pointer-identity
+regressions pass. All 341 font/manifest bundles reproduce; the 336 preceding
+pairs remain byte-identical. The complete LLVM and shared-backend suites were
+not rerun.

@@ -1,0 +1,78 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "da182684f03f5344b009491f252dc3150cb58df1",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm C++17 -O0/-O1 -fno-exceptions -fno-rtti with lifetime markers disabled for LLVM 20 compatibility. Checked-in C++ IR uses -O1 -fno-discard-value-names, retaining invariant.start calls around guarded dynamic const-static initialization. LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Native raw-IR references execute actual LLVM 20.1.8 invariant intrinsics through ABI-independent register-array shims, with and without native optimization. Clang C++ references run in a fresh process for every input at -O0/-O1, matching fresh module state per font shape while preserving first-wins initialization across calls inside one entry. A separate C driver is linked with the C++ source to preserve extern-C entry ABI. Invalid descriptor uses, poison support diagnostics, invalid memory and infinite paths run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_invariant_regions.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 92,
+      "skipped": 0,
+      "seconds": 23.14,
+      "junit": "invariant-regions-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_invariant_regions.py -k reproduces_bundled_fonts",
+      "passed": 5,
+      "skipped": 0,
+      "seconds": 1.783,
+      "junit": "invariant-regions-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_guards.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_checks.py::test_pointer_identity_preserves_aliases_callbacks_and_poison",
+      "passed": 119,
+      "skipped": 0,
+      "seconds": 138.677,
+      "junit": "invariant-regions-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 480.84,
+      "junit": "invariant-regions-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 341,
+      "skipped": 0,
+      "seconds": 2.899138802
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-invariant-regions.bc --function invariant_static --max-steps 12 --optimize -o /tmp/invariant-regions-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/invariant-regions-cli.ttf 42 19",
+      "result": 4949
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 97,
+  "unique_python_passes": 217,
+  "skipped": 0,
+  "new_fonts": 5,
+  "total_fonts": 341,
+  "preceding_font_manifest_pairs_unchanged": 336,
+  "notes": [
+    "Added llvm.invariant.start/end.p0 with standard default-space signatures and constant i64 sizes, including -1 variable-size and zero-size regions. Ends must reference a direct start in the same function with identical size and canonical LLVM pointer operands. Descriptors can be unused for permanent regions or used directly by ends; return/store/load/ptrtoint/select/helper escapes and unmatched ends are rejected before normalization.",
+    "Descriptors are fresh opaque compiler tokens, with no byte storage or allocation authority. Call-site descriptor noundef is supported; nonnull/alignment/dereferenceability contracts on descriptor positions and unsupported ABI forms remain rejected. Data-pointer contracts are applied. Executed poison pointer data reports unsupported_poison_invariant; explicit noundef still reports undefined_behavior. Inactive marker diagnostics are suppressed.",
+    "Marker lowering is conservative: no memory access, change of object lifetime, runtime readonly sealing or transfer of data-pointer authority into descriptors. Defined reads inside a region and writes after its matching end are preserved. The compiler does not dynamically validate immutability promises; source violations remain LLVM UB, and optional LLVM passes may exploit them or erase markers. Actual memory checks and block limits remain effective.",
+    "The model and static retained start/end counts appear only when markers remain. Raw examples cover snapshots, branch-specific ends and typed pointer storage. Clang C++ examples emit permanent starts for dynamically initialized local-static const scalars and records, alongside existing single-thread guard64 handling. A twelve-block demo budget covers both initialization and repeated reads.",
+    "New tests cover six integer widths, text/bitcode and normalization, both pointer models, snapshots and post-end writes, branch ends, pointer payloads, variable/empty/interior/overlapping/loop regions, poison and memory diagnostics, bounded infinite paths, invalid descriptor/signature/ABI profiles and actual Clang C++ const statics in fresh processes at -O0/-O1. Five paired-bitcode font bundles reproduce.",
+    "Existing guard-runtime, validation and pointer-identity regressions pass. Native guard testing exposed a pre-existing test portability issue: a default static-relocation LLVM object could not link into a PIE executable. The guard reference now emits a PIC object; all four repaired text/bitcode/normalization configurations and the entire selected regression suite pass. No selected checks skip. The complete LLVM and shared-backend suites were not rerun.",
+    "All 341 text fixtures reproduce fonts and manifests; all 341 browser tests pass. The 336 preceding font/manifest pairs remain byte-identical. Both new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in invariant-regions.json."
+  ]
+}

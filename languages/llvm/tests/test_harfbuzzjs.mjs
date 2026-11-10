@@ -10,6 +10,11 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  invariant_local: [[['42','19'],['42','19']],[['0','4294967295'],['0','4294967295']]],
+  invariant_branch: [[['42','1'],'45'],[['42','0'],'127'],[['4294967295','1'],'2']],
+  invariant_pointer_copy: [[['42'],'42'],[['0'],'0'],[['4294967295'],'4294967295']],
+  cpp_invariant_static: [[['42','19'],'4949'],[['0','7'],'707'],[['4294967295','0'],'606']],
+  cpp_invariant_record: [[['42','19'],'4219'],[['0','0'],'0'],[['4294967295','4294967295'],'4294967195']],
   scope_shift: [[['42'],'44'],[['0'],'2'],[['4294967295'],'1']],
   scope_branch: [[['42','1'],'45'],[['42','0'],'127'],[['4294967295','1'],'2']],
   scope_callback: [[['42','1'],'49'],[['42','0'],'127'],[['4294967295','1'],'6']],

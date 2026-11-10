@@ -1062,3 +1062,25 @@ validated before normalization and emits no glyph operation. Dominating
 redeclarations, malformed metadata, invalid memory and infinite paths run only
 through compiler/font checks. Commands and scope are recorded in
 [noalias-scopes-validation.json](noalias-scopes-validation.json).
+
+Immutable-memory regions (2026-11-10) add five fonts for local snapshots,
+branch-specific ends, typed pointer storage and actual Clang C++ const statics.
+[Measurements](invariant-regions.json) record twenty warmed native HarfBuzz
+samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| invariant_local | 10,996 | 67 | 0.020 |
+| invariant_branch | 29,672 | 199 | 0.083 |
+| invariant_pointer_copy | 6,404 | 36 | 0.008 |
+| cpp_invariant_static | 33,808 | 266 | 0.128 |
+| cpp_invariant_record | 26,600 | 204 | 0.104 |
+
+Native raw-IR references execute actual LLVM 20 invariant intrinsics at scalar
+widths i1–i128, along with variable/empty/overlapping regions and typed pointers.
+Independent Clang C++ checks -O0/-O1 const-static initialization in fresh
+processes so native state matches each new font shape. Descriptors stay opaque
+and markers emit no memory operation; writes after an end remain valid. Invalid
+descriptor uses, poison support diagnostics, invalid memory and infinite paths
+run only through compiler/font checks. Commands and scope are recorded in
+[invariant-regions-validation.json](invariant-regions-validation.json).
