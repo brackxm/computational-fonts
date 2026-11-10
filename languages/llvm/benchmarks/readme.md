@@ -900,3 +900,27 @@ font policy. Full VP loops are compared against both native LLVM and a scalar
 C sum. The loop's count is clamped to eight elements, allowing two chunks and
 a four-block execution budget. Commands, limitations and scope are recorded in
 [vector-length-validation.json](vector-length-validation.json).
+
+Thread-local destruction (2026-11-10) adds six fonts for ordered TLS exit,
+separate DSO finalization, callbacks registered during cleanup, and actual
+Clang C++ guards, shared objects and destructor traps.
+[Measurements](thread-destructors.json) record twenty warmed native HarfBuzz
+samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| tls_exit_order | 82,784 | 623 | 0.530 |
+| tls_finalize_scope | 5,420 | 39 | 0.009 |
+| tls_nested_registration | 6,788 | 39 | 0.009 |
+| cpp_tls_order | 90,876 | 676 | 0.583 |
+| cpp_tls_shared | 39,348 | 326 | 0.152 |
+| cpp_tls_trap | 18,020 | 138 | 0.037 |
+
+Native references use fresh processes, actual thread-exit runtime hooks and
+real DSO symbols; main-thread TLS cleanup precedes ordinary exit callbacks and
+module teardown. Native exit checkers trap on order or exactly-once violations.
+Entry output is captured before cleanup in both references and fonts. Proven
+checks and unobserved stores can fold away, explaining the small scope and
+nested-registration fonts. Capacity/step limits and late TLS registration are
+checked only through the font model. Commands and scope are recorded in
+[thread-destructors-validation.json](thread-destructors-validation.json).

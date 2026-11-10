@@ -1,0 +1,633 @@
+{
+  "abi": "wasm-gsub-registers-v1",
+  "parameter_types": [
+    "i32"
+  ],
+  "result_types": [
+    "i32"
+  ],
+  "tape": [
+    {
+      "wire": 0,
+      "kind": "constant",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 2,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 3,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 4,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 5,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 3,
+      "constant": 0
+    },
+    {
+      "wire": 6,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 4,
+      "constant": 0
+    },
+    {
+      "wire": 7,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 5,
+      "constant": 0
+    },
+    {
+      "wire": 8,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 6,
+      "constant": 0
+    },
+    {
+      "wire": 9,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 7,
+      "constant": 0
+    },
+    {
+      "wire": 10,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 8,
+      "constant": 0
+    },
+    {
+      "wire": 11,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 9,
+      "constant": 0
+    },
+    {
+      "wire": 12,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 10,
+      "constant": 0
+    },
+    {
+      "wire": 13,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 11,
+      "constant": 0
+    },
+    {
+      "wire": 14,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 12,
+      "constant": 0
+    },
+    {
+      "wire": 15,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 13,
+      "constant": 0
+    },
+    {
+      "wire": 16,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 14,
+      "constant": 0
+    },
+    {
+      "wire": 17,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 15,
+      "constant": 0
+    },
+    {
+      "wire": 18,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 16,
+      "constant": 0
+    },
+    {
+      "wire": 19,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 17,
+      "constant": 0
+    },
+    {
+      "wire": 20,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 18,
+      "constant": 0
+    },
+    {
+      "wire": 21,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 19,
+      "constant": 0
+    },
+    {
+      "wire": 22,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 20,
+      "constant": 0
+    },
+    {
+      "wire": 23,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 21,
+      "constant": 0
+    },
+    {
+      "wire": 24,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 22,
+      "constant": 0
+    },
+    {
+      "wire": 25,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 23,
+      "constant": 0
+    },
+    {
+      "wire": 26,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 24,
+      "constant": 0
+    },
+    {
+      "wire": 27,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 25,
+      "constant": 0
+    },
+    {
+      "wire": 28,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 26,
+      "constant": 0
+    },
+    {
+      "wire": 29,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 27,
+      "constant": 0
+    },
+    {
+      "wire": 30,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 28,
+      "constant": 0
+    },
+    {
+      "wire": 31,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 29,
+      "constant": 0
+    },
+    {
+      "wire": 32,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 30,
+      "constant": 0
+    },
+    {
+      "wire": 33,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 31,
+      "constant": 0
+    },
+    {
+      "wire": 394,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 395,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 396,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 397,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 398,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 399,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 400,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 401,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 402,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 403,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 404,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 405,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 406,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 407,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 408,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 409,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 410,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 411,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 412,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 413,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 414,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 415,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 416,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 417,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 418,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 419,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 420,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 421,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 422,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 423,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 424,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 425,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 426,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 427,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 428,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 429,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 430,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 431,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 432,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    }
+  ],
+  "results": [
+    [
+      394,
+      395,
+      396,
+      397,
+      398,
+      399,
+      400,
+      401,
+      402,
+      403,
+      404,
+      405,
+      406,
+      407,
+      408,
+      409,
+      410,
+      411,
+      412,
+      413,
+      414,
+      415,
+      416,
+      417,
+      418,
+      419,
+      420,
+      421,
+      422,
+      423,
+      424,
+      425
+    ]
+  ],
+  "flags": {
+    "trap.invalid_memory": 426,
+    "trap.invalid_destructor": 427,
+    "trap.undefined_behavior": 428,
+    "limit.destructors": 429,
+    "limit.block_steps": 430,
+    "limit.finalizer_steps": 431,
+    "trap.poison_result": 432
+  },
+  "metrics": {
+    "wires": 72,
+    "gates": 39,
+    "glyphs": 185,
+    "lookups": 38,
+    "font_bytes": 6788,
+    "gate_groups": 36,
+    "lookup_batch_size": 1,
+    "unpacked_gate_groups": 36,
+    "class_singleton_groups": 36,
+    "gate_subtables": 36,
+    "coalesced_gate_groups": 0
+  },
+  "font_sha256": "cecd93e64b745e356ae95f6c927d613a05bd2cdea65586de5b1aa2440e4deaa3",
+  "language": "llvm",
+  "llvm_subset": "bounded-integer-v1",
+  "function": "tls_nested_registration",
+  "parameters": [
+    "x"
+  ],
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "optimized": false,
+  "limits": {
+    "max_steps": 16,
+    "max_call_depth": 6,
+    "max_memory_bytes": 64,
+    "max_dynamic_alloca_bytes": 16,
+    "max_gates": 24000,
+    "max_lowered_instructions": 20000,
+    "max_indirect_targets": 16,
+    "max_initializers": 32,
+    "max_destructors": 16,
+    "max_finalizer_steps": 16
+  },
+  "lowered_instructions": 70,
+  "destructor_runtime": "bounded-shape-local-v1",
+  "destructor_order": "thread-local-then-reverse-registration-then-module-priority",
+  "destructor_targets": {
+    "1": [
+      "record",
+      "check",
+      "outer"
+    ]
+  },
+  "thread_destructor_runtime": "bounded-shape-local-v1",
+  "global_state": "fresh-per-shape",
+  "mutable_globals": [
+    "a",
+    "b",
+    "c",
+    "dso",
+    "expected",
+    "log"
+  ],
+  "thread_local_storage": "fresh-per-shape",
+  "thread_local_globals": {
+    "a": "generaldynamic",
+    "b": "generaldynamic",
+    "c": "generaldynamic"
+  },
+  "termination_model": "trap-stops-shape-v1",
+  "terminating_calls": [
+    "llvm.trap"
+  ],
+  "function_addresses": {
+    "check": 2147483655,
+    "outer": 2147483656,
+    "record": 2147483654
+  }
+}

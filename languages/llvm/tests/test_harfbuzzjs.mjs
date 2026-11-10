@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  tls_exit_order: [[['3','1'],'10'],[['3','0'],'10'],[['4294967295','1'],'6']],
+  tls_finalize_scope: [[['3'],'0'],[['4294967295'],'0'],[['0'],'0']],
+  tls_nested_registration: [[['3'],'3'],[['4294967295'],'4294967295']],
+  cpp_tls_order: [[['3','1'],'10'],[['3','0'],'10'],[['4294967295','1'],'6']],
+  cpp_tls_shared: [[['5'],'1215'],[['0'],'710'],[['4294967295'],'609'],[['5'],'1215']],
+  cpp_tls_trap: [[['5'],'6'],[['0'],'1'],[['4294967295'],'0']],
   vector_length32: [[['17'],'4'],[['3'],'3'],[['0'],'0'],[['4294967295'],'4']],
   vector_length128: [[['0','1'],'16'],[['15','0'],'15'],[['4294967296','0'],'16'],[['0','0'],'0']],
   vector_length_sum: [[['1','2','3','4','5','6','7','8','5'],'15'],[['1','2','3','4','5','6','7','8','0'],'0'],[['1','2','3','4','5','6','7','8','8'],'36'],[['1','2','3','4','5','6','7','8','4294967295'],'36']],
@@ -412,6 +418,10 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='partial_pointer') {
       assert.throws(() => font.invoke(['42','19','2']), {name:'WasmTrap',message:'invalid_memory'});
       assert.equal(font.invoke(['42','19','0']).results[0].unsigned,'42');
+    }
+    if (name==='cpp_tls_trap') {
+      assert.throws(() => font.invoke(['13']), {name:'WasmTrap',message:'explicit_trap'});
+      assert.equal(font.invoke(['5']).results[0].unsigned,'6');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {

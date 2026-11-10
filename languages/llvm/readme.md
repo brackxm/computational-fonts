@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-297 executable fonts, paired manifests and benchmark results.
+303 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -205,6 +205,7 @@ tests and further backend work.
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
 | Module cleanup | Descending-priority `llvm.global_dtors`, immutable ELF `.fini_array[.N]` and Mach-O finalizer cells/arrays; cleanup after the entry result is captured |
 | C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
+| Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened integer results |
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
@@ -514,7 +515,7 @@ thread-local, partitioned and non-default-space aliases, ifuncs,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
-thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
+dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
@@ -888,7 +889,7 @@ and [thread-local address intrinsic](https://releases.llvm.org/20.1.0/docs/LangR
 External TLS declarations, aliases of TLS storage, and TLS addresses embedded
 in global constant initializers are rejected before optional optimization.
 Initialize pointers to TLS objects during execution, as in `tls_pointer`.
-Imported TLS initialization/destruction runtimes and cross-thread communication
+Unlisted TLS initialization/destruction runtimes and cross-thread communication
 remain outside the closed-module profile. Shaping creates no host threads and
 retains no TLS state between invocations.
 
@@ -944,7 +945,7 @@ LLVM linker metadata globals cannot be accessed as ordinary runtime storage.
 Constructor faults, call limits and block limits invalidate the whole result.
 
 After a normal entry return, the font captures its SSA or `sret` output, drains
-pending exit callbacks, runs module destructors, and drains callbacks registered
+TLS callbacks and ordinary exit callbacks, runs module destructors, and drains callbacks registered
 by those module destructors. Cleanup shares glyph memory with the entry, while
 its later stores cannot change the captured return value. An executed trap or
 `abort` stops cleanup and suppresses the output; a subsequent shape starts fresh.
@@ -978,8 +979,55 @@ module token, without readable/writable bytes or a host address. Other external
 data still requires a definition. Manifests record `bounded-shape-local-v1`,
 callback targets, module destructor order and the token when used. This follows
 the [Itanium termination APIs](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#dso-dtor-runtime-api)
-within one fresh module instance per shape. Exception unwinding, TLS destructors,
-dynamic loading and general process/runtime teardown remain unsupported.
+within one fresh module instance per shape. Exception unwinding, dynamic loading
+and general process/runtime teardown remain unsupported.
+
+Thread cleanup supports the GNU/Itanium-style declarations
+`i32 @__cxa_thread_atexit(ptr callback, ptr argument, ptr dso)` and
+`i32 @__cxa_thread_atexit_impl(ptr callback, ptr argument, ptr dso)` with `ccc`.
+Both register defined `void(ptr)` callbacks in the current shape's thread
+context. Clang's local `thread_local` object guards and destructor registrations
+use the existing fresh TLS storage. Calls through compatible finite function
+pointers also work. The two hooks have the same bounded registration behavior.
+
+On normal return, TLS callbacks run before ordinary `atexit`/`__cxa_atexit`
+callbacks and `llvm.global_dtors`, regardless of how those kinds were
+interleaved during registration. Each kind keeps reverse registration order.
+Entries are removed before invocation; TLS callbacks registered during TLS
+cleanup run before older pending TLS entries. Explicit `__cxa_finalize`,
+including null-handle and nested calls, consumes only ordinary registrations.
+TLS callbacks run at thread-context exit regardless of their DSO token;
+dynamic unload and host DSO reference counting are outside this closed module.
+This follows the [C++ termination ordering](https://eel.is/c++draft/basic.start.term)
+and the [LLVM C++ ABI thread-exit runtime](https://llvm.googlesource.com/libcxxabi/+/refs/heads/master/src/cxa_thread_atexit.cpp).
+
+The entry result is captured before TLS cleanup, while cleanup faults still
+suppress output. Trap/abort termination skips remaining callbacks. Every new
+shape starts with fresh TLS data, guards and registrations. TLS and ordinary
+registrations share `max_destructors`; `max_finalizer_steps` bounds each drain,
+including registrations made by callbacks. Invalid callback and contract checks
+remain active. A TLS registration reached after the TLS phase has ended reports
+`late_thread_destructor`; this profile does not support creating new TLS cleanup
+work from ordinary automatic teardown. Conditional inactive calls are ignored.
+
+Manifests add `thread_destructor_runtime: "bounded-shape-local-v1"` and use
+`destructor_order: "thread-local-then-reverse-registration-then-module-priority"`.
+Shaping creates no OS threads and calls no host destructor runtime. Native tests
+use fresh processes with genuine main-thread TLS exit, real DSO symbols, and
+post-exit-order checks that trap on a mismatch. `thread-destructors.cpp` supplies
+actual Clang object guards, once-only registration across shared calls and a
+destructor that can terminate execution.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/tls_exit_order.ttf 3 1
+# 10
+python languages/llvm/run.py languages/llvm/fonts/tls_finalize_scope.ttf 3
+# 0: explicit finalization leaves the TLS write until after the return snapshot.
+python languages/llvm/run.py languages/llvm/fonts/cpp_tls_shared.ttf 5
+# 1215
+python languages/llvm/run.py languages/llvm/fonts/cpp_tls_trap.ttf 13
+# WasmTrap: explicit_trap (during TLS destruction).
+~~~
 
 `destructors.cpp` exercises local statics, conditional construction, selected
 DSOs, nested finalization and automatic cleanup traps. The three handwritten
@@ -3248,3 +3296,18 @@ font tests, with no skips. Existing active-lane-mask, VP arithmetic/memory
 control and validation regressions pass. All 297 bundled font/manifest pairs
 reproduce; the 292 preceding pairs remain byte-identical. The complete LLVM,
 VP and shared-backend suites were not rerun.
+
+Thread-local destruction adds 79 tests using fresh native processes, real
+thread-exit hooks and actual Clang object guards. They cover both imported
+names, pointer models, text/bitcode and normalization, reverse and conditional
+cleanup, explicit null/DSO finalization, nested finalization, callbacks registered
+during TLS cleanup, constructors and module destructors, return snapshots,
+contract/signature failures, combined budgets, late registration and termination.
+Six new bitcode bundles reproduce their fonts and manifests. Commands,
+environment, native DSO requirements and measurements are in
+[thread-destructors-validation.json](benchmarks/thread-destructors-validation.json).
+
+This increment passes 236 distinct targeted Python checks and all 303 browser
+font tests, with no skips. All existing destructor and TLS regressions pass.
+All 303 bundled font/manifest pairs reproduce; the 297 preceding pairs remain
+byte-identical. The complete LLVM and shared-backend suites were not rerun.

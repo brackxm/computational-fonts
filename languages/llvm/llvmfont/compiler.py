@@ -322,7 +322,9 @@ BYTE_LIBRARY = {
     'strncat': ('ptr',('ptr','ptr','i64')),
 }
 GUARD_LIBRARY = {'__cxa_guard_acquire':'i32','__cxa_guard_release':'void','__cxa_guard_abort':'void'}
-DESTRUCTOR_LIBRARY = {'__cxa_atexit':('i32',('ptr','ptr','ptr')),
+THREAD_DESTRUCTOR_LIBRARY = ('__cxa_thread_atexit','__cxa_thread_atexit_impl')
+DESTRUCTOR_LIBRARY = {**{name:('i32',('ptr','ptr','ptr')) for name in THREAD_DESTRUCTOR_LIBRARY},
+                      '__cxa_atexit':('i32',('ptr','ptr','ptr')),
                       '__cxa_finalize':('void',('ptr',)), 'atexit':('i32',('ptr',))}
 TERMINATION_LIBRARY = {'abort'}
 HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
@@ -467,6 +469,8 @@ class Lowering:
         self.destructor_targets = {}
         self.exit_entries = []
         self.destructor_runtime_used = False
+        self.thread_destructor_runtime_used = False
+        self.thread_destructor_closed = False
         self.dso_handle_used = False
         self.global_pointers = {}
         self.global_initializing = set()
@@ -2446,7 +2450,8 @@ class Lowering:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
             self.check_builtin_control(inst,function,'destructor runtime')
             self.destructor_runtime_used = True
-            if name!='__cxa_finalize': self.destructor_kinds.add(int(name=='__cxa_atexit'))
+            if name in THREAD_DESTRUCTOR_LIBRARY: self.thread_destructor_runtime_used = True
+            if name!='__cxa_finalize': self.destructor_kinds.add(int(name!='atexit'))
         else: self.check_termination_library(inst,function)
 
     def check_checked_memory(self, inst, function):
@@ -2544,7 +2549,10 @@ class Lowering:
         if name=='__cxa_finalize':
             self.finalize_destructors(args[0],active,depth)
             return ()
-        arity = int(name=='__cxa_atexit')
+        arity = int(name!='atexit')
+        thread_local = name in THREAD_DESTRUCTOR_LIBRARY
+        late = thread_local and self.thread_destructor_closed
+        if late: self.flag('trap.late_thread_destructor',1,active)
         callback = args[0]
         argument,handle = args[1:] if arity else (None,Pointer(c.const(0,32),c.const(0,64)))
         self.lowered += len(self.exit_entries)+len(self.destructor_targets.get(arity,[]))+1
@@ -2561,19 +2569,22 @@ class Lowering:
         full = c.NOT(c.lt(pending,c.const(self.limits.max_destructors,width)))
         self.flag('limit.destructors',full,active)
         enabled = c.AND(active,c.AND(valid,c.NOT(c.OR(full,handle.poison))))
-        self.exit_entries.append(dict(callback=callback,argument=argument,handle=handle,arity=arity,pending=enabled))
+        if late: enabled = 0
+        self.exit_entries.append(dict(callback=callback,argument=argument,handle=handle,arity=arity,
+                                      thread_local=thread_local,pending=enabled))
         result = Scalar(self.resize(Value((full,)),32))
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
 
-    def matching_destructor(self, entry, handle):
+    def matching_destructor(self, entry, handle, thread_local=False):
+        if entry['thread_local']!=thread_local: return 0
         c = self.c
         all_handles = (self.pointer_is_null(handle) if self.virtual_pointers else
                        c.NOT(c.OR(c.nonzero(handle.object),c.nonzero(handle.offset))))
         same = self.pointer_equal(entry['handle'],handle)
         return c.AND(entry['pending'],c.OR(all_handles,same))
 
-    def finalize_destructors(self, handle, active, depth=1):
+    def finalize_destructors(self, handle, active, depth=1, *, thread_local=False):
         """Pop before calling; nested finalization cannot run an entry twice."""
         c = self.c
         active = self.live(active)
@@ -2590,7 +2601,7 @@ class Lowering:
             for entry in reversed(entries):
                 self.lowered += 1
                 if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
-                match = self.matching_destructor(entry,handle)
+                match = self.matching_destructor(entry,handle,thread_local)
                 hit = c.AND(self.live(active),match)
                 if hit==0: continue
                 full = c.NOT(c.lt(steps,c.const(self.limits.max_finalizer_steps,width)))
@@ -2612,12 +2623,15 @@ class Lowering:
                 drain(self.exit_entries[previous_count:],generation+1)
         drain(list(self.exit_entries))
         pending = 0
-        for entry in self.exit_entries: pending = c.OR(pending,self.matching_destructor(entry,handle))
+        for entry in self.exit_entries: pending = c.OR(pending,self.matching_destructor(entry,handle,thread_local))
         self.flag('limit.finalizer_steps',pending,self.live(active))
 
     def finish_module(self):
         c = self.c
         null = Pointer(c.const(0,32),c.const(0,64))
+        if self.thread_destructor_runtime_used:
+            self.finalize_destructors(null,self.live(1),thread_local=True)
+            self.thread_destructor_closed = True
         self.finalize_destructors(null,self.live(1))
         for item in self.destructors: self.invoke(self.functions[item['function']],[],self.live(1))
         if self.destructors: self.finalize_destructors(null,self.live(1))
@@ -3852,6 +3866,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                         'destructor_targets':{str(arity):[lowering.symbol_key(f) for f in targets]
                                               for arity,targets in sorted(lowering.destructor_targets.items())}}
                        if lifecycle else {}),
+                    **({'thread_destructor_runtime':'bounded-shape-local-v1',
+                        'destructor_order':'thread-local-then-reverse-registration-then-module-priority'}
+                       if lowering.thread_destructor_runtime_used else {}),
                     **({'destructors':lowering.destructors} if lowering.destructors else {}),
                     **({'dso_handle':'shape-local-token'} if lowering.dso_handle_used else {}),
                     **({'entry_abi':adapter} if adapter else {}),

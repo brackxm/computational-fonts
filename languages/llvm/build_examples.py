@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('tls_exit_order','thread-destructors.ll','tls_exit_order',(3,1),10),
+    ('tls_finalize_scope','thread-destructors.ll','tls_finalize_scope',(3,),0),
+    ('tls_nested_registration','thread-destructors.ll','tls_nested_registration',(3,),3),
+    ('cpp_tls_order','clang-thread-destructors.ll','tls_cpp_order',(3,1),10),
+    ('cpp_tls_shared','clang-thread-destructors.ll','tls_cpp_shared',(5,),1215),
+    ('cpp_tls_trap','clang-thread-destructors.ll','tls_cpp_trap',(5,),6),
     ('vector_length32','vector-length.ll','vector_length32',(17,),4),
     ('vector_length128','vector-length.ll','vector_length128',(0,1),16),
     ('vector_length_sum','vector-length.ll','vector_length_sum',(1,2,3,4,5,6,7,8,5),15),
@@ -318,6 +324,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source in ('thread-destructors.ll','clang-thread-destructors.ll'): return Limits(max_steps=16,max_call_depth=6)
     if source=='vector-length.ll': return Limits(max_steps=4)
     if source in ('clang-new-delete.ll','clang-nothrow-placement.ll'):
         return Limits(max_steps=32,max_call_depth=6,max_memory_bytes=256,max_heap_alloc_bytes=128)
