@@ -10,6 +10,13 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  matrix_transpose: [[['1','2','3','4','5','6'],['1','3','5','2','4','6']]],
+  matrix_multiply: [[['1','2','3','4','5','6','7','8','9','10','11','12'],['76','100','103','136']]],
+  matrix_poison_row: [[['1'],'2'],[['3'],'4']],
+  matrix_pointer_bytes: [[['42'],'42'],[['4294967295'],'4294967295']],
+  clang_matrix_product: [[['1','2','3','4','5','6','7','8'],'602'],[['0','0','0','0','0','0','0','0'],'0']],
+  clang_matrix_transpose: [[['1','2','3','4','5','6'],'86'],[['0','0','0','0','0','0'],'0']],
+  clang_matrix_chain: [[['1','2','3','4','5','6'],'10001'],[['0','0','0','0','0','0'],'0']],
   vector_search_first: [[['0','0','5','0'],'2'],[['0','0','0','0'],'4'],[['1','0','0','0'],'0']],
   vector_search_match: [[['3','5','7','9','5','9','15'],'10'],[['3','5','7','9','5','9','7'],'2'],[['3','5','7','9','5','9','0'],'0']],
   vector_search_last: [[['3','5','7','9','5','42'],'7'],[['3','5','7','9','0','42'],'42'],[['3','5','7','9','15','42'],'9']],
@@ -345,6 +352,12 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='llvm_indirect_loop') {
       assert.throws(() => font.invoke(['20']), {name:'ExecutionBoundExceeded',message:'block_steps'});
       assert.equal(font.invoke(['5']).results[0].unsigned,'10');
+    }
+    if (name==='matrix_poison_row') {
+      for (const lane of ['0','2']) {
+        assert.throws(() => font.invoke([lane]), {name:'WasmTrap',message:'poison_result'});
+      }
+      assert.equal(font.invoke(['3']).results[0].unsigned,'4');
     }
     if (name.endsWith('_assumed_bits')) {
       assert.throws(() => font.invoke(['0']), {name:'WasmTrap',message:'undefined_behavior'});

@@ -235,6 +235,8 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
+    if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
@@ -480,6 +482,7 @@ class Lowering:
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
         self.vector_search_intrinsics = set()
+        self.matrix_intrinsics = set()
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -1364,6 +1367,9 @@ class Lowering:
                         if kind=='vector_search':
                             self.check_vector_search(inst,callee_name,operands)
                             self.vector_search_intrinsics.add(callee_name)
+                        if kind=='matrix':
+                            self.check_matrix(inst,callee_name,operands)
+                            self.matrix_intrinsics.add(callee_name)
                         if kind=='vp_memory':
                             self.check_vp_memory(inst,callee_name,operands,definition)
                             self.vp_intrinsics.add(callee_name)
@@ -1549,7 +1555,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vector_shape','vector_search','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vector_shape','vector_search','matrix','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1560,6 +1566,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='matrix': return self.matrix(name,args,active)
         if kind=='vector_search': return self.vector_search(name,args,active)
         if kind=='ptrmask':
             pointer,mask = args
@@ -1722,6 +1729,47 @@ class Lowering:
         if op != 'ctpop':
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
+
+    def check_matrix(self, inst, name, operands):
+        """Check column-major shapes before optional LLVM normalization."""
+        multiply = name.startswith('llvm.matrix.multiply.')
+        data = operands[:2 if multiply else 1]
+        elements = [vector_elements(typ) for typ in [inst.type,*[x.type for x in data]]]
+        for lanes in elements: integer_width(lanes[0])
+        if len({str(lanes[0]) for lanes in elements})!=1:
+            raise LLVMError('matrix operands and result require matching integer elements')
+        dimensions = operands[len(data):-1]
+        if len(dimensions)!=(3 if multiply else 2) or any(
+                str(value.type)!='i32' or value.value_kind.name!='constant_int' or
+                not 1<=value.get_constant_value()<=16 for value in dimensions):
+            raise LLVMError('matrix dimensions must be constant i32 values between 1 and 16')
+        shape = [value.get_constant_value() for value in dimensions]
+        rows,inner,columns = shape if multiply else (shape[0],0,shape[1])
+        expected = [rows*columns,rows*inner,inner*columns] if multiply else [rows*columns]*2
+        if any(count>16 for count in expected): raise ResourceLimit('matrix exceeds 16 lanes')
+        if [len(lanes) for lanes in elements]!=expected:
+            raise LLVMError('matrix dimensions do not match operand/result lane counts')
+
+    def matrix(self, name, args, active):
+        if name.startswith('llvm.matrix.transpose.'):
+            values,rows,columns = args
+            rows,columns = self.c.known(rows.value),self.c.known(columns.value)
+            return tuple(values[new_row*rows+new_column]
+                         for new_column in range(rows) for new_row in range(columns))
+        a,b,rows,inner,columns = args
+        rows,inner,columns = [self.c.known(x.value) for x in (rows,inner,columns)]
+        self.lowered += 2*rows*inner*columns
+        if self.lowered>self.limits.max_lowered_instructions:
+            raise ResourceLimit('max_lowered_instructions exceeded')
+        result = []
+        for column in range(columns):
+            for row in range(rows):
+                value = Scalar(self.c.const(0,a[0].value.width))
+                for k in range(inner):
+                    product = self.binary(None,a[k*rows+row],b[column*inner+k],active,opcode='mul')
+                    value = self.binary(None,value,product,active,opcode='add')
+                result.append(value)
+        return tuple(result)
 
     def check_vector_search(self, inst, name, operands):
         elements = vector_elements(operands[0].type)
@@ -3503,6 +3551,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.vector_structure_intrinsics else {}),
                     **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
                        if lowering.vector_search_intrinsics else {}),
+                    **({'matrix_intrinsics':sorted(lowering.matrix_intrinsics)} if lowering.matrix_intrinsics else {}),
                     **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),
                     **({'block_address_model':'function-local-labels-v1',
                         'block_addresses':{name:{label:identity for (owner,label),identity in sorted(lowering.block_ids.items()) if owner==name}

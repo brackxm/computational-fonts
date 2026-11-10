@@ -1,0 +1,77 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "625d23d0d6f6ad9a8d45a62ffdaff0179c4c5e76",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "frontend": "Clang 22.0.0 ROCm -std=gnu11 -fenable-matrix -O0/-O1; frontend IR retains matrix intrinsics with -Xclang -disable-llvm-passes. Checked-in Clang IR uses -O1 -fno-discard-value-names. Lifetime markers are disabled for LLVM 20 compatibility; paired bitcode is serialized by LLVM 20.1.8.",
+  "native_setup": "Raw intrinsic references are lowered by Clang 22 with -fenable-matrix -O1 -x ir -S -emit-llvm, then executed through the existing LLVM 20 ABI-independent native shim. Separate C matrix-extension libraries compile normally at -O0/-O1 and provide independent frontend references. llvmlite does not expose the matrix-lowering pass. System HarfBuzz is 13.2.1; browser tests use bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_matrices.py -x",
+      "passed": 152,
+      "skipped": 0,
+      "seconds": 234.248,
+      "junit": "matrices.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_structure.py languages/llvm/tests/test_pointer_casts.py",
+      "passed": 301,
+      "skipped": 4,
+      "seconds": 362.491,
+      "junit": "matrices-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 533.708,
+      "junit": "matrices-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 261,
+      "skipped": 0,
+      "seconds": 4.453233415
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-matrices.bc --function matrix_chain -o /tmp/matrices-cli.ttf; python languages/llvm/run.py /tmp/matrices-cli.ttf 1 2 3 4 5 6; python languages/llvm/run.py languages/llvm/fonts/matrix_transpose.ttf 1 2 3 4 5 6",
+      "results": [
+        10001,
+        [
+          1,
+          3,
+          5,
+          2,
+          4,
+          6
+        ]
+      ]
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 152,
+  "unique_python_passes": 454,
+  "skipped": 4,
+  "new_fonts": 7,
+  "total_fonts": 261,
+  "preceding_font_manifest_pairs_unchanged": 254,
+  "notes": [
+    "Added fixed integer llvm.matrix.transpose and llvm.matrix.multiply for i1-i128 elements. Matrix vectors use column-major storage and 1-16 lanes; R x K and K x C products yield R x C results. Positive constant i32 shapes, vector lengths and matching integer element types are checked before optional optimization.",
+    "Matrix products use ordinary wrapping scalar multiply/add circuits. Each output tracks poison and origins only from its contributing row/column; zero-valued coefficients do not suppress poison. Transposition preserves individual lane values, poison and authority. Scalar product/add expansion charges the existing lowered-instruction budget; the gate cap still bounds large products.",
+    "The 152 new checks cover native transpose and multiplication, odd/wide integer types, rectangular/singleton/full-lane transpose shapes, element-width wrapping, i33/i65/i128 scalar-product circuit/native references, per-output poison, virtual pointer bytes, rejection of authority from unrelated lanes/rows, malformed dimensions, lane/expansion/gate limits, all eight Clang -O0/-O1 text/bitcode/optimization combinations and seven bitcode font reproductions.",
+    "An additional manual boundary check compares eight random 4x4 products at each of i1 and i3 with native LLVM lowering and actual HarfBuzz fonts. This verifies all sixteen input/output lanes and sixty-four scalar products per operation.",
+    "Pointer-byte interpretation continues to require virtual-pointer mode. The unoptimized opaque fixture reports pointer-as-integer; SROA in optimized mode exposes ptrtoint and the existing mode check rejects it. The virtual example restores the complete pointer after two transposes; no opaque representation rules were relaxed.",
+    "All 301 existing vector-structure and pointer-cast regressions pass. Four Rust frontend checks skip because rustc is unavailable. The full LLVM and shared-backend suites were not rerun. Floating-point/pointer matrix elements and matrix column-major load/store intrinsics remain unsupported.",
+    "All 261 text fixtures reproduce bundled font/manifest pairs and pass browser HarfBuzz, including active row poison and a fresh valid call after traps. All 254 preceding font/manifest pairs remain byte-identical. Seven new pairs also reproduce from bitcode; twenty warmed shaping samples per font are in matrices.json.",
+    "This branch starts at the fetched origin/master commit 625d23d, following the merged LLVM vector-search review. No shared runtime or ABI changes are required."
+  ]
+}

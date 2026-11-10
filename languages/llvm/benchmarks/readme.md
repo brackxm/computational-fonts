@@ -729,3 +729,25 @@ have a median of 3.418 ms on the same Linux host. These
 [review measurements](indirect-branch-review-font.json) supersede that font's
 earlier row above. Validation is recorded in
 [vector-search-review-validation.json](vector-search-review-validation.json).
+
+Integer matrices (2026-11-10) add seven fonts for rectangular transpose and
+multiplication, per-row poison, virtual pointer-byte permutations and real
+Clang matrix expressions. [Measurements](matrices.json) record twenty warmed
+native HarfBuzz samples on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and
+HarfBuzz 13.2.1. The older tables retain their own measurement environments.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| matrix_transpose | 8,516 | 50 | 0.030 |
+| matrix_multiply | 112,468 | 838 | 1.236 |
+| matrix_poison_row | 5,248 | 24 | 0.006 |
+| matrix_pointer_bytes | 6,352 | 35 | 0.008 |
+| clang_matrix_product | 98,388 | 724 | 0.925 |
+| clang_matrix_transpose | 31,524 | 230 | 0.131 |
+| clang_matrix_chain | 44,344 | 294 | 0.219 |
+
+Native IR references pass the actual matrix intrinsics through Clang 22's
+matrix-lowering pipeline, then use the LLVM 20 native ABI shim. Separate Clang
+`-fenable-matrix` C libraries check the retained frontend IR at `-O0`/`-O1`.
+Commands, limitations and validation are recorded in
+[matrices-validation.json](matrices-validation.json).

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-254 executable fonts, paired manifests and benchmark results.
+261 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -224,6 +224,7 @@ tests and further backend work.
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
+| Integer matrices | Fixed `llvm.matrix.transpose` and `llvm.matrix.multiply`; checked constant shapes, column-major lanes, wrapping arithmetic and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -246,6 +247,43 @@ tests and further backend work.
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
+
+Integer matrices use i1–i128 elements and the existing fixed-vector ABI.
+`llvm.matrix.transpose` permutes an R×C input into C×R order;
+`llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
+All three vectors must fit the 16-lane limit. Dimensions must be positive
+constant i32 values matching the vector lengths, checked before optional
+optimization. Floating-point and pointer matrix elements, and matrix
+column-major load/store intrinsics, remain outside this subset.
+
+Lanes follow LLVM's column-major convention: a 2×3 input is
+`[a00,a10,a01,a11,a02,a12]`; its transpose is
+`[a00,a01,a02,a10,a11,a12]`. Products and sums wrap at the element width.
+Each output depends only on its contributing input row and column; poison in
+another row/column does not taint it. Poison terms still propagate when a
+numeric factor is zero. Transposition preserves each lane's poison and virtual
+pointer authority. Multiplication retains authority only from that output's
+factors. Reinterpreting pointer bytes still requires virtual-pointer mode.
+
+Scalar product/add expansion counts toward `max_lowered_instructions`, and
+ordinary gate limits apply. Supporting i128 does not promise that a large
+dynamic i128 matrix product fits the circuit budget. Used overloads appear in
+`matrix_intrinsics`. See LLVM's [matrix intrinsic specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#matrix-intrinsics)
+and Clang's [matrix type extension](https://clang.llvm.org/docs/MatrixTypes.html).
+`matrices.c` exercises actual Clang matrix multiplication and transpose at
+`-fenable-matrix`; frontend fixtures retain the intrinsics using
+`-Xclang -disable-llvm-passes`. Seven paired text/bitcode examples include
+rectangular results, composed frontend expressions, poison isolation and
+virtual pointer-byte transport:
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/matrix_transpose.ttf 1 2 3 4 5 6
+# 1 3 5 2 4 6
+python languages/llvm/run.py languages/llvm/fonts/clang_matrix_chain.ttf 1 2 3 4 5 6
+# 10001
+python languages/llvm/run.py languages/llvm/fonts/matrix_pointer_bytes.ttf 42
+# 42
+~~~
 
 Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
 the first nonzero integer lane, counting from lane zero; an all-zero vector
@@ -2775,3 +2813,18 @@ Review commands and results are in
 The review passes 292 distinct targeted Python checks without skips and all
 254 browser font checks. All 254 pairs reproduce; the 253 other font/manifest
 pairs remain byte-identical. The full LLVM and shared-backend suites were not rerun.
+
+Integer matrix validation adds 152 checks in `tests/test_matrices.py`, comparing
+real LLVM matrix lowering and Clang matrix-extension libraries with circuit
+and HarfBuzz execution. It covers rectangular shapes, odd/wide element widths
+through i128, wrapping, per-output poison, pointer authority, invalid shapes and
+resource bounds. Eight Clang frontend configurations exercise `-O0`/`-O1`,
+text/bitcode and compiler optimization. Seven paired bitcode examples reproduce
+their text bundles. Additional native/font checks cover 4×4 i1/i3 products.
+
+This increment passes 454 distinct targeted Python checks and all 261 browser
+font tests. Four existing Rust frontend checks skip because `rustc` is
+unavailable. All 261 font/manifest pairs reproduce, and all 254 preceding pairs
+remain byte-identical. The full LLVM and shared-backend suites were not rerun.
+Commands, environment and reports are in
+[matrices-validation.json](benchmarks/matrices-validation.json).

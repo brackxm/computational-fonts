@@ -17,6 +17,13 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('matrix_transpose','matrices.ll','transpose_rectangular',(1,2,3,4,5,6),(1,3,5,2,4,6)),
+    ('matrix_multiply','matrices.ll','multiply_rectangular',(1,2,3,4,5,6,7,8,9,10,11,12),(76,100,103,136)),
+    ('matrix_poison_row','matrices.ll','matrix_poison_row',(1,),2),
+    ('matrix_pointer_bytes','matrix-byte-copy.ll','matrix_pointer_bytes',(42,),42),
+    ('clang_matrix_product','clang-matrices.ll','matrix_product',(1,2,3,4,5,6,7,8),602),
+    ('clang_matrix_transpose','clang-matrices.ll','matrix_transpose',(1,2,3,4,5,6),86),
+    ('clang_matrix_chain','clang-matrices.ll','matrix_chain',(1,2,3,4,5,6),10001),
     ('vector_search_first','vector-search.ll','search_first',(0,0,5,0),2),
     ('vector_search_match','vector-search.ll','search_match',(3,5,7,9,5,9,15),10),
     ('vector_search_last','vector-search.ll','search_last',(3,5,7,9,5,42),7),
@@ -284,7 +291,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll') else 'opaque'}
 
 
 def main():
