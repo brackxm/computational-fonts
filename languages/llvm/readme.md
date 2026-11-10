@@ -2828,3 +2828,20 @@ unavailable. All 261 font/manifest pairs reproduce, and all 254 preceding pairs
 remain byte-identical. The full LLVM and shared-backend suites were not rerun.
 Commands, environment and reports are in
 [matrices-validation.json](benchmarks/matrices-validation.json).
+
+The matrix review fixes loss of poison on dimension arguments. A literal
+dimension can become poison through a call-site `range` contract even though
+its bits still describe a valid shape. Transpose and multiplication now taint
+every output with dimension poison, preserving later `noundef` checks.
+Discarding a poison result or freezing it remains allowed; inactive calls do
+not report faults.
+
+Fifty-eight new checks cover all five dimension positions, both pointer models,
+text/bitcode, observed/discarded/frozen poison, `noundef` returns and fresh calls
+after traps. Valid dimension contracts also match native LLVM with optional
+optimization. Review results are recorded in
+[matrices-review-validation.json](benchmarks/matrices-review-validation.json).
+
+The review passes 338 distinct targeted Python checks, with one Rust frontend
+skip because `rustc` is unavailable. All 261 browser checks and all bundled
+reproductions pass; every font/manifest pair remains byte-identical.

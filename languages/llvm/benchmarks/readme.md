@@ -751,3 +751,8 @@ matrix-lowering pipeline, then use the LLVM 20 native ABI shim. Separate Clang
 `-fenable-matrix` C libraries check the retained frontend IR at `-O0`/`-O1`.
 Commands, limitations and validation are recorded in
 [matrices-validation.json](matrices-validation.json).
+
+The matrix contract review (2026-11-10) preserves poison introduced by ranges
+on immediate dimensions. It adds 58 contract/control regressions and keeps all
+261 font/manifest pairs byte-identical, so the measurements above still apply.
+Validation is in [matrices-review-validation.json](matrices-review-validation.json).

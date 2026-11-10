@@ -1751,12 +1751,16 @@ class Lowering:
             raise LLVMError('matrix dimensions do not match operand/result lane counts')
 
     def matrix(self, name, args, active):
+        # Literal dimensions can still acquire poison from call-site ranges.
         if name.startswith('llvm.matrix.transpose.'):
             values,rows,columns = args
+            poison = self.any_poison((rows,columns))
             rows,columns = self.c.known(rows.value),self.c.known(columns.value)
-            return tuple(values[new_row*rows+new_column]
-                         for new_column in range(rows) for new_row in range(columns))
+            result = tuple(values[new_row*rows+new_column]
+                           for new_column in range(rows) for new_row in range(columns))
+            return self.add_poison(result,poison)
         a,b,rows,inner,columns = args
+        poison = self.any_poison((rows,inner,columns))
         rows,inner,columns = [self.c.known(x.value) for x in (rows,inner,columns)]
         self.lowered += 2*rows*inner*columns
         if self.lowered>self.limits.max_lowered_instructions:
@@ -1769,7 +1773,7 @@ class Lowering:
                     product = self.binary(None,a[k*rows+row],b[column*inner+k],active,opcode='mul')
                     value = self.binary(None,value,product,active,opcode='add')
                 result.append(value)
-        return tuple(result)
+        return self.add_poison(tuple(result),poison)
 
     def check_vector_search(self, inst, name, operands):
         elements = vector_elements(operands[0].type)
