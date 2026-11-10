@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-282 executable fonts, paired manifests and benchmark results.
+286 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -224,7 +224,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
-| Vector search | Fixed integer `llvm.experimental.cttz.elts` and masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
+| Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
@@ -362,8 +362,42 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.t
 Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
 the first nonzero integer lane, counting from lane zero; an all-zero vector
 returns the lane count, or poison when its constant `is_zero_poison` flag is
-true. Its integer result must represent the full lane count. Input and result
+true. A call-site contract that poisons this flag also poisons the result.
+Its integer result must represent the full lane count. Input and result
 integer widths can differ and remain within i1–i128.
+
+`llvm.vp.cttz.elts` searches enabled integer lanes below its runtime i32
+explicit vector length (EVL). It returns the first matching lane's original
+index, including gaps from disabled mask lanes. If no enabled lane is nonzero,
+it returns EVL, or poison when the constant i1 `is_zero_poison` flag is true.
+This empty-search rule also applies to zero EVL and all-false masks. Input
+elements and scalar results independently support i1–i128, with the result
+wide enough to represent the full vector lane count.
+
+Disabled lanes and lanes at or above EVL contribute neither data poison nor
+virtual pointer authority. Poison in any enabled data lane taints the result.
+An executed poison EVL, or a poison mask lane below EVL, reports
+`unsupported_poison_vp_control`; mask lanes outside EVL are ignored. EVL above
+the fixed lane count reports `undefined_behavior` before checking mask lanes.
+Call-site `noundef` and range promises still apply, including to empty searches.
+The overload appears in both `vp_intrinsics` and `vector_search_intrinsics`
+unless optimization removes it. This follows LLVM's [predicated element search specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vp-cttz-elts-intrinsics).
+
+`vp-search.ll` includes runtime masks/lengths, wide values/results and ignored
+poison tails. `vp-search-reference.c` is an independent scalar C reference;
+its Clang IR also runs through the font compiler. LLVM 20's native x86 backend
+cannot legalize this VP intrinsic's masks, so native differential tests use
+ordinary LLVM comparisons, packed masks and scalar `cttz`, plus the C checks.
+Native tests execute only well-defined cases.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/vp_search_first.ttf 7 5 9 0 6 4
+# 1
+python languages/llvm/run.py languages/llvm/fonts/vp_search_first.ttf 7 5 9 0 4 2
+# 2
+python languages/llvm/run.py languages/llvm/fonts/vp_search_poison_tail.ttf 7 15 1
+# 0
+~~~
 
 `llvm.experimental.vector.match` tests each enabled input lane against all
 elements of a second integer vector. Both vectors have the same element type
@@ -3083,3 +3117,20 @@ font/manifest pairs reproduce, and all 277 preceding pairs remain byte-identical
 The full LLVM and shared-backend suites were not rerun. Commands, environment,
 native storage-model normalization and measurements are in
 [thread-local-validation.json](benchmarks/thread-local-validation.json).
+
+Predicated vector search adds 78 tests for fixed lanes and independent input/
+result widths, runtime masks and EVL, empty searches, original lane indices,
+zero-poison contracts, enabled/disabled poison, guarded control diagnostics,
+freeze/unused results, call-site promises, pointer authority and resource
+limits. Independent scalar C at `-O0`/`-O1` agrees with both the VP fonts and
+fonts compiled from the C reference. Native LLVM uses packed active-nonzero
+masks and scalar `cttz` to avoid its x86 VP mask legalization failure. Four new
+text/bitcode bundles include a 65-bit result and ignored poison tails. Commands,
+environment, native reference limitations and measurements are recorded in
+[vp-search-validation.json](benchmarks/vp-search-validation.json).
+
+This increment passes 569 distinct targeted Python checks and all 286 browser
+font tests. Four existing Rust frontend configurations skip because `rustc` is
+unavailable. Existing vector-search, VP and validation regressions pass. All
+286 bundled font/manifest pairs reproduce; the 282 preceding pairs remain
+byte-identical. The full LLVM and shared-backend suites were not rerun.

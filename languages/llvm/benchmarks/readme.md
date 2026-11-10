@@ -838,3 +838,22 @@ models; font compilation retains the source model in metadata. The constructor
 reference explicitly runs module initialization once on each fresh worker.
 Shaping itself creates no threads and resets TLS on every invocation.
 Commands and validation are in [thread-local-validation.json](thread-local-validation.json).
+
+Predicated vector search (2026-11-10) adds four fonts for runtime masks and
+lengths, 65-bit inputs/results, disabled poison tails and an independent Clang
+scalar reference. [Measurements](vp-search.json) record twenty warmed native
+HarfBuzz samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and
+HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| vp_search_first | 70,152 | 447 | 0.283 |
+| vp_search_wide | 73,768 | 484 | 0.353 |
+| vp_search_poison_tail | 35,664 | 224 | 0.090 |
+| clang_vp_search_reference | 143,656 | 911 | 0.881 |
+
+LLVM 20's native x86 selector cannot legalize this intrinsic's predicate masks.
+Native references instead compare integer vectors, pack active nonzero bits,
+apply scalar `cttz` and clamp to EVL. Independent Clang C checks at -O0/-O1 also
+run natively and as fonts. Undefined cases are tested only through the circuit
+and fonts. Commands and validation are in [vp-search-validation.json](vp-search-validation.json).

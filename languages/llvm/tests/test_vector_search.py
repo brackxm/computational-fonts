@@ -132,6 +132,15 @@ def test_first_result_width_and_zero_contract_native(result,count,zero_poison,tm
             assert machine.invoke(*([0]*count))==native(*([0]*count))==expected
 
 
+@pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
+def test_first_search_propagates_poison_from_its_flag(binary,optimize,tmp_path):
+    source = first_source().replace('i1 false)', 'i1 range(i1 1, 0) false)')
+    with font(tmp_path,bitcode(source) if binary else source,optimize=optimize) as machine:
+        for args in [(0,0,0,0),(7,0,0,0)]:
+            with pytest.raises(WasmTrap,match='poison_result'):
+                machine.invoke(*args)
+
+
 def match_source(width=8,count=4,needles=2):
     a,b,m=f'<{count} x i{width}>',f'<{needles} x i{width}>',f'<{count} x i1>'
     name=f'llvm.experimental.vector.match.v{count}i{width}.v{needles}i{width}'

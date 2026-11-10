@@ -10,6 +10,10 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  vp_search_first: [[['7','5','9','0','6','4'],'1'],[['7','5','9','0','4','4'],'2'],[['7','5','9','0','4','2'],'2'],[['7','5','9','0','15','0'],'0']],
+  vp_search_wide: [[['0','0','0','1','7','0','6','3'],['1','0']],[['0','0','0','1','7','0','4','3'],['2','0']],[['0','0','0','1','7','0','4','2'],['2','0']]],
+  vp_search_poison_tail: [[['7','15','1'],'0'],[['7','5','4'],'0'],[['0','5','4'],'4'],[['7','0','0'],'0']],
+  clang_vp_search_reference: [[['7','5','9','0','6','4'],'1'],[['7','5','9','0','4','4'],'2'],[['0','0','0','0','15','3'],'3']],
   tls_chain: [[['5'],'1215'],[['0'],'710'],[['4294967295'],'609'],[['5'],'1215']],
   tls_offset: [[['1','5'],'1924'],[['0','5'],'1116']],
   clang_tls_accumulate: [[['5'],'1215'],[['0'],'710'],[['4294967295'],'609']],
@@ -389,6 +393,16 @@ for (const [name, inputs] of Object.entries(cases)) {
         assert.throws(() => font.invoke([index,'5']), {name:'WasmTrap',message:'invalid_memory'});
       }
       assert.equal(font.invoke(['1','5']).results[0].unsigned,'1924');
+    }
+    if (name==='vp_search_first') {
+      assert.throws(() => font.invoke(['7','5','9','0','15','5']), {name:'WasmTrap',message:'undefined_behavior'});
+      assert.equal(font.invoke(['7','5','9','0','6','4']).results[0].unsigned,'1');
+    }
+    if (name==='vp_search_poison_tail') {
+      for (const args of [['7','2','2'],['7','15','4']]) {
+        assert.throws(() => font.invoke(args), {name:'WasmTrap',message:'poison_result'});
+      }
+      assert.equal(font.invoke(['7','15','1']).results[0].unsigned,'0');
     }
     if (name==='histogram_counts') {
       assert.throws(() => font.invoke(['7','11','13','17','4','1','3','1','5','1','0','0','0']), {name:'WasmTrap',message:'invalid_memory'});

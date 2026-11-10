@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
@@ -1396,9 +1397,10 @@ class Lowering:
                         if kind=='histogram':
                             self.check_histogram(inst,operands,definition)
                             self.histogram_intrinsics.add(callee_name)
-                        if kind=='vector_search':
+                        if kind in ('vector_search','vp_search'):
                             self.check_vector_search(inst,callee_name,operands)
                             self.vector_search_intrinsics.add(callee_name)
+                            if kind=='vp_search': self.vp_intrinsics.add(callee_name)
                         if kind=='matrix':
                             self.check_matrix(inst,callee_name,operands)
                             self.matrix_intrinsics.add(callee_name)
@@ -1594,7 +1596,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vp_search','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1605,6 +1607,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='vp_search': return self.vp_search(name,args,active)
         if kind=='histogram': return self.histogram(args,active)
         if kind=='matrix_memory': return self.matrix_memory(name,args,active)
         if kind=='matrix': return self.matrix(name,args,active)
@@ -1964,6 +1967,11 @@ class Lowering:
                 raise LLVMError('cttz.elts result must represent the source lane count')
             if str(operands[1].type)!='i1' or operands[1].value_kind.name!='constant_int':
                 raise LLVMError('cttz.elts requires a constant i1 zero-poison flag')
+            if name.startswith('llvm.vp.'):
+                mask = vector_elements(operands[2].type)
+                if len(mask)!=len(elements) or str(mask[0])!='i1':
+                    raise LLVMError('vector search requires matching data and mask lane counts')
+                if str(operands[3].type)!='i32': raise LLVMError('VP search length must be i32')
             return
         mask = vector_elements(operands[2 if '.vector.match.' in name else 1].type)
         if len(mask)!=len(elements) or str(mask[0])!='i1':
@@ -1982,11 +1990,13 @@ class Lowering:
         c = self.c
         values = args[0]
         if '.cttz.elts.' in name:
+            zero_poison = args[1]
             width = int(name.split('.')[4][1:])
             result = c.const(len(values),width)
             for i in reversed(range(len(values))):
                 result = c.mux(c.nonzero(values[i].value),c.const(i,width),result)
-            poison = c.OR(self.any_poison(values),c.AND(args[1].value.bits[0],c.eq(result,c.const(len(values),width))))
+            empty = c.eq(result,c.const(len(values),width))
+            poison = c.OR(self.any_poison((values,zero_poison)),c.AND(zero_poison.value.bits[0],empty))
             return Scalar(result,poison,origins=self.value_origins(values))
         mask = args[-1] if '.vector.match.' in name else args[1]
         # Follow the masked-memory profile for undefined mask controls.
@@ -2004,6 +2014,33 @@ class Lowering:
         result = args[2]
         for lane,condition in zip(values,mask): result = self.mux(condition.value.bits[0],lane,result)
         return result
+
+    def vp_search(self, name, args, active):
+        """Return the original index of the first enabled nonzero lane."""
+        c = self.c
+        values,zero_poison,mask,evl = args
+        width = int(name.split('.')[4][1:])
+        self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
+        bad_length = c.lt(c.const(len(values),32),evl.value)
+        self.flag('trap.undefined_behavior',c.AND(c.NOT(evl.poison),bad_length),active)
+        active = c.AND(active,c.NOT(evl.poison))
+        result,found,poison = self.resize(evl.value,width),0,zero_poison.poison
+        origins,mask_poison = (),0
+        for i in reversed(range(len(values))):
+            lane,condition = values[i],mask[i]
+            within = c.lt(c.const(i,32),evl.value)
+            mask_poison = c.OR(mask_poison,c.AND(within,condition.poison))
+            on = c.AND(within,c.AND(c.NOT(condition.poison),condition.value.bits[0]))
+            hit = c.AND(on,c.nonzero(lane.value))
+            result = c.mux(hit,c.const(i,width),result)
+            found = c.OR(found,hit)
+            poison = c.OR(poison,c.AND(on,lane.poison))
+            origins = self.merge_origins(origins,self.guard_origins(self.value_origins(lane),on))
+        if mask_poison!=0:
+            self.flag('trap.unsupported_poison_vp_control',mask_poison,c.AND(active,c.NOT(bad_length)))
+        poison = c.OR(poison,c.AND(zero_poison.value.bits[0],c.NOT(found)))
+        origins = self.merge_origins(origins,self.guard_origins(evl.origins,c.NOT(found)))
+        return Scalar(result,poison,origins=origins)
 
     def check_vp(self, inst, name, operands):
         op = name[8:].rsplit('.v',1)[0]
