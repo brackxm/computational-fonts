@@ -1,0 +1,76 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "f18231b28c96a224f93bbe3f02a85bbbd8a3f31b",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 text/bitcode, with lifetime markers disabled for LLVM 20 compatibility. Actual _Thread_local counters, arrays, null pointer slots and function-pointer initializers retain llvm.threadlocal.address. Checked-in Clang IR uses -O1 -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Raw intrinsic references use LLVM 20.1.8 native ABI-independent shims. Each well-defined reference invocation executes on a fresh OS thread, obtaining a genuine fresh native TLS instance. Explicit source TLS storage models are normalized to general-dynamic for shared-library linking; font compilation retains all original models. Separate Clang C libraries at -O0/-O1 also execute each call on a fresh thread. The constructor reference explicitly calls module initialization once on its fresh worker because dlopen runs module constructors on the loading thread. Font shaping creates no threads. System HarfBuzz is 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_thread_local.py -x",
+      "passed": 71,
+      "skipped": 0,
+      "seconds": 132.468,
+      "junit": "thread-local.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_state.py languages/llvm/tests/test_symbols_layout.py languages/llvm/tests/test_validation.py",
+      "passed": 108,
+      "skipped": 1,
+      "seconds": 65.068,
+      "junit": "thread-local-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 442.561,
+      "junit": "thread-local-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 282,
+      "skipped": 0,
+      "seconds": 2.567274546
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-thread-local.bc --function tls_callback --optimize -o /tmp/thread-local-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/thread-local-cli.ttf 5 1",
+      "result": 3835
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/tls_offset.ttf 1 5",
+      "result": 1924
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 71,
+  "unique_python_passes": 180,
+  "skipped": 1,
+  "new_fonts": 5,
+  "total_fonts": 282,
+  "preceding_font_manifest_pairs_unchanged": 277,
+  "notes": [
+    "Added defined thread_local globals and llvm.threadlocal.address.p0. General-dynamic, local-dynamic, initial-exec and local-exec source models use one invocation-owned object per variable. Calls and module constructors share the instance; the next shape starts from the constant initializer again. Integer scalars through i128, aggregates, null pointer slots and ordinary data/function relocations use existing memory semantics.",
+    "Only referenced TLS globals are materialized and charged against the existing memory budget. thread_local_globals records source models in sorted name order and thread_local_storage is fresh-per-shape. Existing mutable_globals metadata still describes mutable TLS objects. No shared runtime, host TLS calls or external register ABI changes are needed.",
+    "Thread-local address calls require a directly referenced defined TLS global. External TLS declarations, TLS aliases, ordinary aliases resolving to TLS, TLS addresses inside global initializers, externally initialized/non-default-space storage and unsupported library imports remain rejected before optimization. Pointer addresses can be installed into TLS slots by runtime code. TLS initialization/destruction runtime imports are not supplied.",
+    "TLS classification examines only global storage qualifiers after masking identifiers/strings, so a named variable or custom !thread_local metadata attachment does not become TLS. Initializer checks distinguish quoted symbols from byte strings containing @tls. Function-pointer initializers remain valid even when validating their functions discovers TLS accesses.",
+    "The 71 new checks cover four storage models, direct/intrinsic addressing, text/bitcode and optional normalization, i1/i3/i8/i33/i65/i128 scalars, wrapping, state shared across helper calls, fresh state after repeated calls/traps, both pointer models, dynamic array bounds, readonly storage, memory budgets, malformed address/storage forms, global initializer rejection, keyword identifiers/metadata and character data, constructor initialization and five bitcode font reproductions.",
+    "All eight Clang -O0/-O1, text/bitcode and compiler-optimization configurations pass for shared counters, pointer slots and function-pointer callbacks. Actual native tests run only well-defined cases; bounds faults, readonly stores and unsupported inputs run through the circuit/font only. Native models test per-thread values rather than linker relocation strategies.",
+    "All global-state, symbol/store-size/layout and validation regressions pass. One existing Rust frontend test skips because rustc is unavailable. The full LLVM and shared-backend suites were not rerun.",
+    "All 282 text fixtures reproduce fonts and manifests and all 282 browser tests pass, including repeated fresh TLS contexts and fresh valid results after an out-of-bounds access. All 277 preceding font/manifest pairs remain byte-identical. The two new text/bitcode sources match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in thread-local.json."
+  ]
+}

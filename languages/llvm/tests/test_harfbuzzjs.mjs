@@ -10,6 +10,11 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  tls_chain: [[['5'],'1215'],[['0'],'710'],[['4294967295'],'609'],[['5'],'1215']],
+  tls_offset: [[['1','5'],'1924'],[['0','5'],'1116']],
+  clang_tls_accumulate: [[['5'],'1215'],[['0'],'710'],[['4294967295'],'609']],
+  clang_tls_pointer: [[['1','5'],'11124'],[['0','5'],'11916'],[['1','5'],'11124']],
+  clang_tls_callback: [[['5','1'],'3835'],[['5','0'],'1512'],[['0','1'],'300']],
   atomic_copy_pointer: [[['42'],'42'],[['4294967295'],'4294967295']],
   atomic_copy_wide: [[['42','19'],['42','19']],[['0','18446744073709551615'],['0','18446744073709551615']]],
   clang_atomic_copy_word: [[['506097522914230528','0'],'1229782938011435264'],[['506097522914230528','1'],'506097522914230528']],
@@ -378,6 +383,12 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='histogram_pointer_bytes') {
       assert.throws(() => font.invoke(['42','19','1','1']), {name:'WasmTrap',message:'invalid_memory'});
       assert.equal(font.invoke(['42','19','0','0']).results[0].unsigned,'42');
+    }
+    if (name==='tls_offset') {
+      for (const index of ['2','4294967295']) {
+        assert.throws(() => font.invoke([index,'5']), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.equal(font.invoke(['1','5']).results[0].unsigned,'1924');
     }
     if (name==='histogram_counts') {
       assert.throws(() => font.invoke(['7','11','13','17','4','1','3','1','5','1','0','0','0']), {name:'WasmTrap',message:'invalid_memory'});

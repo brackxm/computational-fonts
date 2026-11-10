@@ -818,3 +818,23 @@ fixtures provide mandatory alignment annotations. Opaque mode bypasses optional
 LLVM normalization to preserve typed pointer payloads; virtual mode permits it.
 Commands, limitations and validation are in
 [atomic-memory-validation.json](atomic-memory-validation.json).
+
+Thread-local storage (2026-11-10) adds five fonts for shared TLS updates, checked
+TLS array offsets, and Clang counters, pointer slots and callbacks.
+[Measurements](thread-local.json) record twenty warmed native HarfBuzz samples
+per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| tls_chain | 39,020 | 322 | 0.148 |
+| tls_offset | 28,408 | 217 | 0.077 |
+| clang_tls_accumulate | 39,072 | 323 | 0.148 |
+| clang_tls_pointer | 59,924 | 446 | 0.260 |
+| clang_tls_callback | 412,456 | 3,072 | 11.025 |
+
+Native references execute on a new OS thread for every call. Their shared
+libraries use general-dynamic storage when the source specifies other TLS
+models; font compilation retains the source model in metadata. The constructor
+reference explicitly runs module initialization once on each fresh worker.
+Shaping itself creates no threads and resets TLS on every invocation.
+Commands and validation are in [thread-local-validation.json](thread-local-validation.json).

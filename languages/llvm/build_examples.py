@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('tls_chain','thread-local.ll','tls_chain',(5,),1215),
+    ('tls_offset','thread-local.ll','tls_offset',(1,5),1924),
+    ('clang_tls_accumulate','clang-thread-local.ll','tls_accumulate',(5,),1215),
+    ('clang_tls_pointer','clang-thread-local.ll','tls_pointer',(1,5),11124),
+    ('clang_tls_callback','clang-thread-local.ll','tls_callback',(5,1),3835),
     ('atomic_copy_pointer','atomic-memory.ll','atomic_copy_pointer',(42,),42),
     ('atomic_copy_wide','atomic-memory.ll','atomic_copy_wide',(42,19),(42,19)),
     ('clang_atomic_copy_word','clang-atomic-memory.ll','atomic_copy_word',(0x0706050403020100,0),0x1111111103020100),

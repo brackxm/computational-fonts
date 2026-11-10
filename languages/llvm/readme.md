@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-277 executable fonts, paired manifests and benchmark results.
+282 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -217,6 +217,7 @@ tests and further backend work.
 | Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
+| Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
 | Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, little-endian pointer bytes and 64-bit `llvm.ptrmask`; allocation provenance retained |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
@@ -396,7 +397,7 @@ thread-local, partitioned and non-default-space aliases, ifuncs,
 `callbr`, floating point, scalable vectors, floating-lane vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
-`externally_initialized`/thread-local/absolute-address globals,
+`externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
 thread-local destruction, dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
@@ -406,7 +407,7 @@ volatile memory, exceptions, inline assembly,
 varargs, calling conventions other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
-partial-object or unproven lifetime markers, and volatile/atomic memory intrinsics.
+partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Lifetime markers on variable-count/non-entry allocas remain unsupported.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes or pointers; sub-byte/odd-bit-width vector loads and stores,
@@ -753,6 +754,43 @@ the write executes. Externally supplied storage remains unsupported. Relocations
 to defined globals/functions and constant GEPs are supported, including forward
 references and cyclic graphs. Function addresses use a separate finite identity
 space from data allocations; they cannot be dereferenced as data memory.
+
+Defined `thread_local` globals have a fresh instance on every shape. Calls and
+module constructors within that invocation share the instance, so updates made
+by one helper are visible to later helpers. Scalar integers through i128,
+arrays/structures, null pointer slots and ordinary data/function-address
+initializers use the existing memory, readonly, alignment and bounds rules.
+
+The general-dynamic default, `localdynamic`, `initialexec` and `localexec` storage
+models all resolve to invocation-owned objects. Manifests record the original
+models in `thread_local_globals` and set
+`thread_local_storage: "fresh-per-shape"`. `llvm.threadlocal.address.p0` accepts
+a directly referenced, defined TLS global and returns its address in this
+context. These semantics follow LLVM's [TLS model definitions](https://releases.llvm.org/20.1.0/docs/LangRef.html#thread-local-storage-models)
+and [thread-local address intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-threadlocal-address-intrinsic).
+
+External TLS declarations, aliases of TLS storage, and TLS addresses embedded
+in global constant initializers are rejected before optional optimization.
+Initialize pointers to TLS objects during execution, as in `tls_pointer`.
+Imported TLS initialization/destruction runtimes and cross-thread communication
+remain outside the closed-module profile. Shaping creates no host threads and
+retains no TLS state between invocations.
+
+`thread-local.ll` exercises shared calls, source storage models and checked
+array offsets. `thread-local.c` adds actual Clang TLS counters, pointer slots
+and function-pointer callbacks. Native tests run each reference call on a fresh
+OS thread; the native shared-library oracle uses general-dynamic storage for
+explicit source models, preserving their per-thread value semantics.
+
+~~~sh
+clang -std=c11 -O1 -Xclang -disable-lifetime-markers -fno-discard-value-names \
+  -S -emit-llvm languages/llvm/examples/thread-local.c \
+  -o languages/llvm/examples/clang-thread-local.ll
+python languages/llvm/run.py languages/llvm/fonts/tls_chain.ttf 5
+# 1215
+python languages/llvm/run.py languages/llvm/fonts/clang_tls_pointer.ttf 1 5
+# 11124
+~~~
 
 Numbered globals/functions/aliases retain distinct canonical LLVM identities.
 `@0`, named `@"0"`, and named `@"@0"` do not share lookup/cache entries. To select
@@ -3028,3 +3066,20 @@ not test concurrent atomicity. The large scalar atomic RMW grid and full
 LLVM/shared-backend suites were not rerun. Commands, environment, retry details
 and measurements are in
 [atomic-memory-validation.json](benchmarks/atomic-memory-validation.json).
+
+Thread-local storage adds 71 checks in `tests/test_thread_local.py`, comparing
+font/circuit execution with genuine native TLS instances on fresh OS threads.
+They cover four storage models, direct and intrinsic addressing, scalar widths
+through i128, wrapping, shared helper-call state, pointer slots, callbacks,
+checked array offsets, constructors, fresh state after traps, readonly storage,
+memory budgets, metadata/name parsing and unsupported storage forms. All eight
+Clang `-O0`/`-O1`, text/bitcode and normalization configurations pass; five new
+bitcodes reproduce their text bundles.
+
+This increment passes 180 distinct targeted Python checks and all 282 browser
+font tests. One existing Rust frontend check skips because `rustc` is unavailable.
+Global-state, symbol/layout and validation regressions pass. All 282 bundled
+font/manifest pairs reproduce, and all 277 preceding pairs remain byte-identical.
+The full LLVM and shared-backend suites were not rerun. Commands, environment,
+native storage-model normalization and measurements are in
+[thread-local-validation.json](benchmarks/thread-local-validation.json).

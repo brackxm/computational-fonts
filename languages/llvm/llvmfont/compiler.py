@@ -264,6 +264,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
     if name=='llvm.prefetch.p0': return 'prefetch'
     if name=='llvm.donothing': return 'noop'
+    if name=='llvm.threadlocal.address.p0': return 'threadlocal'
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
     if re.fullmatch(r'llvm\.[su]cmp\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',name): return 'threeway'
@@ -467,6 +468,12 @@ class Lowering:
         self.global_pointers = {}
         self.global_initializing = set()
         self.mutable_globals = set()
+        self.thread_local_models = {}
+        for name,value in self.globals.items():
+            header = re.split(r'\b(?:global|constant)\b',syntax_text(str(value)),maxsplit=1)[0]
+            tls = re.search(r'\bthread_local(?:\((\w+)\))?',header)
+            if tls: self.thread_local_models[name] = tls[1] or 'generaldynamic'
+        self.thread_local_globals = {}
         self.pointer_memory_used = False
         self.heap_objects = set()
         self.heap_runtime_used = False
@@ -861,7 +868,11 @@ class Lowering:
             odr = re.search(r'\b(linkonce_odr|weak_odr)\b',qualifiers)
             if odr: self.odr_definitions[name] = odr[1]
             target = parts[1][4:] if parts[1].startswith('ptr ') else parts[1]
-            return self.constant(self.typed_source('ptr'),target,path+(name,))
+            pointer = self.constant(self.typed_source('ptr'),target,path+(name,))
+            if any(self.c.known(pointer.object)==self.c.known(self.global_pointers[n].object)
+                   for n in self.thread_local_globals):
+                raise LLVMError('aliases of thread-local storage are unsupported')
+            return pointer
         return self.function_pointer(name) if name in self.functions else self.global_pointer(name)
 
     def function_symbol(self, name):
@@ -1156,7 +1167,7 @@ class Lowering:
         if global_value.is_declaration or not match:
             raise LLVMError(f'only defined globals are supported: {symbol_spelling(name)}')
         self.check_definition(global_value)
-        if re.search(r'\b(?:externally_initialized|thread_local|addrspace)\b',text[:match.start()]):
+        if re.search(r'\b(?:externally_initialized|addrspace)\b',text[:match.start()]):
             raise LLVMError(f'unsupported global storage: {symbol_spelling(name)}')
         if any(part.startswith('!absolute_symbol') for part in split_top(text)):
             raise LLVMError(f'unsupported absolute-address global: {symbol_spelling(name)}')
@@ -1171,10 +1182,17 @@ class Lowering:
         # Install the object before following relocations, including self-links
         # and forward references in cyclic global initializer graphs.
         self.global_pointers[name] = pointer
+        if name in self.thread_local_models:
+            self.thread_local_globals[name] = self.thread_local_models[name]
         self.global_initializing.add(name)
         if match[1]=='constant': self.readonly.add(identity)
         else: self.mutable_globals.add(name)
         initializer = split_top(self.untyped(typ,match[2]))[0]
+        # TLS addresses depend on the thread and are not supported as static
+        # relocations. Ignore character strings, while retaining quoted symbols.
+        for token in re.finditer(r'@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)|"(?:[^"\\]|\\.)*"',initializer):
+            if token[0].startswith('@') and self.global_name(token[0]) in self.thread_local_models:
+                raise LLVMError('thread-local addresses in global initializers are unsupported')
         data = self.constant(typ,initializer)
         packed = self.pack(data,typ)
         for i,cell in enumerate(packed):
@@ -1365,6 +1383,10 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='threadlocal':
+                            value = operands[0]
+                            if value.value_kind.name!='global_variable' or self.symbol_key(value) not in self.thread_local_models:
+                                raise LLVMError('threadlocal.address requires a defined thread-local global')
                         if kind=='prefetch':
                             for operand,maximum in zip(operands[1:4],(1,3,1)):
                                 if (str(operand.type)!='i32' or operand.value_kind.name!='constant_int' or
@@ -1573,7 +1595,7 @@ class Lowering:
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
-                    'compress','copy','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
+                    'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
@@ -1626,7 +1648,7 @@ class Lowering:
                          for i in range(count))
         if kind=='terminate':
             return self.terminate(name,active)
-        if kind=='copy': return args[0]
+        if kind in ('copy','threadlocal'): return args[0]
         if kind in ('prefetch','noop'): return ()
         if kind=='fixed':
             if isinstance(args[0],tuple):
@@ -3753,6 +3775,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'entry_abi':adapter} if adapter else {}),
                     **({'global_state':'fresh-per-shape','mutable_globals':sorted(lowering.mutable_globals)}
                        if lowering.mutable_globals else {}),
+                    **({'thread_local_storage':'fresh-per-shape','thread_local_globals':dict(sorted(lowering.thread_local_globals.items()))}
+                       if lowering.thread_local_globals else {}),
                     **({'pointer_model':'virtual-provenance-v1','virtual_address_shift':32,
                         'pointer_origin_limit':256} if lowering.virtual_pointers else {}),
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
