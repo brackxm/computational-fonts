@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-331 executable fonts, paired manifests and benchmark results.
+336 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -237,6 +237,7 @@ tests and further backend work.
 | Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Check controls | `llvm.allow.runtime.check` and `llvm.allow.ubsan.check` enable checks; `llvm.experimental.widenable.condition` chooses the default true value |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
+| Alias-scope declarations | `llvm.experimental.noalias.scope.decl`; verified single-scope/domain metadata, declaration dominance checks and conservative execution |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
 | Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
@@ -508,6 +509,65 @@ python languages/llvm/build.py languages/llvm/examples/clang-annotations.bc \
 python languages/llvm/run.py /tmp/annotated.ttf 42
 # 49
 python languages/llvm/run.py languages/llvm/fonts/annotation_callback.ttf 42 0
+# 127
+~~~
+
+`llvm.experimental.noalias.scope.decl(metadata)` accepts LLVM's single-scope
+list, with a scope identity and domain. String identities, self-references,
+optional descriptions, distinct nodes and LLVM byte escapes are supported.
+LLVM verifies the scope/domain structure; the compiler resolves declaration
+operands from module-level metadata slots rather than assuming that a printed
+instruction has the same numbering. This also works alongside `!callees`,
+loop metadata, separate helper domains and uncompiled functions.
+
+The compiler additionally checks declaration dominance before optional
+normalization. Two declarations of the same scope in one block are rejected,
+including unreachable blocks. Declarations in different reachable blocks must
+not dominate one another; switch and indirect-branch successors are included.
+Separate distinct scope-list nodes do not create separate scopes when they
+reference the same scope node. Exclusive branch declarations are allowed, as
+is one static declaration executed on successive loop iterations. LLVM 20's
+own dominance verification is optional, so the compiler performs this check
+for the supported graph. See LLVM's
+[scope-declaration specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-noalias-scope-decl-intrinsic)
+and [scoped alias metadata](https://releases.llvm.org/20.1.0/docs/LangRef.html#noalias-and-alias-scope-metadata).
+
+The declaration emits no glyph data operation and does not read memory,
+transfer pointer authority or suppress ordinary memory checks. Scope metadata
+is compile-time data and does not consume the byte-RAM budget. Font memory
+lowering does not exploit `!alias.scope`/`!noalias` promises, so bounded unrolling
+cannot spread a scope's disjointness across iterations. In `scope_shift`, the
+read and write are disjoint within an iteration while the next iteration reads
+the previous write; both native LLVM and the font return `x + 2` modulo i32.
+
+Optional LLVM passes can use valid alias promises and can remove unused
+scope declarations before circuit lowering. Actual violations of those
+promises remain LLVM undefined behavior; the font does not provide a runtime
+alias-promise sanitizer. Selected infinite loops still report `block_steps`,
+and executed memory faults retain their usual diagnostics. Metadata strings,
+value-as-metadata arguments, empty/multi-scope lists, malformed graphs, wrong
+signatures, bundles and indirect intrinsic calls remain rejected.
+
+Manifests record `noalias_scope_model: "conservative-noop-v1"` and counts in
+`noalias_scope_declarations`, `noalias_scopes` and `noalias_domains`. These are
+static retained declarations and unique metadata nodes in the compiled closure,
+not dynamic loop executions. Uncompiled functions and removed declarations
+are excluded; the fields are absent when no declarations remain.
+
+`noalias-scopes.ll` demonstrates per-iteration scopes, exclusive branches and
+callbacks constrained by `!callees`. `noalias-scopes.c` exercises actual Clang
+`always_inline` helpers with `restrict` pointers. Its checked-in `-O0` IR keeps
+the inliner-generated declarations; ordinary `-O1` can fold them away. The raw
+loop uses a four-block budget, and the Clang demos use ten blocks and 128 memory
+bytes for their inlined local storage.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-noalias-scopes.bc \
+  --function scoped_inline --max-steps 10 --max-memory-bytes 128 --optimize \
+  -o /tmp/scoped.ttf
+python languages/llvm/run.py /tmp/scoped.ttf 42
+# 44
+python languages/llvm/run.py languages/llvm/fonts/scope_branch.ttf 42 0
 # 127
 ~~~
 
@@ -3622,3 +3682,17 @@ font tests, with no skips. Existing validation, liveness-hint, SSA-copy and
 pointer-identity regressions pass. All 331 font/manifest bundles reproduce;
 the 325 preceding pairs remain byte-identical. The complete LLVM and
 shared-backend suites were not rerun.
+
+Scoped alias declarations add 91 tests for five metadata graph forms,
+text/bitcode and normalization, both pointer models, loops/branches/callbacks,
+cross-iteration aliasing, module-level slots and helper domains, dominating
+redeclarations, nondominating joins, malformed metadata, resource/fault behavior
+and actual Clang inlining at `-O0`/`-O1`. Five new bitcode bundles reproduce
+their fonts and manifests. Commands, environment and measurements are in
+[noalias-scopes-validation.json](benchmarks/noalias-scopes-validation.json).
+
+This increment passes 228 distinct targeted Python checks and all 336 browser
+font tests, with no skips. Existing symbol/layout, validation and runtime-check
+control regressions pass. All 336 font/manifest bundles reproduce; the 331
+preceding pairs remain byte-identical. The complete LLVM and shared-backend
+suites were not rerun.

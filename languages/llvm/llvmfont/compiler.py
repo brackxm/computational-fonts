@@ -240,6 +240,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
@@ -444,7 +445,9 @@ class Lowering:
             cursor = 0
             for block in function.blocks:
                 for inst in block.instructions:
-                    if not metadata_tags(inst): continue
+                    scope_decl = (inst.opcode=='call' and list(inst.operands)[-1].value_kind.name=='function' and
+                                  list(inst.operands)[-1].name=='llvm.experimental.noalias.scope.decl')
+                    if not metadata_tags(inst) and not scope_decl: continue
                     text = str(inst).strip()
                     pattern,position = [],0
                     for slot in re.finditer(r'[!#]\d+',mask_strings(text)):
@@ -507,6 +510,9 @@ class Lowering:
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
         self.annotation_intrinsics = set()
+        self.noalias_scope_declarations = {}
+        self.noalias_scopes = set()
+        self.noalias_domains = set()
         self.constant_queries = {}
         self.constant_query_intrinsics = set()
         self.check_control_intrinsics = set()
@@ -930,6 +936,65 @@ class Lowering:
             raise LLVMError(f'unsupported {tag} metadata node')
         return self.metadata_nodes[match[1]]
 
+    def noalias_scope(self, inst):
+        # LLVM verifies the scope/domain graph. Resolve operands from the
+        # module spelling, since instruction-local metadata slots can differ.
+        text = self.metadata_texts[inst]
+        start = callee_span(text)[1]
+        match = re.match(r'\s*metadata !(\d+)\s*\)',text[start:])
+        if not match: raise LLVMError('noalias.scope.decl requires a single scope-list metadata node')
+        scopes = self.metadata_nodes.get(match[1],[])
+        if len(scopes)!=1 or not re.fullmatch(r'!\d+',scopes[0]):
+            raise LLVMError('noalias.scope.decl requires exactly one scope')
+        identity = scopes[0][1:]
+        scope = self.metadata_nodes.get(identity,[])
+        if len(scope) not in (2,3) or not re.fullmatch(r'!\d+',scope[1]):
+            raise LLVMError('unsupported noalias scope/domain metadata')
+        domain = scope[1][1:]
+        if len(self.metadata_nodes.get(domain,[])) not in (1,2):
+            raise LLVMError('unsupported noalias domain metadata')
+        self.noalias_scope_declarations[inst] = identity
+        self.noalias_scopes.add(identity)
+        self.noalias_domains.add(domain)
+
+    def check_scope_dominance(self, blocks):
+        # LLVM 20's domination check is optional. Enforce it for the supported
+        # graph before normalization, including distinct lists of one scope.
+        groups = {}
+        for block in blocks:
+            for inst in block.instructions:
+                scope = self.noalias_scope_declarations.get(inst)
+                if scope is None: continue
+                sites = groups.setdefault(scope,set())
+                if block in sites: raise LLVMError('noalias scope declaration dominates another declaration of the same scope')
+                sites.add(block)
+        repeated = [sites for sites in groups.values() if len(sites)>1]
+        if not repeated: return
+        successors = {block:{x for x in list(block.instructions)[-1].operands if x.value_kind.name=='basic_block'}
+                      for block in blocks}
+        reachable,pending = set(),[blocks[0]]
+        while pending:
+            block = pending.pop()
+            if block in reachable: continue
+            reachable.add(block)
+            pending.extend(successors[block]-reachable)
+        predecessors = {block:set() for block in reachable}
+        for block in reachable:
+            for target in successors[block]: predecessors[target].add(block)
+        dominators = {block:({block} if block==blocks[0] else set(reachable)) for block in reachable}
+        changed = True
+        while changed:
+            changed = False
+            for block in blocks[1:]:
+                if block not in reachable: continue
+                common = set.intersection(*(dominators[p] for p in predecessors[block]))
+                result = {block}|common
+                if result!=dominators[block]: dominators[block]=result;changed=True
+        for sites in repeated:
+            for block in sites & reachable:
+                if (sites-{block}) & dominators[block]:
+                    raise LLVMError('noalias scope declaration dominates another declaration of the same scope')
+
     def metadata_contracts(self, inst):
         if inst in self.result_contracts: return self.result_contracts[inst]
         tags = metadata_tags(inst)
@@ -1298,6 +1363,9 @@ class Lowering:
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
+                    if kind=='noalias_scope' and index==0:
+                        self.noalias_scope(inst)
+                        continue
                     if kind=='check_control' and operands[-1].name=='llvm.allow.runtime.check' and index==0:
                         if not re.fullmatch(r'!"(?:[^"\\]|\\(?:[0-9A-Fa-f]{2}|\\))*"',str(operand)):
                             raise LLVMError('allow.runtime.check requires a metadata string')
@@ -1412,6 +1480,11 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='noalias_scope':
+                            typ = definition.global_value_type
+                            if (str(inst.type)!='void' or typ.is_function_vararg or
+                                    tuple(map(str,typ.get_function_parameters()))!=('metadata',) or len(parameters)!=1):
+                                raise LLVMError('noalias.scope.decl requires void (metadata)')
                         if kind=='annotation':
                             integer = definition.name.startswith('llvm.annotation.')
                             variable = definition.name.startswith('llvm.var.annotation.')
@@ -1543,6 +1616,7 @@ class Lowering:
                             raise LLVMError('call/definition signature mismatch')
                         self.check_function(self.functions[callee_name])
                 if str(inst.type) != 'void': self.zero(inst.type)
+        if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
 
     def lifetime_root(self, value, instructions):
         while (inst := instructions.get(value)) is not None:
@@ -1689,7 +1763,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1754,7 +1828,7 @@ class Lowering:
         if kind=='terminate':
             return self.terminate(name,active)
         if kind in ('copy','threadlocal'): return args[0]
-        if kind in ('prefetch','noop'): return ()
+        if kind in ('prefetch','noop','noalias_scope'): return ()
         if kind=='fixed':
             if isinstance(args[0],tuple):
                 return tuple(self.fixed_point(name,[a,b,args[2]],active) for a,b in zip(*args[:2]))
@@ -3538,7 +3612,7 @@ class Lowering:
             # Probability is a validated constant hint. It does not enter the
             # glyph representation or add general floating-point support.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
-            if name=='llvm.allow.runtime.check': runtime_operands = ()
+            if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -3996,6 +4070,10 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
                     **({'annotation_model':'identity-and-local-marker-v1','annotation_intrinsics':sorted(lowering.annotation_intrinsics)}
                        if lowering.annotation_intrinsics else {}),
+                    **({'noalias_scope_model':'conservative-noop-v1',
+                        'noalias_scope_declarations':len(lowering.noalias_scope_declarations),
+                        'noalias_scopes':len(lowering.noalias_scopes),'noalias_domains':len(lowering.noalias_domains)}
+                       if lowering.noalias_scope_declarations else {}),
                     **({'constant_query_model':'manifest-ir-constants','constant_query_intrinsics':sorted(lowering.constant_query_intrinsics)}
                        if lowering.constant_query_intrinsics else {}),
                     **({'check_control_policy':'enable-checks-widenable-true',

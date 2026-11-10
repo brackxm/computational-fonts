@@ -1,0 +1,145 @@
+{
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "scope_shift",
+      "source": "noalias-scopes.ll",
+      "function": "scope_shift",
+      "inputs": [
+        42
+      ],
+      "result": 44,
+      "compile_seconds": 0.480117392988177,
+      "harfbuzz_median_seconds": 4.034100129501894e-05,
+      "invoke_median_seconds": 0.0002222894981969148,
+      "iterations": 20,
+      "metrics": {
+        "wires": 193,
+        "gates": 160,
+        "glyphs": 548,
+        "lookups": 100,
+        "font_bytes": 19472,
+        "gate_groups": 98,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 98,
+        "class_singleton_groups": 98,
+        "gate_subtables": 98,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "scope_branch",
+      "source": "noalias-scopes.ll",
+      "function": "scope_branch",
+      "inputs": [
+        42,
+        1
+      ],
+      "result": 45,
+      "compile_seconds": 0.28446479300328065,
+      "harfbuzz_median_seconds": 5.386149859987199e-05,
+      "invoke_median_seconds": 0.0002410340093774721,
+      "iterations": 20,
+      "metrics": {
+        "wires": 199,
+        "gates": 165,
+        "glyphs": 565,
+        "lookups": 136,
+        "font_bytes": 24036,
+        "gate_groups": 134,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 134,
+        "class_singleton_groups": 134,
+        "gate_subtables": 134,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "scope_callback",
+      "source": "noalias-scopes.ll",
+      "function": "scope_callback",
+      "inputs": [
+        42,
+        1
+      ],
+      "result": 49,
+      "compile_seconds": 0.33201837599335704,
+      "harfbuzz_median_seconds": 8.126300235744566e-05,
+      "invoke_median_seconds": 0.00033488649933133274,
+      "iterations": 20,
+      "metrics": {
+        "wires": 267,
+        "gates": 233,
+        "glyphs": 769,
+        "lookups": 204,
+        "font_bytes": 34536,
+        "gate_groups": 202,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 202,
+        "class_singleton_groups": 202,
+        "gate_subtables": 202,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_scoped_inline",
+      "source": "clang-noalias-scopes.ll",
+      "function": "scoped_inline",
+      "inputs": [
+        42
+      ],
+      "result": 44,
+      "compile_seconds": 0.673451317998115,
+      "harfbuzz_median_seconds": 4.063650703756139e-05,
+      "invoke_median_seconds": 0.00022240950056584552,
+      "iterations": 20,
+      "metrics": {
+        "wires": 194,
+        "gates": 161,
+        "glyphs": 551,
+        "lookups": 101,
+        "font_bytes": 19576,
+        "gate_groups": 99,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 99,
+        "class_singleton_groups": 99,
+        "gate_subtables": 99,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_scoped_pair",
+      "source": "clang-noalias-scopes.ll",
+      "function": "scoped_pair",
+      "inputs": [
+        42,
+        19
+      ],
+      "result": 63,
+      "compile_seconds": 0.36775900099019054,
+      "harfbuzz_median_seconds": 7.919400377431884e-05,
+      "invoke_median_seconds": 0.0003512975017656572,
+      "iterations": 20,
+      "metrics": {
+        "wires": 289,
+        "gates": 224,
+        "glyphs": 804,
+        "lookups": 133,
+        "font_bytes": 27952,
+        "gate_groups": 131,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 131,
+        "class_singleton_groups": 131,
+        "gate_subtables": 131,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

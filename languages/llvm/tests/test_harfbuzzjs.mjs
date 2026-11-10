@@ -10,6 +10,11 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  scope_shift: [[['42'],'44'],[['0'],'2'],[['4294967295'],'1']],
+  scope_branch: [[['42','1'],'45'],[['42','0'],'127'],[['4294967295','1'],'2']],
+  scope_callback: [[['42','1'],'49'],[['42','0'],'127'],[['4294967295','1'],'6']],
+  clang_scoped_inline: [[['42'],'44'],[['0'],'2'],[['4294967295'],'1']],
+  clang_scoped_pair: [[['42','19'],'63'],[['0','0'],'2'],[['4294967295','4294967295'],'0']],
   annotation_integer: [[['42'],'45'],[['0'],'3'],[['4294967295'],'2']],
   annotation_callback: [[['42','1'],'49'],[['42','0'],'127'],[['4294967295','1'],'6']],
   annotation_pointer_bytes: [[['42'],'42'],[['0'],'0'],[['4294967295'],'4294967295']],

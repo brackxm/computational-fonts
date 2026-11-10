@@ -1,0 +1,79 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "3cfc7a580f6e0ace566a3751d22f0a37150b6037",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 with lifetime markers disabled for LLVM 20 compatibility. The -O0 inliner expands always_inline helpers with restrict parameters and emits actual scoped declarations. Checked-in Clang IR uses -O0 -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode. Independent native C uses normal -O0/-O1 compilation.",
+  "native_setup": "Native references execute actual LLVM 20.1.8 scope declarations and valid alias.scope/noalias metadata through ABI-independent register-array shims, with and without native optimization. The shifted-array reference has disjoint load/store addresses within an iteration but aliases across successive iterations. Independent native Clang C checks inlined restrict helpers at -O0/-O1. Malformed graphs, domination conflicts, invalid memory and infinite paths run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_noalias_scopes.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 86,
+      "skipped": 0,
+      "seconds": 15.815,
+      "junit": "noalias-scopes-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_noalias_scopes.py -k reproduces_bundled_fonts",
+      "passed": 5,
+      "skipped": 0,
+      "seconds": 2.477,
+      "junit": "noalias-scopes-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_symbols_layout.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_check_controls.py -k \"not reproduces_bundled_fonts\"",
+      "passed": 136,
+      "skipped": 0,
+      "seconds": 56.988,
+      "junit": "noalias-scopes-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 465.139,
+      "junit": "noalias-scopes-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 336,
+      "skipped": 0,
+      "seconds": 2.903591876
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-noalias-scopes.bc --function scoped_inline --max-steps 10 --max-memory-bytes 128 --optimize -o /tmp/noalias-scopes-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/noalias-scopes-cli.ttf 42",
+      "result": 44
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 91,
+  "unique_python_passes": 228,
+  "skipped": 0,
+  "new_fonts": 5,
+  "total_fonts": 336,
+  "preceding_font_manifest_pairs_unchanged": 331,
+  "notes": [
+    "Added llvm.experimental.noalias.scope.decl with void (metadata) signature and a single-scope list. LLVM verifies scope/domain structure. String/self identities, optional descriptions, distinct nodes and byte escapes are supported. Metadata strings, local values, empty/multi-scope lists, malformed graph fields, wrong signatures, bundles and indirect intrinsic calls remain rejected.",
+    "Module-level canonical instruction mapping now also includes untagged scope-declaration calls, resolving their metadata operands independently of instruction-local printing. Existing tagged metadata matching remains in place. Retained declarations, scope nodes and domain nodes are counted only within the compiled closure, excluding uncompiled functions.",
+    "LLVM 20 domination checking is optional. Before normalization the compiler rejects same-block duplicates, including unreachable blocks, and dominance conflicts across reachable blocks. Distinct list nodes referring to the same scope are grouped by scope identity. Successor, loop, source-order-reversed, switch and indirect-branch conflicts are covered. Exclusive-branch and nondominating diamond/join declarations remain supported.",
+    "The circuit lowers declarations conservatively to no data operation. It does not use alias metadata to remove or reorder memory effects, infer pointer authority, or carry noalias promises across unrolled iterations. Metadata does not consume byte RAM. LLVM normalization may use valid promises and remove unused declarations; model/counter metadata is absent when all declarations disappear. Runtime violations of alias promises remain LLVM UB and are not dynamically sanitized.",
+    "The raw shift loop uses max_steps=4; Clang inlined examples use ten blocks and 128 memory bytes. Selected infinite paths retain block-step bounds, and memory faults keep existing diagnostics. Only defined native memory cases are executed.",
+    "New tests cover five graph forms, text/bitcode and optional normalization, both pointer models, scoped loops/branches/callbacks, cross-iteration aliasing, helper/domain identity with an uncompiled decoy, domination conflicts, nondominating joins, malformed metadata, resource/fault behavior, actual Clang inlining at -O0/-O1 and five paired-bitcode reproductions.",
+    "Existing symbol/layout, validation and non-bundle runtime-check-control regressions pass. No selected checks skip. The complete LLVM and shared-backend suites were not rerun.",
+    "All 336 text fixtures reproduce fonts and manifests; all 336 browser tests pass. The 331 preceding font/manifest pairs remain byte-identical. Both new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in noalias-scopes.json."
+  ]
+}

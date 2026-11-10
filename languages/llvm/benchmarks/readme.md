@@ -1039,3 +1039,26 @@ isolation and closed-memory limits. Optional LLVM normalization is bypassed
 when opaque annotated pointer payloads could become integer views; virtual
 mode continues to normalize. Commands and scope are recorded in
 [annotations-validation.json](annotations-validation.json).
+
+Scoped alias declarations (2026-11-10) add five fonts for per-iteration
+aliasing, exclusive branches, callbacks and actual Clang inlined `restrict`
+helpers. [Measurements](noalias-scopes.json) record twenty warmed native
+HarfBuzz samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and
+HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| scope_shift | 19,472 | 160 | 0.040 |
+| scope_branch | 24,036 | 165 | 0.054 |
+| scope_callback | 34,536 | 233 | 0.081 |
+| clang_scoped_inline | 19,576 | 161 | 0.041 |
+| clang_scoped_pair | 27,952 | 224 | 0.079 |
+
+Native references execute actual LLVM 20 scope declarations and valid scoped
+memory metadata. The shifted-array case specifically permits aliasing across
+iterations while keeping each iteration's accesses disjoint. Clang references
+run at -O0/-O1; its -O0 inliner emits the checked-in declarations. Metadata is
+validated before normalization and emits no glyph operation. Dominating
+redeclarations, malformed metadata, invalid memory and infinite paths run only
+through compiler/font checks. Commands and scope are recorded in
+[noalias-scopes-validation.json](noalias-scopes-validation.json).

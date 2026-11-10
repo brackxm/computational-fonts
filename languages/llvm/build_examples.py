@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('scope_shift','noalias-scopes.ll','scope_shift',(42,),44),
+    ('scope_branch','noalias-scopes.ll','scope_branch',(42,1),45),
+    ('scope_callback','noalias-scopes.ll','scope_callback',(42,1),49),
+    ('clang_scoped_inline','clang-noalias-scopes.ll','scoped_inline',(42,),44),
+    ('clang_scoped_pair','clang-noalias-scopes.ll','scoped_pair',(42,19),63),
     ('annotation_integer','annotations.ll','annotation_integer',(42,),45),
     ('annotation_callback','annotations.ll','annotation_callback',(42,1),49),
     ('annotation_pointer_bytes','annotations.ll','annotation_pointer_bytes',(42,),42),
@@ -352,6 +357,8 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='noalias-scopes.ll': return Limits(max_steps=4)
+    if source=='clang-noalias-scopes.ll': return Limits(max_steps=10,max_memory_bytes=128)
     if source=='clang-annotations.ll': return Limits(max_steps=8,max_memory_bytes=128)
     if source=='dynamic-lifetimes.ll': return Limits(max_steps=6)
     if source=='clang-dynamic-lifetimes-reference.ll': return Limits(max_steps=7)
