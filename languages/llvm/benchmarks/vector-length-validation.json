@@ -1,0 +1,82 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "175b2c326fa4bd9f1e5fe2823c8806a94893ebbb",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 text/bitcode, with lifetime markers disabled for LLVM 20 compatibility. Independent scalar min selectors run both natively and as fonts; a scalar sum runs natively as a VP-loop oracle. The checked-in Clang fixture uses -O1 -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Actual LLVM 20.1.8 experimental.get.vector.length intrinsics run through native ABI-independent register-array shims at i1/i3/i8/i32/i33/i64/i65/i128. LLVM allows hardware-dependent balanced chunks, so native queries are checked against the specification bounds rather than forced to equal the font policy. Full VP load/reduction loops execute natively and must produce the same final sum. Independent Clang C verifies the exact min-count-VF font policy and final sum. Native execution uses only well-defined cases. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_length.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 103,
+      "skipped": 0,
+      "seconds": 127.626,
+      "junit": "vector-length-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_length.py -k reproduces_bundled_fonts",
+      "passed": 5,
+      "skipped": 0,
+      "seconds": 26.88,
+      "junit": "vector-length-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vector_structure.py::test_active_lane_mask_native_no_wrapping languages/llvm/tests/test_vp_memory.py::test_vp_memory_control_bounds_and_poison languages/llvm/tests/test_vp.py::test_vp_invalid_lengths_and_poison_control languages/llvm/tests/test_validation.py",
+      "passed": 79,
+      "skipped": 0,
+      "seconds": 134.234,
+      "junit": "vector-length-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 516.608,
+      "junit": "vector-length-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 297,
+      "skipped": 0,
+      "seconds": 2.874669928
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/vector-length.bc --function vector_length128 --optimize -o /tmp/vector-length-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/vector-length-cli.ttf 0 1",
+      "result": 16
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/vector_length_sum.ttf 1 2 3 4 5 6 7 8 5",
+      "result": 15
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 108,
+  "unique_python_passes": 188,
+  "skipped": 0,
+  "new_fonts": 5,
+  "total_fonts": 297,
+  "preceding_font_manifest_pairs_unchanged": 292,
+  "notes": [
+    "Added llvm.experimental.get.vector.length.iW for unsigned i1-i128 scalar counts, a constant i32 VF in 1-16, and a constant false i1 scalable flag. Non-power-of-two factors are accepted. Scalable, zero/oversized/negative factors, nonconstant or poison immediate controls and excessive integer widths are rejected before optional normalization, including when the result is discarded.",
+    "The font deterministically chooses min(count,VF), returning i32. The comparison extends narrow counts and retains the full width of wide counts before result conversion. Zero count returns zero, nonzero counts make progress, and repeated subtraction gives non-increasing chunks and exactly ceil(initial_count/VF) iterations. This is one permitted LLVM hardware choice, not a requirement that other targets pick the same length.",
+    "Count poison and poison introduced by call-site promises on the immediate controls taint the result. Unused/frozen poison and guarded noundef checks follow the existing pure-intrinsic semantics. Retained calls record vector_length_policy=min-count-vf and vector_length_intrinsics metadata. No shared runtime or external register ABI changes are needed.",
+    "The tests cover eight count widths and four factors, text/bitcode and optional normalization, zero/small/large/high-half counts, actual native specification bounds, all i8 inputs and complete chunk sequences, poison and range/noundef promises, unused/frozen poison, invalid profiles, budgets, complete VP loops, independent Clang -O0/-O1 selectors and sum oracles, and five bitcode font reproductions.",
+    "The VP sum clamps its requested count to eight i32 values. It uses the chosen lengths directly in VP loads and reductions, processing zero, one or two chunks. A four-block budget covers entry, up to two loop iterations, and exit; lowering more unreachable iterations under larger budgets can exceed the normal gate cap. Native LLVM and scalar C agree on final sums, including wrapping tests through the native LLVM oracle.",
+    "Existing active-lane-mask, VP arithmetic/memory control and validation regressions pass. The complete LLVM, VP and shared-backend suites were not rerun. No checks in this selection skip.",
+    "All 297 text fixtures reproduce fonts and manifests; all 297 browser tests pass. The 292 preceding font/manifest pairs are byte-identical. The two new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed native shaping samples per new font are recorded in vector-length.json."
+  ]
+}

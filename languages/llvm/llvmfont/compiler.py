@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
@@ -495,6 +496,7 @@ class Lowering:
         self.inrange_gep_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
+        self.vector_length_intrinsics = set()
         self.vector_search_intrinsics = set()
         self.partial_reduction_intrinsics = set()
         self.matrix_intrinsics = set()
@@ -1406,6 +1408,16 @@ class Lowering:
                         if kind=='partial_reduction':
                             self.check_partial_reduction(inst,operands)
                             self.partial_reduction_intrinsics.add(callee_name)
+                        if kind=='vector_length':
+                            integer_width(operands[0].type)
+                            factor,scalable = operands[1:3]
+                            if (str(factor.type)!='i32' or factor.value_kind.name!='constant_int' or
+                                    not 1<=factor.get_constant_value()<=16):
+                                raise LLVMError('vector length requires a constant i32 factor between 1 and 16')
+                            if (str(scalable.type)!='i1' or scalable.value_kind.name!='constant_int' or
+                                    scalable.get_constant_value()!=0):
+                                raise LLVMError('vector length requires a constant false scalable flag')
+                            self.vector_length_intrinsics.add(callee_name)
                         if kind=='matrix':
                             self.check_matrix(inst,callee_name,operands)
                             self.matrix_intrinsics.add(callee_name)
@@ -1612,6 +1624,13 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='vector_length':
+            count,factor,scalable = args
+            width = max(count.value.width,32)
+            count_value = self.resize(count.value,width)
+            factor_value = self.resize(factor.value,width)
+            value = c.mux(c.lt(count_value,factor_value),count_value,factor_value)
+            return Scalar(self.resize(value,32),self.any_poison(tuple(args)))
         if kind=='partial_reduction': return self.partial_reduction(args,active)
         if kind=='vp_search': return self.vp_search(name,args,active)
         if kind=='histogram': return self.histogram(args,active)
@@ -3866,6 +3885,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.inert_personality_functions else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
+                    **({'vector_length_policy':'min-count-vf','vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}
+                       if lowering.vector_length_intrinsics else {}),
                     **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
                        if lowering.vector_search_intrinsics else {}),
                     **({'partial_reduction_intrinsics':sorted(lowering.partial_reduction_intrinsics)}

@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vector_length32','vector-length.ll','vector_length32',(17,),4),
+    ('vector_length128','vector-length.ll','vector_length128',(0,1),16),
+    ('vector_length_sum','vector-length.ll','vector_length_sum',(1,2,3,4,5,6,7,8,5),15),
+    ('clang_length_reference32','clang-vector-length-reference.ll','length_reference32',(17,),4),
+    ('clang_length_reference128','clang-vector-length-reference.ll','length_reference128',(0,1),16),
     ('partial_sum','partial-reduction.ll','partial_sum',(100,200,1,2,4,8),(105,210)),
     ('partial_wrap','partial-reduction.ll','partial_wrap',(7,1,2,1,1,1,1,1,1,1,1,1),(2,4,5)),
     ('partial_wide','partial-reduction.ll','partial_wide',(18446744073709551615,0,0,1,1,0,0,1,0,0,1,0),(0,1,1,0)),
@@ -313,6 +318,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='vector-length.ll': return Limits(max_steps=4)
     if source in ('clang-new-delete.ll','clang-nothrow-placement.ll'):
         return Limits(max_steps=32,max_call_depth=6,max_memory_bytes=256,max_heap_alloc_bytes=128)
     if source in ('clang-destructors.ll','module-destructors.ll','atexit.ll','destructor-dispatch.ll'):

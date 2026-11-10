@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-292 executable fonts, paired manifests and benchmark results.
+297 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -225,6 +225,7 @@ tests and further backend work.
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
@@ -358,6 +359,46 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_padded_load.ttf 1
 # 230
 python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.ttf 1 2 3 4 5 6
 # 1286
+~~~
+
+`llvm.experimental.get.vector.length` chooses a chunk length for fixed-vector
+loops. This profile takes an unsigned scalar count of i1–i128, a constant i32
+vectorization factor (VF) from 1 through 16, and a constant false i1 scalable
+flag. Non-power-of-two factors are allowed. Scalable queries, factors outside
+1–16, and nonconstant controls are rejected before optional normalization.
+
+The font chooses `min(count,VF)` and returns i32. It compares at the full count
+width before conversion: a count with nonzero high 64 bits still saturates to
+VF. Narrow counts are extended before comparison, so a VF larger than an i1
+or i3 input can represent is handled correctly. Zero count returns zero;
+nonzero counts make progress. Repeated calls while subtracting the returned
+length give non-increasing chunks and exactly `ceil(initial_count/VF)` loop
+iterations. LLVM permits other hardware-dependent balanced chunks; this is
+the deterministic maximum-chunk choice within its [vector-length contract](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-get-vector-length-intrinsic).
+
+Input poison and poison from call-site control promises taint the result.
+Unused poison is allowed, `freeze` keeps the existing refinement, and
+`noundef` is checked when the call executes. Retained calls record
+`vector_length_policy: "min-count-vf"` and their overloads in
+`vector_length_intrinsics`. The external register ABI and resource limits are
+unchanged.
+
+`vector-length.ll` includes 32-bit and 128-bit queries plus an eight-element
+sum using the selected lengths in VP loads and reductions. The sum clamps the
+requested count to its buffer and processes at most two chunks; its font uses
+four block steps to keep circuit expansion bounded. Native LLVM executes the
+actual intrinsic and VP loop. Independent scalar C references check the
+selection policy and final sum; its two selectors also have Clang font bundles.
+Native query tests check LLVM's allowed bounds rather than requiring another
+target to choose the same chunk.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/vector_length32.ttf 17
+# 4
+python languages/llvm/run.py languages/llvm/fonts/vector_length128.ttf 0 1
+# 16
+python languages/llvm/run.py languages/llvm/fonts/vector_length_sum.ttf 1 2 3 4 5 6 7 8 5
+# 15
 ~~~
 
 `llvm.experimental.vector.partial.reduce.add` folds a vector into a smaller
@@ -3191,3 +3232,19 @@ structural-poison and pointer-memory/indirect-call regressions pass, along with
 all validation tests. All 292 bundled font/manifest pairs reproduce; the 286
 preceding pairs remain byte-identical. The complete LLVM, VP and shared-backend
 suites were not rerun.
+
+Fixed-vector chunk lengths add 108 tests for eight count widths and four
+factors, text/bitcode with optional normalization, native specification bounds,
+all i8 inputs and full chunk sequences, wide-count saturation, poison and
+call-site promises, discarded results and rejected profiles. Complete VP
+load/reduction loops agree with native LLVM; independent Clang C checks the
+font's exact selection policy and final sums. Five new bitcode bundles reproduce
+their fonts and manifests. Commands, environment, native bounds checks and
+measurements are in
+[vector-length-validation.json](benchmarks/vector-length-validation.json).
+
+This increment passes 188 distinct targeted Python checks and all 297 browser
+font tests, with no skips. Existing active-lane-mask, VP arithmetic/memory
+control and validation regressions pass. All 297 bundled font/manifest pairs
+reproduce; the 292 preceding pairs remain byte-identical. The complete LLVM,
+VP and shared-backend suites were not rerun.

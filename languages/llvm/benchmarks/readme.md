@@ -879,3 +879,24 @@ second oracle at -O0/-O1 and is also compiled into fonts. Poison, unsupported
 shapes, memory faults and resource limits run only through verification and
 the circuit/font checks. Commands and scope are recorded in
 [partial-reduction-validation.json](partial-reduction-validation.json).
+
+Fixed-vector chunk lengths (2026-11-10) add five fonts for 32-bit and 128-bit
+counts, a VP load/reduction loop, and independent Clang scalar selectors.
+[Measurements](vector-length.json) record twenty warmed native HarfBuzz samples
+per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| vector_length32 | 15,576 | 96 | 0.021 |
+| vector_length128 | 32,144 | 190 | 0.106 |
+| vector_length_sum | 788,492 | 5,288 | 26.883 |
+| clang_length_reference32 | 20,744 | 130 | 0.036 |
+| clang_length_reference128 | 31,124 | 192 | 0.087 |
+
+The font chooses `min(count,VF)` for fixed factors 1–16. Native query tests run
+the actual intrinsic and check LLVM's allowed result bounds without requiring
+a target to choose the same chunk. Independent C selectors check the precise
+font policy. Full VP loops are compared against both native LLVM and a scalar
+C sum. The loop's count is clamped to eight elements, allowing two chunks and
+a four-block execution budget. Commands, limitations and scope are recorded in
+[vector-length-validation.json](vector-length-validation.json).
