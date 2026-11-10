@@ -756,3 +756,24 @@ The matrix contract review (2026-11-10) preserves poison introduced by ranges
 on immediate dimensions. It adds 58 contract/control regressions and keeps all
 261 font/manifest pairs byte-identical, so the measurements above still apply.
 Validation is in [matrices-review-validation.json](matrices-review-validation.json).
+
+Matrix column-major memory (2026-11-10) adds seven fonts for padded loads and
+stores, packed i24 rows, virtual pointer-byte transport, and Clang's matrix
+memory builtins. [Measurements](matrix-memory.json) use twenty warmed samples
+per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| matrix_column_load | 101,700 | 635 | 0.550 |
+| matrix_column_store | 110,116 | 715 | 0.888 |
+| matrix_i24_load | 16,620 | 100 | 0.068 |
+| matrix_memory_pointer_bytes | 6,404 | 36 | 0.012 |
+| clang_matrix_padded_load | 82,420 | 547 | 0.426 |
+| clang_matrix_padded_store | 35,696 | 267 | 0.146 |
+| clang_matrix_memory_pipeline | 41,808 | 323 | 0.300 |
+
+Native references lower the actual load/store intrinsics through Clang's
+matrix pass before execution. Separate C libraries exercise the column-major
+builtins and load/transpose/store composition at `-O0` and `-O1`. Validation,
+including stride-width arithmetic, alignment, poison and pointer authority,
+is recorded in [matrix-memory-validation.json](matrix-memory-validation.json).

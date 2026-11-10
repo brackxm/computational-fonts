@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-261 executable fonts, paired manifests and benchmark results.
+268 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -224,7 +224,7 @@ tests and further backend work.
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
-| Integer matrices | Fixed `llvm.matrix.transpose` and `llvm.matrix.multiply`; checked constant shapes, column-major lanes, wrapping arithmetic and per-output poison |
+| Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -253,8 +253,8 @@ Integer matrices use i1–i128 elements and the existing fixed-vector ABI.
 `llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
 All three vectors must fit the 16-lane limit. Dimensions must be positive
 constant i32 values matching the vector lengths, checked before optional
-optimization. Floating-point and pointer matrix elements, and matrix
-column-major load/store intrinsics, remain outside this subset.
+optimization. Floating-point and pointer matrix elements remain outside this
+subset.
 
 Lanes follow LLVM's column-major convention: a 2×3 input is
 `[a00,a10,a01,a11,a02,a12]`; its transpose is
@@ -265,16 +265,43 @@ numeric factor is zero. Transposition preserves each lane's poison and virtual
 pointer authority. Multiplication retains authority only from that output's
 factors. Reinterpreting pointer bytes still requires virtual-pointer mode.
 
+`llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
+byte-aligned integer elements, nonvolatile accesses and the default pointer
+address space. They read/write packed vectors of R rows, with each column
+starting `stride` scalar allocation units from the preceding column. This
+distinction matters for padded integer types: i24 columns advance in four-byte
+units, while rows inside a column occupy three bytes each. Stores preserve
+the gaps between columns. Alignment defaults to the scalar element's ABI
+alignment; an explicit pointer `align` promise applies to the base, with
+weaker derived alignment for subsequent columns.
+
+Strides may be constant or runtime integers through i128 and must be at least
+R when interpreted as unsigned. The column index multiplication wraps at the
+stride width; LLVM GEP then sign-extends or truncates that index to 64 bits
+before scaling by the element allocation size. This follows LLVM's
+[matrix lowering implementation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp),
+including runtime strides, despite the LLVM 20 LangRef's constant-stride
+wording. Invalid constant strides are rejected before optimization; executed
+runtime strides below R and poison stride/volatile/dimension controls report
+`undefined_behavior` and suppress the access. Invalid/poison pointers and
+alignment/bounds violations report `invalid_memory`. Stores validate every
+column before writing. Writes to immutable globals report `readonly_memory`.
+Payload poison remains local to its lane.
+Loaded pointer bytes retain only their stored authority, with no authority
+from the storage address or other lanes.
+
 Scalar product/add expansion counts toward `max_lowered_instructions`, and
-ordinary gate limits apply. Supporting i128 does not promise that a large
+matrix memory charges one lowered operation per element. Ordinary gate limits
+apply. Supporting i128 does not promise that a large
 dynamic i128 matrix product fits the circuit budget. Used overloads appear in
 `matrix_intrinsics`. See LLVM's [matrix intrinsic specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#matrix-intrinsics)
 and Clang's [matrix type extension](https://clang.llvm.org/docs/MatrixTypes.html).
 `matrices.c` exercises actual Clang matrix multiplication and transpose at
 `-fenable-matrix`; frontend fixtures retain the intrinsics using
-`-Xclang -disable-llvm-passes`. Seven paired text/bitcode examples include
+`-Xclang -disable-llvm-passes`. Fourteen paired text/bitcode examples include
 rectangular results, composed frontend expressions, poison isolation and
-virtual pointer-byte transport:
+virtual pointer-byte transport. `matrix-memory.c` adds Clang's column-major
+load/store builtins, including a load/transpose/store pipeline:
 
 ~~~sh
 python languages/llvm/run.py languages/llvm/fonts/matrix_transpose.ttf 1 2 3 4 5 6
@@ -283,6 +310,10 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_chain.ttf 1 2 3 4
 # 10001
 python languages/llvm/run.py languages/llvm/fonts/matrix_pointer_bytes.ttf 42
 # 42
+python languages/llvm/run.py languages/llvm/fonts/clang_matrix_padded_load.ttf 1 2 3 4 5 6 1
+# 230
+python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.ttf 1 2 3 4 5 6
+# 1286
 ~~~
 
 Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
@@ -2845,3 +2876,20 @@ optimization. Review results are recorded in
 The review passes 338 distinct targeted Python checks, with one Rust frontend
 skip because `rustc` is unavailable. All 261 browser checks and all bundled
 reproductions pass; every font/manifest pair remains byte-identical.
+
+Matrix column-major memory adds 148 checks in `tests/test_matrix_memory.py`.
+Actual native LLVM lowering and Clang builtins check packed rows, padded
+columns, byte-aligned widths through i128, runtime/constant strides, alignment,
+and load/transpose/store composition. Boundary cases cover stride-width
+wrapping and signed GEP indices, unsigned minimum checks, control/payload
+poison, readonly storage, pointer-byte transport and authority isolation.
+All eight frontend optimization/text/bitcode configurations pass, and seven
+new bitcode examples reproduce their bundled fonts.
+
+This increment passes 459 distinct targeted Python checks and all 268 browser
+font tests. Four existing Rust frontend checks skip because `rustc` is
+unavailable. All 268 font/manifest pairs reproduce; the 261 preceding pairs
+remain byte-identical. Existing matrix, matrix-contract and VP memory tests
+pass; the large VP mask/length/location grid and full LLVM/shared-backend
+suites were not rerun. Commands, environment and reports are in
+[matrix-memory-validation.json](benchmarks/matrix-memory-validation.json).

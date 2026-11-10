@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*i[1-9][0-9]*\.i[1-9][0-9]*',name): return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
@@ -483,6 +484,7 @@ class Lowering:
         self.vector_structure_intrinsics = set()
         self.vector_search_intrinsics = set()
         self.matrix_intrinsics = set()
+        self.matrix_memory_alignments = {}
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -1370,6 +1372,9 @@ class Lowering:
                         if kind=='matrix':
                             self.check_matrix(inst,callee_name,operands)
                             self.matrix_intrinsics.add(callee_name)
+                        if kind=='matrix_memory':
+                            self.check_matrix_memory(inst,callee_name,operands,definition)
+                            self.matrix_intrinsics.add(callee_name)
                         if kind=='vp_memory':
                             self.check_vp_memory(inst,callee_name,operands,definition)
                             self.vp_intrinsics.add(callee_name)
@@ -1555,7 +1560,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vector_shape','vector_search','matrix','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1566,6 +1571,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='matrix_memory': return self.matrix_memory(name,args,active)
         if kind=='matrix': return self.matrix(name,args,active)
         if kind=='vector_search': return self.vector_search(name,args,active)
         if kind=='ptrmask':
@@ -1729,6 +1735,95 @@ class Lowering:
         if op != 'ctpop':
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
+
+    def check_matrix_memory(self, inst, name, operands, definition):
+        load = name.startswith('llvm.matrix.column.major.load.')
+        typ = inst.type if load else operands[0].type
+        element = vector_elements(typ)[0]
+        integer_width(element)
+        self.validate_memory_type(typ)
+        dimensions = operands[-3:-1]
+        if any(str(x.type)!='i32' or x.value_kind.name!='constant_int' or
+               not 1<=x.get_constant_value()<=16 for x in dimensions):
+            raise LLVMError('matrix dimensions must be constant i32 values between 1 and 16')
+        rows,columns = [x.get_constant_value() for x in dimensions]
+        if rows*columns>16: raise ResourceLimit('matrix exceeds 16 lanes')
+        if rows*columns!=len(vector_elements(typ)):
+            raise LLVMError('matrix dimensions do not match the memory vector lane count')
+        pointer_index = 0 if load else 1
+        stride = operands[pointer_index+1]
+        integer_width(stride.type)
+        if stride.value_kind.name=='constant_int' and stride.get_constant_value()<rows:
+            raise LLVMError('matrix column stride must be at least the row count')
+        volatile = operands[-4]
+        if str(volatile.type)!='i1' or volatile.value_kind.name!='constant_int' or volatile.get_constant_value():
+            raise LLVMError('volatile matrix memory is unsupported')
+        _,parameters,_ = call_parts(inst)
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on matrix memory intrinsic')
+        declaration = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
+        aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration))]
+        self.matrix_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element)
+
+    def matrix_memory(self, name, args, active):
+        """Packed row vectors separated by scalar-GEP column strides."""
+        c = self.c
+        load = name.startswith('llvm.matrix.column.major.load.')
+        shape = re.fullmatch(r'v([0-9]+)i([0-9]+)',name.split('.')[5])
+        count,width = map(int,shape.groups())
+        typ = self.typed_source(f'<{count} x i{width}>')
+        element = vector_elements(typ)[0]
+        if load: pointer,stride,volatile,rows,columns,alignment = args
+        else: payload,pointer,stride,volatile,rows,columns,alignment = args
+        poison = self.any_poison((stride,volatile,rows,columns))
+        rows,columns = c.known(rows.value),c.known(columns.value)
+        compare_width = max(stride.value.width,rows.bit_length())
+        below = c.lt(self.resize(stride.value,compare_width),c.const(rows,compare_width))
+        bad = c.OR(poison,below)
+        self.flag('trap.undefined_behavior',bad,active)
+        active = c.AND(active,c.NOT(bad))
+        self.flag('trap.invalid_memory',pointer.poison,active)
+        active = c.AND(active,c.NOT(pointer.poison))
+        if active==0: return self.zero(typ) if load else ()
+        self.lowered += count
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        column_type = self.typed_source(f'<{rows} x i{width}>')
+        # Scalar GEPs include allocation padding; each column's vector access
+        # packs the row elements (e.g. four-byte i24 stride, three-byte rows).
+        allocation_stride = self.layout.get_abi_size(element)
+        store_stride = self.store_size(element)
+        base_alignment = c.known(alignment.value)
+        known_stride = c.known(stride.value)
+        result = []
+        store_locations = []
+        valid = 1
+        column_size = self.store_size(column_type)
+        if column_size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
+        for column in range(columns):
+            # LLVM multiplies at the stride width, then GEP sign-extends or
+            # truncates its scalar index to the pointer's 64-bit index width.
+            index = c.mul(stride.value,c.const(column,stride.value.width))
+            offset = c.mul(self.resize(index,64,True),c.const(allocation_stride,64))
+            address = Pointer(pointer.object,c.add(pointer.offset,offset),pointer.poison,pointer.origins)
+            # Match LowerMatrixIntrinsics' conservative store-size alignment.
+            byte_offset = column*known_stride*store_stride if known_stride is not None else store_stride
+            align = (base_alignment if column==0 or byte_offset==0 else
+                     min(base_alignment,byte_offset & -byte_offset))
+            if load:
+                result.extend(self.memory_access(address,column_type,active,alignment=align))
+            else:
+                locations = list(self.memory_locations(address,column_size,align))
+                valid = c.AND(valid,c.nonzero(Value(tuple(hit for _,_,hit in locations))))
+                store_locations.append(locations)
+        if load: return tuple(result)
+        self.flag('trap.invalid_memory',c.NOT(valid),active)
+        active = c.AND(active,valid)
+        for column,locations in enumerate(store_locations):
+            stored = self.pack(payload[column*rows:(column+1)*rows],column_type)
+            for identity,start,hit in locations:
+                self.write_memory_location(identity,start,hit,active,stored)
+        return ()
 
     def check_matrix(self, inst, name, operands):
         """Check column-major shapes before optional LLVM normalization."""
@@ -2896,14 +2991,9 @@ class Lowering:
             self.store_sizes[typ] = size
         return self.store_sizes[typ]
 
-    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False):
-        """Finite byte-addressed RAM: predicates select each candidate byte."""
+    def memory_locations(self, pointer, size, alignment):
+        """Yield possible aligned, live locations with their address predicates."""
         c = self.c
-        size = self.store_size(typ)
-        if size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
-        valid = 0
-        loaded = [Scalar(c.const(0,8)) for _ in range(size)]
-        stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
         for identity, cells in self.memory.items():
             same = c.eq(pointer.object,c.const(identity,32))
             if same == 0: continue
@@ -2912,14 +3002,33 @@ class Lowering:
                 hit = c.AND(same,c.eq(pointer.offset,c.const(start,64)))
                 hit = c.AND(hit,self.alive.get(identity,1))
                 hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(start+size,64))))
-                valid = c.OR(valid,hit)
-                if hit == 0: continue
+                if hit != 0: yield identity,start,hit
+
+    def write_memory_location(self, identity, start, hit, active, stored):
+        cells = self.memory[identity]
+        for i,cell in enumerate(stored):
+            if cell is None: continue
+            if identity in self.readonly:
+                self.flag('trap.readonly_memory',hit,active)
+            else:
+                cells[start+i] = self.mux(self.c.AND(active,hit),cell,cells[start+i])
+
+    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False):
+        """Finite byte-addressed RAM: predicates select each candidate byte."""
+        c = self.c
+        size = self.store_size(typ)
+        if size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
+        valid = 0
+        loaded = [Scalar(c.const(0,8)) for _ in range(size)]
+        stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
+        for identity,start,hit in self.memory_locations(pointer,size,alignment):
+            valid = c.OR(valid,hit)
+            if stored is None:
+                cells = self.memory[identity]
                 for i in range(size):
-                    if stored is None: loaded[i] = self.mux(hit,cells[start+i],loaded[i])
-                    elif stored[i] is not None:
-                        if identity in self.readonly:
-                            self.flag('trap.readonly_memory',hit,active)
-                        else: cells[start+i] = self.mux(c.AND(active,hit),stored[i],cells[start+i])
+                    loaded[i] = self.mux(hit,cells[start+i],loaded[i])
+            else:
+                self.write_memory_location(identity,start,hit,active,stored)
         self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
         if stored is not None: return ()
         return loaded[0] if raw else self.unpack(loaded,typ,active)
@@ -3123,10 +3232,12 @@ class Lowering:
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
-                if intrinsic_kind(name)=='vp_memory':
+                memory_kind = intrinsic_kind(name)
+                if memory_kind in ('vp_memory','matrix_memory'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
-                    args.append(Scalar(c.const(self.vp_memory_alignments[inst],64)))
+                    alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
+                    args.append(Scalar(c.const(alignments[inst],64)))
                 result = self.call_function(definition,args,active,depth+1)
             else:
                 callee = self.operand(operands[-1],env)

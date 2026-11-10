@@ -1,0 +1,269 @@
+{
+  "recorded_on": "2026-11-11",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "matrix_column_load",
+      "source": "matrix-memory.ll",
+      "function": "matrix_column_load",
+      "inputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        3
+      ],
+      "result": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8
+      ],
+      "compile_seconds": 1.31636067799991,
+      "harfbuzz_median_seconds": 0.0005495410150615498,
+      "invoke_median_seconds": 0.0012930380034958944,
+      "iterations": 20,
+      "metrics": {
+        "wires": 796,
+        "gates": 635,
+        "glyphs": 2229,
+        "lookups": 634,
+        "font_bytes": 101700,
+        "gate_groups": 632,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 632,
+        "class_singleton_groups": 632,
+        "gate_subtables": 632,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "matrix_column_store",
+      "source": "matrix-memory.ll",
+      "function": "matrix_column_store",
+      "inputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        3
+      ],
+      "result": [
+        1,
+        2,
+        99,
+        3,
+        4,
+        99,
+        5,
+        6,
+        99,
+        99,
+        99,
+        99
+      ],
+      "compile_seconds": 1.450151516997721,
+      "harfbuzz_median_seconds": 0.0008882145048119128,
+      "invoke_median_seconds": 0.002175501998863183,
+      "iterations": 20,
+      "metrics": {
+        "wires": 828,
+        "gates": 715,
+        "glyphs": 2373,
+        "lookups": 714,
+        "font_bytes": 110116,
+        "gate_groups": 712,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 712,
+        "class_singleton_groups": 712,
+        "gate_subtables": 712,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "matrix_i24_load",
+      "source": "matrix-memory.ll",
+      "function": "matrix_i24_load",
+      "inputs": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "result": [
+        131328,
+        328707,
+        657672,
+        855051
+      ],
+      "compile_seconds": 0.27323765101027675,
+      "harfbuzz_median_seconds": 6.84990081936121e-05,
+      "invoke_median_seconds": 0.00043435349653009325,
+      "iterations": 20,
+      "metrics": {
+        "wires": 229,
+        "gates": 100,
+        "glyphs": 560,
+        "lookups": 100,
+        "font_bytes": 16620,
+        "gate_groups": 98,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 98,
+        "class_singleton_groups": 98,
+        "gate_subtables": 98,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "matrix_memory_pointer_bytes",
+      "source": "matrix-memory-addresses.ll",
+      "function": "matrix_memory_pointer_bytes",
+      "inputs": [
+        42
+      ],
+      "result": 42,
+      "compile_seconds": 0.3330265410186257,
+      "harfbuzz_median_seconds": 1.2273507309146225e-05,
+      "invoke_median_seconds": 0.0001233269867952913,
+      "iterations": 20,
+      "metrics": {
+        "wires": 69,
+        "gates": 36,
+        "glyphs": 176,
+        "lookups": 36,
+        "font_bytes": 6404,
+        "gate_groups": 34,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 34,
+        "class_singleton_groups": 34,
+        "gate_subtables": 34,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_matrix_padded_load",
+      "source": "clang-matrix-memory.ll",
+      "function": "matrix_padded_load",
+      "inputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        1
+      ],
+      "result": 230,
+      "compile_seconds": 2.5184202290256508,
+      "harfbuzz_median_seconds": 0.0004258379922248423,
+      "invoke_median_seconds": 0.0011576374963624403,
+      "iterations": 20,
+      "metrics": {
+        "wires": 772,
+        "gates": 547,
+        "glyphs": 2093,
+        "lookups": 440,
+        "font_bytes": 82420,
+        "gate_groups": 438,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 438,
+        "class_singleton_groups": 438,
+        "gate_subtables": 438,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_matrix_padded_store",
+      "source": "clang-matrix-memory.ll",
+      "function": "matrix_padded_store",
+      "inputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "result": 1011,
+      "compile_seconds": 1.20081326001673,
+      "harfbuzz_median_seconds": 0.00014586000179406255,
+      "invoke_median_seconds": 0.0005829085130244493,
+      "iterations": 20,
+      "metrics": {
+        "wires": 460,
+        "gates": 267,
+        "glyphs": 1189,
+        "lookups": 145,
+        "font_bytes": 35696,
+        "gate_groups": 143,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 143,
+        "class_singleton_groups": 143,
+        "gate_subtables": 143,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_matrix_memory_pipeline",
+      "source": "clang-matrix-memory.ll",
+      "function": "matrix_memory_pipeline",
+      "inputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "result": 1286,
+      "compile_seconds": 1.5669681550061796,
+      "harfbuzz_median_seconds": 0.0003004360041813925,
+      "invoke_median_seconds": 0.0011356059840181842,
+      "iterations": 20,
+      "metrics": {
+        "wires": 516,
+        "gates": 323,
+        "glyphs": 1357,
+        "lookups": 173,
+        "font_bytes": 41808,
+        "gate_groups": 171,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 171,
+        "class_singleton_groups": 171,
+        "gate_subtables": 171,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

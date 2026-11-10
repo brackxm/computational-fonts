@@ -1,0 +1,83 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "ae37c0d46769c5f60c7c83efe79710dca6828f77",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=gnu11 -fenable-matrix -O0/-O1; retained frontend IR uses -Xclang -disable-llvm-passes and disables lifetime markers for LLVM 20 compatibility. Checked-in Clang IR uses -O1 -fno-discard-value-names; paired bitcode is serialized by LLVM 20.1.8.",
+  "native_setup": "Actual matrix load/store intrinsic IR is lowered by Clang 22 with -fenable-matrix -O1 -x ir -S -emit-llvm, then executed by the existing LLVM 20 native ABI shim. Independent C matrix-builtin libraries compile normally at -O0/-O1. llvmlite does not expose the matrix lowering pass. Browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_matrix_memory.py -x",
+      "passed": 148,
+      "skipped": 0,
+      "seconds": 177.645,
+      "junit": "matrix-memory.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_matrices.py languages/llvm/tests/test_matrix_contracts.py languages/llvm/tests/test_vp_memory.py -k \"not vp_memory_native_masks_lengths_bounds_aliases\"",
+      "passed": 310,
+      "skipped": 4,
+      "seconds": 285.987,
+      "junit": "matrix-memory-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 426.629,
+      "junit": "matrix-memory-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 268,
+      "skipped": 0,
+      "seconds": 2.50553131
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-matrix-memory.bc --function matrix_memory_pipeline -o /tmp/matrix-memory-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/matrix-memory-cli.ttf 1 2 3 4 5 6",
+      "result": 1286
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/matrix_column_load.ttf 1 2 3 4 5 6 7 8 9 10 11 12 3",
+      "result": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8
+      ]
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 148,
+  "unique_python_passes": 459,
+  "skipped": 4,
+  "new_fonts": 7,
+  "total_fonts": 268,
+  "preceding_font_manifest_pairs_unchanged": 261,
+  "notes": [
+    "Added llvm.matrix.column.major.load/store for nonvolatile fixed integer vectors with byte-aligned i8-i128 elements, 1-16 lanes, default-address-space pointers, positive constant i32 shapes and constant/runtime i1-i128 strides. Constant strides below the row count, invalid shapes, volatile accesses, unsupported ABI attributes and non-byte element types are rejected before optional optimization.",
+    "Each column is a packed row vector. Columns advance by scalar GEP allocation units, preserving padding for types such as i24 and i40; stores preserve inter-column gaps. Stride multiplication wraps at its own integer width, then the GEP sign-extends/truncates the index to 64 bits before allocation-size scaling. Runtime stride minimum checks use unsigned comparison widened to represent the row count.",
+    "Base alignment defaults to the scalar ABI alignment; explicit pointer promises are honored, and derived column alignment follows LLVM LowerMatrixIntrinsics. Executed poison controls or runtime strides below the row count report undefined_behavior and suppress memory effects. Poison pointers report invalid_memory and suppress access. Readonly stores remain rejected; payload poison and pointer authority remain lane-local.",
+    "New checks compare real native lowering with fonts for load/store widths i8/i16/i24/i40/i64/i128, dynamic and constant padded strides, submatrix offsets, i1/i3 wrapping and sign extension, i32/i64 strides, and i128 truncation. Further checks cover scalar/default and explicit alignment, padding preservation, invalid/bounded strides, all control poison positions, noundef results, readonly storage, pointer-byte round trips, opaque byte-view rejection, authority isolation, lane/expansion limits and seven bitcode font reproductions.",
+    "All eight Clang -O0/-O1, text/bitcode and compiler-optimization configurations pass for padded loads, stores and load/transpose/store composition. Invalid native memory or poison cases are never executed. The discarded-payload noundef diagnostic is checked without optional optimization because LLVM can refine UB by deleting an unused load.",
+    "Regression coverage includes existing transpose/multiply, matrix contract and VP memory tests. The large VP native mask/length/location grid is excluded; all other VP memory regressions run. Rust frontend checks skip because rustc is unavailable. The full LLVM and shared-backend suites were not rerun.",
+    "All 268 bundled text fixtures reproduce their font/manifest pairs, all 268 browser font tests pass, and all 261 preceding font/manifest pairs remain byte-identical. The three new text/bitcode pairs have identical canonical IR except the ModuleID comment. Twenty warmed shaping samples for each new font are recorded in matrix-memory.json.",
+    "Runtime strides follow the LLVM 20.1.8 LowerMatrixIntrinsics implementation despite the old LangRef constant-stride wording. Floating-point/pointer matrix elements, non-byte memory elements and volatile matrix memory remain outside this profile. No shared runtime or ABI changes are required."
+  ]
+}

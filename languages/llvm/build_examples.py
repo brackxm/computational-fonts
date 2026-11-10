@@ -17,6 +17,13 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('matrix_column_load','matrix-memory.ll','matrix_column_load',tuple(range(1,13))+(3,),(1,2,4,5,7,8)),
+    ('matrix_column_store','matrix-memory.ll','matrix_column_store',(1,2,3,4,5,6,3),(1,2,99,3,4,99,5,6,99,99,99,99)),
+    ('matrix_i24_load','matrix-memory.ll','matrix_i24_load',tuple(range(16)),(0x020100,0x050403,0x0a0908,0x0d0c0b)),
+    ('matrix_memory_pointer_bytes','matrix-memory-addresses.ll','matrix_memory_pointer_bytes',(42,),42),
+    ('clang_matrix_padded_load','clang-matrix-memory.ll','matrix_padded_load',(1,2,3,4,5,6,1),230),
+    ('clang_matrix_padded_store','clang-matrix-memory.ll','matrix_padded_store',(1,2,3,4,5,6),1011),
+    ('clang_matrix_memory_pipeline','clang-matrix-memory.ll','matrix_memory_pipeline',(1,2,3,4,5,6),1286),
     ('matrix_transpose','matrices.ll','transpose_rectangular',(1,2,3,4,5,6),(1,3,5,2,4,6)),
     ('matrix_multiply','matrices.ll','multiply_rectangular',(1,2,3,4,5,6,7,8,9,10,11,12),(76,100,103,136)),
     ('matrix_poison_row','matrices.ll','matrix_poison_row',(1,),2),
@@ -291,7 +298,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll') else 'opaque'}
 
 
 def main():

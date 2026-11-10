@@ -10,6 +10,13 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  matrix_column_load: [[[...Array.from({length:12},(_,i)=>String(i+1)),'3'],['1','2','4','5','7','8']]],
+  matrix_column_store: [[['1','2','3','4','5','6','3'],['1','2','99','3','4','99','5','6','99','99','99','99']]],
+  matrix_i24_load: [[Array.from({length:16},(_,i)=>String(i)),['131328','328707','657672','855051']]],
+  matrix_memory_pointer_bytes: [[['42'],'42'],[['4294967295'],'4294967295']],
+  clang_matrix_padded_load: [[['1','2','3','4','5','6','1'],'230'],[['1','2','3','4','5','6','0'],'91']],
+  clang_matrix_padded_store: [[['1','2','3','4','5','6'],'1011']],
+  clang_matrix_memory_pipeline: [[['1','2','3','4','5','6'],'1286']],
   matrix_transpose: [[['1','2','3','4','5','6'],['1','3','5','2','4','6']]],
   matrix_multiply: [[['1','2','3','4','5','6','7','8','9','10','11','12'],['76','100','103','136']]],
   matrix_poison_row: [[['1'],'2'],[['3'],'4']],
@@ -358,6 +365,14 @@ for (const [name, inputs] of Object.entries(cases)) {
         assert.throws(() => font.invoke([lane]), {name:'WasmTrap',message:'poison_result'});
       }
       assert.equal(font.invoke(['3']).results[0].unsigned,'4');
+    }
+    if (name==='matrix_column_load' || name==='matrix_column_store') {
+      const values=Array.from({length:name==='matrix_column_load'?12:6},(_,i)=>String(i+1));
+      for (const stride of ['0','1']) {
+        assert.throws(() => font.invoke([...values,stride]), {name:'WasmTrap',message:'undefined_behavior'});
+      }
+      assert.throws(() => font.invoke([...values,'6']), {name:'WasmTrap',message:'invalid_memory'});
+      assert.equal(font.invoke([...values,'3']).results[0].unsigned,'1');
     }
     if (name.endsWith('_assumed_bits')) {
       assert.throws(() => font.invoke(['0']), {name:'WasmTrap',message:'undefined_behavior'});
