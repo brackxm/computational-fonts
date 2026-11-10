@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-325 executable fonts, paired manifests and benchmark results.
+331 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -232,6 +232,7 @@ tests and further backend work.
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
+| Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
 | Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Check controls | `llvm.allow.runtime.check` and `llvm.allow.ubsan.check` enable checks; `llvm.experimental.widenable.condition` chooses the default true value |
@@ -448,6 +449,66 @@ python languages/llvm/run.py /tmp/live.ttf 42 1
 # 49
 python languages/llvm/run.py languages/llvm/fonts/fake_use_aggregate.ttf 42
 # 51
+~~~
+
+Integer and pointer annotations return their first operand unchanged;
+local-variable annotations emit no data operation. The supported LLVM 20 forms
+are `llvm.annotation.iW.p0(iW,ptr,ptr,i32)` for scalar i1–i128, and
+`llvm.ptr.annotation.p0.p0(ptr,ptr,ptr,i32,ptr)` /
+`llvm.var.annotation.p0.p0(ptr,ptr,ptr,i32,ptr)`. The last pointer carries
+optional annotation arguments, including Clang's constant argument structures.
+These signatures follow the pinned
+[LLVM 20 intrinsic definitions](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/include/llvm/IR/Intrinsics.td#L1350);
+the LangRef synopsis omits some overload suffixes and the fifth pointer.
+
+The [annotation semantics](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-annotation-intrinsic)
+allow identity lowering without interpreting tag strings. Only the first
+integer/pointer operand contributes result poison and allocation authority.
+Auxiliary tag/file/line/argument poison is ignored unless a retained explicit
+contract makes it observable. A local marker ignores all operand poison in the
+absence of such contracts. Pointer annotations preserve callback identities,
+object/offset facts and typed pointer payloads. Integer pointer addresses keep
+their existing authority in virtual mode; auxiliary addresses cannot grant it.
+Actual operations used to produce arguments retain their own checks.
+
+Retained call-site `noundef` and result range promises remain effective when
+executed, including guarded calls. LLVM 20's intrinsic upgrader can reset
+annotation declaration attributes such as `noundef` and return `range` while
+parsing, refining undefined source behavior even without optional passes.
+The compiler checks contracts that survive canonicalization; optional LLVM
+normalization may refine undefined behavior further. Floating point, vector
+annotation overloads, non-default address spaces and unsupported ABI forms
+remain rejected before optional normalization.
+
+Annotation operands follow the usual closed-module and resource profile:
+referenced globals must be defined and their strings/argument structures count
+toward the memory budget. A tag in `section "llvm.metadata"` is ordinary bounded
+immutable storage here. Annotation lowering does not dereference those strings,
+export debugger state or invoke a custom annotation consumer. Used operations
+appear in `annotation_intrinsics` with
+`annotation_model: "identity-and-local-marker-v1"`.
+
+For modules combining annotations with typed pointer storage in opaque mode,
+the optional LLVM pass pipeline is bypassed with
+`optimization_skipped.reason: "annotation-pointer-payloads"`. LLVM can otherwise
+scalarize a pointer copy into an unsupported integer view. Virtual mode retains
+normalization and its numeric byte representation. Pointer-free annotation
+examples still normalize in opaque mode.
+
+`annotations.ll` demonstrates integers, callbacks and annotated pointer-buffer
+copies. `annotations.c` exercises actual `__builtin_annotation`, local-variable
+and struct-field `annotate` attributes, including a non-null extra-argument
+structure. Its checked-in Clang IR uses `-O1 -Xclang -disable-llvm-passes` to
+retain frontend annotations. The Clang demos reserve 128 memory bytes for tag
+strings, source paths and local storage.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-annotations.bc \
+  --function annotated_field --max-memory-bytes 128 --optimize -o /tmp/annotated.ttf
+python languages/llvm/run.py /tmp/annotated.ttf 42
+# 49
+python languages/llvm/run.py languages/llvm/fonts/annotation_callback.ttf 42 0
+# 127
 ~~~
 
 Optional check controls use a fixed compiler policy: `llvm.allow.runtime.check`
@@ -3546,3 +3607,18 @@ final focused selection excludes exhaustive and large native overflow cases,
 which passed during an initial broader run. All 325 font/manifest bundles
 reproduce; the 319 preceding pairs remain byte-identical. The complete LLVM
 and shared-backend suites were not rerun.
+
+Integer, pointer and local-variable annotations add 78 tests for six integer
+widths, text/bitcode and normalization, poison and unused/frozen values,
+callbacks, pointer-buffer copies, auxiliary-authority isolation, preserved
+integer pointer authority, retained contracts and declaration refinement,
+closed-memory limits, rejected profiles and actual Clang builtins/attributes
+at `-O0`/`-O1`. Six new bitcode bundles reproduce their fonts and manifests.
+Commands, environment and measurements are in
+[annotations-validation.json](benchmarks/annotations-validation.json).
+
+This increment passes 203 distinct targeted Python checks and all 331 browser
+font tests, with no skips. Existing validation, liveness-hint, SSA-copy and
+pointer-identity regressions pass. All 331 font/manifest bundles reproduce;
+the 325 preceding pairs remain byte-identical. The complete LLVM and
+shared-backend suites were not rerun.

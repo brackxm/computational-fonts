@@ -1,0 +1,79 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "755f259188821763cea82a37e7d431d4d8095947",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 -Xclang -disable-llvm-passes preserves __builtin_annotation and annotate attributes in text/bitcode, with lifetime markers disabled for LLVM 20 compatibility. Checked-in Clang IR uses -O1 -Xclang -disable-llvm-passes -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode. Independent native C uses normal -O0/-O1 compilation.",
+  "native_setup": "Native references execute actual LLVM 20.1.8 annotation intrinsics through ABI-independent register-array shims, with and without native optimization. Different selected entry functions use isolated native-library paths to avoid loader caching. Independent Clang C checks the integer builtin, local and struct-field attributes, including a non-null extra-argument structure. Observed poison, invalid retained contracts, pointer-authority faults and invalid profile/resource cases run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_annotations.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 72,
+      "skipped": 0,
+      "seconds": 12.164,
+      "junit": "annotations-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_annotations.py -k reproduces_bundled_fonts",
+      "passed": 6,
+      "skipped": 0,
+      "seconds": 1.417,
+      "junit": "annotations-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_validation.py languages/llvm/tests/test_fake_use.py languages/llvm/tests/test_checks.py::test_pointer_identity_preserves_aliases_callbacks_and_poison languages/llvm/tests/test_checks.py::test_ssa_copy_values_native -k \"not reproduces_bundled_fonts\"",
+      "passed": 124,
+      "skipped": 0,
+      "seconds": 46.846,
+      "junit": "annotations-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 457.76,
+      "junit": "annotations-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 331,
+      "skipped": 0,
+      "seconds": 2.899974298
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-annotations.bc --function annotated_field --max-memory-bytes 128 --optimize -o /tmp/annotations-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/annotations-cli.ttf 42",
+      "result": 49
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 78,
+  "unique_python_passes": 203,
+  "skipped": 0,
+  "new_fonts": 6,
+  "total_fonts": 331,
+  "preceding_font_manifest_pairs_unchanged": 325,
+  "notes": [
+    "Added scalar i1-i128 llvm.annotation.iW.p0 and default-space llvm.ptr.annotation.p0.p0 / llvm.var.annotation.p0.p0. LLVM 20 Intrinsics.td specifies four operands for integers and five for pointer/local forms; the LangRef synopsis omits some overload suffixes and the extra-argument pointer. Standard signatures and retained ABI attributes are validated before optional normalization.",
+    "Integer/pointer annotations preserve only the first value, including poison, callback identity, pointer object/offset information and virtual allocation authority. Auxiliary tag/file/line/argument poison is ignored unless a retained contract makes it observable. Local annotations are inert. Auxiliary pointers cannot grant authority to a raw integer address. Pointer-buffer examples use supported bulk-copy operations in opaque mode rather than forbidden integer reinterpretation.",
+    "Retained call-site argument noundef and result range contracts are guarded and enforced. LLVM 20 intrinsic upgrading resets annotation declaration attributes, including tested noundef and return range promises, even without optional passes. Tests explicitly distinguish this valid source-UB refinement from surviving call-site contracts. The compiler applies any declaration promises that survive canonicalization as well.",
+    "The optional LLVM pipeline can scalarize annotated pointer copies into integer memory views that opaque pointer mode does not support. When annotations coexist with typed pointer storage/payloads, opaque mode skips normalization with optimization_skipped.reason=annotation-pointer-payloads. Virtual mode and pointer-free opaque examples continue to normalize. Pointer-storage prevalidation uses an internal flag and leaves preceding manifests unchanged.",
+    "Referenced tag/file/argument globals remain subject to the closed-module and ordinary aggregate/memory limits, even in llvm.metadata sections. The annotation operation does not dereference or interpret their contents. Clang demos reserve 128 memory bytes. Scalar widths above 128, vectors/floating point, non-default spaces, wrong line widths/arity, external globals and unsupported ABI forms remain rejected.",
+    "New tests cover six integer widths, text/bitcode and optional normalization, auxiliary versus first-operand poison, unused/frozen results, callbacks, typed pointer-byte copies, local markers, authority isolation/preservation, guarded call/declaration contract behavior, result ranges, closed-memory resource limits, malformed profiles, actual Clang builtins/attributes at -O0/-O1 and six paired-bitcode reproductions.",
+    "Selected existing validation, liveness-hint, SSA-copy and pointer-identity regressions pass. No selected checks skip. The complete LLVM and shared-backend suites were not rerun.",
+    "All 331 text fixtures reproduce fonts and manifests; all 331 browser tests pass. The 325 preceding font/manifest pairs remain byte-identical. Both new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in annotations.json."
+  ]
+}

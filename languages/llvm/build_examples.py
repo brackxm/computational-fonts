@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('annotation_integer','annotations.ll','annotation_integer',(42,),45),
+    ('annotation_callback','annotations.ll','annotation_callback',(42,1),49),
+    ('annotation_pointer_bytes','annotations.ll','annotation_pointer_bytes',(42,),42),
+    ('clang_annotated_value','clang-annotations.ll','annotated_value',(42,),45),
+    ('clang_annotated_variable','clang-annotations.ll','annotated_variable',(42,),47),
+    ('clang_annotated_field','clang-annotations.ll','annotated_field',(42,),49),
     ('dynamic_lifetime_last','dynamic-lifetimes.ll','dynamic_lifetime_last',(3,42),46),
     ('branch_lifetime','dynamic-lifetimes.ll','branch_lifetime',(42,1),42),
     ('loop_lifetime_sum','dynamic-lifetimes.ll','loop_lifetime_sum',(10,3),46),
@@ -346,6 +352,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='clang-annotations.ll': return Limits(max_steps=8,max_memory_bytes=128)
     if source=='dynamic-lifetimes.ll': return Limits(max_steps=6)
     if source=='clang-dynamic-lifetimes-reference.ll': return Limits(max_steps=7)
     if source=='constant-queries.ll': return Limits(max_steps=10)

@@ -240,6 +240,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
@@ -489,6 +490,7 @@ class Lowering:
             if tls: self.thread_local_models[name] = tls[1] or 'generaldynamic'
         self.thread_local_globals = {}
         self.pointer_memory_used = False
+        self.pointer_storage_used = False
         self.heap_objects = set()
         self.heap_runtime_used = False
         self.cxx_allocations = {}
@@ -504,6 +506,7 @@ class Lowering:
         self.terminators_used = set()
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
+        self.annotation_intrinsics = set()
         self.constant_queries = {}
         self.constant_query_intrinsics = set()
         self.check_control_intrinsics = set()
@@ -1409,6 +1412,22 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='annotation':
+                            integer = definition.name.startswith('llvm.annotation.')
+                            variable = definition.name.startswith('llvm.var.annotation.')
+                            value_type = str(operands[0].type)
+                            if integer: integer_width(operands[0].type)
+                            elif value_type!='ptr': raise LLVMError('annotations require default-space pointers')
+                            expected = (value_type,'ptr','ptr','i32')+(() if integer else ('ptr',))
+                            typ = definition.global_value_type
+                            if (str(inst.type)!=('void' if variable else value_type) or typ.is_function_vararg or
+                                    tuple(map(str,typ.get_function_parameters()))!=expected or
+                                    tuple(str(x.type) for x in operands[:-1])!=expected):
+                                raise LLVMError('annotations require their standard scalar/pointer signatures')
+                            attributes = ' '.join(parameters)+' '+self.function_header(definition)
+                            if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+                                raise LLVMError('unsupported ABI attribute on annotation intrinsic')
+                            self.annotation_intrinsics.add(definition.name)
                         if kind=='check_control':
                             expected = {'llvm.allow.runtime.check':('metadata',),
                                         'llvm.allow.ubsan.check':('i8',),
@@ -1670,7 +1689,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query','check_control'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1679,6 +1698,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='annotation': return () if name.startswith('llvm.var.annotation.') else args[0]
         if kind=='check_control': return Scalar(c.const(1,1))
         if kind=='constant_query': return args[-1]
         if kind=='vector_length':
@@ -3246,8 +3266,10 @@ class Lowering:
         return ()
 
     def validate_memory_type(self, typ):
-        if typ.is_vector:
+        if typ.is_pointer: self.pointer_storage_used = True
+        elif typ.is_vector:
             element = vector_elements(typ)[0]
+            if element.is_pointer: self.pointer_storage_used = True
             if not element.is_pointer and integer_width(element)%8:
                 raise LLVMError('vector memory requires byte-aligned integer lanes')
         elif typ.is_struct or typ.is_array:
@@ -3525,13 +3547,16 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
                 result = self.call_function(definition,args,active,depth+1)
+                if memory_kind=='annotation':
+                    header = self.function_header(definition)
+                    result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
                 callee = self.operand(operands[-1],env)
                 result = self.zero(inst.type)
@@ -3867,12 +3892,15 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # with standard libc behavior. llvmlite exposes no per-module TLI override;
     # preserve these bodies by bypassing the optional LLVM pass pipeline.
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
-    # SROA can expose atomic-copy pointer payloads as integer views in opaque mode.
+    # SROA can expose atomic-copy or annotated pointer payloads as integer views
+    # in opaque mode. Numeric byte representations are available in virtual mode.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
-                            if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else None)
+                            if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
+                            if lowering.annotation_intrinsics and not lowering.virtual_pointers and
+                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
         # Passes must use the same fallback layout as circuit lowering. LLVM's
@@ -3966,6 +3994,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.terminators_used else {}),
                     **({'ubsantrap_codes':sorted(lowering.ubsantrap_codes)} if lowering.ubsantrap_codes else {}),
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
+                    **({'annotation_model':'identity-and-local-marker-v1','annotation_intrinsics':sorted(lowering.annotation_intrinsics)}
+                       if lowering.annotation_intrinsics else {}),
                     **({'constant_query_model':'manifest-ir-constants','constant_query_intrinsics':sorted(lowering.constant_query_intrinsics)}
                        if lowering.constant_query_intrinsics else {}),
                     **({'check_control_policy':'enable-checks-widenable-true',

@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  annotation_integer: [[['42'],'45'],[['0'],'3'],[['4294967295'],'2']],
+  annotation_callback: [[['42','1'],'49'],[['42','0'],'127'],[['4294967295','1'],'6']],
+  annotation_pointer_bytes: [[['42'],'42'],[['0'],'0'],[['4294967295'],'4294967295']],
+  clang_annotated_value: [[['42'],'45'],[['0'],'3'],[['4294967295'],'2']],
+  clang_annotated_variable: [[['42'],'47'],[['0'],'5'],[['4294967295'],'4']],
+  clang_annotated_field: [[['42'],'49'],[['0'],'7'],[['4294967295'],'6']],
   dynamic_lifetime_last: [[['3','42'],'46'],[['0','0'],'1'],[['4294967295','4294967295'],'3']],
   branch_lifetime: [[['42','1'],'42'],[['19','0'],'7'],[['4294967295','1'],'4294967295']],
   loop_lifetime_sum: [[['10','3'],'46'],[['10','0'],'10'],[['4294967295','1'],'4294967295']],

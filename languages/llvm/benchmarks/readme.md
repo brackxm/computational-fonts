@@ -1015,3 +1015,27 @@ uses seven blocks. Unoptimized C verification uses sixteen blocks. Dead-storage
 loads, poison/undef refinements, released-storage markers, invalid profiles and
 resource diagnostics run only through compiler/font checks. Commands and scope
 are recorded in [dynamic-lifetimes-validation.json](dynamic-lifetimes-validation.json).
+
+Integer, pointer and local-variable annotations (2026-11-10) add six fonts for
+identity values, callbacks, pointer-buffer copies and actual Clang builtin/
+attribute output. [Measurements](annotations.json) record twenty warmed native
+HarfBuzz samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and
+HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| annotation_integer | 12,888 | 96 | 0.021 |
+| annotation_callback | 34,536 | 233 | 0.082 |
+| annotation_pointer_bytes | 6,560 | 38 | 0.009 |
+| clang_annotated_value | 13,048 | 98 | 0.023 |
+| clang_annotated_variable | 13,048 | 98 | 0.023 |
+| clang_annotated_field | 13,048 | 98 | 0.022 |
+
+Native references execute actual LLVM 20 annotation intrinsics at scalar
+widths i1–i128, along with pointer/callback/bulk-copy cases. Independent Clang C
+checks builtins and local/field attributes at -O0/-O1. Font checks additionally
+cover poison, retained contracts, declaration-attribute refinement, provenance
+isolation and closed-memory limits. Optional LLVM normalization is bypassed
+when opaque annotated pointer payloads could become integer views; virtual
+mode continues to normalize. Commands and scope are recorded in
+[annotations-validation.json](annotations-validation.json).
