@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-268 executable fonts, paired manifests and benchmark results.
+272 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -237,6 +237,7 @@ tests and further backend work.
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128 or pointers, default address space, no scalar allocation padding |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128 or default-space pointers; guarded scalar accesses, including odd widths and padded scalar stride |
+| Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
 | Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer/pointer vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
 | Vector compaction | `llvm.experimental.vector.compress` at supported fixed integer/pointer types; lane-ordered packing with passthrough suffixes |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
@@ -247,6 +248,46 @@ tests and further backend work.
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
+
+`llvm.experimental.vector.histogram.add.vNp0.iW` updates integer counters at
+1–16 pointer lanes. Each active occurrence adds the scalar increment once,
+including repeated pointers to the same bucket; additions wrap at the counter
+width. Inactive lanes do not inspect their pointer or memory. Counter widths
+are i1–i128, including sub-byte and padded scalar integers. Accesses use scalar
+ABI alignment and preserve the bytes outside each counter's store span.
+
+Active counter ranges must be identical or disjoint. If a data layout permits
+partially overlapping distinct counters, an executed overlap reports
+`unsupported_histogram_overlap` before any update. Poison masks report
+`unsupported_poison_mask` and suppress updates. Executed invalid/poison
+pointers, alignment and bounds violations report `invalid_memory`; stores to
+immutable globals report `readonly_memory`. Poison counter values and poison
+increments taint only updated buckets. Call-site `noundef` promises still apply
+even when every mask lane is false.
+
+Histogram updates retain authority from their counter value and increment,
+without borrowing authority from storage addresses or other buckets. Numeric
+pointer-byte updates require virtual-pointer mode. Expansion charges three
+lowered operations per lane, and manifests list retained overloads in
+`histogram_intrinsics`. This implements the identical/disjoint-counter profile
+of LLVM's [histogram intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vector-histogram-intrinsics).
+The optional LLVM 20 optimization pipeline is bypassed for modules using these
+intrinsics: its alias analysis can miss writes through the pointer vector and
+incorrectly reuse a value loaded before an update. Manifests record
+`optimization_skipped: {"reason":"histogram-memory-effects"}`. Circuit folding
+and sharing remain enabled.
+
+`histograms.ll` demonstrates duplicate buckets and three-bit wrapping;
+`histogram-addresses.ll` advances a stored pointer within its allocation.
+`histograms.c` is an independent scalar C reference, compiled normally by Clang
+and checked against both the intrinsic and the font behavior:
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/histogram_counts.ttf 7 11 13 17 1 1 3 1 5 1 0 1 1
+# 7 21 13 22
+python languages/llvm/run.py languages/llvm/fonts/histogram_pointer_bytes.ttf 42 19 1 0
+# 19
+~~~
 
 Integer matrices use i1–i128 elements and the existing fixed-vector ABI.
 `llvm.matrix.transpose` permutes an R×C input into C×R order;
@@ -672,6 +713,11 @@ spacing is eight bytes. Scalar and pointer accesses exclude alignment padding;
 aggregate fields retain LLVM's offsets/strides, and padding does not contribute
 poison to a loaded field. Global initializers preserve the complete allocation,
 including padding outside the typed store span.
+
+Modules without an explicit data layout use
+`e-p:64:64-i64:64-n8:16:32:64` for both circuit lowering and optional LLVM
+optimization. Keeping these stages consistent preserves wide-integer array
+strides and structure offsets. Explicit source layouts are retained.
 
 `byval(T)` makes a private byte copy at each call, preserving padding, poison
 and pointer provenance. The callee's stores change that copy; pointers contained
@@ -2893,3 +2939,26 @@ remain byte-identical. Existing matrix, matrix-contract and VP memory tests
 pass; the large VP mask/length/location grid and full LLVM/shared-backend
 suites were not rerun. Commands, environment and reports are in
 [matrix-memory-validation.json](benchmarks/matrix-memory-validation.json).
+
+Masked histogram validation adds 65 checks in `tests/test_histograms.py`.
+Actual native LLVM intrinsics and independent scalar C/Python references cover
+all four-lane masks, repeated buckets, wrapping, odd/wide counters through i128,
+1–16 lanes, pointer-byte authority, poison, readonly storage, alignment, excluded
+partial overlaps, malformed overloads and resource bounds. Eight Clang scalar
+frontend configurations exercise text/bitcode, `-O0`/`-O1` and optional compiler
+optimization. Four new bitcodes reproduce their text bundles.
+
+Review also fixes a pre-existing layout mismatch: LLVM passes previously used
+an empty layout for layout-less input while circuit lowering used the documented
+fallback. Wide array stores could consequently use twelve-byte i65 spacing
+while surviving GEPs used sixteen bytes. LLVM optimization now receives the
+same fallback layout. Eight additional native/font checks cover array strides
+and structure offsets. Histogram modules bypass LLVM 20 optimization because
+its alias analysis can incorrectly reuse values across pointer-vector writes;
+the stored-pointer example verifies this protection with `--optimize`.
+
+This increment passes 253 distinct targeted Python checks and all 272 browser
+font tests, with no skips. All 272 font/manifest pairs reproduce, and all 268
+preceding pairs remain byte-identical. The full LLVM and shared-backend suites
+were not rerun. Commands, review evidence and reports are in
+[histograms-validation.json](benchmarks/histograms-validation.json).

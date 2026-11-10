@@ -1,0 +1,99 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "d706df2777bb5d98ab16cc67c06032d02b796b71",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -O0/-O1 scalar C histogram loop with an unroll pragma. The C fixture is an independent scalar reference rather than a frontend emission of the histogram intrinsic. Checked-in Clang IR uses -O1 -fno-discard-value-names with lifetime markers disabled; LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Actual LLVM 20.1.8 histogram intrinsics execute through the existing i64-array native ABI shim at all tested widths and lane counts. An independent native scalar C loop at -O0/-O1 and a Python bucket-count oracle provide separate references. Invalid memory, readonly, poison and unsupported partial-overlap cases never execute natively. Browser tests use bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_histograms.py -x",
+      "passed": 65,
+      "skipped": 0,
+      "seconds": 258.544,
+      "junit": "histograms.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_symbols_layout.py languages/llvm/tests/test_matrix_memory.py",
+      "passed": 187,
+      "skipped": 0,
+      "seconds": 206.648,
+      "junit": "histograms-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 456.055,
+      "junit": "histograms-reproduction.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_symbols_layout.py -k missing_layout -x",
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 3.19,
+      "note": "Rerun after strengthening the struct fixture to include i65; these test identities are already counted in the regression suite."
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 272,
+      "skipped": 0,
+      "seconds": 2.358487871
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/histogram-addresses.bc --function histogram_pointer_bytes --pointer-model virtual --optimize -o /tmp/histograms-cli.ttf",
+      "result": "built successfully",
+      "optimization_skipped": {
+        "reason": "histogram-memory-effects"
+      }
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/histograms-cli.ttf 42 19 1 0",
+      "result": 19
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/clang_histogram_word.ttf 0x110d0b07 0x01030101 5 13",
+      "result": 369956103
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_histogram_tests": 65,
+  "new_layout_tests": 8,
+  "new_tests": 73,
+  "unique_python_passes": 253,
+  "skipped": 0,
+  "new_fonts": 4,
+  "total_fonts": 272,
+  "preceding_font_manifest_pairs_unchanged": 268,
+  "review_fixes": [
+    {
+      "problem": "Optional LLVM optimization used an empty data layout while circuit lowering used the backend fallback. Aggregate stores/loads could use twelve-byte i65 strides, while surviving scalar GEPs used sixteen-byte strides.",
+      "fix": "Before the optional pass pipeline, install the same fallback layout used by Lowering when the module has no explicit layout. Preserve explicit layouts.",
+      "evidence": "The i65 array regression selects (19, 1) with the fix; removing the assignment produces (4294967296, 0). Eight native/font regressions cover wide arrays and structure offsets, text/bitcode and requested optimization."
+    },
+    {
+      "problem": "LLVM 20 optional passes can miss histogram writes through a vector of pointers and reuse the pre-update value. In the stored-pointer example, optimized IR incorrectly returns the first input regardless of the mask.",
+      "fix": "Bypass the optional LLVM pipeline for histogram modules and record optimization_skipped.reason=histogram-memory-effects. Circuit folding and sharing remain enabled.",
+      "evidence": "The pointer-byte fixture returns 19 after one four-byte update, including with --optimize. Passing it through the unsafe LLVM pipeline instead folds the function to ret i32 %a and returns 42 for inputs (42, 19, 1, 0)."
+    }
+  ],
+  "notes": [
+    "Added llvm.experimental.vector.histogram.add for 1-16 default-space pointer lanes and scalar i1-i128 counter increments. Every enabled occurrence adds once, including duplicates, and arithmetic wraps at the counter width. Scalar ABI alignment, allocation/store padding, bounds, readonly storage and existing pointer models apply.",
+    "The supported counter ranges are identical or disjoint. If scalar ABI alignment permits partially overlapping distinct counters, executed overlap reports unsupported_histogram_overlap before updates. Poison masks report unsupported_poison_mask and suppress all updates. Inactive pointers and counter values are ignored. Active poison pointers report invalid_memory and suppress that lane. Poison increments and loaded counter poison remain local to updated buckets; noundef contracts apply even to empty operations.",
+    "Histogram arithmetic carries authority from the counter value and increment, never from storage addresses or other buckets. A virtual pointer-byte example advances within a two-element allocation. Opaque numeric pointer views stay rejected. Expansion charges three lowered operations per lane and ordinary gate/memory budgets apply.",
+    "The 65 histogram checks cover every four-lane mask, duplicate/broadcast/reordered and invalid indices, zero/positive/wrapping increments, native scalar i1/i3/i8/i16/i24/i32/i33/i64/i65/i128 counters, 1/2/3/4/8/16 lanes, text/bitcode, requested optimization, padding/alignment, poison, readonly storage, noundef, partial overlaps, inactive calls, pointer authority, malformed signatures and resource bounds. Four bundled bitcodes reproduce text fonts.",
+    "All eight independent Clang -O0/-O1 text/bitcode and font-optimization configurations pass. These exercise the scalar application without histogram intrinsics, so optional LLVM optimization still runs there and on ordinary modules.",
+    "Regression coverage includes all symbol/store-size/layout tests and matrix memory tests. Eight new layout tests were rerun after strengthening the struct regression; they are not double-counted. The full LLVM and shared-backend suites were not rerun.",
+    "All 272 text fixtures reproduce their bundled font/manifest pairs and all 272 browser tests pass, including masked invalid histogram addresses and fresh calls after traps. All 268 preceding font/manifest pairs remain byte-identical. The three new text/bitcode pairs have identical canonical IR except the ModuleID comment. Twenty warmed shaping samples per new font are recorded in histograms.json."
+  ]
+}

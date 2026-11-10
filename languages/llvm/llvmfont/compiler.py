@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*i[1-9][0-9]*\.i[1-9][0-9]*',name): return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
@@ -485,6 +486,7 @@ class Lowering:
         self.vector_search_intrinsics = set()
         self.matrix_intrinsics = set()
         self.matrix_memory_alignments = {}
+        self.histogram_intrinsics = set()
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -1366,6 +1368,9 @@ class Lowering:
                                         operand.get_constant_value()>maximum):
                                     raise LLVMError('prefetch requires constant i32 read/write, locality and cache hints')
                         if kind=='masked_memory': self.check_masked_memory(inst,callee_name,operands)
+                        if kind=='histogram':
+                            self.check_histogram(inst,operands,definition)
+                            self.histogram_intrinsics.add(callee_name)
                         if kind=='vector_search':
                             self.check_vector_search(inst,callee_name,operands)
                             self.vector_search_intrinsics.add(callee_name)
@@ -1560,7 +1565,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','stack','memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1571,6 +1576,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='histogram': return self.histogram(args,active)
         if kind=='matrix_memory': return self.matrix_memory(name,args,active)
         if kind=='matrix': return self.matrix(name,args,active)
         if kind=='vector_search': return self.vector_search(name,args,active)
@@ -1735,6 +1741,55 @@ class Lowering:
         if op != 'ctpop':
             poison = c.OR(c.OR(poison,args[1].poison),c.AND(args[1].value.bits[0],c.NOT(c.nonzero(a.value))))
         return Scalar(value,poison)
+
+    def check_histogram(self, inst, operands, definition):
+        pointers = vector_elements(operands[0].type)
+        mask = vector_elements(operands[2].type)
+        integer_width(operands[1].type)
+        if str(pointers[0])!='ptr' or len(pointers)!=len(mask) or str(mask[0])!='i1':
+            raise LLVMError('histogram requires matching default-space pointer and i1 mask vectors')
+        _,parameters,_ = call_parts(inst)
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on histogram intrinsic')
+
+    def histogram(self, args, active):
+        """Each active occurrence adds once, including duplicate bucket pointers."""
+        c = self.c
+        pointers,increment,mask = args
+        poison = self.any_poison(mask)
+        self.flag('trap.unsupported_poison_mask',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        enabled = [c.AND(condition.value.bits[0],c.NOT(pointer.poison))
+                   for pointer,condition in zip(pointers,mask)]
+        for pointer,condition in zip(pointers,mask):
+            self.flag('trap.invalid_memory',pointer.poison,c.AND(active,condition.value.bits[0]))
+        typ = self.typed_source(f'i{increment.value.width}')
+        alignment = self.layout.get_abi_alignment(typ)
+        size = self.store_size(typ)
+        # Histogram buckets must be identical or disjoint. If the scalar ABI
+        # permits partial overlap, diagnose it before any bucket is modified.
+        if alignment<size:
+            overlap = 0
+            for i,pointer in enumerate(pointers):
+                for j,other in enumerate(pointers[:i]):
+                    distance = c.add_subtract(pointer.offset,other.offset,1)
+                    reverse = c.add_subtract(other.offset,pointer.offset,1)
+                    near = c.OR(c.lt(distance,c.const(size,64)),c.lt(reverse,c.const(size,64)))
+                    near = c.AND(near,c.NOT(c.eq(pointer.offset,other.offset)))
+                    same = c.AND(c.eq(pointer.object,other.object),near)
+                    overlap = c.OR(overlap,c.AND(c.AND(enabled[i],enabled[j]),same))
+            self.flag('trap.unsupported_histogram_overlap',overlap,active)
+            active = c.AND(active,c.NOT(overlap))
+        if active==0: return ()
+        self.lowered += 3*len(pointers)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        for pointer,on in zip(pointers,enabled):
+            when = c.AND(active,on)
+            old = self.memory_access(pointer,typ,when,alignment=alignment)
+            value = self.binary(None,old,increment,when,opcode='add')
+            self.memory_access(pointer,typ,when,value,alignment)
+        return ()
 
     def check_matrix_memory(self, inst, name, operands, definition):
         load = name.startswith('llvm.matrix.column.major.load.')
@@ -3233,11 +3288,12 @@ class Lowering:
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
                 memory_kind = intrinsic_kind(name)
-                if memory_kind in ('vp_memory','matrix_memory'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
-                    alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
-                    args.append(Scalar(c.const(alignments[inst],64)))
+                    if memory_kind!='histogram':
+                        alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
+                        args.append(Scalar(c.const(alignments[inst],64)))
                 result = self.call_function(definition,args,active,depth+1)
             else:
                 callee = self.operand(operands[-1],env)
@@ -3573,11 +3629,16 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # LLVM's libcall simplifier can replace even a defined library function
     # with standard libc behavior. llvmlite exposes no per-module TLI override;
     # preserve these bodies by bypassing the optional LLVM pass pipeline.
+    # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
-                            if lowering.overaligned_vector_gep else None)
+                            if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
+                            if lowering.histogram_intrinsics else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
+        # Passes must use the same fallback layout as circuit lowering. LLVM's
+        # empty layout gives wide integers different aggregate/GEP spacing.
+        if not module.data_layout: module.data_layout = str(lowering.layout)
         llvm.initialize_native_target(); llvm.initialize_native_asmprinter()
         with llvm.Target.from_default_triple().create_target_machine() as machine:
             with llvm.create_pipeline_tuning_options(speed_level=1) as options:
@@ -3667,6 +3728,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
                        if lowering.vector_search_intrinsics else {}),
                     **({'matrix_intrinsics':sorted(lowering.matrix_intrinsics)} if lowering.matrix_intrinsics else {}),
+                    **({'histogram_intrinsics':sorted(lowering.histogram_intrinsics)} if lowering.histogram_intrinsics else {}),
                     **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),
                     **({'block_address_model':'function-local-labels-v1',
                         'block_addresses':{name:{label:identity for (owner,label),identity in sorted(lowering.block_ids.items()) if owner==name}

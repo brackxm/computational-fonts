@@ -13,6 +13,38 @@ from llvmlite import binding as llvm
 from test_llvm import font
 
 
+@pytest.mark.parametrize('shape',['array','struct'])
+@pytest.mark.parametrize('binary',[False,True])
+@pytest.mark.parametrize('optimize',[False,True])
+def test_missing_layout_uses_the_same_fallback_during_optimization(shape,binary,optimize,tmp_path):
+    from test_bits_hints import bitcode
+    from test_vectors import native_vector
+    if shape=='array':
+        source='''@data=global [2 x i65] zeroinitializer,align 16
+define i65 @compute(i65 %a,i65 %b,i32 %index){
+%v0=insertvalue [2 x i65] poison,i65 %a,0
+%v=insertvalue [2 x i65] %v0,i65 %b,1
+store [2 x i65] %v,ptr @data,align 16
+%i=and i32 %index,1
+%p=getelementptr i65,ptr @data,i32 %i
+%r=load i65,ptr %p,align 8
+ret i65 %r}'''
+        cases=[([42,0,19,1,0],(42,0)),([42,0,19,1,1],(19,1))]
+    else:
+        source='''@data=global {i8,i64,i65} zeroinitializer,align 16
+define i65 @compute(i65 %value){
+%v=insertvalue {i8,i64,i65} zeroinitializer,i65 %value,2
+store {i8,i64,i65} %v,ptr @data,align 16
+%p=getelementptr i8,ptr @data,i64 16
+%r=load i65,ptr %p,align 8
+ret i65 %r}'''
+        cases=[([42,1],(42,1)),([(1<<64)-1,1],((1<<64)-1,1))]
+    # Supply the backend's documented fallback explicitly to the native oracle.
+    native_source='target datalayout = "e-p:64:64-i64:64-n8:16:32:64"\n'+source
+    with native_vector(tmp_path,native_source) as native,font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize) as machine:
+        for args,expected in cases:assert machine.invoke(*args)==native(*args)==expected
+
+
 @contextmanager
 def native_engine(source, *, normalize_layout=False):
     llvm.initialize_native_target(); llvm.initialize_native_asmprinter()

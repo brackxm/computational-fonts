@@ -777,3 +777,23 @@ matrix pass before execution. Separate C libraries exercise the column-major
 builtins and load/transpose/store composition at `-O0` and `-O1`. Validation,
 including stride-width arithmetic, alignment, poison and pointer authority,
 is recorded in [matrix-memory-validation.json](matrix-memory-validation.json).
+
+Masked histograms (2026-11-10) add four fonts for duplicate-bucket updates,
+three-bit wrapping, virtual pointer-byte arithmetic and an independent Clang
+scalar C implementation. [Measurements](histograms.json) use twenty warmed
+native HarfBuzz samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8
+and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| histogram_counts | 98,928 | 618 | 0.577 |
+| histogram_wrap | 63,616 | 398 | 0.250 |
+| histogram_pointer_bytes | 20,764 | 121 | 0.042 |
+| clang_histogram_word | 190,212 | 1,142 | 1.960 |
+
+Native LLVM executes the actual histogram intrinsic for all tested integer
+widths and lane counts; an independent scalar C loop provides a second oracle.
+Review found and fixed inconsistent fallback layouts during optimization, and
+bypasses LLVM 20 optimization for histogram modules to preserve writes through
+pointer vectors. Commands and validation are recorded in
+[histograms-validation.json](histograms-validation.json).

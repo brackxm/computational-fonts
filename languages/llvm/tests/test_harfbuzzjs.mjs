@@ -10,6 +10,10 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  histogram_counts: [[['7','11','13','17','1','1','3','1','5','1','0','1','1'],['7','21','13','22']]],
+  histogram_wrap: [[['7','1','2','3','0','0','0','3','3','1','1','1','1'],['0','1','2','6']]],
+  histogram_pointer_bytes: [[['42','19','1','0'],'19'],[['42','19','0','1'],'19'],[['42','19','0','0'],'42']],
+  clang_histogram_word: [[['286067463','16974081','5','13'],'369956103']],
   matrix_column_load: [[[...Array.from({length:12},(_,i)=>String(i+1)),'3'],['1','2','4','5','7','8']]],
   matrix_column_store: [[['1','2','3','4','5','6','3'],['1','2','99','3','4','99','5','6','99','99','99','99']]],
   matrix_i24_load: [[Array.from({length:16},(_,i)=>String(i)),['131328','328707','657672','855051']]],
@@ -365,6 +369,14 @@ for (const [name, inputs] of Object.entries(cases)) {
         assert.throws(() => font.invoke([lane]), {name:'WasmTrap',message:'poison_result'});
       }
       assert.equal(font.invoke(['3']).results[0].unsigned,'4');
+    }
+    if (name==='histogram_pointer_bytes') {
+      assert.throws(() => font.invoke(['42','19','1','1']), {name:'WasmTrap',message:'invalid_memory'});
+      assert.equal(font.invoke(['42','19','0','0']).results[0].unsigned,'42');
+    }
+    if (name==='histogram_counts') {
+      assert.throws(() => font.invoke(['7','11','13','17','4','1','3','1','5','1','0','0','0']), {name:'WasmTrap',message:'invalid_memory'});
+      assert.deepEqual(font.invoke(['7','11','13','17','4','1','3','1','5','0','0','0','0']).results.map(r=>r.unsigned),['7','11','13','17']);
     }
     if (name==='matrix_column_load' || name==='matrix_column_store') {
       const values=Array.from({length:name==='matrix_column_load'?12:6},(_,i)=>String(i+1));

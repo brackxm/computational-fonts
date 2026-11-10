@@ -17,6 +17,10 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('histogram_counts','histograms.ll','histogram_counts',(7,11,13,17,1,1,3,1,5,1,0,1,1),(7,21,13,22)),
+    ('histogram_wrap','histograms.ll','histogram_wrap',(7,1,2,3,0,0,0,3,3,1,1,1,1),(0,1,2,6)),
+    ('histogram_pointer_bytes','histogram-addresses.ll','histogram_pointer_bytes',(42,19,1,0),19),
+    ('clang_histogram_word','clang-histograms.ll','histogram_word',(0x110d0b07,0x01030101,5,13),0x160d1507),
     ('matrix_column_load','matrix-memory.ll','matrix_column_load',tuple(range(1,13))+(3,),(1,2,4,5,7,8)),
     ('matrix_column_store','matrix-memory.ll','matrix_column_store',(1,2,3,4,5,6,3),(1,2,99,3,4,99,5,6,99,99,99,99)),
     ('matrix_i24_load','matrix-memory.ll','matrix_i24_load',tuple(range(16)),(0x020100,0x050403,0x0a0908,0x0d0c0b)),
@@ -298,7 +302,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll') else 'opaque'}
 
 
 def main():

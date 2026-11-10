@@ -1,0 +1,157 @@
+{
+  "recorded_on": "2026-11-10",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "histogram_counts",
+      "source": "histograms.ll",
+      "function": "histogram_counts",
+      "inputs": [
+        7,
+        11,
+        13,
+        17,
+        1,
+        1,
+        3,
+        1,
+        5,
+        1,
+        0,
+        1,
+        1
+      ],
+      "result": [
+        7,
+        21,
+        13,
+        22
+      ],
+      "compile_seconds": 1.309373662006692,
+      "harfbuzz_median_seconds": 0.0005765940004494041,
+      "invoke_median_seconds": 0.001325627505138982,
+      "iterations": 20,
+      "metrics": {
+        "wires": 791,
+        "gates": 618,
+        "glyphs": 2202,
+        "lookups": 591,
+        "font_bytes": 98928,
+        "gate_groups": 589,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 589,
+        "class_singleton_groups": 589,
+        "gate_subtables": 589,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "histogram_wrap",
+      "source": "histograms.ll",
+      "function": "histogram_wrap",
+      "inputs": [
+        7,
+        1,
+        2,
+        3,
+        0,
+        0,
+        0,
+        3,
+        3,
+        1,
+        1,
+        1,
+        1
+      ],
+      "result": [
+        0,
+        1,
+        2,
+        6
+      ],
+      "compile_seconds": 0.8981038780038944,
+      "harfbuzz_median_seconds": 0.0002495290100341663,
+      "invoke_median_seconds": 0.0007719314962741919,
+      "iterations": 20,
+      "metrics": {
+        "wires": 546,
+        "gates": 398,
+        "glyphs": 1492,
+        "lookups": 391,
+        "font_bytes": 63616,
+        "gate_groups": 389,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 389,
+        "class_singleton_groups": 389,
+        "gate_subtables": 389,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "histogram_pointer_bytes",
+      "source": "histogram-addresses.ll",
+      "function": "histogram_pointer_bytes",
+      "inputs": [
+        42,
+        19,
+        1,
+        0
+      ],
+      "result": 19,
+      "compile_seconds": 0.26457381701038685,
+      "harfbuzz_median_seconds": 4.2430001485627145e-05,
+      "invoke_median_seconds": 0.00022518850164487958,
+      "iterations": 20,
+      "metrics": {
+        "wires": 188,
+        "gates": 121,
+        "glyphs": 499,
+        "lookups": 122,
+        "font_bytes": 20764,
+        "gate_groups": 120,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 120,
+        "class_singleton_groups": 120,
+        "gate_subtables": 120,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_histogram_word",
+      "source": "clang-histograms.ll",
+      "function": "histogram_word",
+      "inputs": [
+        286067463,
+        16974081,
+        5,
+        13
+      ],
+      "result": 369956103,
+      "compile_seconds": 2.72541856499447,
+      "harfbuzz_median_seconds": 0.0019598450016928837,
+      "invoke_median_seconds": 0.0031838759969105013,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1271,
+        "gates": 1142,
+        "glyphs": 3686,
+        "lookups": 1073,
+        "font_bytes": 190212,
+        "gate_groups": 1071,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 1071,
+        "class_singleton_groups": 1071,
+        "gate_subtables": 1071,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}
