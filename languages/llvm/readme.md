@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-303 executable fonts, paired manifests and benchmark results.
+309 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -232,7 +232,8 @@ tests and further backend work.
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
-| Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing` |
+| Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects |
+| Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
@@ -360,6 +361,56 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_padded_load.ttf 1
 # 230
 python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.ttf 1 2 3 4 5 6
 # 1286
+~~~
+
+`llvm.is.constant` returns a scalar i1 describing whether its operand is a
+manifest constant in the LLVM IR being lowered. Literal integers, nulls, zero
+initializers, `undef`/`poison` constants, and aggregates/vectors/byte strings
+built entirely from manifest constants return true. Global, function and block
+addresses, and supported constant expressions referring to those addresses, return false.
+An `@` byte inside a string or quoted type name is not an address reference.
+Quoted overload names for named aggregate types are supported.
+
+Remaining SSA arguments and instructions return false, even when Boolean
+circuit folding happens to know their bits. Internal calls receiving literal
+arguments do not specialize parameter queries. The optional LLVM passes can
+first replace an expression with a literal, changing its query result: a query
+on `xor %x,%x` is false without normalization and can become true after folding
+to zero. This is LLVM's [optimization-dependent constant query](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-is-constant-intrinsic).
+It never uses runtime inputs or synthetic virtual allocation addresses to
+decide constantness.
+
+Query results carry no operand poison or pointer authority. A literal `poison`
+can therefore be queried without poisoning the Boolean result. Retained
+call-site `noundef` and result contracts still apply when executed; ordinary
+LLVM optimization may refine undefined behavior and remove a call and its
+contracts. Operand types and references obey the existing closed-module
+profile before optimization: i1–i128, default-space pointers, bounded fixed
+vectors and aggregates; floating point, unsupported address spaces and unbound
+external references remain rejected. Manifests list retained overloads in
+`constant_query_intrinsics` with `constant_query_model: "manifest-ir-constants"`.
+
+`llvm.sideeffect()` emits no data operation, while keeping its optimizer-visible
+side effect in LLVM IR. This allows bounded execution of loops containing the
+marker, including loops that otherwise have no visible work. It does not
+provide host I/O or synchronization. Block budgets still apply: a selected
+infinite loop reports `block_steps`; an inactive path does not run it. Used
+markers appear in `passthrough_intrinsics`, alongside existing inert hints.
+See LLVM's [side-effect marker](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-sideeffect-intrinsic).
+
+`constant-queries.ll` demonstrates integer/pointer/vector queries, normalization
+and finite/infinite marked loops. `constant-queries.c` exercises Clang's
+`__builtin_constant_p`; its checked-in IR uses `-O1 -Xclang -disable-llvm-passes`
+to retain frontend queries. Native tests execute actual LLVM intrinsics and
+Clang C, while native infinite paths are never executed.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/constant_flags.ttf 42
+# 31: runtime value XOR compile-time query flags 53.
+python languages/llvm/run.py languages/llvm/fonts/clang_constant_dispatch.ttf 5
+# 8
+python languages/llvm/run.py languages/llvm/fonts/sideeffect_spin.ttf 1
+# ExecutionBoundExceeded: block_steps
 ~~~
 
 `llvm.experimental.get.vector.length` chooses a chunk length for fixed-vector
@@ -3311,3 +3362,17 @@ This increment passes 236 distinct targeted Python checks and all 303 browser
 font tests, with no skips. All existing destructor and TLS regressions pass.
 All 303 bundled font/manifest pairs reproduce; the 297 preceding pairs remain
 byte-identical. The complete LLVM and shared-backend suites were not rerun.
+
+Constant queries and side-effect markers add 112 tests for native LLVM scalar/
+aggregate queries, relocation handling, quoted overload/type names, strings,
+normalization-dependent results, internal arguments, poison and contracts,
+pointer authority, bounded marked loops, rejected operand profiles and actual
+Clang builtins. Six new bitcode bundles reproduce their text fonts and manifests.
+Commands, environment, native-linker details and optimization caveats are in
+[constant-queries-validation.json](benchmarks/constant-queries-validation.json).
+
+This increment passes 227 distinct targeted Python checks and all 309 browser
+font tests, with no skips. Existing symbol/layout, validation, expect/probability,
+SSA-copy and pointer-identity regressions pass. All 309 bundled font/manifest
+pairs reproduce; the 303 preceding pairs remain byte-identical. The complete
+LLVM and shared-backend suites were not rerun.

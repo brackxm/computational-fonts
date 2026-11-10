@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if name.startswith('llvm.is.constant.'): return 'constant_query'
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
@@ -266,7 +267,7 @@ def intrinsic_kind(name):
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
     if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
     if name=='llvm.prefetch.p0': return 'prefetch'
-    if name=='llvm.donothing': return 'noop'
+    if name in ('llvm.donothing','llvm.sideeffect'): return 'noop'
     if name=='llvm.threadlocal.address.p0': return 'threadlocal'
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
@@ -497,6 +498,8 @@ class Lowering:
         self.terminators_used = set()
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
+        self.constant_queries = {}
+        self.constant_query_intrinsics = set()
         self.inrange_gep_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
@@ -857,7 +860,7 @@ class Lowering:
     def function_pointer(self, name):
         function = self.functions[name]
         if str(function.type)!='ptr': raise LLVMError('only default-space function addresses are supported')
-        if name.startswith('llvm.') or (function.is_declaration and name not in LIBRARY_SIGNATURES):
+        if function.name.startswith('llvm.') or (function.is_declaration and name not in LIBRARY_SIGNATURES):
             raise LLVMError(f'external/intrinsic function addresses are unsupported: {symbol_spelling(name)}')
         if function.is_declaration: self.check_library_signature(function)
         else: self.check_definition(function)
@@ -1280,7 +1283,7 @@ class Lowering:
                 operands = list(inst.operands)
                 callee_name = (self.symbol_key(operands[-1]) if inst.opcode=='call' and
                                operands[-1].value_kind.name=='function' else '')
-                kind = intrinsic_kind(callee_name)
+                kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
                     if callee_name.startswith('llvm.vp.icmp.') and index==2 and kind=='vp':
                         predicate = re.fullmatch(r'!"(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)"',str(operand))
@@ -1359,7 +1362,7 @@ class Lowering:
                     prefix,parameters,bundles = call_parts(inst)
                     if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
-                    kind = intrinsic_kind(callee_name) if direct else None
+                    kind = intrinsic_kind(callee.name) if direct else None
                     prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror|nofpclass)\b'
                     if re.search(prohibited,syntax_text(prefix+' '+ ' '.join(parameters))):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
@@ -1380,7 +1383,7 @@ class Lowering:
                     declaration = self.function_header(definition)
                     declaration = declaration[:callee_span(declaration)[0]]
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
-                    if callee_name.startswith('llvm.'):
+                    if definition.name.startswith('llvm.'):
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
                         if kind=='ptrmask' and not self.virtual_pointers:
@@ -1392,6 +1395,14 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='constant_query':
+                            value = operands[0]
+                            self.zero(value.type)
+                            # Inspect IR constants, never invocation values or
+                            # our synthetic numeric allocation addresses. Quoted
+                            # byte strings can contain @ without a relocation.
+                            self.constant_queries[inst] = int(value.is_constant and '@' not in mask_strings(str(value)))
+                            self.constant_query_intrinsics.add(definition.name)
                         if kind=='threadlocal':
                             value = operands[0]
                             if value.value_kind.name!='global_variable' or self.symbol_key(value) not in self.thread_local_models:
@@ -1619,7 +1630,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1628,6 +1639,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='constant_query': return args[-1]
         if kind=='vector_length':
             count,factor,scalable = args
             width = max(count.value.width,32)
@@ -3424,7 +3436,7 @@ class Lowering:
 
     def call_function(self, function, args, active, depth):
         name = self.symbol_key(function)
-        if name.startswith('llvm.'): return self.intrinsic(name,args,active)
+        if function.name.startswith('llvm.'): return self.intrinsic(function.name,args,active)
         if function.is_declaration:
             if name in CHECKED_MEMORY: return self.checked_memory(function,args,active)
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
@@ -3445,17 +3457,19 @@ class Lowering:
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op == 'call':
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
+            kind = intrinsic_kind(operands[-1].name) if name else None
             prefix,parameters,bundles = call_parts(inst)
             # Probability is a validated constant hint. It does not enter the
             # glyph representation or add general floating-point support.
-            runtime_operands = operands[:len(parameters)-(1 if intrinsic_kind(name)=='expect_probability' else 0)]
+            runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
-                memory_kind = intrinsic_kind(name)
+                memory_kind = kind
+                if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
@@ -3897,6 +3911,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.terminators_used else {}),
                     **({'ubsantrap_codes':sorted(lowering.ubsantrap_codes)} if lowering.ubsantrap_codes else {}),
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
+                    **({'constant_query_model':'manifest-ir-constants','constant_query_intrinsics':sorted(lowering.constant_query_intrinsics)}
+                       if lowering.constant_query_intrinsics else {}),
                     **({'inrange_gep':'assumption-only'} if lowering.inrange_gep_used else {}),
                     **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
                        if lowering.inert_personality_functions else {}),

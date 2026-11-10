@@ -924,3 +924,26 @@ checks and unobserved stores can fold away, explaining the small scope and
 nested-registration fonts. Capacity/step limits and late TLS registration are
 checked only through the font model. Commands and scope are recorded in
 [thread-destructors-validation.json](thread-destructors-validation.json).
+
+Manifest constant queries and side-effect markers (2026-11-10) add six fonts
+for IR classification, bounded marked loops and Clang `__builtin_constant_p`.
+[Measurements](constant-queries.json) record twenty warmed native HarfBuzz
+samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| constant_flags | 6,760 | 38 | 0.009 |
+| sideeffect_count | 182,808 | 1,333 | 1.573 |
+| sideeffect_spin | 4,524 | 36 | 0.006 |
+| clang_constant_dispatch | 13,048 | 98 | 0.022 |
+| clang_constant_literal | 12,844 | 96 | 0.023 |
+| clang_constant_pointer | 13,048 | 98 | 0.023 |
+
+Native references run actual LLVM queries and finite side-effect loops. Literal
+`undef`/`poison` constants are manifest; surviving SSA values and relocations
+are not. Query classification occurs after optional LLVM normalization and
+before circuit folding, so runtime values cannot choose the result. The Clang
+fixture retains frontend intrinsics with -O1 -Xclang -disable-llvm-passes;
+independent native C uses ordinary -O0/-O1 compilation. Infinite native paths
+are not run. Commands, scope and optimization caveats are recorded in
+[constant-queries-validation.json](constant-queries-validation.json).

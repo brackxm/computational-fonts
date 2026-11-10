@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  constant_flags: [[['42'],'31'],[['0'],'53'],[['4294967295'],'4294967242']],
+  sideeffect_count: [[['7'],'7'],[['0'],'7'],[['4294967295'],'7']],
+  sideeffect_spin: [[['0'],'7']],
+  clang_constant_dispatch: [[['5'],'8'],[['0'],'3'],[['4294967295'],'2']],
+  clang_constant_literal: [[['5'],'47'],[['0'],'42'],[['4294967295'],'41']],
+  clang_constant_pointer: [[['5'],'10'],[['0'],'5'],[['4294967295'],'4']],
   tls_exit_order: [[['3','1'],'10'],[['3','0'],'10'],[['4294967295','1'],'6']],
   tls_finalize_scope: [[['3'],'0'],[['4294967295'],'0'],[['0'],'0']],
   tls_nested_registration: [[['3'],'3'],[['4294967295'],'4294967295']],
@@ -422,6 +428,10 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='cpp_tls_trap') {
       assert.throws(() => font.invoke(['13']), {name:'WasmTrap',message:'explicit_trap'});
       assert.equal(font.invoke(['5']).results[0].unsigned,'6');
+    }
+    if (name==='sideeffect_spin') {
+      assert.throws(() => font.invoke(['1']), {name:'ExecutionBoundExceeded',message:'block_steps'});
+      assert.equal(font.invoke(['0']).results[0].unsigned,'7');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {

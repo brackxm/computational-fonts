@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('constant_flags','constant-queries.ll','constant_flags',(42,),31),
+    ('sideeffect_count','constant-queries.ll','sideeffect_count',(7,),7),
+    ('sideeffect_spin','constant-queries.ll','sideeffect_spin',(0,),7),
+    ('clang_constant_dispatch','clang-constant-queries.ll','constant_dispatch',(5,),8),
+    ('clang_constant_literal','clang-constant-queries.ll','constant_literal',(5,),47),
+    ('clang_constant_pointer','clang-constant-queries.ll','constant_pointer',(5,),10),
     ('tls_exit_order','thread-destructors.ll','tls_exit_order',(3,1),10),
     ('tls_finalize_scope','thread-destructors.ll','tls_finalize_scope',(3,),0),
     ('tls_nested_registration','thread-destructors.ll','tls_nested_registration',(3,),3),
@@ -324,6 +330,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='constant-queries.ll': return Limits(max_steps=10)
     if source in ('thread-destructors.ll','clang-thread-destructors.ll'): return Limits(max_steps=16,max_call_depth=6)
     if source=='vector-length.ll': return Limits(max_steps=4)
     if source in ('clang-new-delete.ll','clang-nothrow-placement.ll'):
