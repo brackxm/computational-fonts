@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-314 executable fonts, paired manifests and benchmark results.
+319 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -234,6 +234,7 @@ tests and further backend work.
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
 | Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
+| Check controls | `llvm.allow.runtime.check` and `llvm.allow.ubsan.check` enable checks; `llvm.experimental.widenable.condition` chooses the default true value |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
@@ -447,6 +448,51 @@ python languages/llvm/run.py /tmp/live.ttf 42 1
 # 49
 python languages/llvm/run.py languages/llvm/fonts/fake_use_aggregate.ttf 42
 # 51
+~~~
+
+Optional check controls use a fixed compiler policy: `llvm.allow.runtime.check`
+and `llvm.allow.ubsan.check` return true, enabling every retained check.
+`llvm.experimental.widenable.condition()` also returns true, LLVM's default
+lowering. The choices are fixed at compilation and do not depend on invocation
+inputs, hotness profiles or sampling. LLVM permits other implementations to
+choose differently; both outcomes must be valid for uses of these intrinsics.
+See LLVM's [runtime-check control](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-allow-runtime-check-intrinsic),
+[UBSan control](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-allow-ubsan-check-intrinsic)
+and [widenable condition](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-widenable-condition-intrinsic).
+
+Runtime-check labels must be metadata strings, including empty strings and
+LLVM byte escapes. They describe the check at compile time and do not become
+glyph values or general runtime metadata support. UBSan kinds must be constant
+i8 values. Standard scalar i1 signatures are checked before optional
+normalization; metadata nodes, value-as-metadata labels, runtime UBSan kinds,
+variadic signatures, indirect intrinsic calls and deoptimization bundles remain
+outside the profile. Widenable conditions allow choosing between valid paths;
+they do not add a deoptimization runtime.
+
+The defined Boolean results have no operand poison or pointer authority.
+Explicit call/result contracts and executed memory/arithmetic operations keep
+their usual checks. Enabling a check can reach existing `llvm.trap` or
+`llvm.ubsantrap` paths, with fresh state on the next shape. A selected infinite
+loop still reports `block_steps`. As elsewhere, optional LLVM optimization may
+refine undefined behavior and remove a failing operation before circuit lowering.
+
+Manifests record `check_control_policy: "enable-checks-widenable-true"` and
+retained `check_control_intrinsics`. `runtime_check_kinds` preserves canonical
+LLVM metadata-string spellings, including `!` and quotes; `ubsan_check_kinds`
+records unsigned kind bytes. These fields appear only when used.
+`check-controls.ll` demonstrates combined control flags, guarded UBSan shifts
+and equivalent fast/slow sums. `check-controls.c` and its Clang text/bitcode
+exercise `__builtin_allow_runtime_check`; `-O1 -Xclang -disable-llvm-passes`
+retains the frontend intrinsic. The [Clang builtin](https://clang.llvm.org/docs/LanguageExtensions.html#builtin-allow-runtime-check)
+also enables all checks by default without hotness/sampling options.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-check-controls.bc \
+  --function allowed_check --optimize -o /tmp/check.ttf
+python languages/llvm/run.py /tmp/check.ttf 5
+# 8
+python languages/llvm/run.py /tmp/check.ttf 8
+# WasmTrap: explicit_trap
 ~~~
 
 `llvm.experimental.get.vector.length` chooses a chunk length for fixed-vector
@@ -3427,3 +3473,20 @@ font tests, with no skips. Existing validation, constant-query and side-effect
 regressions pass. All 314 bundled font/manifest pairs reproduce; the 309
 preceding pairs remain byte-identical. The complete LLVM and shared-backend
 suites were not rerun.
+
+Optional runtime-check controls and widenable conditions add 79 tests covering
+ten check kinds/control combinations, text/bitcode and normalization, metadata
+byte escapes, native default policies, combined flags, equivalent paths,
+guarded UBSan traps and recovery, invalid loads, marked loops, rejected profiles
+and Clang builtins at `-O0`/`-O1`. Five bitcode bundles reproduce their fonts
+and manifests. Native raw-IR references use Clang's -O1 lowering to avoid its
+unprocessed widenable-i1 -O0 backend failure. Commands, environment and
+measurements are in
+[check-controls-validation.json](benchmarks/check-controls-validation.json).
+
+This increment passes 323 distinct targeted Python checks and all 319 browser
+font tests, with no skips. Existing validation, liveness-hint and non-Rust
+termination/identity/hint/sanitizer regressions pass. Native Rust configurations
+are excluded because `rustc` is unavailable. All 319 bundled font/manifest pairs
+reproduce; the 314 preceding pairs remain byte-identical. The complete LLVM
+and shared-backend suites were not rerun.

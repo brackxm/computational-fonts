@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('check_control_flags','check-controls.ll','check_control_flags',(42,),45),
+    ('allowed_ubsan_shift','check-controls.ll','allowed_ubsan_shift',(1,3),8),
+    ('widenable_sum','check-controls.ll','widenable_sum',(42,19),61),
+    ('clang_allowed_check','clang-check-controls.ll','allowed_check',(5,),8),
+    ('clang_allowed_query','clang-check-controls.ll','allowed_query',(5,),6),
     ('fake_use_aggregate','fake-use.ll','fake_use_aggregate',(42,),51),
     ('fake_use_pointer','fake-use.ll','fake_use_pointer',(42,0xffffffff),42),
     ('fake_use_guard','fake-use.ll','fake_use_guard',(42,0),42),

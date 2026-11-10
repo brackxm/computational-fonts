@@ -1,0 +1,82 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "f2bf1b271e6cc7bdcf89ebd21e6aea0d4bccb944",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 -Xclang -disable-llvm-passes preserves __builtin_allow_runtime_check in text/bitcode, with lifetime markers disabled for LLVM 20 compatibility. Checked-in Clang IR uses -O1 -Xclang -disable-llvm-passes -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode. Independent native C uses normal -O0/-O1 compilation.",
+  "native_setup": "Native raw-IR references compile actual control intrinsics with Clang 22 -O1, running the normal check/widenable lowering before x86 code generation. An unlowered widenable i1 causes a Clang 22 -O0 x86 legalization error; native raw-IR helpers therefore use -O1 for both unnormalized/normalized font cases. Independent native C runs -O0/-O1. Default native options enable checks and choose true for widenable conditions. Guarded UBSan trap subprocesses catch synchronous signals and agree with font traps; invalid-contract/profile/load cases and infinite paths run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_check_controls.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 74,
+      "skipped": 0,
+      "seconds": 16.736,
+      "junit": "check-controls-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_check_controls.py -k reproduces_bundled_fonts",
+      "passed": 5,
+      "skipped": 0,
+      "seconds": 1.494,
+      "junit": "check-controls-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_validation.py languages/llvm/tests/test_fake_use.py languages/llvm/tests/test_checks.py -k \"not reproduces_bundled_fonts and not rust\"",
+      "passed": 243,
+      "skipped": 0,
+      "seconds": 181.459,
+      "junit": "check-controls-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 462.021,
+      "junit": "check-controls-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 319,
+      "skipped": 0,
+      "seconds": 2.9127370630000002
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-check-controls.bc --function allowed_check --optimize -o /tmp/check-controls-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/check-controls-cli.ttf 5",
+      "result": 8
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/check_control_flags.ttf 42",
+      "result": 45
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 79,
+  "unique_python_passes": 323,
+  "skipped": 0,
+  "new_fonts": 5,
+  "total_fonts": 319,
+  "preceding_font_manifest_pairs_unchanged": 314,
+  "notes": [
+    "Added llvm.allow.runtime.check, llvm.allow.ubsan.check and llvm.experimental.widenable.condition with a fixed enable-checks-widenable-true policy. No runtime arguments, hotness profiles or random sampling influence the policy. Other native configurations may choose different valid outcomes; tests use documented defaults.",
+    "Runtime check kinds require metadata strings, including empty strings, keyword-like contents, embedded NUL, escaped quotes, backslashes and non-UTF8 bytes. Metadata is validated before optional normalization and never materialized as glyph data. Manifest runtime_check_kinds stores canonical LLVM MDString spellings. Canonical backslashes print as a double backslash, not a hex byte escape.",
+    "UBSan kinds require constant i8 bytes, recorded as unsigned ubsan_check_kinds. All three controls require standard scalar i1 signatures; runtime kind operands, malformed metadata, wrong widths/returns, varargs, unsupported overloads, bundles and indirect intrinsic addresses are rejected. Deoptimization execution is outside the profile.",
+    "The defined true results carry no poison or pointer authority. Call/result contracts and executed memory/arithmetic operations keep existing checks. Optional LLVM normalization may refine undefined behavior and remove invalid operations before lowering. Marked infinite loops keep the block-step budget; native infinite paths are never run.",
+    "New tests cover ten kinds/control combinations, four text/bitcode and normalization configurations, combined flags, equivalent arithmetic paths, guarded native/font UBSan traps and recovery, selected invalid loads, marked loops, invalid profiles, actual Clang builtins at -O0/-O1 and five paired-bitcode reproductions.",
+    "Selected existing validation, liveness-hint and non-Rust termination/identity/hint/sanitizer regressions pass. Native Rust configurations are excluded because rustc is unavailable. No selected checks skip; the complete LLVM and shared-backend suites were not rerun.",
+    "All 319 text fixtures reproduce fonts and manifests; all 319 browser tests pass including UBSan and ordinary trap recovery. The 314 preceding font/manifest pairs remain byte-identical. Both new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in check-controls.json."
+  ]
+}

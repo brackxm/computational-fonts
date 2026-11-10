@@ -240,6 +240,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
@@ -505,6 +506,9 @@ class Lowering:
         self.passthrough_intrinsics = set()
         self.constant_queries = {}
         self.constant_query_intrinsics = set()
+        self.check_control_intrinsics = set()
+        self.runtime_check_kinds = set()
+        self.ubsan_check_kinds = set()
         self.inrange_gep_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
@@ -1290,6 +1294,10 @@ class Lowering:
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
+                    if kind=='check_control' and operands[-1].name=='llvm.allow.runtime.check' and index==0:
+                        if not re.fullmatch(r'!"(?:[^"\\]|\\(?:[0-9A-Fa-f]{2}|\\))*"',str(operand)):
+                            raise LLVMError('allow.runtime.check requires a metadata string')
+                        continue  # A compile-time check label, never a glyph value.
                     if callee_name.startswith('llvm.vp.icmp.') and index==2 and kind=='vp':
                         predicate = re.fullmatch(r'!"(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)"',str(operand))
                         if not predicate: raise LLVMError('vp.icmp requires a constant integer comparison metadata string')
@@ -1400,6 +1408,22 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='check_control':
+                            expected = {'llvm.allow.runtime.check':('metadata',),
+                                        'llvm.allow.ubsan.check':('i8',),
+                                        'llvm.experimental.widenable.condition':()}[definition.name]
+                            typ = definition.global_value_type
+                            if (str(inst.type)!='i1' or str(typ.get_function_return())!='i1' or
+                                    typ.is_function_vararg or tuple(map(str,typ.get_function_parameters()))!=expected or
+                                    len(parameters)!=len(expected) or len(operands)!=len(expected)+1):
+                                raise LLVMError('check-control intrinsics require their standard i1 signatures')
+                            self.check_control_intrinsics.add(definition.name)
+                            if definition.name=='llvm.allow.runtime.check':
+                                self.runtime_check_kinds.add(str(operands[0]))
+                            if definition.name=='llvm.allow.ubsan.check':
+                                if operands[0].value_kind.name!='constant_int':
+                                    raise LLVMError('allow.ubsan.check requires a constant i8 kind')
+                                self.ubsan_check_kinds.add(operands[0].get_constant_value())
                         if definition.name=='llvm.fake.use':
                             typ = definition.global_value_type
                             if (str(inst.type)!='void' or str(typ.get_function_return())!='void' or
@@ -1644,7 +1668,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1653,6 +1677,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='check_control': return Scalar(c.const(1,1))
         if kind=='constant_query': return args[-1]
         if kind=='vector_length':
             count,factor,scalable = args
@@ -3476,6 +3501,7 @@ class Lowering:
             # Probability is a validated constant hint. It does not enter the
             # glyph representation or add general floating-point support.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
+            if name=='llvm.allow.runtime.check': runtime_operands = ()
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -3927,6 +3953,10 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
                     **({'constant_query_model':'manifest-ir-constants','constant_query_intrinsics':sorted(lowering.constant_query_intrinsics)}
                        if lowering.constant_query_intrinsics else {}),
+                    **({'check_control_policy':'enable-checks-widenable-true',
+                        'check_control_intrinsics':sorted(lowering.check_control_intrinsics)} if lowering.check_control_intrinsics else {}),
+                    **({'runtime_check_kinds':sorted(lowering.runtime_check_kinds)} if lowering.runtime_check_kinds else {}),
+                    **({'ubsan_check_kinds':sorted(lowering.ubsan_check_kinds)} if lowering.ubsan_check_kinds else {}),
                     **({'inrange_gep':'assumption-only'} if lowering.inrange_gep_used else {}),
                     **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
                        if lowering.inert_personality_functions else {}),

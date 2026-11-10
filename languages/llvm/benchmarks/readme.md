@@ -969,3 +969,25 @@ Malformed signatures, unsupported types, contract violations, invalid loads and
 infinite paths run only through compiler/font checks. The hint emits no data
 operation; argument expressions and explicit contracts retain their checks.
 Commands and scope are recorded in [fake-use-validation.json](fake-use-validation.json).
+
+Optional check controls and widenable conditions (2026-11-10) add five fonts
+for policy flags, guarded UBSan shifts, equivalent arithmetic paths and actual
+Clang `__builtin_allow_runtime_check` output. [Measurements](check-controls.json)
+record twenty warmed native HarfBuzz samples per font on Linux x86-64,
+Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| check_control_flags | 6,636 | 37 | 0.008 |
+| allowed_ubsan_shift | 43,416 | 259 | 0.133 |
+| widenable_sum | 14,640 | 98 | 0.036 |
+| clang_allowed_check | 28,964 | 197 | 0.063 |
+| clang_allowed_query | 12,916 | 98 | 0.022 |
+
+The font enables optional runtime/UBSan checks and uses the default true
+widenable condition. Native raw-IR references run Clang's -O1 pipeline so its
+check/widenable lowering runs before x86 code generation: Clang 22's -O0
+backend cannot legalize an unlowered widenable i1. Independent C references
+also run at -O0/-O1. Native guarded-trap subprocesses and fonts agree and
+recover on fresh invocation. Commands and scope are recorded in
+[check-controls-validation.json](check-controls-validation.json).

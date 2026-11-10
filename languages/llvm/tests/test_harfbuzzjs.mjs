@@ -10,6 +10,11 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  check_control_flags: [[['42'],'45'],[['0'],'7'],[['4294967295'],'4294967288']],
+  allowed_ubsan_shift: [[['1','3'],'8'],[['42','0'],'42'],[['3','31'],'2147483648']],
+  widenable_sum: [[['42','19'],'61'],[['4294967295','1'],'0'],[['0','0'],'0']],
+  clang_allowed_check: [[['5'],'8'],[['0'],'3'],[['7'],'10']],
+  clang_allowed_query: [[['5'],'6'],[['0'],'1'],[['4294967295'],'0']],
   fake_use_aggregate: [[['42'],'51'],[['0'],'9'],[['4294967295'],'8']],
   fake_use_pointer: [[['42','4294967295'],'42'],[['19','2'],'19'],[['0','0'],'0']],
   fake_use_guard: [[['42','0'],'42'],[['19','0'],'19']],
@@ -441,6 +446,18 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='fake_use_guard') {
       assert.throws(() => font.invoke(['42','1']), {name:'WasmTrap',message:'undefined_behavior'});
       assert.equal(font.invoke(['19','0']).results[0].unsigned,'19');
+    }
+    if (name==='allowed_ubsan_shift') {
+      for (const shift of ['32','255','4294967295']) {
+        assert.throws(() => font.invoke(['1',shift]), {name:'WasmTrap',message:'ubsantrap'});
+      }
+      assert.equal(font.invoke(['1','3']).results[0].unsigned,'8');
+    }
+    if (name==='clang_allowed_check') {
+      for (const x of ['8','255','4294967295']) {
+        assert.throws(() => font.invoke([x]), {name:'WasmTrap',message:'explicit_trap'});
+      }
+      assert.equal(font.invoke(['5']).results[0].unsigned,'8');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {
