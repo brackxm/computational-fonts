@@ -1,0 +1,791 @@
+{
+  "abi": "wasm-gsub-registers-v1",
+  "parameter_types": [
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3",
+    "i3"
+  ],
+  "result_types": [
+    "i3",
+    "i3",
+    "i3"
+  ],
+  "tape": [
+    {
+      "wire": 0,
+      "kind": "constant",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 2,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 3,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 4,
+      "kind": "argument",
+      "argument": 0,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 5,
+      "kind": "argument",
+      "argument": 1,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 6,
+      "kind": "argument",
+      "argument": 1,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 7,
+      "kind": "argument",
+      "argument": 1,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 8,
+      "kind": "argument",
+      "argument": 2,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 9,
+      "kind": "argument",
+      "argument": 2,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 10,
+      "kind": "argument",
+      "argument": 2,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 11,
+      "kind": "argument",
+      "argument": 3,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 12,
+      "kind": "argument",
+      "argument": 3,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 13,
+      "kind": "argument",
+      "argument": 3,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 14,
+      "kind": "argument",
+      "argument": 4,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 15,
+      "kind": "argument",
+      "argument": 4,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 16,
+      "kind": "argument",
+      "argument": 4,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 17,
+      "kind": "argument",
+      "argument": 5,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 18,
+      "kind": "argument",
+      "argument": 5,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 19,
+      "kind": "argument",
+      "argument": 5,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 20,
+      "kind": "argument",
+      "argument": 6,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 21,
+      "kind": "argument",
+      "argument": 6,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 22,
+      "kind": "argument",
+      "argument": 6,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 23,
+      "kind": "argument",
+      "argument": 7,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 24,
+      "kind": "argument",
+      "argument": 7,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 25,
+      "kind": "argument",
+      "argument": 7,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 26,
+      "kind": "argument",
+      "argument": 8,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 27,
+      "kind": "argument",
+      "argument": 8,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 28,
+      "kind": "argument",
+      "argument": 8,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 29,
+      "kind": "argument",
+      "argument": 9,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 30,
+      "kind": "argument",
+      "argument": 9,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 31,
+      "kind": "argument",
+      "argument": 9,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 32,
+      "kind": "argument",
+      "argument": 10,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 33,
+      "kind": "argument",
+      "argument": 10,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 34,
+      "kind": "argument",
+      "argument": 10,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 35,
+      "kind": "argument",
+      "argument": 11,
+      "bit": 0,
+      "constant": 0
+    },
+    {
+      "wire": 36,
+      "kind": "argument",
+      "argument": 11,
+      "bit": 1,
+      "constant": 0
+    },
+    {
+      "wire": 37,
+      "kind": "argument",
+      "argument": 11,
+      "bit": 2,
+      "constant": 0
+    },
+    {
+      "wire": 38,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 39,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 40,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 41,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 42,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 44,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 45,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 46,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 47,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 48,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 50,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 51,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 52,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 53,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 54,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 56,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 57,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 58,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 59,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 60,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 62,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 63,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 64,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 65,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 66,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 68,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 69,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 70,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 71,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 72,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 74,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 75,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 76,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 77,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 78,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 80,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 81,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 82,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 83,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 84,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 86,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 87,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 88,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 89,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 90,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 92,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 93,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 94,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 95,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 96,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 97,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 98,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 99,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 100,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 101,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    },
+    {
+      "wire": 102,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
+    }
+  ],
+  "results": [
+    [
+      92,
+      93,
+      94
+    ],
+    [
+      95,
+      96,
+      97
+    ],
+    [
+      98,
+      99,
+      100
+    ]
+  ],
+  "flags": {
+    "limit.block_steps": 101,
+    "trap.poison_result": 102
+  },
+  "metrics": {
+    "wires": 93,
+    "gates": 56,
+    "glyphs": 244,
+    "lookups": 39,
+    "font_bytes": 9324,
+    "gate_groups": 37,
+    "lookup_batch_size": 1,
+    "unpacked_gate_groups": 37,
+    "class_singleton_groups": 37,
+    "gate_subtables": 37,
+    "coalesced_gate_groups": 0
+  },
+  "font_sha256": "340519caed44d578b05950de7499cc2db56839909d8623709ed830c441616aa4",
+  "language": "llvm",
+  "llvm_subset": "bounded-integer-v1",
+  "function": "partial_wrap",
+  "parameters": [
+    "start.0",
+    "start.1",
+    "start.2",
+    "values.0",
+    "values.1",
+    "values.2",
+    "values.3",
+    "values.4",
+    "values.5",
+    "values.6",
+    "values.7",
+    "values.8"
+  ],
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "optimized": false,
+  "limits": {
+    "max_steps": 32,
+    "max_call_depth": 3,
+    "max_memory_bytes": 64,
+    "max_dynamic_alloca_bytes": 16,
+    "max_gates": 24000,
+    "max_lowered_instructions": 20000,
+    "max_indirect_targets": 16,
+    "max_initializers": 32
+  },
+  "lowered_instructions": 11,
+  "entry_abi": {
+    "vector_parameters": [
+      {
+        "parameter": 0,
+        "name": "start",
+        "type": "<3 x i3>",
+        "arguments": [
+          0,
+          1,
+          2
+        ],
+        "order": "lane-first"
+      },
+      {
+        "parameter": 1,
+        "name": "values",
+        "type": "<9 x i3>",
+        "arguments": [
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "order": "lane-first"
+      }
+    ],
+    "vector_results": [
+      {
+        "type": "<3 x i3>",
+        "path": [],
+        "results": [
+          0,
+          1,
+          2
+        ],
+        "order": "lane-first"
+      }
+    ]
+  },
+  "partial_reduction_intrinsics": [
+    "llvm.experimental.vector.partial.reduce.add.v3i3.v9i3"
+  ]
+}

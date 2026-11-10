@@ -857,3 +857,25 @@ Native references instead compare integer vectors, pack active nonzero bits,
 apply scalar `cttz` and clamp to EVL. Independent Clang C checks at -O0/-O1 also
 run natively and as fonts. Undefined cases are tested only through the circuit
 and fonts. Commands and validation are in [vp-search-validation.json](vp-search-validation.json).
+
+Integer partial vector reduction (2026-11-10) adds six fonts for interleaved
+accumulation groups, three-bit wrapping, 65-bit results, isolated poison,
+virtual pointer transport and an independent Clang scalar reference.
+[Measurements](partial-reduction.json) record twenty warmed native HarfBuzz
+samples per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| partial_sum | 43,280 | 318 | 0.240 |
+| partial_wrap | 9,324 | 56 | 0.017 |
+| partial_wide | 86,376 | 648 | 0.915 |
+| partial_poison_lane | 19,440 | 158 | 0.039 |
+| partial_pointer | 30,092 | 181 | 0.073 |
+| clang_partial_reference | 44,412 | 319 | 0.245 |
+
+The native reference executes the actual LLVM 20 partial-reduction intrinsic
+at all tested widths and shapes. A scalar C accumulation/checksum provides a
+second oracle at -O0/-O1 and is also compiled into fonts. Poison, unsupported
+shapes, memory faults and resource limits run only through verification and
+the circuit/font checks. Commands and scope are recorded in
+[partial-reduction-validation.json](partial-reduction-validation.json).

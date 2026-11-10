@@ -1,0 +1,82 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "c1a7022cfcc669e1109e2704a18784b32d513d4c",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 text/bitcode, with lifetime markers disabled for LLVM 20 compatibility. Independent scalar partial sums and an XOR checksum run as native C and as fonts. The checked-in Clang scalar fixture uses -O1 -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Actual LLVM 20.1.8 experimental.vector.partial.reduce.add intrinsics run through native ABI-independent register-array shims. All tested shapes, including non-power-of-two lane groups, i1/i3/i8/i33/i65/i128 elements and wide outputs, use the real intrinsic without a substitute lowering. Independent Clang C scalar checks provide a second oracle. Native execution uses only well-defined cases; poison, invalid shapes, invalid pointer accesses and resource limits run through verification/circuits/fonts. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_partial_reduction.py -x",
+      "passed": 123,
+      "skipped": 0,
+      "seconds": 209.036,
+      "junit": "partial-reduction.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_vectors.py::test_integer_reductions_native languages/llvm/tests/test_vectors.py::test_vector_conversions_native languages/llvm/tests/test_vectors.py::test_vector_range_contracts_are_per_lane languages/llvm/tests/test_vector_structure.py::test_structure_keeps_lane_poison_local languages/llvm/tests/test_vector_structure.py::test_pointer_structure_memory_and_indirect_calls_native languages/llvm/tests/test_validation.py",
+      "passed": 73,
+      "skipped": 0,
+      "seconds": 80.998,
+      "junit": "partial-reduction-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 460.425,
+      "junit": "partial-reduction-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 292,
+      "skipped": 0,
+      "seconds": 2.507909523
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/partial-reduction.bc --function partial_wide --optimize -o /tmp/partial-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/partial-cli.ttf 18446744073709551615 0 0 1 1 0 0 1 0 0 1 0",
+      "result": [
+        0,
+        1,
+        1,
+        0
+      ]
+    },
+    {
+      "command": "python languages/llvm/run.py languages/llvm/fonts/partial_sum.ttf 100 200 1 2 4 8",
+      "result": [
+        105,
+        210
+      ]
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 123,
+  "unique_python_passes": 197,
+  "skipped": 0,
+  "new_fonts": 6,
+  "total_fonts": 292,
+  "preceding_font_manifest_pairs_unchanged": 286,
+  "notes": [
+    "Added llvm.experimental.vector.partial.reduce.add.vNiW.vMiW with 1-16 fixed integer lanes per vector and i1-i128 elements. The accumulator and result types match; source elements have the same width, and its lane count is a positive multiple of the result count. Equal counts perform elementwise addition. Floating, pointer and scalable vectors remain unsupported.",
+    "For N result lanes, output i is accumulator[i] plus source[i], source[i+N], source[i+2N], and so on, wrapping at the integer width. This matches native LLVM subvector folding; it is not an adjacent-pair reduction. Source lengths nine and sixteen exercise non-power-of-two and maximal groups.",
+    "Each output carries poison and virtual pointer authority only from its own accumulator and contributing source lanes. Used overloads appear in partial_reduction_intrinsics metadata. Scalar expansion charges one lowered addition per source lane and retains the existing gate/lane/glyph budgets. Validation precedes optional normalization, and the shared runtime/entry ABI is unchanged.",
+    "The new tests cover native differential arithmetic across six element widths and six lane/factor combinations, text/bitcode with optional normalization, zero/all-ones/random inputs, wrapping, source/accumulator poison isolation, freeze and unused poison, guarded call-site noundef, positive pointer authority from either operand, rejection of authority borrowed from unrelated lanes, bad shapes/types, resource budgets, independent Clang scalar references and six paired bitcode font reproductions.",
+    "Selected existing integer reduction, conversion, range-contract, structural poison and pointer-memory/indirect-call tests pass, along with all validation regressions. The complete LLVM, VP, and shared-backend test suites were not rerun for this increment. No tests in this selection skip.",
+    "All 292 text fixtures reproduce fonts and manifests; all 292 browser tests pass, including checked pointer faults followed by fresh valid results. The 286 preceding font/manifest pairs are byte-identical. The three new .ll/.bc pairs match canonical IR except ModuleID comments. Twenty warmed native shaping samples per new font are recorded in partial-reduction.json."
+  ]
+}

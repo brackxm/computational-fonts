@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('partial_sum','partial-reduction.ll','partial_sum',(100,200,1,2,4,8),(105,210)),
+    ('partial_wrap','partial-reduction.ll','partial_wrap',(7,1,2,1,1,1,1,1,1,1,1,1),(2,4,5)),
+    ('partial_wide','partial-reduction.ll','partial_wide',(18446744073709551615,0,0,1,1,0,0,1,0,0,1,0),(0,1,1,0)),
+    ('partial_poison_lane','partial-reduction.ll','partial_poison_lane',(42,),52),
+    ('partial_pointer','partial-reduction-addresses.ll','partial_pointer',(42,19,1),19),
+    ('clang_partial_reference','clang-partial-reduction-reference.ll','partial_reference',(100,200,1,2,4,8),187),
     ('vp_search_first','vp-search.ll','vp_search_first',(7,5,9,0,6,4),1),
     ('vp_search_wide','vp-search.ll','vp_search_wide',(0,0,0,1,7,0,6,3),(1,0)),
     ('vp_search_poison_tail','vp-search.ll','vp_search_poison_tail',(7,15,1),0),
@@ -316,7 +322,7 @@ def demo_limits(source):
 
 def demo_options(source):
     return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll') else 'opaque'}
+            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll') else 'opaque'}
 
 
 def main():

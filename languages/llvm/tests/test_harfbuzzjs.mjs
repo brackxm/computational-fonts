@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  partial_sum: [[['100','200','1','2','4','8'],['105','210']],[['4294967295','0','1','2','0','3'],['0','5']]],
+  partial_wrap: [[['7','1','2','1','1','1','1','1','1','1','1','1'],['2','4','5']]],
+  partial_wide: [[['18446744073709551615','0','0','1','1','0','0','1','0','0','1','0'],['0','1','1','0']]],
+  partial_poison_lane: [[['42'],'52'],[['4294967295'],'9']],
+  partial_pointer: [[['42','19','0'],'42'],[['42','19','1'],'19']],
+  clang_partial_reference: [[['100','200','1','2','4','8'],'187'],[['4294967295','0','1','2','0','3'],'5']],
   vp_search_first: [[['7','5','9','0','6','4'],'1'],[['7','5','9','0','4','4'],'2'],[['7','5','9','0','4','2'],'2'],[['7','5','9','0','15','0'],'0']],
   vp_search_wide: [[['0','0','0','1','7','0','6','3'],['1','0']],[['0','0','0','1','7','0','4','3'],['2','0']],[['0','0','0','1','7','0','4','2'],['2','0']]],
   vp_search_poison_tail: [[['7','15','1'],'0'],[['7','5','4'],'0'],[['0','5','4'],'4'],[['7','0','0'],'0']],
@@ -397,6 +403,10 @@ for (const [name, inputs] of Object.entries(cases)) {
     if (name==='vp_search_first') {
       assert.throws(() => font.invoke(['7','5','9','0','15','5']), {name:'WasmTrap',message:'undefined_behavior'});
       assert.equal(font.invoke(['7','5','9','0','6','4']).results[0].unsigned,'1');
+    }
+    if (name==='partial_pointer') {
+      assert.throws(() => font.invoke(['42','19','2']), {name:'WasmTrap',message:'invalid_memory'});
+      assert.equal(font.invoke(['42','19','0']).results[0].unsigned,'42');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {

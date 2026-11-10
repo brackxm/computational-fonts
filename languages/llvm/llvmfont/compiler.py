@@ -235,6 +235,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
@@ -495,6 +496,7 @@ class Lowering:
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
         self.vector_search_intrinsics = set()
+        self.partial_reduction_intrinsics = set()
         self.matrix_intrinsics = set()
         self.matrix_memory_alignments = {}
         self.histogram_intrinsics = set()
@@ -1401,6 +1403,9 @@ class Lowering:
                             self.check_vector_search(inst,callee_name,operands)
                             self.vector_search_intrinsics.add(callee_name)
                             if kind=='vp_search': self.vp_intrinsics.add(callee_name)
+                        if kind=='partial_reduction':
+                            self.check_partial_reduction(inst,operands)
+                            self.partial_reduction_intrinsics.add(callee_name)
                         if kind=='matrix':
                             self.check_matrix(inst,callee_name,operands)
                             self.matrix_intrinsics.add(callee_name)
@@ -1596,7 +1601,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vp_search','vector_shape','vector_search','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
@@ -1607,6 +1612,7 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='partial_reduction': return self.partial_reduction(args,active)
         if kind=='vp_search': return self.vp_search(name,args,active)
         if kind=='histogram': return self.histogram(args,active)
         if kind=='matrix_memory': return self.matrix_memory(name,args,active)
@@ -1957,6 +1963,26 @@ class Lowering:
                     value = self.binary(None,value,product,active,opcode='add')
                 result.append(value)
         return self.add_poison(tuple(result),poison)
+
+    def check_partial_reduction(self, inst, operands):
+        result = vector_elements(inst.type)
+        accumulator,values = [vector_elements(value.type) for value in operands[:2]]
+        for elements in (result,accumulator,values): integer_width(elements[0])
+        if str(inst.type)!=str(operands[0].type) or str(result[0])!=str(values[0]):
+            raise LLVMError('partial reduction requires matching accumulator/result types and integer elements')
+        if len(values)%len(result):
+            raise LLVMError('partial reduction source length must be a positive multiple of result length')
+
+    def partial_reduction(self, args, active):
+        accumulator,values = args
+        self.lowered += len(values)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        result = []
+        for i,value in enumerate(accumulator):
+            for addend in values[i::len(accumulator)]:
+                value = self.binary(None,value,addend,active,opcode='add')
+            result.append(value)
+        return tuple(result)
 
     def check_vector_search(self, inst, name, operands):
         elements = vector_elements(operands[0].type)
@@ -3842,6 +3868,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.vector_structure_intrinsics else {}),
                     **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
                        if lowering.vector_search_intrinsics else {}),
+                    **({'partial_reduction_intrinsics':sorted(lowering.partial_reduction_intrinsics)}
+                       if lowering.partial_reduction_intrinsics else {}),
                     **({'matrix_intrinsics':sorted(lowering.matrix_intrinsics)} if lowering.matrix_intrinsics else {}),
                     **({'histogram_intrinsics':sorted(lowering.histogram_intrinsics)} if lowering.histogram_intrinsics else {}),
                     **({'vp_intrinsics':sorted(lowering.vp_intrinsics)} if lowering.vp_intrinsics else {}),

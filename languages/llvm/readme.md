@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-286 executable fonts, paired manifests and benchmark results.
+292 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -223,6 +223,7 @@ tests and further backend work.
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
+| Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
 | Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
@@ -357,6 +358,46 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_padded_load.ttf 1
 # 230
 python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.ttf 1 2 3 4 5 6
 # 1286
+~~~
+
+`llvm.experimental.vector.partial.reduce.add` folds a vector into a smaller
+accumulator vector. Both inputs have the same integer element type, and the
+result matches the accumulator type. Each vector has 1–16 fixed lanes; the
+source length must be a positive integer multiple of the result length.
+Equal lengths are allowed and perform ordinary elementwise addition.
+
+For N result lanes, output lane i is `start[i] + values[i] + values[i+N] + …`,
+wrapping at the element width. A two-lane accumulator `[100,200]` with source
+`[1,2,4,8]` produces `[105,210]`. Groups follow original lane positions rather
+than adjacent pairs. Non-power-of-two groups, including three result lanes and
+nine source lanes, work at every supported element width from i1 through i128.
+The external ABI remains scalar lane registers, with low/high registers for
+elements wider than 64 bits.
+
+Poison and virtual pointer authority stay local to each output's accumulator
+and contributing source lanes. An unrelated poisoned lane does not taint a
+selected result. Unused poison is allowed, and `freeze` uses the existing
+fixed-zero refinement. Call-site `noundef` promises still apply to complete
+vector operands. Scalar additions count toward `max_lowered_instructions`;
+ordinary lane, gate and glyph limits also apply. Used overloads appear in
+`partial_reduction_intrinsics`. Shapes are checked before optional LLVM
+normalization. Floating-point, pointer and scalable vectors remain outside
+this profile.
+
+This uses LLVM 20's [experimental partial reduction intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vector-partial-reduce-add-intrinsic).
+Native differential tests execute the actual LLVM intrinsic, including odd
+widths, non-power-of-two groups and wide results. `partial-reduction.ll` and
+`partial-reduction-addresses.ll` have paired bitcode and executable fonts;
+`partial-reduction-reference.c` supplies independent scalar C checks compiled
+and executed both natively and as fonts.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/partial_sum.ttf 100 200 1 2 4 8
+# 105 210
+python languages/llvm/run.py languages/llvm/fonts/partial_poison_lane.ttf 42
+# 52
+python languages/llvm/run.py languages/llvm/fonts/partial_pointer.ttf 42 19 1
+# 19
 ~~~
 
 Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
@@ -3134,3 +3175,19 @@ font tests. Four existing Rust frontend configurations skip because `rustc` is
 unavailable. Existing vector-search, VP and validation regressions pass. All
 286 bundled font/manifest pairs reproduce; the 282 preceding pairs remain
 byte-identical. The full LLVM and shared-backend suites were not rerun.
+
+Integer partial reductions add 123 tests covering native LLVM arithmetic at
+six widths and six lane/factor combinations, text/bitcode and optional
+normalization, wrapping, per-output poison, freeze/unused values, guarded
+`noundef` contracts, isolated pointer authority, malformed shapes and resource
+budgets. Independent Clang scalar references at `-O0`/`-O1` agree with both the
+intrinsic and scalar fonts. Six new font bundles reproduce from paired bitcode.
+Commands, environment and measurements are in
+[partial-reduction-validation.json](benchmarks/partial-reduction-validation.json).
+
+This increment passes 197 distinct targeted Python checks and all 292 browser
+font tests, with no skips. Selected existing reduction, conversion, range,
+structural-poison and pointer-memory/indirect-call regressions pass, along with
+all validation tests. All 292 bundled font/manifest pairs reproduce; the 286
+preceding pairs remain byte-identical. The complete LLVM, VP and shared-backend
+suites were not rerun.
