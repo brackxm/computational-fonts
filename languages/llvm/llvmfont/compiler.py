@@ -530,6 +530,7 @@ class Lowering:
         self.readonly = set()
         self.alive = {}
         self.lifetime_allocas = set()
+        self.dynamic_lifetime_used = False
         self.alloca_sizes = {}
         self.next_object = 1
         self.lowered = 0
@@ -1508,12 +1509,13 @@ class Lowering:
                         if kind=='lifetime':
                             root = self.lifetime_root(operands[1],instruction_map)
                             if root is None: raise LLVMError('lifetime markers require a local alloca base (or all-zero GEP)')
-                            if root not in static_allocas:
-                                raise LLVMError('lifetime markers require constant entry-block allocas')
                             size = operands[0]
-                            if size.value_kind.name!='constant_int' or size.get_constant_value() not in (
-                                    (1<<64)-1,self.allocation_size(root)):
+                            count = list(root.operands)[0]
+                            lifetime_sizes = {(1<<64)-1}
+                            if count.value_kind.name=='constant_int': lifetime_sizes.add(self.allocation_size(root))
+                            if size.value_kind.name!='constant_int' or size.get_constant_value() not in lifetime_sizes:
                                 raise LLVMError('lifetime markers require the complete allocation size or -1')
+                            if root not in static_allocas: self.dynamic_lifetime_used = True
                             if '.start.' in callee_name: self.lifetime_allocas.add(root)
                     elif definition.is_declaration and callee_name in LIBRARY_SIGNATURES:
                         self.check_library_call(inst,definition)
@@ -2976,7 +2978,7 @@ class Lowering:
                      if allowed<(1<<count.value.width) else 0)
         self.flag('limit.dynamic_alloca_bytes',too_large,active)
         self.flag('trap.undefined_behavior',count.poison,active)
-        pointer = self.allocate_bytes(capacity,active)
+        pointer = self.allocate_bytes(capacity,0 if inst in self.lifetime_allocas else active)
         identity = c.known(pointer.object)
         self.object_sizes[identity] = c.mul(self.resize(count.value,64),c.const(stride,64))
         self.stack_live[identity] = active
@@ -3133,19 +3135,32 @@ class Lowering:
 
     def lifetime(self, name, args, active):
         c = self.c
-        pointer = args[1]
-        identity = c.known(pointer.object)
-        if identity not in self.alive or c.known(pointer.offset)!=0:
-            raise LLVMError('lifetime markers require a proven local allocation base')
-        if pointer.poison!=0: raise LLVMError('poison lifetime pointers are unsupported')
-        alive = self.alive[identity]
-        if '.start.' in name:
-            # LLVM 20: restarting a dead object gives undef bytes; starting an
-            # already-live object poisons its contents. Refine undef to zero.
-            self.memory[identity] = [self.mux(active,Scalar(c.const(0,8),alive),cell)
-                                     for cell in self.memory[identity]]
-            self.alive[identity] = c.MUX(active,1,alive)
-        else: self.alive[identity] = c.MUX(active,0,alive)
+        size,pointer = args
+        # A loop/branch can select among the fresh allocation identities
+        # produced by bounded unrolling. Validation proves the local alloca
+        # root; runtime predicates select its currently reserved instance.
+        poison = c.OR(size.poison,pointer.poison)
+        if poison!=0: self.flag('trap.unsupported_poison_lifetime',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        base = c.NOT(c.nonzero(pointer.offset))
+        valid = 0
+        for identity in self.frames[-1]:
+            hit = c.AND(base,c.eq(pointer.object,c.const(identity,32)))
+            hit = c.AND(hit,self.stack_live[identity])
+            valid = c.OR(valid,hit)
+            if hit==0: continue
+            enabled = c.AND(active,hit)
+            alive = self.alive[identity]
+            if '.start.' in name:
+                # LLVM 20: restarting a dead object gives undef bytes;
+                # starting a live object poisons its contents.
+                self.memory[identity] = [self.mux(enabled,Scalar(c.const(0,8),alive),cell)
+                                         for cell in self.memory[identity]]
+                self.alive[identity] = c.MUX(enabled,1,alive)
+            else: self.alive[identity] = c.MUX(enabled,0,alive)
+        # lifetime.start cannot recreate storage released by stackrestore.
+        invalid = c.NOT(valid)
+        if invalid!=0: self.flag('trap.invalid_memory',invalid,active)
         return ()
 
     def check_atomic_memory(self, inst, name, operands, definition):
@@ -3957,6 +3972,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                         'check_control_intrinsics':sorted(lowering.check_control_intrinsics)} if lowering.check_control_intrinsics else {}),
                     **({'runtime_check_kinds':sorted(lowering.runtime_check_kinds)} if lowering.runtime_check_kinds else {}),
                     **({'ubsan_check_kinds':sorted(lowering.ubsan_check_kinds)} if lowering.ubsan_check_kinds else {}),
+                    **({'dynamic_lifetime_model':'whole-object-bounded-stack-v1'} if lowering.dynamic_lifetime_used else {}),
                     **({'inrange_gep':'assumption-only'} if lowering.inrange_gep_used else {}),
                     **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
                        if lowering.inert_personality_functions else {}),

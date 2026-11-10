@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('dynamic_lifetime_last','dynamic-lifetimes.ll','dynamic_lifetime_last',(3,42),46),
+    ('branch_lifetime','dynamic-lifetimes.ll','branch_lifetime',(42,1),42),
+    ('loop_lifetime_sum','dynamic-lifetimes.ll','loop_lifetime_sum',(10,3),46),
+    ('dynamic_lifetime_access','dynamic-lifetimes.ll','dynamic_lifetime_access',(4,42,0),42),
+    ('clang_lifetime_last_reference','clang-dynamic-lifetimes-reference.ll','lifetime_last_reference',(3,42),46),
+    ('clang_lifetime_loop_reference','clang-dynamic-lifetimes-reference.ll','lifetime_loop_reference',(10,3),46),
     ('check_control_flags','check-controls.ll','check_control_flags',(42,),45),
     ('allowed_ubsan_shift','check-controls.ll','allowed_ubsan_shift',(1,3),8),
     ('widenable_sum','check-controls.ll','widenable_sum',(42,19),61),
@@ -340,6 +346,8 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='dynamic-lifetimes.ll': return Limits(max_steps=6)
+    if source=='clang-dynamic-lifetimes-reference.ll': return Limits(max_steps=7)
     if source=='constant-queries.ll': return Limits(max_steps=10)
     if source in ('thread-destructors.ll','clang-thread-destructors.ll'): return Limits(max_steps=16,max_call_depth=6)
     if source=='vector-length.ll': return Limits(max_steps=4)

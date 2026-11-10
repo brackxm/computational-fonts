@@ -1,0 +1,175 @@
+{
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "dynamic_lifetime_last",
+      "source": "dynamic-lifetimes.ll",
+      "function": "dynamic_lifetime_last",
+      "inputs": [
+        3,
+        42
+      ],
+      "result": 46,
+      "compile_seconds": 0.8514943670015782,
+      "harfbuzz_median_seconds": 0.0002894005010602996,
+      "invoke_median_seconds": 0.0008103630025289021,
+      "iterations": 20,
+      "metrics": {
+        "wires": 550,
+        "gates": 485,
+        "glyphs": 1587,
+        "lookups": 451,
+        "font_bytes": 74576,
+        "gate_groups": 449,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 449,
+        "class_singleton_groups": 449,
+        "gate_subtables": 449,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "branch_lifetime",
+      "source": "dynamic-lifetimes.ll",
+      "function": "branch_lifetime",
+      "inputs": [
+        42,
+        1
+      ],
+      "result": 42,
+      "compile_seconds": 0.33087617899582256,
+      "harfbuzz_median_seconds": 4.654799704439938e-05,
+      "invoke_median_seconds": 0.00022019549942342564,
+      "iterations": 20,
+      "metrics": {
+        "wires": 178,
+        "gates": 144,
+        "glyphs": 502,
+        "lookups": 144,
+        "font_bytes": 22628,
+        "gate_groups": 142,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 142,
+        "class_singleton_groups": 142,
+        "gate_subtables": 142,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "loop_lifetime_sum",
+      "source": "dynamic-lifetimes.ll",
+      "function": "loop_lifetime_sum",
+      "inputs": [
+        10,
+        3
+      ],
+      "result": 46,
+      "compile_seconds": 2.0253243909974117,
+      "harfbuzz_median_seconds": 0.0013105760008329526,
+      "invoke_median_seconds": 0.0023817760084057227,
+      "iterations": 20,
+      "metrics": {
+        "wires": 1128,
+        "gates": 1063,
+        "glyphs": 3321,
+        "lookups": 871,
+        "font_bytes": 153956,
+        "gate_groups": 869,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 869,
+        "class_singleton_groups": 869,
+        "gate_subtables": 869,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "dynamic_lifetime_access",
+      "source": "dynamic-lifetimes.ll",
+      "function": "dynamic_lifetime_access",
+      "inputs": [
+        4,
+        42,
+        0
+      ],
+      "result": 42,
+      "compile_seconds": 0.40745847500511445,
+      "harfbuzz_median_seconds": 9.78940079221502e-05,
+      "invoke_median_seconds": 0.000390441004128661,
+      "iterations": 20,
+      "metrics": {
+        "wires": 303,
+        "gates": 237,
+        "glyphs": 845,
+        "lookups": 238,
+        "font_bytes": 38476,
+        "gate_groups": 236,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 236,
+        "class_singleton_groups": 236,
+        "gate_subtables": 236,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_lifetime_last_reference",
+      "source": "clang-dynamic-lifetimes-reference.ll",
+      "function": "lifetime_last_reference",
+      "inputs": [
+        3,
+        42
+      ],
+      "result": 46,
+      "compile_seconds": 0.46358636500372086,
+      "harfbuzz_median_seconds": 2.700599725358188e-05,
+      "invoke_median_seconds": 0.00018924699543276802,
+      "iterations": 20,
+      "metrics": {
+        "wires": 166,
+        "gates": 101,
+        "glyphs": 435,
+        "lookups": 70,
+        "font_bytes": 14468,
+        "gate_groups": 68,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 68,
+        "class_singleton_groups": 68,
+        "gate_subtables": 68,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_lifetime_loop_reference",
+      "source": "clang-dynamic-lifetimes-reference.ll",
+      "function": "lifetime_loop_reference",
+      "inputs": [
+        10,
+        3
+      ],
+      "result": 46,
+      "compile_seconds": 0.7340304289973574,
+      "harfbuzz_median_seconds": 0.0002355639880988747,
+      "invoke_median_seconds": 0.0006674135001958348,
+      "iterations": 20,
+      "metrics": {
+        "wires": 450,
+        "gates": 385,
+        "glyphs": 1287,
+        "lookups": 232,
+        "font_bytes": 50488,
+        "gate_groups": 230,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 230,
+        "class_singleton_groups": 230,
+        "gate_subtables": 230,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

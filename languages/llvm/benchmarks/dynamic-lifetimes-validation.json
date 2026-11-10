@@ -1,0 +1,79 @@
+{
+  "recorded_on": "2026-11-10",
+  "base_commit": "2ef43f4dbe3a35f6eefaf60ab1e3383797653c71",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm -std=c11 -O0/-O1 with lifetime markers disabled for the LLVM 20 parser. Checked-in independent C99 VLA/loop reference uses -O1 -fno-discard-value-names; LLVM 20.1.8 serializes paired bitcode. Hand-written raw IR uses actual LLVM 20 size-plus-pointer lifetime signatures.",
+  "native_setup": "Native raw-IR references execute actual LLVM 20.1.8 lifetime markers through ABI-independent register-array shims, with and without native optimization. Native Clang C99 VLA/loop references run at -O0/-O1. Dead-storage loads, uninitialized/poison refinements, lifetime markers on released storage, invalid profiles and resource faults run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_dynamic_lifetimes.py -k \"not reproduces_bundled_fonts\" -x",
+      "passed": 75,
+      "skipped": 0,
+      "seconds": 66.984,
+      "junit": "dynamic-lifetimes-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_dynamic_lifetimes.py -k reproduces_bundled_fonts",
+      "passed": 6,
+      "skipped": 0,
+      "seconds": 5.382,
+      "junit": "dynamic-lifetimes-bitcode.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_dynamic_stack.py languages/llvm/tests/test_intrinsics.py languages/llvm/tests/test_validation.py -k \"not overflow_native_llvm_and_harfbuzz and not overflow_exhaustive_i8\"",
+      "passed": 97,
+      "skipped": 1,
+      "seconds": 97.388,
+      "junit": "dynamic-lifetimes-regression.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 483.733,
+      "junit": "dynamic-lifetimes-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 325,
+      "skipped": 0,
+      "seconds": 2.931752028
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/dynamic-lifetimes.bc --function loop_lifetime_sum --max-steps 6 --optimize -o /tmp/dynamic-lifetimes-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/dynamic-lifetimes-cli.ttf 10 3",
+      "result": 46
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 81,
+  "unique_python_passes": 179,
+  "skipped": 1,
+  "new_fonts": 6,
+  "total_fonts": 325,
+  "preceding_font_manifest_pairs_unchanged": 319,
+  "notes": [
+    "Extended llvm.lifetime.start/end.p0 to proven variable-count and non-entry allocas. Variable counts require constant i64 -1 marker sizes. Constant counts accept their full allocation byte size or -1. Direct alloca roots and all-zero GEP chains remain required; partial objects, globals/parameters, select-derived bases and runtime marker sizes remain rejected before optional normalization.",
+    "Dynamic allocations used by a start marker now begin dead. End-only objects begin live. Runtime predicates select among the current frame's bounded allocation identities, supporting cross-block uses, branches and loop-local fresh objects without requiring a compile-time-known pointer identity.",
+    "Reserved stack storage and lifetime liveness remain separate. End does not reclaim the bank or invalidate stack-save snapshots. A marker after stackrestore releases the object reports invalid_memory and cannot revive it. Valid inactive calls suppress diagnostics/updates. Executed poison pointer data reports unsupported_poison_lifetime and suppresses changes.",
+    "LLVM 20 restart semantics are preserved: a dead object becomes live with zero-refined uninitialized bytes; restarting a live object poisons contents. Reset bytes carry no stale pointer payload or authority. Existing dynamic-allocation, memory-bank and block-step limits remain in force. A dynamic_lifetime_model field is emitted only for the newly supported subset.",
+    "New tests cover six integer widths, text/bitcode and normalization, both pointer models, variable extents, non-entry branch/loop allocations, repeated identities and cross-block markers, dead/live/restarted storage, repeated ends, end-only initialization, zero GEPs, pointer reset, stackrestore protection, resource limits, invalid profiles and independent Clang C99 references. Six paired-bitcode font bundles reproduce.",
+    "The raw loop font uses max_steps=6 for entry, four iterations and exit. The Clang -O1 loop reference uses seven blocks; unoptimized C tests use sixteen. Native references execute only defined cases, so they do not validate the font's deterministic choice for newly uninitialized storage or its explicit dead-storage diagnostics.",
+    "Existing dynamic-stack, memory/lifetime and validation regressions pass. Exhaustive and large native overflow cases are excluded from the final focused selection; they passed in an initial broader run. That run exposed one obsolete pre-TLS rejection test. Baseline compiler verification confirmed defined TLS constants already worked, so the old rejection is now a positive load/metadata test. The native Rust frontend check skips because rustc is unavailable. The complete LLVM and shared-backend suites were not rerun.",
+    "All 325 text fixtures reproduce fonts and manifests; all 325 browser tests pass including use-after-end/zero-size/over-budget failures and recovery. The 319 preceding font/manifest pairs remain byte-identical. Both new .ll/.bc pairs match canonical IR except ModuleID comments. Four preceding lifetime-containing fonts were also rebuilt as an early byte-identity spot check. Twenty warmed shaping samples per new font are in dynamic-lifetimes.json."
+  ]
+}

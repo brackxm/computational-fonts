@@ -10,6 +10,12 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  dynamic_lifetime_last: [[['3','42'],'46'],[['0','0'],'1'],[['4294967295','4294967295'],'3']],
+  branch_lifetime: [[['42','1'],'42'],[['19','0'],'7'],[['4294967295','1'],'4294967295']],
+  loop_lifetime_sum: [[['10','3'],'46'],[['10','0'],'10'],[['4294967295','1'],'4294967295']],
+  dynamic_lifetime_access: [[['4','42','0'],'42'],[['1','19','0'],'19']],
+  clang_lifetime_last_reference: [[['3','42'],'46'],[['0','0'],'1']],
+  clang_lifetime_loop_reference: [[['10','3'],'46'],[['10','0'],'10']],
   check_control_flags: [[['42'],'45'],[['0'],'7'],[['4294967295'],'4294967288']],
   allowed_ubsan_shift: [[['1','3'],'8'],[['42','0'],'42'],[['3','31'],'2147483648']],
   widenable_sum: [[['42','19'],'61'],[['4294967295','1'],'0'],[['0','0'],'0']],
@@ -458,6 +464,13 @@ for (const [name, inputs] of Object.entries(cases)) {
         assert.throws(() => font.invoke([x]), {name:'WasmTrap',message:'explicit_trap'});
       }
       assert.equal(font.invoke(['5']).results[0].unsigned,'8');
+    }
+    if (name==='dynamic_lifetime_access') {
+      for (const args of [['0','42','0'],['1','42','1']]) {
+        assert.throws(() => font.invoke(args), {name:'WasmTrap',message:'invalid_memory'});
+      }
+      assert.throws(() => font.invoke(['5','42','0']), {name:'ExecutionBoundExceeded',message:'dynamic_alloca_bytes'});
+      assert.equal(font.invoke(['1','19','0']).results[0].unsigned,'19');
     }
     if (name==='vp_search_poison_tail') {
       for (const args of [['7','2','2'],['7','15','4']]) {

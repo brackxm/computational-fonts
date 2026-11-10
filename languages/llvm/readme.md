@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-319 executable fonts, paired manifests and benchmark results.
+325 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -251,7 +251,7 @@ tests and further backend work.
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
 | Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
-| Lifetimes | `llvm.lifetime.start/end.p0` for proven local allocation bases and whole-object sizes |
+| Lifetimes | `llvm.lifetime.start/end.p0` for proven local alloca bases, including bounded variable counts and non-entry allocations; whole-object sizes |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
@@ -658,7 +658,6 @@ varargs, calling conventions other than `ccc`/`fastcc`, other ABI attributes suc
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
-Lifetime markers on variable-count/non-entry allocas remain unsupported.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes or pointers; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
@@ -1589,9 +1588,48 @@ object with a `lifetime.start` marker begins dead. Starting a dead object makes
 it live with uninitialized bytes (refined to zero); starting an already-live
 object poisons its contents. Ending a lifetime makes the object inaccessible;
 ending an already-dead object is a no-op. Lifetimes are predicated and work
-across bounded loop iterations. Markers must refer directly to an entry-block
-constant alloca or an all-zero GEP to it, and specify its full size or `-1`. Other marker
-forms are rejected. Ending a lifetime does not reclaim the frame's byte budget.
+across bounded loop iterations. Markers must refer directly to a local alloca
+or an all-zero GEP to it. Constant-count allocas accept their complete byte size
+or `-1`; variable-count allocas require the constant `-1` size. Partial objects,
+pointer parameters/globals, select/phi-derived bases and runtime marker sizes
+remain outside this profile. These rules follow the LLVM 20
+[lifetime markers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-lifetime-start-intrinsic).
+
+Variable-count and non-entry allocas use the existing bounded stack banks.
+Each executed loop allocation has a fresh identity. A marker in another block
+selects the correct reserved instance through SSA predicates; it does not
+require a compile-time-known pointer identity. Objects whose pointer reaches
+a start marker begin dead, including when that marker is on an inactive path.
+An end-only marker leaves the allocation initially live. Restart clears old
+byte values, pointer payload tags and pointer authority, using zero as a valid
+refinement of uninitialized bytes. A live-object restart produces poison.
+
+Lifetime state is separate from reserved stack storage. Ending a lifetime does
+not reclaim the frame's byte budget or invalidate a stack-save snapshot.
+`stackrestore` releases later allocations, and a subsequent start/end marker
+cannot recreate that storage: the font reports `invalid_memory`. An executed
+marker with a poison size or pointer reports `unsupported_poison_lifetime`
+and leaves the storage intact. Inactive calls suppress diagnostics and updates.
+The existing allocation, total-memory and block-step limits continue to apply.
+Manifests using variable-count/non-entry markers record
+`dynamic_lifetime_model: "whole-object-bounded-stack-v1"`.
+
+`dynamic-lifetimes.ll` demonstrates variable extents, conditional allocations,
+loop-local lifetimes with stack restore and use-after-end diagnostics. Its
+paired bitcode and four fonts exercise actual LLVM 20 markers. Independent
+`dynamic-lifetimes-reference.c` and paired Clang text/bitcode check C99 VLA and
+loop results. This host's Clang 22 emits a newer lifetime signature, so the C
+reference disables those markers for the pinned LLVM 20 parser; native raw-IR
+tests execute LLVM 20 markers directly.
+
+~~~sh
+python languages/llvm/run.py languages/llvm/fonts/dynamic_lifetime_last.ttf 3 42
+# 46
+python languages/llvm/run.py languages/llvm/fonts/loop_lifetime_sum.ttf 10 3
+# 46
+python languages/llvm/run.py languages/llvm/fonts/dynamic_lifetime_access.ttf 1 42 1
+# WasmTrap: invalid_memory
+~~~
 
 | Resource | Default | Maximum |
 | --- | ---: | ---: |
@@ -3489,4 +3527,22 @@ font tests, with no skips. Existing validation, liveness-hint and non-Rust
 termination/identity/hint/sanitizer regressions pass. Native Rust configurations
 are excluded because `rustc` is unavailable. All 319 bundled font/manifest pairs
 reproduce; the 314 preceding pairs remain byte-identical. The complete LLVM
+and shared-backend suites were not rerun.
+
+Bounded dynamic-stack lifetimes add 81 tests for six integer widths,
+text/bitcode and normalization, both pointer models, variable extents,
+branch/loop allocations, cross-block markers, initial dead/end-only storage,
+restart poison and byte/tag reset, stackrestore protection, resource bounds,
+rejected profiles and independent Clang C99 references. Six new bitcode bundles
+reproduce their fonts and manifests. An obsolete rejection of defined TLS
+constants is now a positive regression, matching the preceding compiler's
+existing TLS support. Commands, environment and measurements are in
+[dynamic-lifetimes-validation.json](benchmarks/dynamic-lifetimes-validation.json).
+
+This increment passes 179 distinct targeted Python checks and all 325 browser
+font tests. One native Rust frontend check skips because `rustc` is unavailable.
+Existing dynamic-stack, memory/lifetime and validation regressions pass. The
+final focused selection excludes exhaustive and large native overflow cases,
+which passed during an initial broader run. All 325 font/manifest bundles
+reproduce; the 319 preceding pairs remain byte-identical. The complete LLVM
 and shared-backend suites were not rerun.

@@ -118,10 +118,16 @@ ok: %v = load i8,ptr @g
     ('@g = externally_initialized global i8 5\ndefine i8 @f(){ %v = load i8,ptr @g\nret i8 %v }','storage'),
     ('@g = external constant i8\ndefine i8 @f(){ %v = load i8,ptr @g\nret i8 %v }','defined globals'),
     ('declare i8 @external()\n@g = constant ptr @external\ndefine i1 @f(){ %r = icmp eq ptr @g,null\nret i1 %r }','function addresses'),
-    ('@g = thread_local constant i8 5\ndefine i8 @f(){ %v = load i8,ptr @g\nret i8 %v }','storage'),
 ])
 def test_unsupported_globals(source,match):
     with pytest.raises(LLVMError,match=match): compile_ir(source)
+
+
+def test_defined_thread_local_constant(tmp_path):
+    source = '@g = thread_local constant i8 5\ndefine i8 @f(){ %v = load i8,ptr @g\nret i8 %v }'
+    with font(tmp_path,source) as machine:
+        assert machine.invoke()==5
+        assert machine.manifest['thread_local_globals']=={'g':'generaldynamic'}
 
 
 def lifetime_source(body):

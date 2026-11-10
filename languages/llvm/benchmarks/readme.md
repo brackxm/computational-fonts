@@ -991,3 +991,27 @@ backend cannot legalize an unlowered widenable i1. Independent C references
 also run at -O0/-O1. Native guarded-trap subprocesses and fonts agree and
 recover on fresh invocation. Commands and scope are recorded in
 [check-controls-validation.json](check-controls-validation.json).
+
+Bounded dynamic-stack lifetimes (2026-11-10) add six fonts for variable extents,
+conditional allocations, loop-local objects, use-after-end diagnostics and
+independent Clang VLA/loop references. [Measurements](dynamic-lifetimes.json)
+record twenty warmed native HarfBuzz samples per font on Linux x86-64,
+Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| dynamic_lifetime_last | 74,576 | 485 | 0.289 |
+| branch_lifetime | 22,628 | 144 | 0.047 |
+| loop_lifetime_sum | 153,956 | 1,063 | 1.311 |
+| dynamic_lifetime_access | 38,476 | 237 | 0.098 |
+| clang_lifetime_last_reference | 14,468 | 101 | 0.027 |
+| clang_lifetime_loop_reference | 50,488 | 385 | 0.236 |
+
+Native raw-IR references execute actual LLVM 20 lifetime markers for defined
+cases. Independent C99 VLA/loop references run at -O0/-O1; Clang 22 markers are
+disabled because their signatures differ from LLVM 20. The raw loop font uses
+a six-block budget for entry, four iterations and exit; its Clang -O1 reference
+uses seven blocks. Unoptimized C verification uses sixteen blocks. Dead-storage
+loads, poison/undef refinements, released-storage markers, invalid profiles and
+resource diagnostics run only through compiler/font checks. Commands and scope
+are recorded in [dynamic-lifetimes-validation.json](dynamic-lifetimes-validation.json).

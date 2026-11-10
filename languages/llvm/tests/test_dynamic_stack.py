@@ -252,7 +252,9 @@ def test_dynamic_allocation_compile_time_bank_and_lifetime_limits():
 define i8 @f(i8 %count){%a=alloca i8,i8 %count
 call void @llvm.lifetime.start.p0(i64 -1,ptr %a)
 ret i8 7}'''
-    with pytest.raises(LLVMError,match='lifetime markers require constant entry-block'): compile_ir(source)
+    program = compile_ir(source)
+    assert evaluate(program,[1])==((7,),set())
+    assert program.metadata['dynamic_lifetime_model']=='whole-object-bounded-stack-v1'
 
 
 @pytest.mark.parametrize('level',['0','1'])
