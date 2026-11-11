@@ -299,20 +299,36 @@ class Circuit:
             high[i] = self.OR(b.bits[i], high[i + 1])
         remainder = Value(())
         quotient = [0] * width
-        borrow_out = lambda x,y,c: ((1-x) & (y | c)) | (y & c)
         for k,i in enumerate(reversed(range(width)),1):
             shifted = Value((a.bits[i],) + remainder.bits)
-            borrows = [0]
-            for x,y in zip(shifted.bits[:-1],b.bits):
-                borrows.append(self.gate((x,y,borrows[-1]),borrow_out))
-            top = (shifted.bits[-1],b.bits[k-1],borrows[-1],high[k])
-            take = self.gate(top,lambda x,y,c,h: not (h or borrow_out(x,y,c)))
-            quotient[i] = take
-            low = tuple(self.gate((x,y,c,take),lambda x,y,c,t: (x ^ y ^ c) if t else x)
-                        for x,y,c in zip(shifted.bits[:-1],b.bits,borrows))
-            last = self.gate(top,lambda x,y,c,h:
-                             x if h or borrow_out(x,y,c) else x ^ y ^ c)
-            remainder = Value(low + (last,))
+            quotient[i],remainder = self._restore_step(shifted,b,high[k])
+        return Value(tuple(quotient)), remainder
+
+    def _restore_step(self, shifted: Value, divisor: Value, high: int = 0) -> tuple[int,Value]:
+        """Subtract the divisor when it fits and return the quotient bit."""
+        borrow_out = lambda x,y,c: ((1-x) & (y | c)) | (y & c)
+        borrows = [0]
+        for x,y in zip(shifted.bits[:-1],divisor.bits):
+            borrows.append(self.gate((x,y,borrows[-1]),borrow_out))
+        top = (shifted.bits[-1],divisor.bits[shifted.width-1],borrows[-1],high)
+        take = self.gate(top,lambda x,y,c,h: not (h or borrow_out(x,y,c)))
+        low = tuple(self.gate((x,y,c,take),lambda x,y,c,t: (x ^ y ^ c) if t else x)
+                    for x,y,c in zip(shifted.bits[:-1],divisor.bits,borrows))
+        last = self.gate(top,lambda x,y,c,h:
+                         x if h or borrow_out(x,y,c) else x ^ y ^ c)
+        return take,Value(low+(last,))
+
+    def fractional_divmod(self, remainder: Value, divisor: Value, bits: int) -> tuple[Value,Value]:
+        """Return quotient and remainder for (remainder << bits) / divisor.
+
+        The inputs have equal width and satisfy 0 <= remainder < divisor.
+        """
+        padded = Value(divisor.bits+(0,))
+        quotient = [0]*bits
+        for index in reversed(range(bits)):
+            shifted = Value((0,)+remainder.bits)
+            quotient[index],restored = self._restore_step(shifted,padded)
+            remainder = Value(restored.bits[:-1])
         return Value(tuple(quotient)), remainder
 
     def materialize(self, value: Value) -> Value:

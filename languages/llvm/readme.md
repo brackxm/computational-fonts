@@ -1,6 +1,6 @@
 # LLVM IR to executable OpenType
 
-This compiler translates a bounded integer subset of LLVM IR into the shared
+This compiler translates a bounded subset of LLVM IR into the shared
 GSUB Boolean-circuit backend. Python encodes argument bits and uninitialized
 scratch glyphs, HarfBuzz executes ordered substitutions, and the decoder reads
 the computed result. The same font accepts different runtime inputs without
@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-354 executable fonts, paired manifests and benchmark results.
+355 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,7 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
-| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub` and `fmul` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul` and `fdiv` with ties-to-even rounding |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -663,6 +663,15 @@ produces the preferred quiet NaN. The same denormal modes, poison and
 pointer-origin rules apply as for addition and subtraction.
 See the [LLVM multiplication rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fmul-instruction).
 
+`fdiv` computes the quotient bits and retains whether the remainder is nonzero
+to round once to nearest with ties to even, including for subnormal results.
+Finite nonzero values divided by zero produce signed infinity. A finite value
+divided by infinity produces signed zero. Zero divided by zero, infinity
+divided by infinity, and NaN operands produce the preferred quiet NaN.
+Division applies the same denormal, poison and pointer-origin rules as
+multiplication.
+See the [LLVM division rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fdiv-instruction).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -726,6 +735,7 @@ or subtraction (nonzero). Clang uses `fadd` with a sign change for subtraction
 in the checked-in example.
 `floating-multiply.c` multiplies two binary32 payloads and returns the product
 through the integer register interface.
+`floating-divide.c` uses the same interface to divide two binary32 payloads.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -748,6 +758,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_addsub.ttf 8388
 # 1 (smallest normal minus largest subnormal yields the smallest subnormal)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_multiply.ttf 1 1056964608
 # 0 (the smallest subnormal times 0.5 rounds to positive zero)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_divide.ttf 1065353216 1077936128
+# 1051372203 (the binary32 quotient of 1.0 and 3.0)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3200,12 +3212,11 @@ font-size audit.
 
 ## Further coverage investigations
 
-Floating division and remainder still need IEEE rounding
-and exceptional results implemented as circuits. Binary32/binary64 bit payloads,
-sign operations, class tests, comparisons, min/max, rounding, addition, subtraction, multiplication,
-format conversions and integer/float casts are supported. Indirect calls now use closed
-target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
-and richer ABI variants remain outside the supported subset.
+Floating remainder still needs circuit lowering. Binary32/binary64 bit payloads,
+sign operations, class tests, comparisons, min/max, rounding, addition, subtraction,
+multiplication, division, format conversions and integer/float casts are supported.
+Indirect calls now use closed target sets and predicated dispatch; dynamically linked
+targets, non-ODR weak aliases and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,
 external/library calls and broader ABI handling.
 
