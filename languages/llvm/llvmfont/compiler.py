@@ -246,6 +246,8 @@ def vp_memory_parts(name):
 
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
+    if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_minmax'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
@@ -1550,7 +1552,7 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind in ('float_bits','float_minmax'):
+                        if kind in ('float_bits','float_minmax','float_saturating'):
                             overload = definition.name.rsplit('.',1)[1]
                             floating = 'float' if overload.endswith('f32') else 'double'
                             if overload.startswith('v'):
@@ -1558,8 +1560,14 @@ class Lowering:
                             classify = definition.name.startswith('llvm.is.fpclass.')
                             binary = kind=='float_minmax' or '.copysign.' in definition.name
                             expected = (floating,'i32') if classify else (floating,)*(2 if binary else 1)
+                            expected_result = 'i1' if classify else floating
+                            if kind=='float_saturating':
+                                shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
+                                if shape!=overload[:-3]:
+                                    raise LLVMError('saturating float-to-integer casts require matching lane counts')
+                                expected_result = f'<{shape[1:]} x i{width}>' if shape else f'i{width}'
                             typ = definition.global_value_type
-                            if (str(inst.type)!=('i1' if classify else floating) or typ.is_function_vararg or
+                            if (str(inst.type)!=expected_result or typ.is_function_vararg or
                                     tuple(map(str,typ.get_function_parameters()))!=expected or
                                     tuple(str(x.type) for x in operands[:-1])!=expected):
                                 raise LLVMError('floating intrinsics require their standard signatures')
@@ -1576,6 +1584,14 @@ class Lowering:
                                 if modes[0]=='dynamic':
                                     raise LLVMError('dynamic output denormal mode is unsupported for floating min/max')
                                 self.float_minmax_modes[inst] = modes
+                            if kind=='float_saturating':
+                                operation = 'saturating float-to-integer casts'
+                                self.floating_environment(function,operation)
+                                if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+                                    raise LLVMError(f'strictfp {operation} is unsupported')
+                                self.floating_type(operands[0].type,operation)
+                                target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                                integer_width(target)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -2029,7 +2045,7 @@ class Lowering:
         poison = c.OR(data.poison,source.bits[-1]) if nneg else data.poison
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
-    def float_to_integer(self, data, width, *, signed):
+    def float_to_integer(self, data, width, *, signed, saturating=False):
         c = self.c
         bits = data.value.bits
         fraction_width = 23 if data.value.width==32 else 52
@@ -2063,7 +2079,14 @@ class Lowering:
             invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
             result = magnitude
         # NaN and infinity exponents exceed both finite range limits.
-        return Scalar(result,c.OR(data.poison,invalid),origins=data.origins)
+        if not saturating:
+            return Scalar(result,c.OR(data.poison,invalid),origins=data.origins)
+        low = c.const(1<<(width-1),width) if signed else zero
+        high = c.const((1<<(width-int(signed)))-1,width)
+        bound = c.mux(sign,low,high)
+        nan = self.floating_is_nan(Value(bits[:-1]))
+        replacement = Scalar(c.mux(nan,zero,bound),data.poison)
+        return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
 
     def floating_minmax(self, name, args, modes):
         c = self.c
@@ -2149,7 +2172,8 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant','float_bits'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant',
+                    'float_bits','float_saturating'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -2158,6 +2182,13 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='float_saturating':
+            width = int(name.rsplit('.',2)[1].partition('i')[2])
+            signed = name.startswith('llvm.fptosi.')
+            def convert(lane):
+                return self.float_to_integer(lane,width,signed=signed,saturating=True)
+            data = args[0]
+            return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
         if kind=='float_bits':
             magnitude = args[0]
             if name.startswith('llvm.is.fpclass.'):
@@ -4041,7 +4072,8 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant','float_bits','float_minmax'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
+                                   'float_bits','float_minmax','float_saturating'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4051,7 +4083,7 @@ class Lowering:
                     result = self.floating_minmax(definition.name,args,self.float_minmax_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax'):
+                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:

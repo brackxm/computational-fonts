@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-350 executable fonts, paired manifests and benchmark results.
+351 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -191,6 +191,7 @@ tests and further backend work.
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
+| Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
@@ -652,6 +653,14 @@ and an integer can only convert to zero, a normal float, or infinity, so
 denormal modes do not affect these four casts. Valid results retain the input's
 virtual pointer origin. See the [LLVM integer/float cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptoui-to-instruction).
 
+`llvm.fptosi.sat` and `llvm.fptoui.sat` truncate toward zero and clamp the
+integer to the destination range. NaNs return zero. Infinities return the
+corresponding signed or unsigned endpoint. Operand poison still propagates
+per lane, and denormal modes have no effect on the result. In virtual pointer
+mode, representable truncated values retain the input origin. Replacement
+bounds and NaN zeros carry no origin.
+See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
+
 The compiler rejects `strictfp` for comparisons, min/max and casts. It also
 rejects dynamic input denormal modes for comparisons, min/max and format casts,
 and dynamic output modes for min/max and format casts. Floating arithmetic
@@ -674,6 +683,9 @@ returns `minimum` for selector zero and `maximumnum` for a nonzero selector.
 rounded value back to binary64.
 `floating-integer.c` converts an unsigned 32-bit integer through binary32
 and returns the rounded value as an unsigned 64-bit integer.
+`floating-saturate.c` uses Clang's `-fno-strict-float-cast-overflow` option
+to emit both saturating intrinsics. It takes a binary64 payload and a selector
+for unsigned (zero) or signed (nonzero) saturation to 32 bits.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -688,6 +700,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_roundtrip.ttf 4
 # 4715268809856909312 (16777217 rounds to 16777216)
 python languages/llvm/run.py languages/llvm/fonts/clang_integer_float_roundtrip.ttf 4294967295
 # 4294967296
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_saturate.ttf 9218868437227405312 1
+# 2147483647 (+infinity saturates to the signed i32 maximum)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
