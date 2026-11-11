@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-353 executable fonts, paired manifests and benchmark results.
+354 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,7 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
-| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd` and `fsub` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub` and `fmul` with ties-to-even rounding |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -655,6 +655,14 @@ pointer origins, while the preferred NaN and zeros produced by flushing
 carry no origin.
 See the [LLVM floating addition and subtraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fadd-instruction).
 
+`fmul` keeps the full 48-bit or 106-bit significand product through
+normalization. It shifts tiny products into the subnormal range before a
+single ties-to-even rounding step. The result sign comes from both operands,
+including when the magnitude is zero or infinity. Zero times infinity
+produces the preferred quiet NaN. The same denormal modes, poison and
+pointer-origin rules apply as for addition and subtraction.
+See the [LLVM multiplication rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fmul-instruction).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -685,10 +693,9 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-The compiler rejects `strictfp` for comparisons, min/max, rounding, casts,
-addition and subtraction. It also rejects dynamic input denormal modes for
-comparisons, min/max, rounding, format casts, addition and subtraction, and
-dynamic output modes for min/max, format casts, addition and subtraction.
+The compiler rejects `strictfp` for comparisons, min/max, rounding, numeric
+casts and arithmetic. Comparisons and rounding require a static input denormal
+mode. Min/max, format casts and arithmetic require static input and output modes.
 Other floating arithmetic instructions, half/extended formats, vector overloads of the three bit
 intrinsics, fast-math flags and `nofpclass` promises remain outside this profile.
 Modules containing floating values lower directly from
@@ -717,6 +724,8 @@ or ties away from zero (nonzero).
 `floating-add.c` takes two binary32 payloads and a selector for addition (zero)
 or subtraction (nonzero). Clang uses `fadd` with a sign change for subtraction
 in the checked-in example.
+`floating-multiply.c` multiplies two binary32 payloads and returns the product
+through the integer register interface.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -737,6 +746,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_round.ttf 46128
 # 4611686018427387904 (2.5 rounds to 2.0 with ties to even)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_addsub.ttf 8388608 8388607 1
 # 1 (smallest normal minus largest subnormal yields the smallest subnormal)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_multiply.ttf 1 1056964608
+# 0 (the smallest subnormal times 0.5 rounds to positive zero)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3189,9 +3200,9 @@ font-size audit.
 
 ## Further coverage investigations
 
-Floating multiplication, division and remainder still need IEEE rounding
+Floating division and remainder still need IEEE rounding
 and exceptional results implemented as circuits. Binary32/binary64 bit payloads,
-sign operations, class tests, comparisons, min/max, rounding, addition, subtraction,
+sign operations, class tests, comparisons, min/max, rounding, addition, subtraction, multiplication,
 format conversions and integer/float casts are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.

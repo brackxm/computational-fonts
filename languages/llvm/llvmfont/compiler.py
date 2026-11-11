@@ -1402,7 +1402,7 @@ class Lowering:
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
-                   'sitofp','uitofp','fptosi','fptoui','fadd','fsub','atomicrmw','cmpxchg','fence'}
+                   'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
@@ -1460,10 +1460,11 @@ class Lowering:
                     if modes[0]=='dynamic':
                         raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
                     self.float_conversion_modes[inst] = modes
-                if inst.opcode in ('fadd','fsub'):
-                    modes = self.floating_denormal_modes(function,inst.type,'floating addition and subtraction')
+                if inst.opcode in ('fadd','fsub','fmul'):
+                    operation = 'floating multiplication' if inst.opcode=='fmul' else 'floating addition and subtraction'
+                    modes = self.floating_denormal_modes(function,inst.type,operation)
                     if modes[0]=='dynamic':
-                        raise LLVMError('dynamic output denormal mode is unsupported for floating addition and subtraction')
+                        raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                     self.float_arithmetic_modes[inst] = modes
                 if inst.opcode in ('sitofp','uitofp','fptosi','fptoui'):
                     integer_type,float_type = operands[0].type,inst.type
@@ -1967,6 +1968,18 @@ class Lowering:
             value = c.mux(beyond_width,sticky_only,value)
         return value
 
+    def normalize_unsigned(self, value):
+        """Move the leading one to the top and return the shift distance."""
+        c = self.c
+        levels = (value.width-1).bit_length()
+        distance = [0]*max(1,levels)
+        for level in reversed(range(levels)):
+            step = 1<<level
+            bits = value.bits
+            distance[level] = c.NOT(c.nonzero(Value(bits[-step:])))
+            value = c.mux(distance[level],Value((0,)*step+bits[:-step]),value)
+        return value,Value(tuple(distance))
+
     def floating_add(self, left, right, modes, *, subtract):
         c = self.c
         output_mode,input_mode = modes
@@ -2035,6 +2048,67 @@ class Lowering:
                        origins=self.merge_origins(left.origins,right.origins))
         nan = c.OR(c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)),
                    c.AND(different_signs,c.AND(a_inf,b_inf)))
+        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
+        return self.flush_float_subnormal(result,output_mode)
+
+    def floating_multiply(self, left, right, modes):
+        c = self.c
+        output_mode,input_mode = modes
+        left = self.flush_float_subnormal(left,input_mode)
+        right = self.flush_float_subnormal(right,input_mode)
+        width = left.value.width
+        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        precision = fraction_width+1
+        bias = (1<<(exponent_width-1))-1
+        a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
+        sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
+
+        def unpack(magnitude):
+            exponent = Value(magnitude.bits[fraction_width:])
+            hidden = c.nonzero(exponent)
+            effective_exponent = c.mux(hidden,exponent,c.const(1,exponent_width))
+            return Value(magnitude.bits[:fraction_width]+(hidden,)),effective_exponent
+
+        a_sig,a_exp = unpack(a_mag)
+        b_sig,b_exp = unpack(b_mag)
+        product = c.mul(self.resize(a_sig,2*precision),self.resize(b_sig,2*precision))
+        normalized,distance = self.normalize_unsigned(product)
+
+        # The normalized product's hidden bit is at position 2*precision-1.
+        # The extra exponent bits allow signed underflow and overflow checks.
+        exponent_bits = exponent_width+2
+        combined = c.add(self.resize(a_exp,exponent_bits),self.resize(b_exp,exponent_bits))
+        biased = c.add(combined,c.const(1-bias,exponent_bits))
+        exponent = c.add(biased,self.resize(distance,exponent_bits),True)
+        one = c.const(1,exponent_bits)
+        subnormal = c.lt(exponent,one,signed=True)
+        extra_shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
+
+        # Retain the output precision, guard bit and sticky bit. Shift tiny
+        # products into the subnormal range before rounding them once.
+        lower = precision-1
+        retained = Value((c.nonzero(Value(normalized.bits[:lower])),)+normalized.bits[lower:])
+        significand = self.shift_right_jam(retained,extra_shift)
+        sticky,guard,odd = significand.bits[:3]
+        increment = c.AND(guard,c.OR(sticky,odd))
+        encoded_exponent = c.mux(subnormal,c.const(0,exponent_width),self.resize(exponent,exponent_width))
+        packed = Value(significand.bits[2:-1]+encoded_exponent.bits)
+        rounded = c.add_if(packed,c.const(1,packed.width),increment)
+
+        infinite_exponent = (1<<exponent_width)-1
+        infinity = c.const(infinite_exponent<<fraction_width,width-1)
+        overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
+        a_zero,b_zero = c.NOT(c.nonzero(a_mag)),c.NOT(c.nonzero(b_mag))
+        a_inf,b_inf = c.eq(a_mag,infinity),c.eq(b_mag,infinity)
+        magnitude = c.mux(overflow,infinity,rounded)
+        magnitude = c.mux(c.OR(a_zero,b_zero),c.const(0,width-1),magnitude)
+        magnitude = c.mux(c.OR(a_inf,b_inf),infinity,magnitude)
+        poison = c.OR(left.poison,right.poison)
+        value = Scalar(Value(magnitude.bits+(sign,)),poison,
+                       origins=self.merge_origins(left.origins,right.origins))
+        invalid = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
+        nan = c.OR(invalid,c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)))
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
@@ -2158,19 +2232,9 @@ class Lowering:
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
 
-        # Count leading zeros while moving the leading one to the top.
-        # Taking each power-of-two shift only when its high bits are zero
-        # handles odd source widths as well as powers of two.
-        levels = (source.width-1).bit_length()
-        distance = [0]*max(1,levels)
-        normalized = magnitude
-        for level in reversed(range(levels)):
-            step = 1<<level
-            bits = normalized.bits
-            distance[level] = c.NOT(c.nonzero(Value(bits[-step:])))
-            normalized = c.mux(distance[level],Value((0,)*step+bits[:-step]),normalized)
+        normalized,distance = self.normalize_unsigned(magnitude)
         exponent = c.add(c.const(bias+source.width-1,exponent_width),
-                         self.resize(Value(tuple(distance)),exponent_width),True)
+                         self.resize(distance,exponent_width),True)
 
         discarded = source.width-precision
         if discarded>0:
@@ -4264,12 +4328,16 @@ class Lowering:
             if isinstance(data,tuple):
                 return tuple(self.floating_convert(lane,modes) for lane in data)
             return self.floating_convert(data,modes)
-        if op in ('fadd','fsub'):
+        if op in ('fadd','fsub','fmul'):
             modes = self.float_arithmetic_modes[inst]
             left,right = args
+            def calculate(a,b):
+                if op=='fmul':
+                    return self.floating_multiply(a,b,modes)
+                return self.floating_add(a,b,modes,subtract=op=='fsub')
             if isinstance(left,tuple):
-                return tuple(self.floating_add(a,b,modes,subtract=op=='fsub') for a,b in zip(left,right))
-            return self.floating_add(left,right,modes,subtract=op=='fsub')
+                return tuple(calculate(a,b) for a,b in zip(left,right))
+            return calculate(left,right)
         if op in ('sitofp','uitofp','fptosi','fptoui'):
             data = args[0]
             lane_type = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
