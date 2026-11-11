@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-349 executable fonts, paired manifests and benchmark results.
+350 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,6 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
+| Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
@@ -639,11 +640,24 @@ format. Numeric results retain the input's virtual pointer origin. Canonical
 NaNs and zeros produced by flushing carry no pointer origin.
 See the [LLVM conversion specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptrunc-to-instruction).
 
-The compiler rejects dynamic input denormal modes and `strictfp` for these
-operations, along with dynamic output denormal modes for min/max and casts.
-It also rejects floating arithmetic instructions, integer/float conversions, half/extended
-formats, vector overloads of the three bit intrinsics, fast-math flags and
-`nofpclass` promises. Modules containing floating values lower directly from
+`sitofp` and `uitofp` round signed and unsigned integers to the destination
+format using round-to-nearest, ties-to-even. Rounding can produce positive
+infinity at the upper end of unsigned i128 when converting to binary32.
+`uitofp nneg` produces poison if the source sign bit is set.
+`fptosi` and `fptoui` truncate toward zero before checking whether the
+integer fits. For example, `fptoui` of −0.5 yields zero, and `fptosi` of
+−128.5 to i8 yields −128. NaNs, infinities, and out-of-range results produce
+poison in the affected lane. Any floating subnormal truncates to integer zero,
+and an integer can only convert to zero, a normal float, or infinity, so
+denormal modes do not affect these four casts. Valid results retain the input's
+virtual pointer origin. See the [LLVM integer/float cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptoui-to-instruction).
+
+The compiler rejects `strictfp` for comparisons, min/max and casts. It also
+rejects dynamic input denormal modes for comparisons, min/max and format casts,
+and dynamic output modes for min/max and format casts. Floating arithmetic
+instructions, half/extended formats, vector overloads of the three bit
+intrinsics, fast-math flags and `nofpclass` promises remain outside this profile.
+Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
 normalization is bypassed.
 Actual Clang -O0/-O1 IR is accepted when its operations fit this profile.
@@ -658,6 +672,8 @@ returns 1 for equal, 2 for less, 4 for greater and 8 for unordered.
 returns `minimum` for selector zero and `maximumnum` for a nonzero selector.
 `floating-convert.c` narrows a binary64 payload to binary32 and widens the
 rounded value back to binary64.
+`floating-integer.c` converts an unsigned 32-bit integer through binary32
+and returns the rounded value as an unsigned 64-bit integer.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -670,6 +686,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_minmax.ttf 0 92
 # 9223372036854775808 (minimum of +0 and -0 is -0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_roundtrip.ttf 4715268810125344768
 # 4715268809856909312 (16777217 rounds to 16777216)
+python languages/llvm/run.py languages/llvm/fonts/clang_integer_float_roundtrip.ttf 4294967295
+# 4294967296
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -934,7 +952,7 @@ partial-object or unproven lifetime markers, and volatile or unlisted atomic mem
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Floating arithmetic, integer/float conversions, other
+unsupported. Floating arithmetic, other
 floating formats, fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
@@ -3124,8 +3142,8 @@ font-size audit.
 
 Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
 fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations, class tests, comparisons, min/max and format
-conversions are supported. Indirect calls now use closed
+bit payloads, sign operations, class tests, comparisons, min/max, format
+conversions and integer/float casts are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,

@@ -1395,7 +1395,8 @@ class Lowering:
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
-                   'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc','atomicrmw','cmpxchg','fence'}
+                   'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
+                   'sitofp','uitofp','fptosi','fptoui','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
@@ -1453,6 +1454,13 @@ class Lowering:
                     if modes[0]=='dynamic':
                         raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
                     self.float_conversion_modes[inst] = modes
+                if inst.opcode in ('sitofp','uitofp','fptosi','fptoui'):
+                    integer_type,float_type = operands[0].type,inst.type
+                    if inst.opcode in ('fptosi','fptoui'):
+                        integer_type,float_type = float_type,integer_type
+                    integer_width(vector_elements(integer_type)[0] if integer_type.is_vector else integer_type)
+                    self.floating_type(float_type,'integer/float conversions')
+                    self.floating_environment(function,'integer/float conversions')
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
@@ -1821,18 +1829,26 @@ class Lowering:
             self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
         return self.alloca_sizes[inst]
 
-    def floating_denormal_modes(self, function, typ, operation, *, result_type=None):
+    def floating_type(self, typ, operation):
+        element = vector_elements(typ)[0] if typ.is_vector else typ
+        if str(element) not in ('float','double'):
+            raise LLVMError(f'unsupported type {element} for {operation}, expected binary32 or binary64')
+        self.floating_bits_used = True
+        return str(element)
+
+    def floating_environment(self, function, operation):
         attributes = self.function_attributes.get(function,'')
         if re.search(r'\bstrictfp\b',mask_strings(attributes)):
             raise LLVMError(f'strictfp {operation} is unsupported')
+        return attributes
+
+    def floating_denormal_modes(self, function, typ, operation, *, result_type=None):
+        attributes = self.floating_environment(function,operation)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
         def modes_for_type(typ):
-            element = vector_elements(typ)[0] if typ.is_vector else typ
-            if str(element) not in ('float','double'):
-                raise LLVMError(f'unsupported type {element} for {operation}, expected binary32 or binary64')
             mode = strings.get('denormal-fp-math','ieee')
-            if str(element)=='float':
+            if self.floating_type(typ,operation)=='float':
                 mode = strings.get('denormal-fp-math-f32',mode)
             # LLVM lets a missing input mode inherit the output mode.
             output,_,input_ = mode.partition(',')
@@ -1844,7 +1860,6 @@ class Lowering:
             output_mode = modes_for_type(result_type)[0]
         if input_mode=='dynamic':
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
-        self.floating_bits_used = True
         return output_mode,input_mode
 
     def floating_is_nan(self, magnitude):
@@ -1973,6 +1988,82 @@ class Lowering:
         nan = self.floating_is_nan(Value(data.value.bits[:-1]))
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
+
+    def integer_to_float(self, data, width, *, signed, nneg):
+        c = self.c
+        source = data.value
+        sign = source.bits[-1] if signed else 0
+        magnitude = c.add_subtract(c.const(0,source.width),source,sign) if signed else source
+        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        precision = fraction_width+1
+        bias = (1<<(exponent_width-1))-1
+
+        # Count leading zeros while moving the leading one to the top.
+        # Taking each power-of-two shift only when its high bits are zero
+        # handles odd source widths as well as powers of two.
+        levels = (source.width-1).bit_length()
+        distance = [0]*max(1,levels)
+        normalized = magnitude
+        for level in reversed(range(levels)):
+            step = 1<<level
+            bits = normalized.bits
+            distance[level] = c.NOT(c.nonzero(Value(bits[-step:])))
+            normalized = c.mux(distance[level],Value((0,)*step+bits[:-step]),normalized)
+        exponent = c.add(c.const(bias+source.width-1,exponent_width),
+                         self.resize(Value(tuple(distance)),exponent_width),True)
+
+        discarded = source.width-precision
+        if discarded>0:
+            fraction = normalized.bits[discarded:-1]
+            guard = normalized.bits[discarded-1]
+            sticky = c.nonzero(Value(normalized.bits[:discarded-1]))
+            increment = c.AND(guard,c.OR(sticky,fraction[0]))
+        else:
+            fraction = (0,)*(-discarded)+normalized.bits[:-1]
+            increment = 0
+        packed = Value(fraction+exponent.bits)
+        # A rounding carry may increase the exponent, including to infinity
+        # for an unsigned i128 near the binary32 overflow boundary.
+        packed = c.add(packed,Value((increment,)+(0,)*(width-2)))
+        packed = c.mux(c.nonzero(magnitude),packed,c.const(0,width-1))
+        poison = c.OR(data.poison,source.bits[-1]) if nneg else data.poison
+        return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
+
+    def float_to_integer(self, data, width, *, signed):
+        c = self.c
+        bits = data.value.bits
+        fraction_width = 23 if data.value.width==32 else 52
+        exponent = Value(bits[fraction_width:-1])
+        bias = (1<<(exponent.width-1))-1
+        sign = bits[-1]
+        zero = c.const(0,width)
+        below_one = c.lt(exponent,c.const(bias,exponent.width))
+
+        # Align the hidden one with the high end of the working width.
+        # For in-range magnitudes, the right shift places it at the
+        # unbiased exponent and discards the fractional bits.
+        work_width = max(width,fraction_width+1)
+        count_width = (work_width-1).bit_length()
+        significand = Value((0,)*(work_width-fraction_width-1)+bits[:fraction_width]+(1,))
+        distance = c.add(c.const(bias+work_width-1,count_width),self.resize(exponent,count_width),True)
+        shifted = self.resize(self.shift('shr_u',significand,distance),width)
+        magnitude = c.mux(below_one,zero,shifted)
+
+        if signed:
+            limit = c.const(bias+width-1,exponent.width)
+            too_large = c.lt(limit,exponent)
+            # The signed minimum is allowed, including negative fractional
+            # inputs that truncate to it. No other magnitude at this exponent fits.
+            beyond_min = c.OR(c.NOT(sign),c.nonzero(Value(magnitude.bits[:-1])))
+            invalid = c.OR(too_large,c.AND(c.eq(exponent,limit),beyond_min))
+            result = c.add_subtract(zero,magnitude,sign)
+        else:
+            limit = c.const(bias+width,exponent.width)
+            # Negative values between -1 and zero truncate to unsigned zero.
+            invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
+            result = magnitude
+        # NaN and infinity exponents exceed both finite range limits.
+        return Scalar(result,c.OR(data.poison,invalid),origins=data.origins)
 
     def floating_minmax(self, name, args, modes):
         c = self.c
@@ -3995,6 +4086,18 @@ class Lowering:
             if isinstance(data,tuple):
                 return tuple(self.floating_convert(lane,modes) for lane in data)
             return self.floating_convert(data,modes)
+        if op in ('sitofp','uitofp','fptosi','fptoui'):
+            data = args[0]
+            lane_type = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+            width = bit_width(lane_type)
+            if op in ('sitofp','uitofp'):
+                nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
+                def convert(lane):
+                    return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg)
+            else:
+                def convert(lane):
+                    return self.float_to_integer(lane,width,signed=op=='fptosi')
+            return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
