@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-352 executable fonts, paired manifests and benchmark results.
+353 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,6 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
+| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd` and `fsub` with ties-to-even rounding |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -643,6 +644,17 @@ Numeric results retain their virtual pointer origin. A NaN or a zero produced
 by input flushing carries no origin.
 See the [LLVM rounding specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-floor-intrinsic).
 
+`fadd` and `fsub` align the significands, normalize the result and round once
+to nearest with ties to even. They preserve gradual underflow in IEEE mode
+and apply the configured static input and output denormal modes. Opposite
+signs that cancel exactly yield positive zero, while adding two negative
+zeros yields negative zero. Overflow returns signed infinity. NaN inputs
+and indeterminate infinity combinations produce the preferred quiet NaN.
+Poison propagates per lane. Numeric results combine the operands' virtual
+pointer origins, while the preferred NaN and zeros produced by flushing
+carry no origin.
+See the [LLVM floating addition and subtraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fadd-instruction).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -673,10 +685,11 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-The compiler rejects `strictfp` for comparisons, min/max, rounding and casts.
-It also rejects dynamic input denormal modes for comparisons, min/max, rounding and format casts,
-and dynamic output modes for min/max and format casts. Floating arithmetic
-instructions, half/extended formats, vector overloads of the three bit
+The compiler rejects `strictfp` for comparisons, min/max, rounding, casts,
+addition and subtraction. It also rejects dynamic input denormal modes for
+comparisons, min/max, rounding, format casts, addition and subtraction, and
+dynamic output modes for min/max, format casts, addition and subtraction.
+Other floating arithmetic instructions, half/extended formats, vector overloads of the three bit
 intrinsics, fast-math flags and `nofpclass` promises remain outside this profile.
 Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
@@ -701,6 +714,9 @@ for unsigned (zero) or signed (nonzero) saturation to 32 bits.
 `floating-round.c` uses Clang's `-fno-math-errno` option to emit both rounding
 intrinsics. It takes a binary64 payload and a selector for ties to even (zero)
 or ties away from zero (nonzero).
+`floating-add.c` takes two binary32 payloads and a selector for addition (zero)
+or subtraction (nonzero). Clang uses `fadd` with a sign change for subtraction
+in the checked-in example.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -719,6 +735,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_saturate.ttf 92
 # 2147483647 (+infinity saturates to the signed i32 maximum)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_round.ttf 4612811918334230528 0
 # 4611686018427387904 (2.5 rounds to 2.0 with ties to even)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_addsub.ttf 8388608 8388607 1
+# 1 (smallest normal minus largest subnormal yields the smallest subnormal)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -983,7 +1001,7 @@ partial-object or unproven lifetime markers, and volatile or unlisted atomic mem
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Floating arithmetic, other
+unsupported. Unlisted floating arithmetic, other
 floating formats, fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
@@ -3171,10 +3189,10 @@ font-size audit.
 
 ## Further coverage investigations
 
-Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
-fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations, class tests, comparisons, min/max, rounding, format
-conversions and integer/float casts are supported. Indirect calls now use closed
+Floating multiplication, division and remainder still need IEEE rounding
+and exceptional results implemented as circuits. Binary32/binary64 bit payloads,
+sign operations, class tests, comparisons, min/max, rounding, addition, subtraction,
+format conversions and integer/float casts are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,
