@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-351 executable fonts, paired manifests and benchmark results.
+352 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -189,6 +189,7 @@ tests and further backend work.
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
+| Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -631,6 +632,17 @@ Each lane propagates poison from either operand, and a numeric result retains
 the selected operand's virtual pointer origin. NaNs produced by the operation
 and zeros produced by flushing carry no pointer origin.
 
+`llvm.floor` rounds toward negative infinity, `llvm.ceil` toward positive
+infinity and `llvm.trunc` toward zero. `llvm.round` rounds to nearest with
+ties away from zero. `llvm.roundeven`, `llvm.rint` and `llvm.nearbyint` use
+nearest with ties to even in the default rounding environment. Results keep
+the input format and the sign of zero. Integral values and infinities return
+their original bits, and NaNs produce the preferred quiet NaN.
+Rounding applies the input denormal mode and propagates poison per lane.
+Numeric results retain their virtual pointer origin. A NaN or a zero produced
+by input flushing carries no origin.
+See the [LLVM rounding specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-floor-intrinsic).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -661,8 +673,8 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-The compiler rejects `strictfp` for comparisons, min/max and casts. It also
-rejects dynamic input denormal modes for comparisons, min/max and format casts,
+The compiler rejects `strictfp` for comparisons, min/max, rounding and casts.
+It also rejects dynamic input denormal modes for comparisons, min/max, rounding and format casts,
 and dynamic output modes for min/max and format casts. Floating arithmetic
 instructions, half/extended formats, vector overloads of the three bit
 intrinsics, fast-math flags and `nofpclass` promises remain outside this profile.
@@ -686,6 +698,9 @@ and returns the rounded value as an unsigned 64-bit integer.
 `floating-saturate.c` uses Clang's `-fno-strict-float-cast-overflow` option
 to emit both saturating intrinsics. It takes a binary64 payload and a selector
 for unsigned (zero) or signed (nonzero) saturation to 32 bits.
+`floating-round.c` uses Clang's `-fno-math-errno` option to emit both rounding
+intrinsics. It takes a binary64 payload and a selector for ties to even (zero)
+or ties away from zero (nonzero).
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -702,6 +717,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_integer_float_roundtrip.
 # 4294967296
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_saturate.ttf 9218868437227405312 1
 # 2147483647 (+infinity saturates to the signed i32 maximum)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_round.ttf 4612811918334230528 0
+# 4611686018427387904 (2.5 rounds to 2.0 with ties to even)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3156,7 +3173,7 @@ font-size audit.
 
 Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
 fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations, class tests, comparisons, min/max, format
+bit payloads, sign operations, class tests, comparisons, min/max, rounding, format
 conversions and integer/float casts are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.

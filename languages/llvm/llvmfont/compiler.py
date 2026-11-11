@@ -246,6 +246,8 @@ def vp_memory_parts(name):
 
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
+    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'float_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -533,6 +535,7 @@ class Lowering:
         self.floating_constants = {}
         self.fcmp_modes = {}
         self.float_minmax_modes = {}
+        self.float_round_modes = {}
         self.float_conversion_modes = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
@@ -1552,7 +1555,7 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind in ('float_bits','float_minmax','float_saturating'):
+                        if kind in ('float_bits','float_minmax','float_saturating','float_round'):
                             overload = definition.name.rsplit('.',1)[1]
                             floating = 'float' if overload.endswith('f32') else 'double'
                             if overload.startswith('v'):
@@ -1577,21 +1580,24 @@ class Lowering:
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
-                            if kind=='float_minmax':
+                            if kind in ('float_minmax','float_saturating','float_round'):
+                                operation = {'float_minmax':'floating min/max',
+                                             'float_saturating':'saturating float-to-integer casts',
+                                             'float_round':'floating rounding'}[kind]
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
-                                    raise LLVMError('strictfp floating min/max is unsupported')
-                                modes = self.floating_denormal_modes(function,inst.type,'floating min/max')
+                                    raise LLVMError(f'strictfp {operation} is unsupported')
+                            if kind=='float_minmax':
+                                modes = self.floating_denormal_modes(function,inst.type,operation)
                                 if modes[0]=='dynamic':
                                     raise LLVMError('dynamic output denormal mode is unsupported for floating min/max')
                                 self.float_minmax_modes[inst] = modes
                             if kind=='float_saturating':
-                                operation = 'saturating float-to-integer casts'
                                 self.floating_environment(function,operation)
-                                if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
-                                    raise LLVMError(f'strictfp {operation} is unsupported')
                                 self.floating_type(operands[0].type,operation)
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
+                            if kind=='float_round':
+                                self.float_round_modes[inst] = self.floating_denormal_modes(function,inst.type,operation)[1]
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -1938,6 +1944,56 @@ class Lowering:
         sign = bits[-1] if mode=='preserve-sign' else 0
         zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
         return self.mux(subnormal,zero,data)
+
+    def floating_round(self, operation, data, input_mode):
+        if isinstance(data,tuple):
+            return tuple(self.floating_round(operation,lane,input_mode) for lane in data)
+        c = self.c
+        data = self.flush_float_subnormal(data,input_mode)
+        bits = data.value.bits
+        width = data.value.width
+        fraction_width = 23 if width==32 else 52
+        fraction,exponent = Value(bits[:fraction_width]),Value(bits[fraction_width:-1])
+        magnitude,sign = Value(bits[:-1]),bits[-1]
+        bias = (1<<(exponent.width-1))-1
+        below_one = c.lt(exponent,c.const(bias,exponent.width))
+        integral = c.NOT(c.lt(exponent,c.const(bias+fraction_width,exponent.width)))
+
+        # When a magnitude is at least one and may have fractional bits,
+        # locate the lowest integer bit and clear the bits below it.
+        count_width = fraction_width.bit_length()
+        distance = c.add(c.const(bias+fraction_width,count_width),self.resize(exponent,count_width),True)
+        unit = self.shift('shl',c.const(1,fraction_width+1),distance)
+        low_mask = c.add(self.resize(unit,fraction_width),c.const(-1,fraction_width))
+        truncated = Value(tuple(c.MUX(remove,0,bit) for bit,remove in zip(fraction.bits,low_mask.bits)))
+        increment,small_one = 0,0
+        if operation in ('floor','ceil'):
+            direction = sign if operation=='floor' else c.NOT(sign)
+            increment = c.AND(direction,c.nonzero(c.bitwise('and',fraction,low_mask)))
+            small_one = c.AND(direction,c.nonzero(magnitude))
+        elif operation!='trunc':
+            halfway = Value(unit.bits[1:])
+            guard = c.nonzero(c.bitwise('and',fraction,halfway))
+            half_or_more = c.NOT(c.lt(exponent,c.const(bias-1,exponent.width)))
+            if operation=='round':
+                increment,small_one = guard,half_or_more
+            else:
+                # Exclude the halfway bit from the discarded bits.
+                sticky_mask = Value(low_mask.bits[1:]+(0,))
+                sticky = c.nonzero(c.bitwise('and',fraction,sticky_mask))
+                significand = Value(fraction.bits+(1,))
+                odd = c.nonzero(c.bitwise('and',significand,unit))
+                increment = c.AND(guard,c.OR(sticky,odd))
+                small_one = c.AND(half_or_more,c.nonzero(fraction))
+
+        # A carry from the fraction naturally advances the exponent.
+        packed = Value(truncated.bits+exponent.bits)
+        rounded = c.add_if(packed,self.resize(unit,magnitude.width),increment)
+        small = c.mux(small_one,c.const(bias<<fraction_width,magnitude.width),c.const(0,magnitude.width))
+        result = c.mux(integral,magnitude,c.mux(below_one,small,rounded))
+        value = Scalar(Value(result.bits+(sign,)),data.poison,origins=data.origins)
+        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        return self.mux(self.floating_is_nan(magnitude),Scalar(c.const(preferred_nan,width),data.poison),value)
 
     def widen_float(self, data):
         """Convert binary32 to binary64, leaving NaN selection to the caller."""
@@ -4073,7 +4129,7 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
-                                   'float_bits','float_minmax','float_saturating'):
+                                   'float_bits','float_minmax','float_saturating','float_round'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4081,9 +4137,11 @@ class Lowering:
                         args.append(Scalar(c.const(alignments[inst],64)))
                 if kind=='float_minmax':
                     result = self.floating_minmax(definition.name,args,self.float_minmax_modes[inst])
+                elif kind=='float_round':
+                    result = self.floating_round(definition.name.split('.')[1],args[0],self.float_round_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating'):
+                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:

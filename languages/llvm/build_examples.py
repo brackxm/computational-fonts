@@ -17,6 +17,7 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_floating_round','clang-floating-round.ll','floating_round',(4612811918334230528,0),4611686018427387904),
     ('clang_floating_saturate','clang-floating-saturate.ll','floating_saturate',(9218868437227405312,1),2147483647),
     ('clang_integer_float_roundtrip','clang-floating-integer.ll','integer_float_roundtrip',(16777217,),16777216),
     ('clang_floating_roundtrip','clang-floating-convert.ll','floating_roundtrip',(4715268810125344768,),4715268809856909312),
