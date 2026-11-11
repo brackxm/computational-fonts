@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-348 executable fonts, paired manifests and benchmark results.
+349 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -189,6 +189,7 @@ tests and further backend work.
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
+| Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
@@ -628,9 +629,19 @@ Each lane propagates poison from either operand, and a numeric result retains
 the selected operand's virtual pointer origin. NaNs produced by the operation
 and zeros produced by flushing carry no pointer origin.
 
-The compiler rejects dynamic input denormal modes and `strictfp` for
-comparisons and min/max, along with dynamic output denormal modes for min/max.
-It also rejects floating arithmetic instructions, numeric conversions, half/extended
+`fpext` converts binary32 to binary64 exactly for finite values, including
+subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
+round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
+and overflow to signed infinity. Both casts produce the preferred quiet NaN
+for NaN inputs and propagate poison per lane. Conversions apply the static
+input denormal mode of the source format and the output mode of the destination
+format. Numeric results retain the input's virtual pointer origin. Canonical
+NaNs and zeros produced by flushing carry no pointer origin.
+See the [LLVM conversion specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptrunc-to-instruction).
+
+The compiler rejects dynamic input denormal modes and `strictfp` for these
+operations, along with dynamic output denormal modes for min/max and casts.
+It also rejects floating arithmetic instructions, integer/float conversions, half/extended
 formats, vector overloads of the three bit intrinsics, fast-math flags and
 `nofpclass` promises. Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
@@ -645,6 +656,8 @@ class-test builtins; its checked-in IR retains mixed class masks as intrinsics.
 returns 1 for equal, 2 for less, 4 for greater and 8 for unordered.
 `floating-minmax.c` takes two binary64 payloads and a selector. The Clang font
 returns `minimum` for selector zero and `maximumnum` for a nonzero selector.
+`floating-convert.c` narrows a binary64 payload to binary32 and widens the
+rounded value back to binary64.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -655,6 +668,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_compare.ttf 922
 # 1 (-0 compares equal to +0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_minmax.ttf 0 9223372036854775808 0
 # 9223372036854775808 (minimum of +0 and -0 is -0)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_roundtrip.ttf 4715268810125344768
+# 4715268809856909312 (16777217 rounds to 16777216)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -902,7 +917,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-`callbr`, floating arithmetic/conversions, scalable vectors,
+`callbr`, unlisted floating arithmetic and conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
@@ -919,7 +934,7 @@ partial-object or unproven lifetime markers, and volatile or unlisted atomic mem
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Floating arithmetic, numeric conversions, other
+unsupported. Floating arithmetic, integer/float conversions, other
 floating formats, fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
@@ -3109,7 +3124,8 @@ font-size audit.
 
 Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
 fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations, class tests, comparisons and min/max are supported. Indirect calls now use closed
+bit payloads, sign operations, class tests, comparisons, min/max and format
+conversions are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,
