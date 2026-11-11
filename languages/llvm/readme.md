@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-341 executable fonts, paired manifests and benchmark results.
+346 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -187,10 +187,11 @@ tests and further backend work.
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
+| Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates, including `samesign`; pointer `eq`/`ne` |
-| Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/vector `bitcast` with equal total bit width |
+| Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
@@ -234,7 +235,7 @@ tests and further backend work.
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
-| Constant queries | `llvm.is.constant` for supported integer, pointer, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
+| Constant queries | `llvm.is.constant` for supported integer, pointer, floating bit, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Check controls | `llvm.allow.runtime.check` and `llvm.allow.ubsan.check` enable checks; `llvm.experimental.widenable.condition` chooses the default true value |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
 | Alias-scope declarations | `llvm.experimental.noalias.scope.decl`; verified single-scope/domain metadata, declaration dominance checks and conservative execution |
@@ -389,9 +390,9 @@ can therefore be queried without poisoning the Boolean result. Retained
 call-site `noundef` and result contracts still apply when executed; ordinary
 LLVM optimization may refine undefined behavior and remove a call and its
 contracts. Operand types and references obey the existing closed-module
-profile before optimization: i1–i128, default-space pointers, bounded fixed
-vectors and aggregates; floating point, unsupported address spaces and unbound
-external references remain rejected. Manifests list retained overloads in
+profile before optimization: i1–i128, default-space pointers, binary32/binary64
+bit payloads, bounded fixed vectors and aggregates; other floating formats,
+unsupported address spaces and unbound external references remain rejected. Manifests list retained overloads in
 `constant_query_intrinsics` with `constant_query_model: "manifest-ir-constants"`.
 
 `llvm.sideeffect()` emits no data operation, while keeping its optimizer-visible
@@ -420,10 +421,11 @@ python languages/llvm/run.py languages/llvm/fonts/sideeffect_spin.ttf 1
 `llvm.fake.use(...)` accepts exactly one value through its `void (...)`
 declaration. The variadic spelling lets LLVM accept different operand types;
 ordinary variadic functions and indirect intrinsic calls remain unsupported.
-Integer i1–i128 values, default-space pointers, bounded fixed vectors and
-aggregates follow the usual operand limits, checked before normalization.
+Integer i1–i128 values, default-space pointers, binary32/binary64 bit payloads,
+bounded fixed vectors and aggregates follow the usual operand limits, checked
+before normalization.
 Constant operands are accepted as well, including values left by folding.
-Floating point, scalable vectors and unbound external references are rejected.
+Other floating formats, scalable vectors and unbound external references are rejected.
 The single-operand rule is checked explicitly because LLVM 20's verifier also
 accepts empty and multi-operand calls despite the documented restriction.
 
@@ -570,6 +572,53 @@ python languages/llvm/run.py /tmp/scoped.ttf 42
 # 44
 python languages/llvm/run.py languages/llvm/fonts/scope_branch.ttf 42 0
 # 127
+~~~
+
+Binary32 `float` and binary64 `double` values can flow internally through
+bitcasts, constants, selects/phis, freeze, fixed vectors, aggregates, calls and
+ordinary typed memory. Entry parameters and result leaves remain integers:
+wrap a floating operation with `bitcast i32 ... to float` / `bitcast float ...
+to i32`, or the corresponding i64/double pair. This preserves the existing
+register ABI and represents every payload, including signaling NaNs, exactly.
+Float constants are decoded using an LLVM constant-folded integer bitcast,
+without converting through a host-language float.
+
+Scalar `llvm.fabs.f32/f64` clears the sign bit; `llvm.copysign.f32/f64` replaces
+it with the second operand's sign. Scalar and fixed-vector `fneg` toggles the
+sign. These operations preserve NaN payloads and signaling/quiet bits.
+`llvm.is.fpclass.f32/f64` accepts a constant i32 mask from 0 through 1023 and
+tests the ten IEEE classes. Classification observes subnormals even when a
+function declares a flushing denormal mode. These operations do not depend on
+rounding modes or raise floating exceptions; see LLVM's
+[bit-representation rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#behavior-of-floating-point-nan-values)
+and [class-test specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-is-fpclass-intrinsic).
+
+Poison propagates through sign operations and class tests, including a zero
+class mask; freeze can select a defined bit payload. Inactive values retain
+ordinary select/phi behavior. Retained call-site `noundef` is enforced; LLVM
+20 resets these intrinsics' declaration attributes while parsing. In virtual
+pointer mode, bitcasts and typed floating storage preserve allocation origins.
+Sign operations retain only the magnitude operand's authority; classification
+results and copysign's sign operand cannot donate authority. Opaque pointer
+storage still cannot be reinterpreted as numeric floating bits.
+
+Floating arithmetic, comparisons, numeric conversions, half/extended formats,
+vector overloads of these three intrinsics, fast-math flags and `nofpclass`
+promises remain rejected. LLVM InstCombine can rewrite `is.fpclass` into
+unsupported `fcmp` operations, so modules containing floating bit values skip
+the optional normalization pipeline with reason `floating-bit-operations`.
+Actual Clang -O0/-O1 IR is accepted when its operations fit this profile.
+Manifests record `floating_bits_model: "ieee-binary32-64-integer-entry-v1"`
+and the retained `floating_bit_intrinsics`; integer-only manifests are unchanged.
+The raw `floating-bits.ll` examples exercise all ten classes and vector storage.
+`floating-bits.c` uses integer wrappers around Clang's bitcast, copysign and
+class-test builtins; its checked-in IR retains mixed class masks as intrinsics.
+
+~~~sh
+python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
+  --function floating_sign --optimize -o /tmp/floating.ttf
+python languages/llvm/run.py /tmp/floating.ttf 4286578689 0
+# 2139095041 (a signaling NaN payload with its sign cleared)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -817,7 +866,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-`callbr`, floating point, scalable vectors, floating-lane vectors,
+`callbr`, floating arithmetic/comparisons/conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
@@ -832,11 +881,11 @@ as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
-byte-aligned integer lanes or pointers; sub-byte/odd-bit-width vector loads and stores,
+byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Scalar and vector floating-point bitcasts remain unsupported.
-General floating-point values remain unsupported; the probability intrinsic's
-constant `double` operand is accepted only as a compile-time hint in [0,1].
+unsupported. Floating arithmetic, comparisons, numeric conversions, other
+floating formats, fast-math flags and floating entry values remain unsupported.
+The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
 and bundles attached to calls other than `llvm.assume`. Bundle sizes, alignments
 and offsets must be constants of supported integer types. Alignments must be
@@ -2975,8 +3024,8 @@ same-sign unsigned-less-than operand pairs. Clang at `-O1`, Clang with LLVM pass
 disabled, and Rust at `-O1` compile the new examples to `.ll` and `.bc`; each font
 is compared with native shared-library results. Assumption tests cover nested
 calls, inactive branches and false/poison inputs.
-Probability boundary/rejection tests keep floating-point support limited to
-constant hints. Browser tests cover both sides of runtime bit selection and
+Probability boundary/rejection tests restrict that intrinsic's floating operand
+to constant hints. Browser tests cover both sides of runtime bit selection and
 the invalid-input diagnostics of the assumption examples.
 Load/call contract tests compare integer range unions, pointer alignment and
 dereferenceability against native LLVM, and exhaust all i8 values for union
@@ -3022,8 +3071,9 @@ font-size audit.
 
 ## Further coverage investigations
 
-Floating point still needs IEEE rounding, exceptional values and LLVM fast-math/
-constrained-FP semantics implemented as circuits. Indirect calls now use closed
+Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
+fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
+bit payloads, sign operations and class tests are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,
@@ -3764,3 +3814,19 @@ font tests, with no skips. Existing guard-runtime, validation and pointer-identi
 regressions pass. All 341 font/manifest bundles reproduce; the 336 preceding
 pairs remain byte-identical. The complete LLVM and shared-backend suites were
 not rerun.
+
+Binary32/binary64 bit support adds 96 tests for exact sign operations, all ten
+IEEE classes and combined masks, signed zero and subnormal boundaries,
+signaling/quiet NaN payloads, text/bitcode, normalization requests, both pointer
+models, internal calls, aggregate constants, vector storage/reshaping, phi and
+lane poison, freeze, retained contracts, pointer authority and unsupported
+profiles. Native LLVM integer wrappers and independent Clang -O0/-O1 references
+compare raw payloads. Five new bitcode bundles reproduce their fonts and
+manifests. Commands, environment and measurements are in
+[floating-bits-validation.json](benchmarks/floating-bits-validation.json).
+
+This increment passes 317 distinct targeted Python checks and all 346 browser
+font tests. One existing Rust frontend test skips because `rustc` is unavailable.
+Integer hints, validation and annotation regressions pass. All 346 font/manifest
+bundles reproduce; the 341 preceding pairs remain byte-identical. The complete
+LLVM and shared-backend suites were not rerun.

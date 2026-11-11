@@ -44,6 +44,16 @@ def test_real_volatile_access_is_still_rejected():
         compile_ir(source)
 
 
+@pytest.mark.parametrize('optimize',[False,True])
+def test_fast_math_words_in_metadata_are_accepted(optimize):
+    source = '''define i8 @compute(i8 %x) {
+        %result = add i8 %x, 1, !project.contract !0, !fast !0
+        ret i8 %result
+    }
+    !0 = !{}'''
+    assert evaluate(compile_ir(source,optimize=optimize),(6,)) == ((7,),set())
+
+
 def test_quoted_abi_type_and_function_names(tmp_path):
     source='''%"T@false( align 16)"=type {i32}
 define void @"g quote("(ptr sret(%"T@false( align 16)") align 4 %out,

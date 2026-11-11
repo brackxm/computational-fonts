@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('floating_bits32','floating-bits.ll','floating_bits32',(4286578689,2147483648),(2139095041,4286578689,2139095041,1)),
+    ('floating_bits64','floating-bits.ll','floating_bits64',(18444492273895866434,0),(9221120237041090626,9221120237041090626,9221120237041090626,2)),
+    ('floating_storage','floating-bits.ll','floating_storage',(9223372039002259456,1),0),
+    ('clang_floating_sign','clang-floating-bits.ll','floating_sign',(4286578689,0),2139095041),
+    ('clang_floating_class','clang-floating-bits.ll','floating_class',(1,),2),
     ('invariant_local','invariant-regions.ll','invariant_local',(42,19),(42,19)),
     ('invariant_branch','invariant-regions.ll','invariant_branch',(42,1),45),
     ('invariant_pointer_copy','invariant-regions.ll','invariant_pointer_copy',(42,),42),

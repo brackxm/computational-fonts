@@ -103,6 +103,11 @@ def integer_width(typ):
     return int(match[1])
 
 
+def bit_width(typ):
+    """Scalar storage width; floating values are exact IEEE bit payloads."""
+    return {'float':32,'double':64}.get(str(typ)) or integer_width(typ)
+
+
 def named_symbol_key(name):
     """Keep ordinary names concise; quote names that could collide with slots."""
     if re.fullmatch(r'[-a-zA-Z$._][-a-zA-Z$._0-9]*',name): return name
@@ -121,13 +126,13 @@ def array_length(typ):
 
 
 def vector_elements(typ):
-    if typ.type_kind.name!='vector': raise LLVMError('only fixed-length integer or pointer vectors are supported')
+    if typ.type_kind.name!='vector': raise LLVMError('only fixed-length integer, pointer or floating bit vectors are supported')
     count = typ.element_count
     if count>16: raise ResourceLimit('vector exceeds 16 lanes')
     element = next(iter(typ.elements))
     if element.is_pointer:
         if str(element)!='ptr': raise LLVMError('non-default pointer vector address space is unsupported')
-    else: integer_width(element)
+    else: bit_width(element)
     return [element]*count
 
 
@@ -240,6 +245,7 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
@@ -511,6 +517,9 @@ class Lowering:
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
         self.annotation_intrinsics = set()
+        self.floating_bits_used = False
+        self.floating_bit_intrinsics = set()
+        self.floating_constants = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
         self.invariant_ends = set()
@@ -699,7 +708,8 @@ class Lowering:
             if typ.is_struct and typ.is_opaque_struct: raise LLVMError('opaque structure')
             elements = aggregate_elements(typ)
             return tuple(self.zero(t, poison, _budget, _depth+1) for t in elements)
-        return Scalar(self.c.const(0,integer_width(typ)), poison)
+        if str(typ) in ('float','double'): self.floating_bits_used = True
+        return Scalar(self.c.const(0,bit_width(typ)), poison)
 
     def operand(self, operand, env):
         if operand in env: return env[operand]
@@ -709,6 +719,7 @@ class Lowering:
         if kind in ('poison_value', 'undef_value', 'constant_aggregate_zero', 'constant_pointer_null'):
             # A fixed zero is a valid refinement of undef; poison stays distinct.
             return self.zero(operand.type, int(kind == 'poison_value'))
+        if kind == 'constant_fp': return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         if kind == 'global_variable': return self.global_pointer(self.symbol_key(operand))
         if kind == 'global_alias': return self.symbol_pointer(self.symbol_key(operand))
         if kind in ('block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'):
@@ -784,6 +795,21 @@ class Lowering:
             fields = split_top(body) if body else []
             if len(fields)!=len(elements): raise LLVMError('aggregate initializer has wrong element count')
             return tuple(self.constant(t,self.untyped(t,part)) for t,part in zip(elements,fields))
+        if str(typ) in ('float','double'):
+            key = str(typ),text
+            if key not in self.floating_constants:
+                # Let LLVM fold the bitcast without passing through a host
+                # float, which could quiet signaling NaNs or round payloads.
+                width = bit_width(typ)
+                try:
+                    with llvm.create_context() as context, llvm.parse_assembly(
+                            f'@bits = constant i{width} bitcast ({typ} {text} to i{width})',context=context) as module:
+                        module.verify()
+                        literal = str(module.get_global_variable('bits')).split(f'constant i{width} ',1)[1]
+                        self.floating_constants[key] = int(literal)
+                except (RuntimeError,ValueError):
+                    raise LLVMError(f'unsupported floating bit constant: {text}') from None
+            return Scalar(self.c.const(self.floating_constants[key],bit_width(typ)))
         try: number = {'true':1,'false':0}[text] if text in ('true','false') else int(text)
         except ValueError: raise LLVMError(f'unsupported integer constant: {text}') from None
         return Scalar(self.c.const(number,integer_width(typ)))
@@ -1357,7 +1383,7 @@ class Lowering:
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
-                   'extractelement','insertelement','shufflevector','bitcast','atomicrmw','cmpxchg','fence'}
+                   'extractelement','insertelement','shufflevector','bitcast','fneg','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
@@ -1393,6 +1419,9 @@ class Lowering:
                         continue  # Compile-time branch hint, never a floating-point runtime value.
                     if operand.value_kind.name=='function' and not (inst.opcode=='call' and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
+                    if operand.value_kind.name=='constant_fp':
+                        self.operand(operand,{})
+                        continue
                     if operand.value_kind.name in {'global_variable','global_alias','block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'}:
                         self.operand(operand,{})
                         continue
@@ -1401,6 +1430,9 @@ class Lowering:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand.value_kind.name})')
                 if re.search(r'\b(?:volatile|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
+                if re.match(r'(?:(?:tail|notail)\s+)?\w+\s+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s',
+                            rhs_text(inst)):
+                    raise LLVMError('fast-math flags are unsupported for floating bit operations')
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
@@ -1423,7 +1455,7 @@ class Lowering:
                 if inst.opcode=='bitcast':
                     for typ in (inst.type,operands[0].type):
                         lane = vector_elements(typ)[0] if typ.is_vector else typ
-                        if not (self.virtual_pointers and str(lane)=='ptr'): integer_width(lane)
+                        if not (self.virtual_pointers and str(lane)=='ptr'): bit_width(lane)
                 if inst.opcode in ('ptrtoint','inttoptr'):
                     for typ in (inst.type,operands[0].type):
                         lane = vector_elements(typ)[0] if typ.is_vector else typ
@@ -1491,6 +1523,22 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='float_bits':
+                            floating = 'float' if definition.name.endswith('.f32') else 'double'
+                            classify = definition.name.startswith('llvm.is.fpclass.')
+                            expected = (floating,'i32') if classify else (floating,)*(2 if '.copysign.' in definition.name else 1)
+                            typ = definition.global_value_type
+                            if (str(inst.type)!=('i1' if classify else floating) or typ.is_function_vararg or
+                                    tuple(map(str,typ.get_function_parameters()))!=expected or
+                                    tuple(str(x.type) for x in operands[:-1])!=expected):
+                                raise LLVMError('floating bit intrinsics require their standard scalar signatures')
+                            if classify and (operands[1].value_kind.name!='constant_int' or
+                                             operands[1].get_constant_value()>1023):
+                                raise LLVMError('is.fpclass requires a constant i32 class mask between 0 and 1023')
+                            attributes = ' '.join(parameters)+' '+self.function_header(definition)
+                            if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+                                raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
+                            self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
                             expected = ('i64','ptr') if start else ('ptr','i64','ptr')
@@ -1797,7 +1845,7 @@ class Lowering:
         # carry their own provenance. Never merge unrelated vector lanes here.
         if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
-                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant'): return result
+                    'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant','float_bits'): return result
         if kind in ('fixed','threeway') and isinstance(result,tuple):
             return tuple(self.with_origins(value,self.value_origins(tuple(a[i] if isinstance(a,tuple) else a for a in args)))
                          for i,value in enumerate(result))
@@ -1806,6 +1854,33 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='float_bits':
+            magnitude = args[0]
+            if name.startswith('llvm.is.fpclass.'):
+                width = magnitude.value.width
+                fraction_width = 23 if width==32 else 52
+                fraction = Value(magnitude.value.bits[:fraction_width])
+                exponent = Value(magnitude.value.bits[fraction_width:-1])
+                sign = magnitude.value.bits[-1]
+                zero_exp = c.NOT(c.nonzero(exponent))
+                full_exp = c.eq(exponent,c.const((1<<exponent.width)-1,exponent.width))
+                nonzero_fraction = c.nonzero(fraction)
+                nan = c.AND(full_exp,nonzero_fraction)
+                quiet = fraction.bits[-1]
+                classes = [c.AND(nan,c.NOT(quiet)),c.AND(nan,quiet)]
+                infinity = c.AND(full_exp,c.NOT(nonzero_fraction))
+                normal = c.NOT(c.OR(zero_exp,full_exp))
+                subnormal = c.AND(zero_exp,nonzero_fraction)
+                zero = c.AND(zero_exp,c.NOT(nonzero_fraction))
+                classes += [c.AND(sign,test) for test in (infinity,normal,subnormal,zero)]
+                classes += [c.AND(c.NOT(sign),test) for test in (zero,subnormal,normal,infinity)]
+                mask = c.known(args[1].value)
+                result = 0
+                for i,test in enumerate(classes):
+                    if mask & (1<<i): result = c.OR(result,test)
+                return Scalar(Value((result,)),c.OR(magnitude.poison,args[1].poison))
+            sign = args[1].value.bits[-1] if name.startswith('llvm.copysign.') else 0
+            return Scalar(Value(magnitude.value.bits[:-1]+(sign,)),self.any_poison(tuple(args)),origins=magnitude.origins)
         if kind=='invariant':
             poison = self.any_poison(tuple(args))
             if poison!=0: self.flag('trap.unsupported_poison_invariant',poison,active)
@@ -3385,7 +3460,7 @@ class Lowering:
         elif typ.is_vector:
             element = vector_elements(typ)[0]
             if element.is_pointer: self.pointer_storage_used = True
-            if not element.is_pointer and integer_width(element)%8:
+            if not element.is_pointer and bit_width(element)%8:
                 raise LLVMError('vector memory requires byte-aligned integer lanes')
         elif typ.is_struct or typ.is_array:
             for t in aggregate_elements(typ): self.validate_memory_type(t)
@@ -3394,7 +3469,7 @@ class Lowering:
         """LLVM store span, distinct from allocation/GEP stride including padding.
 
         llvmlite exposes allocation size but not LLVMStoreSizeOfType. For the
-        fixed integer/pointer/aggregate subset, reconstruct StructLayout's size
+        fixed integer/pointer/floating-bit/aggregate subset, reconstruct StructLayout's size
         from LLVM's field offsets, allocation sizes and field alignments.
         """
         if typ not in self.store_sizes:
@@ -3413,7 +3488,7 @@ class Lowering:
                     align = 1 if typ.is_packed_struct else max(self.layout.get_abi_alignment(t) for t in elements)
                     size = (end+align-1)//align*align
                 else: size = 0
-            else: size = (integer_width(typ)+7)//8
+            else: size = (bit_width(typ)+7)//8
             self.store_sizes[typ] = size
         return self.store_sizes[typ]
 
@@ -3485,7 +3560,7 @@ class Lowering:
                 packed = self.pack(element,t)
                 out[offset:offset+len(packed)] = packed
             return out
-        width = integer_width(typ)
+        width = bit_width(typ)
         bits = data.value.bits+(0,)*(size*8-width)
         return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,origins=data.origins) for i in range(size)]
 
@@ -3510,7 +3585,7 @@ class Lowering:
             if typ.is_pointer:
                 self.pointer_memory_used = True
                 return self.pointer_cast(Scalar(bits,poison,origins=origins),typ)
-            return Scalar(Value(bits.bits[:integer_width(typ)]),poison,origins=origins)
+            return Scalar(Value(bits.bits[:bit_width(typ)]),poison,origins=origins)
         any_tag = 0
         for cell in cells:
             if cell.provenance is not None: any_tag = c.OR(any_tag,cell.provenance.valid)
@@ -3533,7 +3608,7 @@ class Lowering:
             return Pointer(c.mux(complete,pointer.object,c.const(0,32)),
                            c.mux(complete,pointer.offset,c.const(0,64)),poison)
         if any_tag!=0: self.flag('trap.pointer_as_integer',c.AND(any_tag,c.NOT(poison)),active)
-        return Scalar(Value(bits.bits[:integer_width(typ)]),poison)
+        return Scalar(Value(bits.bits[:bit_width(typ)]),poison)
 
     def gep(self, inst, args):
         return self.gep_values(rhs_text(inst),args,inst.type)
@@ -3662,14 +3737,14 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant','float_bits'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
                 result = self.call_function(definition,args,active,depth+1)
-                if memory_kind=='annotation':
+                if memory_kind in ('annotation','float_bits'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
@@ -3714,6 +3789,10 @@ class Lowering:
             element = vector_elements(inst.type)[0]
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
+        if op=='fneg':
+            def negate(value):
+                return Scalar(Value(value.value.bits[:-1]+(c.NOT(value.value.bits[-1]),)),value.poison,origins=value.origins)
+            return tuple(map(negate,args[0])) if isinstance(args[0],tuple) else negate(args[0])
         if op=='bitcast': return self.bitcast(args[0],inst.type)
         if op in ('ptrtoint','inttoptr'):
             result = self.pointer_cast(args[0],inst.type)
@@ -3808,7 +3887,7 @@ class Lowering:
         types = vector_elements(typ) if typ.is_vector else [typ]
         out,offset = [],0
         for t in types:
-            width = integer_width(t)
+            width = bit_width(t)
             poison = 0
             for bit in poisons[offset:offset+width]: poison = self.c.OR(poison,bit)
             position = 0
@@ -4009,13 +4088,15 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
     # SROA can expose atomic-copy or annotated pointer payloads as integer views
     # in opaque mode. Numeric byte representations are available in virtual mode.
+    # InstCombine can turn fpclass into fcmp, outside the floating bit subset.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
-                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else None)
+                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'floating-bit-operations'}
+                            if lowering.floating_bits_used else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
         # Passes must use the same fallback layout as circuit lowering. LLVM's
@@ -4055,6 +4136,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
         else:
+            integer_width(typ)  # Entry results use integer bitcast wrappers too.
             start = len(results)
             for offset in range(0,value.value.width,64): results.append(Value(value.value.bits[offset:offset+64]))
             if value.value.width>64:
@@ -4111,6 +4193,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
                     **({'annotation_model':'identity-and-local-marker-v1','annotation_intrinsics':sorted(lowering.annotation_intrinsics)}
                        if lowering.annotation_intrinsics else {}),
+                    **({'floating_bits_model':'ieee-binary32-64-integer-entry-v1',
+                        'floating_bit_intrinsics':sorted(lowering.floating_bit_intrinsics)}
+                       if lowering.floating_bits_used else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
                         'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
                        if lowering.invariant_intrinsics else {}),

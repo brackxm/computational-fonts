@@ -39,6 +39,8 @@ def test_scalar_manifest_queries_native(width,kind,binary,optimize,tmp_path):
 
 
 CONSTANTS=[
+ ('float','1.0','',1),
+ ('double','-0.0','',1),
  ('ptr','null','',1),
  ('ptr','@g','@g=global i32 7',0),
  ('ptr','@alias','@g=global i32 7\n@alias=alias i32,ptr @g',0),
@@ -56,7 +58,7 @@ CONSTANTS=[
 ]
 @pytest.mark.parametrize('typ,operand,definitions,expected',CONSTANTS)
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
-def test_aggregate_pointer_and_quoted_constant_queries_native(typ,operand,definitions,expected,binary,optimize,tmp_path):
+def test_manifest_constant_queries_native(typ,operand,definitions,expected,binary,optimize,tmp_path):
     text=query_source(typ,operand,definitions=definitions)
     with native_vector(tmp_path,text,optimize=optimize) as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         assert machine.invoke()==native()==expected
@@ -151,10 +153,10 @@ def test_sideeffect_finite_and_infinite_loops_keep_execution_bounds(optimize,tmp
         assert machine.invoke(0)==7
 
 
-@pytest.mark.parametrize('invalid',['float','wide','lanes','external','address_space'])
+@pytest.mark.parametrize('invalid',['half','wide','lanes','external','address_space'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_constant_query_operands_keep_existing_profile_validation(invalid,optimize):
-    if invalid=='float':text=query_source('float','1.0')
+    if invalid=='half':text=query_source('half','1.0')
     elif invalid=='wide':text=query_source('i129','0')
     elif invalid=='lanes':text=query_source('<17 x i8>','zeroinitializer')
     elif invalid=='external':text=query_source('ptr','@g',definitions='@g=external global i32')

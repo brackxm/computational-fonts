@@ -1,0 +1,71 @@
+{
+  "recorded_on": "2026-11-11",
+  "base_commit": "2c36d3886ab48ffdfa0d8b96f9eb47f8b616c61b",
+  "branch": "codex/llvm-integer-matrices",
+  "python": "3.13.17",
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "frontend": "Clang 22.0.0 ROCm C -O0/-O1 with lifetime markers disabled for LLVM 20 compatibility. Checked-in C IR uses -O1 -fno-discard-value-names. Mixed classification masks retain llvm.is.fpclass calls rather than frontend-generated comparisons. LLVM 20.1.8 serializes paired bitcode.",
+  "native_setup": "Native LLVM 20.1.8 integer register-array shims call bitcast wrappers around actual binary32/binary64 intrinsics, with and without native optimization. Independent native Clang -O0/-O1 shared libraries execute the C builtins. Raw integer arguments/results preserve signaling NaNs and payload bits. Undefined poison cases, invalid profiles, pointer authority failures and opaque pointer reinterpretation run only through compiler/font checks. Native shaping uses HarfBuzz 13.2.1; browser execution uses bundled HarfBuzzJS.",
+  "checks": [
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_floating_bits.py",
+      "passed": 96,
+      "skipped": 0,
+      "seconds": 15.591,
+      "junit": "floating-bits-core.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_bits_hints.py languages/llvm/tests/test_validation.py languages/llvm/tests/test_annotations.py",
+      "passed": 220,
+      "skipped": 1,
+      "seconds": 61.143,
+      "junit": "floating-bits-regressions.xml"
+    },
+    {
+      "command": "python -m pytest -q languages/llvm/tests/test_llvm.py -k checked_in_fonts_and_bitcode_reproduce",
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 462.627,
+      "junit": "floating-bits-reproduction.xml"
+    },
+    {
+      "command": "node languages/llvm/tests/test_harfbuzzjs.mjs",
+      "passed": 346,
+      "skipped": 0,
+      "seconds": 2.9238772130000004
+    },
+    {
+      "command": "python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc --function floating_class --optimize -o /tmp/floating-bits-cli.ttf",
+      "result": "built successfully"
+    },
+    {
+      "command": "python languages/llvm/run.py /tmp/floating-bits-cli.ttf 1",
+      "result": 2
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "new_tests": 96,
+  "unique_python_passes": 317,
+  "skipped": 1,
+  "new_fonts": 5,
+  "total_fonts": 346,
+  "preceding_font_manifest_pairs_unchanged": 341,
+  "notes": [
+    "Added internal IEEE binary32/binary64 values as exact bit payloads, scalar llvm.fabs/copysign/is.fpclass f32/f64, scalar and fixed-vector fneg, integer/floating bitcasts, constants, selects/phis/freeze, fixed-vector and aggregate data flow, internal calls and ordinary typed memory. Entry parameters/results, including aggregate leaves, remain integer-only; numeric wrappers use i32/float and i64/double bitcasts.",
+    "fabs clears sign, copysign replaces only sign, and fneg toggles sign. Signaling/quiet bits and NaN payloads survive unchanged. Floating constants use LLVM-folded integer bitcasts in fresh contexts rather than host float conversion. is.fpclass accepts constant i32 masks 0..1023 and tests all ten IEEE classes, independently of denormal modes. Poison remains distinct; selected poison results trap, inactive values are suppressed, and freeze selects a defined payload.",
+    "Floating bit operations preserve only magnitude allocation authority; copysign sign values and classification predicates cannot donate it. Bitcasts and floating typed memory preserve virtual pointer origins. Opaque pointer payloads cannot be read as numeric floats. Retained call-site noundef is enforced. LLVM 20 removes declaration noundef on these intrinsics during canonical parsing, refining source UB even without optional passes.",
+    "Unsupported floating arithmetic, comparisons, numeric conversions, half/extended formats, vector overloads of these three intrinsics, floating entry leaves, fast-math flags, nofpclass promises and invalid class masks are rejected before normalization. LLVM InstCombine can synthesize unsupported fcmp operations from class tests, so floating bit modules bypass the optional pipeline with reason floating-bit-operations. Actual Clang IR at -O0/-O1 is accepted when it fits the profile.",
+    "The conditional floating_bits_model and floating_bit_intrinsics manifest fields leave integer-only manifests unchanged. Five paired-bitcode fonts cover raw sign operations and full class flags in both widths, vector storage/reshaping and actual Clang sign/class wrappers.",
+    "96 new checks cover signed zeros, infinities, normal/subnormal boundaries, positive/negative signaling/quiet NaNs and payloads, random bits, combined masks, text/bitcode, normalization requests, both pointer models, internal calls, aggregate globals, phi selection, vector lane poison, constants/liveness hints, poison/freeze, contracts, pointer authority and rejection profiles. Relevant integer hints, validation and annotation regressions pass; one Rust frontend test skips because rustc is unavailable. The complete LLVM and shared-backend suites were not rerun.",
+    "All 346 bundles reproduce fonts and manifests, all 346 browser tests pass, the 341 preceding pairs remain byte-identical, and both new text/bitcode pairs match canonical IR except ModuleID comments. Twenty warmed shaping samples per new font are in floating-bits.json."
+  ]
+}

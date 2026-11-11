@@ -37,6 +37,8 @@ def test_scalar_fake_use_native(width,binary,optimize,tmp_path):
 
 
 @pytest.mark.parametrize('typ,operand,setup,definitions',[
+ ('float','1.0','',''),
+ ('double','%v','%bits=zext i8 %x to i64\n%v=bitcast i64 %bits to double',''),
  ('i32','poison','',''),
  ('i128','undef','',''),
  ('<3 x i8>','%v','%v=insertelement <3 x i8> poison,i8 %x,i32 1',''),
@@ -51,7 +53,7 @@ def test_scalar_fake_use_native(width,binary,optimize,tmp_path):
  ('ptr','@callback','','define void @callback(){ret void}'),
 ])
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
-def test_aggregate_pointer_and_poison_hints_native(typ,operand,setup,definitions,binary,optimize,tmp_path):
+def test_value_hints_native(typ,operand,setup,definitions,binary,optimize,tmp_path):
     text=source(typ,operand,'i8 %x',setup,definitions)
     with native_vector(tmp_path,text,optimize=optimize) as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         for x in [0,42,255]:assert machine.invoke(x)==native(x)==7
@@ -108,14 +110,14 @@ done:ret i32 7}'''
         assert machine.invoke(0)==7
 
 
-@pytest.mark.parametrize('invalid',['zero','two','fixed','float','wide','lanes','address_space','external','bundle','varargs','indirect'])
+@pytest.mark.parametrize('invalid',['zero','two','fixed','half','wide','lanes','address_space','external','bundle','varargs','indirect'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_invalid_fake_use_profiles(invalid,optimize):
     if invalid in ('zero','two'):
         operand='' if invalid=='zero' else 'i32 %x,i32 %x'
         text='declare void @llvm.fake.use(...)\ndefine i32 @compute(i32 %x){call void (...) @llvm.fake.use('+operand+')\nret i32 %x}'
     elif invalid=='fixed':text='declare void @llvm.fake.use(i32)\ndefine i32 @compute(i32 %x){call void @llvm.fake.use(i32 %x)\nret i32 %x}'
-    elif invalid=='float':text=source('float','1.0')
+    elif invalid=='half':text=source('half','1.0')
     elif invalid=='wide':text=source('i129','0')
     elif invalid=='lanes':text=source('<17 x i8>','zeroinitializer')
     elif invalid=='address_space':text=source('ptr addrspace(1)','null')

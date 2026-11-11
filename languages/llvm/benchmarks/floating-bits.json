@@ -1,0 +1,156 @@
+{
+  "platform": "Linux-7.3.0-x86_64-with-glibc2.42",
+  "python": "3.13.17",
+  "llvm_version": [
+    20,
+    1,
+    8
+  ],
+  "harfbuzz_version": "13.2.1",
+  "benchmarks": [
+    {
+      "name": "floating_bits32",
+      "source": "floating-bits.ll",
+      "function": "floating_bits32",
+      "inputs": [
+        4286578689,
+        2147483648
+      ],
+      "result": [
+        2139095041,
+        4286578689,
+        2139095041,
+        1
+      ],
+      "compile_seconds": 0.24035881800227799,
+      "harfbuzz_median_seconds": 7.883399666752666e-05,
+      "invoke_median_seconds": 0.0003188069968018681,
+      "iterations": 20,
+      "metrics": {
+        "wires": 244,
+        "gates": 179,
+        "glyphs": 669,
+        "lookups": 137,
+        "font_bytes": 22516,
+        "gate_groups": 135,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 135,
+        "class_singleton_groups": 135,
+        "gate_subtables": 135,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "floating_bits64",
+      "source": "floating-bits.ll",
+      "function": "floating_bits64",
+      "inputs": [
+        18444492273895866434,
+        0
+      ],
+      "result": [
+        9221120237041090626,
+        9221120237041090626,
+        9221120237041090626,
+        2
+      ],
+      "compile_seconds": 0.38778154698957223,
+      "harfbuzz_median_seconds": 0.0002015155041590333,
+      "invoke_median_seconds": 0.0006259660003706813,
+      "iterations": 20,
+      "metrics": {
+        "wires": 442,
+        "gates": 313,
+        "glyphs": 1199,
+        "lookups": 236,
+        "font_bytes": 38304,
+        "gate_groups": 234,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 234,
+        "class_singleton_groups": 234,
+        "gate_subtables": 234,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "floating_storage",
+      "source": "floating-bits.ll",
+      "function": "floating_storage",
+      "inputs": [
+        9223372039002259456,
+        1
+      ],
+      "result": 0,
+      "compile_seconds": 0.13337146599951666,
+      "harfbuzz_median_seconds": 2.15559994103387e-05,
+      "invoke_median_seconds": 0.00015567900118185207,
+      "iterations": 20,
+      "metrics": {
+        "wires": 137,
+        "gates": 71,
+        "glyphs": 347,
+        "lookups": 72,
+        "font_bytes": 11732,
+        "gate_groups": 70,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 70,
+        "class_singleton_groups": 70,
+        "gate_subtables": 70,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_floating_sign",
+      "source": "clang-floating-bits.ll",
+      "function": "floating_sign",
+      "inputs": [
+        4286578689,
+        0
+      ],
+      "result": 2139095041,
+      "compile_seconds": 0.10680154198780656,
+      "harfbuzz_median_seconds": 1.1126001481898129e-05,
+      "invoke_median_seconds": 0.00011135550448670983,
+      "iterations": 20,
+      "metrics": {
+        "wires": 100,
+        "gates": 35,
+        "glyphs": 237,
+        "lookups": 36,
+        "font_bytes": 7124,
+        "gate_groups": 34,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 34,
+        "class_singleton_groups": 34,
+        "gate_subtables": 34,
+        "coalesced_gate_groups": 0
+      }
+    },
+    {
+      "name": "clang_floating_class",
+      "source": "clang-floating-bits.ll",
+      "function": "floating_class",
+      "inputs": [
+        1
+      ],
+      "result": 2,
+      "compile_seconds": 0.22352498400141485,
+      "harfbuzz_median_seconds": 4.873650323133916e-05,
+      "invoke_median_seconds": 0.000246855997829698,
+      "iterations": 20,
+      "metrics": {
+        "wires": 210,
+        "gates": 145,
+        "glyphs": 567,
+        "lookups": 131,
+        "font_bytes": 20836,
+        "gate_groups": 129,
+        "lookup_batch_size": 1,
+        "unpacked_gate_groups": 129,
+        "class_singleton_groups": 129,
+        "gate_subtables": 129,
+        "coalesced_gate_groups": 0
+      }
+    }
+  ]
+}

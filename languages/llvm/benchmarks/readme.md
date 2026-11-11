@@ -1084,3 +1084,27 @@ and markers emit no memory operation; writes after an end remain valid. Invalid
 descriptor uses, poison support diagnostics, invalid memory and infinite paths
 run only through compiler/font checks. Commands and scope are recorded in
 [invariant-regions-validation.json](invariant-regions-validation.json).
+
+Binary32/binary64 bit operations (2026-11-10) add five fonts for exact sign
+changes, all ten IEEE classes, vector storage and actual Clang integer wrappers.
+[Measurements](floating-bits.json) record twenty warmed native HarfBuzz samples
+per font on Linux x86-64, Python 3.13.17, LLVM 20.1.8 and HarfBuzz 13.2.1.
+
+| New font | Bytes | Gates | Shape ms |
+| --- | ---: | ---: | ---: |
+| floating_bits32 | 22,516 | 179 | 0.079 |
+| floating_bits64 | 38,304 | 313 | 0.202 |
+| floating_storage | 11,732 | 71 | 0.022 |
+| clang_floating_sign | 7,124 | 35 | 0.011 |
+| clang_floating_class | 20,836 | 145 | 0.049 |
+
+Native LLVM references use integer ABI wrappers so signaling/quiet NaNs and
+payloads can be compared bit for bit. Independent Clang -O0/-O1 references
+exercise the same C builtins. Tests cover signed zeros, infinities, normal and
+subnormal boundaries, combined class masks, internal calls, vector storage and
+reshaping, poison/freeze, retained contracts and pointer authority. Optional
+normalization is bypassed for floating bit values because LLVM may introduce
+floating comparisons outside this profile. Invalid floating entry types,
+unsupported arithmetic/formats/flags and opaque pointer reinterpretations run
+only through compiler/font checks. Commands and scope are recorded in
+[floating-bits-validation.json](floating-bits-validation.json).
