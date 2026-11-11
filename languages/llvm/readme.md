@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-347 executable fonts, paired manifests and benchmark results.
+348 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -188,6 +188,7 @@ tests and further backend work.
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
+| Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
@@ -611,8 +612,25 @@ subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
 `denormal-fp-math-f32` overrides the general mode for binary32 operands.
 See the [LLVM comparison specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fcmp-instruction).
 
+`llvm.minimum` and `llvm.maximum` return NaN if either operand is NaN.
+`llvm.minnum`, `llvm.maxnum`, `llvm.minimumnum` and `llvm.maximumnum`
+return the numeric operand when paired with a quiet or signaling NaN and
+return NaN when both operands are NaNs.
+Whenever the result is NaN, the circuit chooses the positive quiet NaN with
+zero payload. Minimum operations choose negative zero in a mixed signed-zero
+pair, and maximum operations choose positive zero. This sign choice is
+deterministic for the legacy `minnum` and `maxnum` intrinsics, which permit
+either sign. See the [LLVM min/max specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-min-intrinsics-comparation).
+
+Min/max applies the function's static denormal mode to both inputs and the
+output. Flushing applies to subnormals and preserves existing signed zeros.
+Each lane propagates poison from either operand, and a numeric result retains
+the selected operand's virtual pointer origin. NaNs produced by the operation
+and zeros produced by flushing carry no pointer origin.
+
 The compiler rejects dynamic input denormal modes and `strictfp` for
-comparisons, along with floating arithmetic, numeric conversions, half/extended
+comparisons and min/max, along with dynamic output denormal modes for min/max.
+It also rejects floating arithmetic instructions, numeric conversions, half/extended
 formats, vector overloads of the three bit intrinsics, fast-math flags and
 `nofpclass` promises. Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
@@ -625,6 +643,8 @@ The raw `floating-bits.ll` examples exercise all ten classes and vector storage.
 class-test builtins; its checked-in IR retains mixed class masks as intrinsics.
 `floating-compare.c` wraps ordinary C double comparisons. Its Clang font
 returns 1 for equal, 2 for less, 4 for greater and 8 for unordered.
+`floating-minmax.c` takes two binary64 payloads and a selector. The Clang font
+returns `minimum` for selector zero and `maximumnum` for a nonzero selector.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -633,6 +653,8 @@ python languages/llvm/run.py /tmp/floating.ttf 4286578689 0
 # 2139095041 (a signaling NaN payload with its sign cleared)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_compare.ttf 9223372036854775808 0
 # 1 (-0 compares equal to +0)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_minmax.ttf 0 9223372036854775808 0
+# 9223372036854775808 (minimum of +0 and -0 is -0)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3087,7 +3109,7 @@ font-size audit.
 
 Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
 fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations, class tests and comparisons are supported. Indirect calls now use closed
+bit payloads, sign operations, class tests, comparisons and min/max are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,

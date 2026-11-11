@@ -246,6 +246,8 @@ def vp_memory_parts(name):
 
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
+    if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'float_minmax'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
@@ -528,6 +530,7 @@ class Lowering:
         self.floating_bit_intrinsics = set()
         self.floating_constants = {}
         self.fcmp_modes = {}
+        self.float_minmax_modes = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
         self.invariant_ends = set()
@@ -1443,7 +1446,7 @@ class Lowering:
                     raise LLVMError('fast-math flags are unsupported for floating bit operations')
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='fcmp':
-                    self.fcmp_modes[inst] = self.fcmp_input_mode(function,operands[0].type)
+                    self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'floating comparisons')[1]
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
@@ -1533,21 +1536,32 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind=='float_bits':
-                            floating = 'float' if definition.name.endswith('.f32') else 'double'
+                        if kind in ('float_bits','float_minmax'):
+                            overload = definition.name.rsplit('.',1)[1]
+                            floating = 'float' if overload.endswith('f32') else 'double'
+                            if overload.startswith('v'):
+                                floating = f'<{overload[1:-3]} x {floating}>'
                             classify = definition.name.startswith('llvm.is.fpclass.')
-                            expected = (floating,'i32') if classify else (floating,)*(2 if '.copysign.' in definition.name else 1)
+                            binary = kind=='float_minmax' or '.copysign.' in definition.name
+                            expected = (floating,'i32') if classify else (floating,)*(2 if binary else 1)
                             typ = definition.global_value_type
                             if (str(inst.type)!=('i1' if classify else floating) or typ.is_function_vararg or
                                     tuple(map(str,typ.get_function_parameters()))!=expected or
                                     tuple(str(x.type) for x in operands[:-1])!=expected):
-                                raise LLVMError('floating bit intrinsics require their standard scalar signatures')
+                                raise LLVMError('floating intrinsics require their standard signatures')
                             if classify and (operands[1].value_kind.name!='constant_int' or
                                              operands[1].get_constant_value()>1023):
                                 raise LLVMError('is.fpclass requires a constant i32 class mask between 0 and 1023')
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
+                            if kind=='float_minmax':
+                                if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+                                    raise LLVMError('strictfp floating min/max is unsupported')
+                                modes = self.floating_denormal_modes(function,inst.type,'floating min/max')
+                                if modes[0]=='dynamic':
+                                    raise LLVMError('dynamic output denormal mode is unsupported for floating min/max')
+                                self.float_minmax_modes[inst] = modes
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -1801,24 +1815,35 @@ class Lowering:
             self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
         return self.alloca_sizes[inst]
 
-    def fcmp_input_mode(self, function, typ):
+    def floating_denormal_modes(self, function, typ, operation):
         element = vector_elements(typ)[0] if typ.is_vector else typ
         if str(element) not in ('float','double'):
-            raise LLVMError('fcmp requires binary32 or binary64 operands')
+            raise LLVMError(f'{operation} requires binary32 or binary64 operands')
         self.floating_bits_used = True
         attributes = self.function_attributes.get(function,'')
         if re.search(r'\bstrictfp\b',mask_strings(attributes)):
-            raise LLVMError('strictfp floating comparisons are unsupported')
+            raise LLVMError(f'strictfp {operation} is unsupported')
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
         mode = strings.get('denormal-fp-math','ieee')
         if str(element)=='float':
             mode = strings.get('denormal-fp-math-f32',mode)
         # LLVM verifies the attribute and lets a missing input mode inherit the output mode.
         output_mode,_,input_mode = mode.partition(',')
-        input_mode = input_mode or output_mode or 'ieee'
+        output_mode = output_mode or 'ieee'
+        input_mode = input_mode or output_mode
         if input_mode=='dynamic':
-            raise LLVMError('dynamic input denormal mode is unsupported for fcmp')
-        return input_mode
+            raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
+        return output_mode,input_mode
+
+    def floating_is_nan(self, magnitude):
+        infinity = 0x7f800000 if magnitude.width==31 else 0x7ff0000000000000
+        return self.c.lt(self.c.const(infinity,magnitude.width),magnitude)
+
+    def floating_order(self, a_sign, b_sign, a_mag, b_mag):
+        """Choose the smaller operand, with negative zero before positive zero."""
+        c = self.c
+        # Magnitude order reverses within the negative values. Identical bits may pick either input.
+        return c.MUX(c.XOR(a_sign,b_sign),a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
 
     def floating_compare(self, predicate, a, b, input_mode):
         c = self.c
@@ -1829,9 +1854,7 @@ class Lowering:
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
         fraction_width = 23 if a.value.width==32 else 52
-        exponent_width = a_mag.width-fraction_width
-        infinity = c.const(((1<<exponent_width)-1)<<fraction_width,a_mag.width)
-        unordered = c.OR(c.lt(infinity,a_mag),c.lt(infinity,b_mag))
+        unordered = c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag))
         if predicate in ('ord','uno'):
             result = unordered if predicate=='uno' else c.NOT(unordered)
             return Scalar(Value((result,)),poison)
@@ -1854,13 +1877,54 @@ class Lowering:
         elif relation=='ne':
             numeric = c.NOT(equal)
         else:
-            # Within a sign, magnitude order reverses for negative values.
-            direction = c.MUX(signs_differ,a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
+            direction = self.floating_order(a_sign,b_sign,a_mag,b_mag)
             if relation.startswith('g'):
                 direction = c.NOT(direction)
             numeric = c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
         result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
         return Scalar(Value((result,)),poison)
+
+    def flush_float_subnormal(self, data, mode):
+        if mode=='ieee': return data
+        c = self.c
+        bits = data.value.bits
+        fraction_width = 23 if len(bits)==32 else 52
+        exponent = Value(bits[fraction_width:-1])
+        fraction = Value(bits[:fraction_width])
+        subnormal = c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(fraction))
+        sign = bits[-1] if mode=='preserve-sign' else 0
+        zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
+        return self.mux(subnormal,zero,data)
+
+    def floating_minmax(self, name, args, modes):
+        c = self.c
+        operation = name.split('.')[1]
+        output_mode,input_mode = modes
+
+        def lane(left, right):
+            left = self.flush_float_subnormal(left,input_mode)
+            right = self.flush_float_subnormal(right,input_mode)
+            a,b = left.value,right.value
+            a_mag,b_mag = Value(a.bits[:-1]),Value(b.bits[:-1])
+            a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+            take_left = self.floating_order(a.bits[-1],b.bits[-1],a_mag,b_mag)
+            if operation.startswith('max'):
+                take_left = c.NOT(take_left)
+            if operation in ('minimum','maximum'):
+                result_nan = c.OR(a_nan,b_nan)
+            else:
+                result_nan = c.AND(a_nan,b_nan)
+                take_left = c.OR(b_nan,c.AND(c.NOT(a_nan),take_left))
+            preferred_nan = 0x7fc00000 if a.width==32 else 0x7ff8000000000000
+            numeric = self.mux(take_left,left,right)
+            result = self.mux(result_nan,Scalar(c.const(preferred_nan,a.width)),numeric)
+            result = self.flush_float_subnormal(result,output_mode)
+            return self.add_poison(result,c.OR(left.poison,right.poison))
+
+        left,right = args
+        if isinstance(left,tuple):
+            return tuple(lane(a,b) for a,b in zip(left,right))
+        return lane(left,right)
 
     def binary(self, inst, a, b, active, *, opcode=None):
         c, op = self.c, opcode or inst.opcode
@@ -3808,14 +3872,17 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant','float_bits'):
+                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant','float_bits','float_minmax'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
-                result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits'):
+                if kind=='float_minmax':
+                    result = self.floating_minmax(definition.name,args,self.float_minmax_modes[inst])
+                else:
+                    result = self.call_function(definition,args,active,depth+1)
+                if memory_kind in ('annotation','float_bits','float_minmax'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
