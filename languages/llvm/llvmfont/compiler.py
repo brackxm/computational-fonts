@@ -432,6 +432,8 @@ class Lowering:
         self.comdats = {}
         self.used_comdats = set()
         self.odr_definitions = {}
+        self.function_attributes = {}
+        attribute_groups = {}
         module_text = str(module)
         for line in module_text.splitlines():
             comdat = re.fullmatch(r'(\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = comdat (\w+)',line)
@@ -440,15 +442,20 @@ class Lowering:
             if alias: self.aliases[self.global_name(alias[1])] = (alias[2],split_top(alias[3]))
             node = re.fullmatch(r'!(\d+) = (?:distinct )?!\{(.*)\}',line)
             if node: self.metadata_nodes[node[1]] = split_top(node[2]) if node[2].strip() else []
+            attributes = re.fullmatch(r'attributes #(\d+) = \{\s*(.*?)\s*\}',line)
+            if attributes: attribute_groups[attributes[1]] = attributes[2]
         # LLVMPrintValueToString assigns metadata slots in a function's scope;
         # those numbers need not match LLVMPrintModuleToString. Match tagged
         # instructions in order against their module-level spelling. Attribute
         # group slots can differ as well; quoted strings remain literal.
         self.metadata_texts = {}
-        bodies = re.findall(r'^define [^\n]*\n(.*?)^}',module_text,re.M|re.S)
+        bodies = re.findall(r'^(define [^\n]*)\n(.*?)^}',module_text,re.M|re.S)
         definitions = [f for f in module.functions if not f.is_declaration]
         if len(bodies)!=len(definitions): raise LLVMError('cannot resolve canonical function metadata')
-        for function,body in zip(definitions,bodies):
+        for function,(header,body) in zip(definitions,bodies):
+            # llvmlite's function iterator also includes return and parameter attributes.
+            group = re.search(r'\s#(\d+)\b',mask_strings(header))
+            if group: self.function_attributes[function] = attribute_groups[group[1]]
             cursor = 0
             for block in function.blocks:
                 for inst in block.instructions:
@@ -520,6 +527,7 @@ class Lowering:
         self.floating_bits_used = False
         self.floating_bit_intrinsics = set()
         self.floating_constants = {}
+        self.fcmp_modes = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
         self.invariant_ends = set()
@@ -1381,7 +1389,7 @@ class Lowering:
                           list(inst.operands)[0].value_kind.name=='constant_int'}
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
-                   'icmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
+                   'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
@@ -1434,6 +1442,8 @@ class Lowering:
                             rhs_text(inst)):
                     raise LLVMError('fast-math flags are unsupported for floating bit operations')
                 if is_atomic(inst): self.check_atomic(inst,operands)
+                if inst.opcode=='fcmp':
+                    self.fcmp_modes[inst] = self.fcmp_input_mode(function,operands[0].type)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
@@ -1790,6 +1800,67 @@ class Lowering:
             if count.value_kind.name!='constant_int': raise LLVMError('dynamic alloca is unsupported')
             self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
         return self.alloca_sizes[inst]
+
+    def fcmp_input_mode(self, function, typ):
+        element = vector_elements(typ)[0] if typ.is_vector else typ
+        if str(element) not in ('float','double'):
+            raise LLVMError('fcmp requires binary32 or binary64 operands')
+        self.floating_bits_used = True
+        attributes = self.function_attributes.get(function,'')
+        if re.search(r'\bstrictfp\b',mask_strings(attributes)):
+            raise LLVMError('strictfp floating comparisons are unsupported')
+        strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
+        mode = strings.get('denormal-fp-math','ieee')
+        if str(element)=='float':
+            mode = strings.get('denormal-fp-math-f32',mode)
+        # LLVM verifies the attribute and lets a missing input mode inherit the output mode.
+        output_mode,_,input_mode = mode.partition(',')
+        input_mode = input_mode or output_mode or 'ieee'
+        if input_mode=='dynamic':
+            raise LLVMError('dynamic input denormal mode is unsupported for fcmp')
+        return input_mode
+
+    def floating_compare(self, predicate, a, b, input_mode):
+        c = self.c
+        if predicate in ('true','false'):
+            return Scalar(c.const(int(predicate=='true'),1))
+
+        poison = c.OR(a.poison,b.poison)
+        a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
+        a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
+        fraction_width = 23 if a.value.width==32 else 52
+        exponent_width = a_mag.width-fraction_width
+        infinity = c.const(((1<<exponent_width)-1)<<fraction_width,a_mag.width)
+        unordered = c.OR(c.lt(infinity,a_mag),c.lt(infinity,b_mag))
+        if predicate in ('ord','uno'):
+            result = unordered if predicate=='uno' else c.NOT(unordered)
+            return Scalar(Value((result,)),poison)
+
+        if input_mode in ('preserve-sign','positive-zero'):
+            def flush(magnitude):
+                exponent = magnitude.bits[fraction_width:]
+                has_exponent = c.nonzero(Value(exponent))
+                fraction = tuple(c.AND(has_exponent,bit) for bit in magnitude.bits[:fraction_width])
+                return Value(fraction+exponent)
+            # Either sign of a flushed zero compares identically.
+            a_mag,b_mag = flush(a_mag),flush(b_mag)
+
+        signs_differ = c.XOR(a_sign,b_sign)
+        same_sign_or_zero = c.OR(c.NOT(signs_differ),c.NOT(c.nonzero(a_mag)))
+        equal = c.AND(c.eq(a_mag,b_mag),same_sign_or_zero)
+        relation = predicate[1:]
+        if relation=='eq':
+            numeric = equal
+        elif relation=='ne':
+            numeric = c.NOT(equal)
+        else:
+            # Within a sign, magnitude order reverses for negative values.
+            direction = c.MUX(signs_differ,a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
+            if relation.startswith('g'):
+                direction = c.NOT(direction)
+            numeric = c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
+        result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
+        return Scalar(Value((result,)),poison)
 
     def binary(self, inst, a, b, active, *, opcode=None):
         c, op = self.c, opcode or inst.opcode
@@ -3766,6 +3837,13 @@ class Lowering:
             return self.call_argument(self.result_metadata(inst,result,active),prefix,active)
         args = [self.operand(x,env) for x in operands]
         if is_atomic(inst): return self.atomic_instruction(inst,args,active)
+        if op=='fcmp':
+            predicate = rhs_text(inst).split()[1]
+            mode = self.fcmp_modes[inst]
+            left,right = args
+            if inst.type.is_vector:
+                return tuple(self.floating_compare(predicate,a,b,mode) for a,b in zip(left,right))
+            return self.floating_compare(predicate,left,right,mode)
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
@@ -4088,7 +4166,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
     # SROA can expose atomic-copy or annotated pointer payloads as integer views
     # in opaque mode. Numeric byte representations are available in virtual mode.
-    # InstCombine can turn fpclass into fcmp, outside the floating bit subset.
+    # Lower floating operations directly from the checked IR and its denormal settings.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-346 executable fonts, paired manifests and benchmark results.
+347 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,7 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
-| Comparison | All ten integer `icmp` predicates, including `samesign`; pointer `eq`/`ne` |
+| Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
@@ -602,23 +602,37 @@ Sign operations retain only the magnitude operand's authority; classification
 results and copysign's sign operand cannot donate authority. Opaque pointer
 storage still cannot be reinterpreted as numeric floating bits.
 
-Floating arithmetic, comparisons, numeric conversions, half/extended formats,
-vector overloads of these three intrinsics, fast-math flags and `nofpclass`
-promises remain rejected. LLVM InstCombine can rewrite `is.fpclass` into
-unsupported `fcmp` operations, so modules containing floating bit values skip
-the optional normalization pipeline with reason `floating-bit-operations`.
+`fcmp` implements all sixteen predicates for scalar values and fixed vectors.
+Both signs of zero compare equal. Quiet and signaling NaNs make a pair
+unordered, and each vector lane has its own result and poison. The constant
+predicates `true` and `false` return their corresponding bits for all operands.
+Comparisons respect the function's static input denormal mode. IEEE mode retains
+subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
+`denormal-fp-math-f32` overrides the general mode for binary32 operands.
+See the [LLVM comparison specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fcmp-instruction).
+
+The compiler rejects dynamic input denormal modes and `strictfp` for
+comparisons, along with floating arithmetic, numeric conversions, half/extended
+formats, vector overloads of the three bit intrinsics, fast-math flags and
+`nofpclass` promises. Modules containing floating values lower directly from
+verified IR, with `floating-bit-operations` recorded when optional
+normalization is bypassed.
 Actual Clang -O0/-O1 IR is accepted when its operations fit this profile.
 Manifests record `floating_bits_model: "ieee-binary32-64-integer-entry-v1"`
 and the retained `floating_bit_intrinsics`; integer-only manifests are unchanged.
 The raw `floating-bits.ll` examples exercise all ten classes and vector storage.
 `floating-bits.c` uses integer wrappers around Clang's bitcast, copysign and
 class-test builtins; its checked-in IR retains mixed class masks as intrinsics.
+`floating-compare.c` wraps ordinary C double comparisons. Its Clang font
+returns 1 for equal, 2 for less, 4 for greater and 8 for unordered.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
   --function floating_sign --optimize -o /tmp/floating.ttf
 python languages/llvm/run.py /tmp/floating.ttf 4286578689 0
 # 2139095041 (a signaling NaN payload with its sign cleared)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_compare.ttf 9223372036854775808 0
+# 1 (-0 compares equal to +0)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -866,7 +880,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-`callbr`, floating arithmetic/comparisons/conversions, scalable vectors,
+`callbr`, floating arithmetic/conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
@@ -883,7 +897,7 @@ partial-object or unproven lifetime markers, and volatile or unlisted atomic mem
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
 VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Floating arithmetic, comparisons, numeric conversions, other
+unsupported. Floating arithmetic, numeric conversions, other
 floating formats, fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
@@ -3073,7 +3087,7 @@ font-size audit.
 
 Floating arithmetic still needs IEEE rounding, exceptional results and LLVM
 fast-math/constrained-FP semantics implemented as circuits. Binary32/binary64
-bit payloads, sign operations and class tests are supported. Indirect calls now use closed
+bit payloads, sign operations, class tests and comparisons are supported. Indirect calls now use closed
 target sets and predicated dispatch; dynamically linked targets, non-ODR weak aliases
 and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,

@@ -17,6 +17,7 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_floating_compare','clang-floating-compare.ll','floating_compare',(9223372036854775808,0),1),
     ('floating_bits32','floating-bits.ll','floating_bits32',(4286578689,2147483648),(2139095041,4286578689,2139095041,1)),
     ('floating_bits64','floating-bits.ll','floating_bits64',(18444492273895866434,0),(9221120237041090626,9221120237041090626,9221120237041090626,2)),
     ('floating_storage','floating-bits.ll','floating_storage',(9223372039002259456,1),0),
