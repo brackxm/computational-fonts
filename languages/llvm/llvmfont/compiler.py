@@ -258,7 +258,7 @@ def intrinsic_kind(name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_minmax'
-    if re.fullmatch(r'llvm\.vector\.reduce\.f(?:min|max|minimum|maximum)\.v[1-9][0-9]*f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.vector\.reduce\.f(?:min|max|minimum|maximum|add|mul)\.v[1-9][0-9]*f(?:32|64)',name):
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
@@ -1592,6 +1592,8 @@ class Lowering:
                                 expected_result = f'<{lanes} x i1>' if lanes else 'i1'
                             if kind=='float_reduce':
                                 expected_result = scalar_float
+                                if definition.name.split('.')[3] in ('fadd','fmul'):
+                                    expected = scalar_float,floating
                             if with_exponent:
                                 exponent_type = f'<{lanes} x i32>' if lanes else 'i32'
                                 if kind=='float_ldexp':
@@ -2666,7 +2668,17 @@ class Lowering:
             return tuple(lane(a,b) for a,b in zip(left,right))
         return lane(left,right)
 
-    def floating_extrema_reduce(self, operation, lanes, modes):
+    def floating_reduce(self, operation, args, modes):
+        if operation in ('fadd','fmul'):
+            result,lanes = args
+            for lane in lanes:
+                if operation=='fadd':
+                    result = self.floating_add(result,lane,modes,subtract=False)
+                else:
+                    result = self.floating_multiply(result,lane,modes)
+            return result
+
+        lanes, = args
         operation = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}[operation]
         output_mode,input_mode = modes
         values = tuple(self.flush_float_subnormal(lane,input_mode) for lane in lanes)
@@ -4663,8 +4675,7 @@ class Lowering:
                 elif kind=='float_canonicalize':
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':
-                    result = self.floating_extrema_reduce(definition.name.split('.')[3],args[0],
-                                                          self.float_arithmetic_modes[inst])
+                    result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
