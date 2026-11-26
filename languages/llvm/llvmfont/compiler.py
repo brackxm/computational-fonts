@@ -245,7 +245,8 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
-    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
+    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'float_bits'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -1570,13 +1571,16 @@ class Lowering:
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
                             overload = definition.name.rsplit('.',1)[1]
                             floating = 'float' if overload.endswith('f32') else 'double'
-                            if overload.startswith('v'):
-                                floating = f'<{overload[1:-3]} x {floating}>'
+                            lanes = overload[1:-3] if overload.startswith('v') else ''
+                            if lanes:
+                                floating = f'<{lanes} x {floating}>'
                             classify = definition.name.startswith('llvm.is.fpclass.')
                             binary = kind=='float_minmax' or '.copysign.' in definition.name
                             arity = 3 if kind=='float_fma' else 1+int(binary)
                             expected = (floating,'i32') if classify else (floating,)*arity
-                            expected_result = 'i1' if classify else floating
+                            expected_result = floating
+                            if classify:
+                                expected_result = f'<{lanes} x i1>' if lanes else 'i1'
                             if kind=='float_saturating':
                                 shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
                                 if shape!=overload[:-3]:
@@ -2585,7 +2589,12 @@ class Lowering:
             return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
         if kind=='float_bits':
             magnitude = args[0]
-            if name.startswith('llvm.is.fpclass.'):
+            classify = name.startswith('llvm.is.fpclass.')
+            if isinstance(magnitude,tuple):
+                # Classification shares one scalar mask across all lanes.
+                lane_args = ((lane,args[1]) for lane in magnitude) if classify else zip(*args)
+                return tuple(self.intrinsic_value(name,operands,active) for operands in lane_args)
+            if classify:
                 width = magnitude.value.width
                 fraction_width = 23 if width==32 else 52
                 fraction = Value(magnitude.value.bits[:fraction_width])

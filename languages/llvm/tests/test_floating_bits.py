@@ -66,6 +66,90 @@ ret i1 %r}}'''
         for x in payloads(width):assert machine.invoke(x)==native(x)==int(bool(ieee_class(x,width)&mask))
 
 
+@pytest.mark.parametrize('width,lanes,mask,binary', [
+    (32, 2, 19, False),
+    (32, 3, 0, True),
+    (64, 1, 19, True),
+    (64, 3, 1023, False),
+    (64, 16, 912, True),
+])
+def test_float_bit_intrinsics_match_native_per_lane(width, lanes, mask, binary, tmp_path):
+    source = (HERE / 'examples/floating-vector-bits.ll').read_text()
+    typ = 'float' if width == 32 else 'double'
+    source = source.replace('v2f32', f'v{lanes}f{width}').replace('<2 x ', f'<{lanes} x ')
+    source = source.replace('x i32>', f'x i{width}>').replace('x float>', f'x {typ}>')
+    source = source.replace('i32 19)', f'i32 {mask})')
+    function = 'floating_vector_bits'
+    inputs = payloads(width)
+    sign = 1 << (width - 1)
+    with native_vector(tmp_path, source, function=function, link_flags=('-lm',)) as native, font(
+        tmp_path, bitcode(source) if binary else source, function=function, optimize=binary
+    ) as machine:
+        for offset in range(len(inputs)):
+            magnitudes = tuple(inputs[(offset + lane) % len(inputs)] for lane in range(lanes))
+            donors = tuple(inputs[(offset + 7 * lane + 1) % len(inputs)] for lane in range(lanes))
+            absolute = tuple(value & (sign - 1) for value in magnitudes)
+            signed = tuple(value | (donor & sign) for value, donor in zip(absolute, donors))
+            classes = tuple(int(bool(ieee_class(value, width) & mask)) for value in magnitudes)
+            args = magnitudes + donors
+            assert machine.invoke(*args) == native(*args) == absolute + signed + classes
+
+
+@pytest.mark.parametrize('operation', ['fabs', 'copysign', 'fpclass'])
+def test_vector_bit_intrinsics_keep_poison_in_the_selected_lane(operation, tmp_path):
+    if operation == 'fpclass':
+        declaration = 'declare <2 x i1> @llvm.is.fpclass.v2f32(<2 x float>, i32 immarg)'
+        call = 'call <2 x i1> @llvm.is.fpclass.v2f32(<2 x float> <float 1.0, float poison>, i32 0)'
+        vector, lane, cast, expected = '<2 x i1>', 'i1', 'zext', 0
+    else:
+        vector, lane, cast = '<2 x float>', 'float', 'bitcast'
+        declaration = f'declare {vector} @llvm.{operation}.v2f32({vector}'
+        if operation == 'fabs':
+            declaration += ')'
+            call = f'call {vector} @llvm.fabs.v2f32({vector} <float -1.0, float poison>)'
+            expected = 0x3f800000
+        else:
+            declaration += f', {vector})'
+            call = (f'call {vector} @llvm.copysign.v2f32({vector} <float 1.0, float 1.0>,'
+                    f' {vector} <float -0.0, float poison>)')
+            expected = 0xbf800000
+    source = f'''{declaration}
+    define i32 @compute(i1 %index) {{
+        %values = {call}
+        %selected = extractelement {vector} %values, i1 %index
+        %result = {cast} {lane} %selected to i32
+        ret i32 %result
+    }}'''
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0) == expected
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
+def test_vector_copysign_preserves_only_each_magnitude_origin(tmp_path):
+    source = '''declare <2 x double> @llvm.copysign.v2f64(<2 x double>, <2 x double>)
+    define i32 @compute(i64 %raw, i32 %value, i1 %lane) {
+        %p = alloca i32
+        store i32 %value, ptr %p
+        %address = ptrtoint ptr %p to i64
+        %from_pointer = bitcast i64 %address to double
+        %from_integer = bitcast i64 %raw to double
+        %first = insertelement <2 x double> poison, double %from_pointer, i32 0
+        %magnitudes = insertelement <2 x double> %first, double %from_integer, i32 1
+        %signs = insertelement <2 x double> zeroinitializer, double %from_pointer, i32 1
+        %signed = call <2 x double> @llvm.copysign.v2f64(<2 x double> %magnitudes, <2 x double> %signs)
+        %bits = bitcast <2 x double> %signed to <2 x i64>
+        %selected = extractelement <2 x i64> %bits, i1 %lane
+        %target = inttoptr i64 %selected to ptr
+        %result = load i32, ptr %target
+        ret i32 %result
+    }'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(1 << 32, 42, 0) == 42
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(1 << 32, 42, 1)
+
+
 @pytest.mark.parametrize('mode',['ieee','preserve-sign','positive-zero','dynamic'])
 def test_classification_ignores_denormal_environment(mode,tmp_path):
     text=f'''declare i1 @llvm.is.fpclass.f64(double,i32 immarg)
@@ -206,7 +290,8 @@ ret i64 %r}'''
     'define i32 @compute(){%f=frem float 1.0,2.0\n%r=bitcast float %f to i32\nret i32 %r}',
     'define i1 @compute(){%r=fcmp oeq half poison,undef\nret i1 %r}',
     'define i16 @compute(){%r=bitcast half 1.0 to i16\nret i16 %r}',
-    'declare <2 x float> @llvm.fabs.v2f32(<2 x float>)\ndefine i64 @compute(){%v=call <2 x float> @llvm.fabs.v2f32(<2 x float> zeroinitializer)\n%r=bitcast <2 x float> %v to i64\nret i64 %r}',
+    'declare <2 x half> @llvm.fabs.v2f16(<2 x half>)\ndefine i32 @compute(){%v=call <2 x half> @llvm.fabs.v2f16(<2 x half> zeroinitializer)\n%r=bitcast <2 x half> %v to i32\nret i32 %r}',
+    'declare <2 x i1> @llvm.is.fpclass.v2f32(<2 x float>, i32 immarg)\ndefine <2 x i1> @compute(){%r=call <2 x i1> @llvm.is.fpclass.v2f32(<2 x float> zeroinitializer, i32 1024)\nret <2 x i1> %r}',
     'declare i1 @llvm.is.fpclass.f32(float,i32 immarg)\ndefine i1 @compute(i32 %mask){%r=call i1 @llvm.is.fpclass.f32(float 1.0,i32 %mask)\nret i1 %r}',
     'declare i1 @llvm.is.fpclass.f32(float,i32 immarg)\ndefine i1 @compute(){%r=call i1 @llvm.is.fpclass.f32(float 1.0,i32 1024)\nret i1 %r}',
     'declare float @llvm.fabs.f32(float)\ndefine i32 @compute(i32 %x){%f=bitcast i32 %x to float\n%r=call nofpclass(nan) float @llvm.fabs.f32(float %f)\n%b=bitcast float %r to i32\nret i32 %b}',
@@ -301,7 +386,9 @@ ret i1 %r}'''
         for x in payloads(32):assert machine.invoke(x)==1
 
 
-@pytest.mark.parametrize('demo',[d for d in DEMOS if 'floating-bits' in d[1]],ids=lambda d:d[0])
+@pytest.mark.parametrize('demo', [
+    demo for demo in DEMOS if demo[1] in ('floating-bits.ll', 'clang-floating-bits.ll', 'floating-vector-bits.ll')
+], ids=lambda demo: demo[0])
 def test_floating_bitcode_bundles(demo,tmp_path):
     name,source,function,args,expected=demo
     with font(tmp_path,HERE/'examples'/source.replace('.ll','.bc'),function=function,**demo_options(source)) as machine:

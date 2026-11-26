@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-357 executable fonts, paired manifests and benchmark results.
+358 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -187,7 +187,7 @@ tests and further backend work.
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
-| Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
+| Floating bit payloads | Internal IEEE binary32/binary64 values, scalar and fixed-vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
@@ -589,21 +589,23 @@ register ABI and represents every payload, including signaling NaNs, exactly.
 Float constants are decoded using an LLVM constant-folded integer bitcast,
 without converting through a host-language float.
 
-Scalar `llvm.fabs.f32/f64` clears the sign bit; `llvm.copysign.f32/f64` replaces
-it with the second operand's sign. Scalar and fixed-vector `fneg` toggles the
-sign. These operations preserve NaN payloads and signaling/quiet bits.
-`llvm.is.fpclass.f32/f64` accepts a constant i32 mask from 0 through 1023 and
-tests the ten IEEE classes. Classification observes subnormals even when a
-function declares a flushing denormal mode. These operations do not depend on
+For scalar values and fixed vectors, `llvm.fabs` clears the sign bit,
+`llvm.copysign` copies it from the corresponding lane of the second operand,
+and `fneg` toggles it. These operations preserve NaN payloads and signaling/quiet
+bits. `llvm.is.fpclass` accepts a constant i32 mask from 0 through 1023 and
+returns one i1 per input lane, based on which of the ten IEEE classes match.
+Classification observes subnormals even when a function declares a flushing
+denormal mode. These operations do not depend on
 rounding modes or raise floating exceptions; see LLVM's
 [bit-representation rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#behavior-of-floating-point-nan-values)
 and [class-test specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-is-fpclass-intrinsic).
 
-Poison propagates through sign operations and class tests, including a zero
-class mask; freeze can select a defined bit payload. Inactive values retain
-ordinary select/phi behavior. Retained call-site `noundef` is enforced; LLVM
-20 resets these intrinsics' declaration attributes while parsing. In virtual
-pointer mode, bitcasts and typed floating storage preserve allocation origins.
+Poison propagates independently per lane in sign operations and class tests,
+including a zero class mask. Freeze can select a defined bit payload. Inactive
+values retain ordinary select/phi behavior. The compiler enforces retained
+call-site `noundef`. LLVM 20 resets these intrinsics' declaration attributes
+while parsing. In virtual pointer mode, bitcasts and typed floating storage
+preserve allocation origins.
 Sign operations retain only the magnitude operand's authority; classification
 results and copysign's sign operand cannot donate authority. Opaque pointer
 storage still cannot be reinterpreted as numeric floating bits.
@@ -765,6 +767,8 @@ python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
   --function floating_sign --optimize -o /tmp/floating.ttf
 python languages/llvm/run.py /tmp/floating.ttf 4286578689 0
 # 2139095041 (a signaling NaN payload with its sign cleared)
+python languages/llvm/run.py languages/llvm/fonts/floating_vector_bits.ttf 4286578689 2147483649 0 2147483648
+# 2139095041 1 2139095041 2147483649 1 1 (absolute, signed, and class results)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_compare.ttf 9223372036854775808 0
 # 1 (-0 compares equal to +0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_minmax.ttf 0 9223372036854775808 0
@@ -3111,7 +3115,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 357 fonts and manifests, writes
+The example builder validates outputs, rebuilds 358 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.

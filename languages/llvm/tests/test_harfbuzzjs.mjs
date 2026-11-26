@@ -10,6 +10,10 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  floating_vector_bits: [
+    [['4286578689','2147483649','0','2147483648'],['2139095041','1','2139095041','2147483649','1','1']],
+    [['2147483648','1','2147483648','0'],['0','1','2147483648','1','0','0']],
+  ],
   clang_floating_fma: [
     [['1065353217','1065353214','3212836864'],'2826960896'],
     [['2139095039','1073741824','4286578687'],'2139095039'],
