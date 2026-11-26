@@ -5,6 +5,8 @@
 from itertools import product
 import json
 import random
+import shutil
+import subprocess
 
 import pytest
 
@@ -71,6 +73,33 @@ def test_fma_matches_native_and_rounds_once(width, tmp_path):
         assert machine.invoke(sign, one, sign) == sign
 
 
+@pytest.mark.parametrize('width', [32, 64])
+def test_fmuladd_chooses_a_fused_result(width):
+    source = fma_ir(width).replace('@llvm.fma.', '@llvm.fmuladd.')
+    program = compile_ir(bitcode(source), optimize=True)
+    one = float_bits(1.0, width)
+    fraction = 23 if width == 32 else 52
+    args = (one + 1, one - 2, float_bits(-1.0, width))
+    assert evaluate(program, args) == ((float_bits(-2.0**(-2 * fraction), width),), set())
+    assert program.metadata['floating_bit_intrinsics'] == [f'llvm.fmuladd.f{width}']
+
+
+def test_clang_contracted_expression_emits_fmuladd(tmp_path):
+    clang = shutil.which('clang')
+    if not clang:
+        pytest.skip('Clang required to emit llvm.fmuladd from C')
+    source = HERE / 'examples/floating-fmuladd.c'
+    compiled = subprocess.run(
+        [clang, '-O1', '-ffp-contract=on', '-S', '-emit-llvm', str(source), '-o', '-'],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    with font(tmp_path, bitcode(compiled), function='floating_fmuladd') as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == ['llvm.fmuladd.f32']
+        assert machine.invoke(0x3f800001, 0x3f7ffffe, 0xbf800000) == float_bits(-2.0**-46, 32)
+        assert machine.invoke(1, 0x3f000000, 1) == 2
+        assert machine.invoke(0, 0x7f800000, 0x3f800000) == 0x7fc00000
+
+
 @pytest.mark.parametrize('attributes,scaled,added,negative', [
     ('', 0x34000000, 0x00000002, 0x80400000),
     ('"denormal-fp-math"="ieee,preserve-sign"', 0, 0x00000001, 0x80400000),
@@ -85,7 +114,8 @@ def test_fma_applies_denormal_modes_to_inputs_and_final_result(attributes, scale
     assert evaluate(program, (0x80800000, 0x3f000000, 0)) == ((negative,), set())
 
 
-def test_vector_fma_keeps_lane_poison_local(tmp_path):
+@pytest.mark.parametrize('intrinsic', ['fma', 'fmuladd'])
+def test_vector_fma_keeps_lane_poison_local(intrinsic, tmp_path):
     source = '''declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
     define i64 @compute(i64 %bits, i1 %lane) {
         %x = bitcast i64 %bits to double
@@ -96,7 +126,7 @@ def test_vector_fma_keeps_lane_poison_local(tmp_path):
         %result = bitcast double %value to i64
         ret i64 %result
     }'''
-    with font(tmp_path, bitcode(source)) as machine:
+    with font(tmp_path, bitcode(source.replace('@llvm.fma.', f'@llvm.{intrinsic}.'))) as machine:
         assert machine.invoke(float_bits(4.0, 64), 0) == float_bits(9.0, 64)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(float_bits(4.0, 64), 1)
@@ -122,6 +152,7 @@ def test_vector_fma_rounds_each_lane_independently(width, tmp_path):
         assert machine.invoke(*args) == native(*args) == (float_bits(-2.0**(-2 * fraction), width), 2)
 
 
+@pytest.mark.parametrize('intrinsic', ['fma', 'fmuladd'])
 @pytest.mark.parametrize('attributes,call_flags,call_attributes,error', [
     ('"denormal-fp-math"="ieee,dynamic"', '', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', '', 'dynamic output denormal mode'),
@@ -129,9 +160,10 @@ def test_vector_fma_rounds_each_lane_independently(width, tmp_path):
     ('', '', 'strictfp', 'strictfp floating fused multiply-add'),
     ('', 'afn ', '', 'fast-math'),
 ])
-def test_fma_rejects_unsupported_modes(attributes, call_flags, call_attributes, error):
+def test_fma_rejects_unsupported_modes(intrinsic, attributes, call_flags, call_attributes, error):
+    source = fma_ir(64, attributes, call_flags, call_attributes).replace('@llvm.fma.', f'@llvm.{intrinsic}.')
     with pytest.raises(LLVMError, match=error):
-        compile_ir(fma_ir(64, attributes, call_flags, call_attributes), optimize=True)
+        compile_ir(source, optimize=True)
 
 
 def test_clang_fma_bitcode_reproduces_font(tmp_path):

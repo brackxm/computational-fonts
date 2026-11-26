@@ -246,7 +246,7 @@ def vp_memory_parts(name):
 
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
-    if re.fullmatch(r'llvm\.fma\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'

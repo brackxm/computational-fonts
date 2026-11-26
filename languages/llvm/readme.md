@@ -190,7 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
-| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt` and `llvm.fma` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -690,6 +690,11 @@ quiet NaN for invalid operations or NaN inputs. Numeric results combine
 virtual pointer origins from all three inputs.
 See the [LLVM fused multiply-add rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fma-intrinsic).
 
+Clang can emit `llvm.fmuladd` for a multiply-add expression with contraction
+enabled. The font compiler chooses the fused result LLVM permits, using the
+same single rounding and denormal policy as `llvm.fma`.
+See the [LLVM contraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fmuladd-intrinsic).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -782,6 +787,10 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_sqrt.ttf 107374
 # 1068827891 (the binary32 square root of 2.0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_fma.ttf 1065353217 1065353214 3212836864
 # 2826960896 (the binary32 encoding of -2^-46)
+clang -O1 -ffp-contract=on -c -emit-llvm languages/llvm/examples/floating-fmuladd.c -o /tmp/fmuladd.bc
+python languages/llvm/build.py /tmp/fmuladd.bc --function floating_fmuladd -o /tmp/fmuladd.ttf
+python languages/llvm/run.py /tmp/fmuladd.ttf 1065353217 1065353214 3212836864
+# 2826960896 (the contracted expression produces the same result)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
