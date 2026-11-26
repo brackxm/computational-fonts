@@ -3295,7 +3295,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 178 bundled fonts also execute in the independent browser HarfBuzz build
+The 365 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -3313,9 +3313,13 @@ font-size audit.
 
 ## Further coverage investigations
 
-Floating remainder still needs circuit lowering. Binary32/binary64 bit payloads,
-sign operations, class tests, comparisons, min/max, rounding, addition, subtraction,
-multiplication, division, format conversions and integer/float casts are supported.
+The fully dynamic scalar binary32 remainder example uses 14,273 live gates
+and 42,951 glyphs. Two binary64 experiments exceeded the 32,000-gate
+construction ceiling before floating-point packing. The wide shifted divider
+reached 226 of 2,045 remainder steps after its initial prefix. The modular
+squaring approach reached 22,836 gates after processing the first of six
+high exponent bits and exceeded the ceiling on the next squaring step.
+
 Indirect calls now use closed target sets and predicated dispatch; dynamically linked
 targets, non-ODR weak aliases and richer ABI variants remain outside the supported subset.
 Next frontend extensions include additional widths, ifunc resolvers,
