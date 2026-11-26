@@ -137,11 +137,14 @@ class Circuit:
                 carry = self.gate((x, y, carry), lambda x, y, c: (x & y) | (x & c) | (y & c))
         return Value(tuple(out))
 
-    def nonzero(self, a: Value) -> int:
+    def nonzero(self, a: Value, *, fan_in: int = 2) -> int:
+        """Reduce bits with OR gates of up to fan_in inputs."""
+        if not 2 <= fan_in <= 4:
+            raise ValueError('OR reduction fan-in must be between two and four')
         layer = list(a.bits)
         while len(layer) > 1:
-            layer = [self.OR(layer[i], layer[i+1]) if i+1 < len(layer) else layer[i]
-                     for i in range(0, len(layer), 2)]
+            groups = (layer[i:i+fan_in] for i in range(0, len(layer), fan_in))
+            layer = [self.gate(group, lambda *bits: any(bits)) if len(group)>1 else group[0] for group in groups]
         return layer[0] if layer else 0
 
     def add_subtract(self, a: Value, b: Value, subtract: int) -> Value:

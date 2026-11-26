@@ -246,6 +246,7 @@ def vp_memory_parts(name):
 
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.f(?:32|64)',name): return 'float_bits'
+    if re.fullmatch(r'llvm\.fma\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
@@ -538,6 +539,7 @@ class Lowering:
         self.float_minmax_modes = {}
         self.float_round_modes = {}
         self.float_sqrt_modes = {}
+        self.float_fma_modes = {}
         self.float_conversion_modes = {}
         self.float_arithmetic_modes = {}
         self.invariant_intrinsics = set()
@@ -1565,14 +1567,15 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt'):
+                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
                             overload = definition.name.rsplit('.',1)[1]
                             floating = 'float' if overload.endswith('f32') else 'double'
                             if overload.startswith('v'):
                                 floating = f'<{overload[1:-3]} x {floating}>'
                             classify = definition.name.startswith('llvm.is.fpclass.')
                             binary = kind=='float_minmax' or '.copysign.' in definition.name
-                            expected = (floating,'i32') if classify else (floating,)*(2 if binary else 1)
+                            arity = 3 if kind=='float_fma' else 1+int(binary)
+                            expected = (floating,'i32') if classify else (floating,)*arity
                             expected_result = 'i1' if classify else floating
                             if kind=='float_saturating':
                                 shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
@@ -1590,18 +1593,20 @@ class Lowering:
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
-                            if kind in ('float_minmax','float_saturating','float_round','float_sqrt'):
+                            if kind in ('float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
                                 operation = {'float_minmax':'floating min/max',
                                              'float_saturating':'saturating float-to-integer casts',
                                              'float_round':'floating rounding',
-                                             'float_sqrt':'floating square root'}[kind]
+                                             'float_sqrt':'floating square root',
+                                             'float_fma':'floating fused multiply-add'}[kind]
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                                     raise LLVMError(f'strictfp {operation} is unsupported')
-                            if kind=='float_minmax':
+                            if kind in ('float_minmax','float_fma'):
                                 modes = self.floating_denormal_modes(function,inst.type,operation)
                                 if modes[0]=='dynamic':
-                                    raise LLVMError('dynamic output denormal mode is unsupported for floating min/max')
-                                self.float_minmax_modes[inst] = modes
+                                    raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
+                                mode_table = self.float_minmax_modes if kind=='float_minmax' else self.float_fma_modes
+                                mode_table[inst] = modes
                             if kind=='float_saturating':
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation)
@@ -1958,23 +1963,23 @@ class Lowering:
         zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
         return self.mux(subnormal,zero,data)
 
-    def shift_right_jam(self, value, amount):
+    def shift_right_jam(self, value, amount, *, fan_in=2):
         """Shift right and OR discarded bits into the low bit."""
         c = self.c
         levels = (value.width-1).bit_length()
         for level,enabled in enumerate(amount.bits[:levels]):
             step = 1<<level
             bits = value.bits
-            sticky = c.nonzero(Value(bits[:step+1]))
+            sticky = c.nonzero(Value(bits[:step+1]),fan_in=fan_in)
             shifted = Value((sticky,)+bits[step+1:]+(0,)*step)
             value = c.mux(enabled,shifted,value)
         if amount.width>levels:
             beyond_width = c.nonzero(Value(amount.bits[levels:]))
-            sticky_only = Value((c.nonzero(value),)+(0,)*(value.width-1))
+            sticky_only = Value((c.nonzero(value,fan_in=fan_in),)+(0,)*(value.width-1))
             value = c.mux(beyond_width,sticky_only,value)
         return value
 
-    def normalize_unsigned(self, value):
+    def normalize_unsigned(self, value, *, fan_in=2):
         """Move the leading one to the top and return the shift distance."""
         c = self.c
         levels = (value.width-1).bit_length()
@@ -1982,7 +1987,7 @@ class Lowering:
         for level in reversed(range(levels)):
             step = 1<<level
             bits = value.bits
-            distance[level] = c.NOT(c.nonzero(Value(bits[-step:])))
+            distance[level] = c.NOT(c.nonzero(Value(bits[-step:]),fan_in=fan_in))
             value = c.mux(distance[level],Value((0,)*step+bits[:-step]),value)
         return value,Value(tuple(distance))
 
@@ -2068,6 +2073,22 @@ class Lowering:
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 
+    def normalized_float_product(self, left, right, fraction_width, exponent_width, *, fan_in=2):
+        """Return the exact normalized product and its extended biased exponent."""
+        c = self.c
+        precision = fraction_width+1
+        bias = (1<<(exponent_width-1))-1
+        a_sig,a_exp = self.floating_significand(left,fraction_width)
+        b_sig,b_exp = self.floating_significand(right,fraction_width)
+        product = c.mul(self.resize(a_sig,2*precision),self.resize(b_sig,2*precision))
+        normalized,distance = self.normalize_unsigned(product,fan_in=fan_in)
+        # The leading bit is at position 2*precision-1. Extra exponent bits
+        # cover products outside the destination format.
+        exponent_bits = exponent_width+2
+        combined = c.add(self.resize(a_exp,exponent_bits),self.resize(b_exp,exponent_bits))
+        biased = c.add(combined,c.const(1-bias,exponent_bits))
+        return normalized,c.add(biased,self.resize(distance,exponent_bits),True)
+
     def floating_multiply(self, left, right, modes):
         c = self.c
         output_mode,input_mode = modes
@@ -2076,21 +2097,11 @@ class Lowering:
         width = left.value.width
         fraction_width,exponent_width = (23,8) if width==32 else (52,11)
         precision = fraction_width+1
-        bias = (1<<(exponent_width-1))-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
 
-        a_sig,a_exp = self.floating_significand(a_mag,fraction_width)
-        b_sig,b_exp = self.floating_significand(b_mag,fraction_width)
-        product = c.mul(self.resize(a_sig,2*precision),self.resize(b_sig,2*precision))
-        normalized,distance = self.normalize_unsigned(product)
-
-        # The normalized product's hidden bit is at position 2*precision-1.
-        # The extra exponent bits allow signed underflow and overflow checks.
-        exponent_bits = exponent_width+2
-        combined = c.add(self.resize(a_exp,exponent_bits),self.resize(b_exp,exponent_bits))
-        biased = c.add(combined,c.const(1-bias,exponent_bits))
-        exponent = c.add(biased,self.resize(distance,exponent_bits),True)
+        normalized,exponent = self.normalized_float_product(a_mag,b_mag,fraction_width,exponent_width)
+        exponent_bits = exponent.width
         one = c.const(1,exponent_bits)
         subnormal = c.lt(exponent,one,signed=True)
         extra_shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
@@ -2115,6 +2126,86 @@ class Lowering:
                        origins=self.merge_origins(left.origins,right.origins))
         invalid = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
         nan = c.OR(invalid,c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)))
+        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
+        return self.flush_float_subnormal(result,output_mode)
+
+    def floating_fma(self, left, right, addend, modes):
+        if isinstance(left,tuple):
+            return tuple(self.floating_fma(a,b,z,modes) for a,b,z in zip(left,right,addend))
+        c = self.c
+        output_mode,input_mode = modes
+        left,right,addend = (self.flush_float_subnormal(value,input_mode) for value in (left,right,addend))
+        width = left.value.width
+        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        a_mag,b_mag,z_mag = (Value(value.value.bits[:-1]) for value in (left,right,addend))
+        product_sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
+        addend_sign = addend.value.bits[-1]
+        subtract = c.XOR(product_sign,addend_sign)
+
+        product,product_exponent = self.normalized_float_product(a_mag,b_mag,fraction_width,exponent_width,fan_in=4)
+        exponent_bits = product_exponent.width
+        addend_sig,addend_exponent = self.floating_significand(z_mag,fraction_width)
+        addend_sig,distance = self.normalize_unsigned(addend_sig,fan_in=4)
+        addend_exponent = c.add(self.resize(addend_exponent,exponent_bits),self.resize(distance,exponent_bits),True)
+        addend_sig = Value((0,)*(product.width-addend_sig.width)+addend_sig.bits)
+
+        # Keep the full product through cancellation. Order magnitudes so
+        # subtraction is nonnegative, with zeros ordered below nonzeros.
+        same_exponent = c.eq(product_exponent,addend_exponent)
+        smaller_product = c.OR(c.lt(product_exponent,addend_exponent,signed=True),
+                               c.AND(same_exponent,c.lt(product,addend_sig)))
+        product_zero = c.NOT(product.bits[-1])
+        swap = c.OR(product_zero,c.AND(addend_sig.bits[-1],smaller_product))
+        large,small = c.mux(swap,addend_sig,product),c.mux(swap,product,addend_sig)
+        exponent = c.mux(swap,addend_exponent,product_exponent)
+        small_exponent = c.mux(swap,product_exponent,addend_exponent)
+        sign = c.MUX(swap,addend_sign,product_sign)
+
+        # When alignment discards bits, cancellation can shift left by at
+        # most one place. The low three bits keep that sticky bit below guard.
+        large = Value((0,)*3+large.bits+(0,))
+        small = Value((0,)*3+small.bits+(0,))
+        distance = c.add(exponent,small_exponent,True)
+        shift_bits = (small.width-1).bit_length()
+        # A larger distance has the same sticky result as the largest shift.
+        beyond_width = c.nonzero(Value(distance.bits[shift_bits:]))
+        distance = Value(tuple(c.OR(bit,beyond_width) for bit in distance.bits[:shift_bits]))
+        aligned = self.shift_right_jam(small,distance,fan_in=4)
+        total = c.add_subtract(large,aligned,subtract)
+        significand,distance = self.normalize_unsigned(total,fan_in=4)
+        nonzero = significand.bits[-1]
+        sign = c.AND(sign,c.OR(c.NOT(subtract),nonzero))
+        # The top of total is one bit above the aligned hidden bits.
+        exponent = c.add(exponent,c.const(1,exponent_bits))
+        exponent = c.add(exponent,self.resize(distance,exponent_bits),True)
+
+        one = c.const(1,exponent_bits)
+        subnormal = c.lt(exponent,one,signed=True)
+        extra_shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
+        lower = significand.width-fraction_width-2  # Keep the hidden bit, fraction and guard.
+        retained = Value((c.nonzero(Value(significand.bits[:lower]),fan_in=4),)+significand.bits[lower:])
+        significand = self.shift_right_jam(retained,extra_shift,fan_in=4)
+        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal)
+
+        infinite_exponent = (1<<exponent_width)-1
+        infinity = c.const(infinite_exponent<<fraction_width,width-1)
+        overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
+        a_inf,b_inf,z_inf = (c.eq(magnitude,infinity) for magnitude in (a_mag,b_mag,z_mag))
+        product_inf = c.OR(a_inf,b_inf)
+        magnitude = c.mux(overflow,infinity,rounded)
+        magnitude = c.mux(nonzero,magnitude,c.const(0,width-1))
+        magnitude = c.mux(c.OR(product_inf,z_inf),infinity,magnitude)
+        sign = c.MUX(product_inf,product_sign,c.MUX(z_inf,addend_sign,sign))
+
+        a_zero,b_zero = c.NOT(c.nonzero(a_mag)),c.NOT(c.nonzero(b_mag))
+        invalid_product = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
+        invalid_sum = c.AND(subtract,c.AND(product_inf,z_inf))
+        a_nan,b_nan,z_nan = (self.floating_is_nan(magnitude) for magnitude in (a_mag,b_mag,z_mag))
+        nan = c.OR(c.OR(invalid_product,invalid_sum),c.OR(c.OR(a_nan,b_nan),z_nan))
+        poison = c.OR(c.OR(left.poison,right.poison),addend.poison)
+        origins = self.merge_origins(left.origins,right.origins,addend.origins)
+        value = Scalar(Value(magnitude.bits+(sign,)),poison,origins=origins)
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
@@ -4376,7 +4467,7 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
-                                   'float_bits','float_minmax','float_saturating','float_round','float_sqrt'):
+                                   'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4388,9 +4479,11 @@ class Lowering:
                     result = self.floating_round(definition.name.split('.')[1],args[0],self.float_round_modes[inst])
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
+                elif kind=='float_fma':
+                    result = self.floating_fma(*args,self.float_fma_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt'):
+                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:

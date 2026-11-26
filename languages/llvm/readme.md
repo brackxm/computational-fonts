@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-356 executable fonts, paired manifests and benchmark results.
+357 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -190,7 +190,7 @@ tests and further backend work.
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, scalar/vector `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
-| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv` and `llvm.sqrt` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt` and `llvm.fma` with ties-to-even rounding |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -681,6 +681,15 @@ positive finite result is normal, including roots of subnormal inputs.
 Poison propagates per lane, and numeric results retain virtual pointer origins.
 See the [LLVM square root rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-sqrt-intrinsic).
 
+`llvm.fma` keeps the exact product through addition and rounds the sum
+once to nearest with ties to even. A finite addend can cancel a product
+that would overflow if rounded separately. The operation applies static
+denormal modes to its three inputs and the final result. It handles signed
+zeros and infinities, propagates poison per lane, and produces the preferred
+quiet NaN for invalid operations or NaN inputs. Numeric results combine
+virtual pointer origins from all three inputs.
+See the [LLVM fused multiply-add rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fma-intrinsic).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -771,6 +780,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_divide.ttf 1065
 # 1051372203 (the binary32 quotient of 1.0 and 3.0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_sqrt.ttf 1073741824
 # 1068827891 (the binary32 square root of 2.0)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_fma.ttf 1065353217 1065353214 3212836864
+# 2826960896 (the binary32 encoding of -2^-46)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3091,7 +3102,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 356 fonts and manifests, writes
+The example builder validates outputs, rebuilds 357 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.

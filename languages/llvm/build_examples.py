@@ -17,6 +17,7 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_floating_fma','clang-floating-fma.ll','floating_fma',(1065353217,1065353214,3212836864),2826960896),
     ('clang_floating_sqrt','clang-floating-sqrt.ll','floating_sqrt',(1073741824,),1068827891),
     ('clang_floating_divide','clang-floating-divide.ll','floating_divide',(1065353216,1077936128),1051372203),
     ('clang_floating_multiply','clang-floating-multiply.ll','floating_multiply',(1069547520,1065353217),1069547522),
