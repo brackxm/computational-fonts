@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-361 executable fonts, paired manifests and benchmark results.
+362 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -193,6 +193,7 @@ tests and further backend work.
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
+| Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -727,6 +728,13 @@ The font returns exponent zero for zero, infinity, and NaN. Poison affects both
 fields of the corresponding lane. Virtual pointer origins follow the fraction.
 See the [LLVM decomposition rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-frexp-intrinsic).
 
+`llvm.canonicalize` quiets signaling NaNs while keeping their sign and payload.
+It preserves quiet NaNs, signed zeros, and infinities. Finite values keep
+their bits in IEEE mode, and static input and output denormal modes can
+flush subnormal values to zero. Poison and virtual pointer origins follow
+the corresponding lane. A zero created by flushing carries no pointer origin.
+See the [LLVM canonicalization rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-canonicalize-intrinsic).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -829,6 +837,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_ldexp.ttf 83886
 # 4194304 (the smallest normal binary32 value scaled by 2^-1)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_frexp.ttf 4619004367821864960
 # 4605493568939753472 3 (6.5 becomes the binary64 fraction 0.8125 and exponent 3)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_canonicalize.ttf 4286578689
+# 4290772993 (the negative signaling NaN becomes quiet with its payload intact)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3149,7 +3159,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 361 fonts and manifests, writes
+The example builder validates outputs, rebuilds 362 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.

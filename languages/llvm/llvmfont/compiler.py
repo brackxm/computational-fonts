@@ -251,6 +251,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_canonicalize'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -1574,7 +1575,7 @@ class Lowering:
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt',
-                                    'float_fma','float_ldexp','float_frexp','float_reduce'):
+                                    'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
                             overload = definition.name.rsplit('.',2)[-2 if with_exponent else -1]
                             scalar_float = 'float' if overload.endswith('f32') else 'double'
@@ -1612,7 +1613,7 @@ class Lowering:
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
                             if kind in ('float_minmax','float_saturating','float_round','float_sqrt',
-                                        'float_fma','float_ldexp','float_frexp','float_reduce'):
+                                        'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                                 operation = {'float_minmax':'floating min/max',
                                              'float_saturating':'saturating float-to-integer casts',
                                              'float_round':'floating rounding',
@@ -1620,17 +1621,19 @@ class Lowering:
                                              'float_fma':'floating fused multiply-add',
                                              'float_ldexp':'floating exponent scaling',
                                              'float_frexp':'floating exponent decomposition',
-                                             'float_reduce':'floating reductions'}[kind]
+                                             'float_reduce':'floating reductions',
+                                             'float_canonicalize':'floating canonicalization'}[kind]
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                                     raise LLVMError(f'strictfp {operation} is unsupported')
-                            if kind in ('float_minmax','float_fma','float_ldexp','float_reduce'):
+                            if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 modes = self.floating_denormal_modes(function,inst.type,operation)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
                                               'float_fma':self.float_fma_modes,
                                               'float_ldexp':self.float_arithmetic_modes,
-                                              'float_reduce':self.float_arithmetic_modes}[kind]
+                                              'float_reduce':self.float_arithmetic_modes,
+                                              'float_canonicalize':self.float_arithmetic_modes}[kind]
                                 mode_table[inst] = modes
                             if kind=='float_saturating':
                                 self.floating_environment(function,operation)
@@ -2340,6 +2343,13 @@ class Lowering:
         nan = self.floating_is_nan(Value(bits[:-1]))
         quieted = Value(bits[:quiet_bit]+(self.c.OR(bits[quiet_bit],nan),)+bits[quiet_bit+1:])
         return Scalar(quieted,data.poison,origins=data.origins)
+
+    def floating_canonicalize(self, data, modes):
+        if isinstance(data,tuple):
+            return tuple(self.floating_canonicalize(lane,modes) for lane in data)
+        output_mode,input_mode = modes
+        data = self.flush_float_subnormal(data,input_mode)
+        return self.flush_float_subnormal(self.quiet_float_nan(data),output_mode)
 
     def floating_frexp(self, data, input_mode):
         if isinstance(data,tuple):
@@ -4593,7 +4603,7 @@ class Lowering:
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
-                                   'float_ldexp','float_frexp','float_reduce'):
+                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4611,13 +4621,15 @@ class Lowering:
                     result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst])
                 elif kind=='float_frexp':
                     result = self.floating_frexp(args[0],self.float_frexp_modes[inst])
+                elif kind=='float_canonicalize':
+                    result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':
                     result = self.floating_extrema_reduce(definition.name.split('.')[3],args[0],
                                                           self.float_arithmetic_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
-                                   'float_fma','float_ldexp','float_frexp','float_reduce'):
+                                   'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
