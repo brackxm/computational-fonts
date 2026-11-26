@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-358 executable fonts, paired manifests and benchmark results.
+359 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -191,6 +191,7 @@ tests and further backend work.
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
+| Floating scaling | Scalar and fixed-vector binary32/binary64 `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -697,6 +698,15 @@ enabled. The font compiler chooses the fused result LLVM permits, using the
 same single rounding and denormal policy as `llvm.fma`.
 See the [LLVM contraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fmuladd-intrinsic).
 
+`llvm.ldexp` scales a binary32 or binary64 value by an integer power of two.
+Each lane takes a signed i32 exponent. The compiler rounds tiny results to
+nearest with ties to even and preserves gradual underflow in IEEE mode.
+Overflow produces signed infinity, and underflow to zero preserves the sign.
+NaNs retain their sign, payload, and quiet or signaling bit. Infinities and
+signed zeros retain their bits. Static denormal modes apply to the input and result.
+Poison propagates independently per lane.
+See the [LLVM scaling rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ldexp-intrinsic).
+
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
@@ -730,8 +740,8 @@ See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangR
 The compiler rejects `strictfp` for comparisons, min/max, rounding, numeric
 casts and arithmetic. Comparisons and rounding require a static input denormal
 mode. Min/max, format casts and arithmetic require static input and output modes.
-Other floating arithmetic instructions, half/extended formats, vector overloads of the three bit
-intrinsics, fast-math flags and `nofpclass` promises remain outside this profile.
+Other floating arithmetic instructions, half and extended formats, fast-math
+flags and `nofpclass` promises remain outside this profile.
 Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
 normalization is bypassed.
@@ -795,6 +805,8 @@ clang -O1 -ffp-contract=on -c -emit-llvm languages/llvm/examples/floating-fmulad
 python languages/llvm/build.py /tmp/fmuladd.bc --function floating_fmuladd -o /tmp/fmuladd.ttf
 python languages/llvm/run.py /tmp/fmuladd.ttf 1065353217 1065353214 3212836864
 # 2826960896 (the contracted expression produces the same result)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_ldexp.ttf 8388608 -1
+# 4194304 (the smallest normal binary32 value scaled by 2^-1)
 ~~~
 
 `llvm.invariant.start.p0(i64,ptr)` and `llvm.invariant.end.p0(ptr,i64,ptr)`
@@ -3115,7 +3127,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 358 fonts and manifests, writes
+The example builder validates outputs, rebuilds 359 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.

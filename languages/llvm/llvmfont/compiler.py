@@ -248,6 +248,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
+    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
@@ -1568,8 +1569,9 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
-                            overload = definition.name.rsplit('.',1)[1]
+                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt',
+                                    'float_fma','float_ldexp'):
+                            overload = definition.name.rsplit('.',2)[-2 if kind=='float_ldexp' else -1]
                             floating = 'float' if overload.endswith('f32') else 'double'
                             lanes = overload[1:-3] if overload.startswith('v') else ''
                             if lanes:
@@ -1581,6 +1583,8 @@ class Lowering:
                             expected_result = floating
                             if classify:
                                 expected_result = f'<{lanes} x i1>' if lanes else 'i1'
+                            if kind=='float_ldexp':
+                                expected = floating,f'<{lanes} x i32>' if lanes else 'i32'
                             if kind=='float_saturating':
                                 shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
                                 if shape!=overload[:-3]:
@@ -1597,19 +1601,22 @@ class Lowering:
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
-                            if kind in ('float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
+                            if kind in ('float_minmax','float_saturating','float_round','float_sqrt','float_fma','float_ldexp'):
                                 operation = {'float_minmax':'floating min/max',
                                              'float_saturating':'saturating float-to-integer casts',
                                              'float_round':'floating rounding',
                                              'float_sqrt':'floating square root',
-                                             'float_fma':'floating fused multiply-add'}[kind]
+                                             'float_fma':'floating fused multiply-add',
+                                             'float_ldexp':'floating exponent scaling'}[kind]
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                                     raise LLVMError(f'strictfp {operation} is unsupported')
-                            if kind in ('float_minmax','float_fma'):
+                            if kind in ('float_minmax','float_fma','float_ldexp'):
                                 modes = self.floating_denormal_modes(function,inst.type,operation)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
-                                mode_table = self.float_minmax_modes if kind=='float_minmax' else self.float_fma_modes
+                                mode_table = {'float_minmax':self.float_minmax_modes,
+                                              'float_fma':self.float_fma_modes,
+                                              'float_ldexp':self.float_arithmetic_modes}[kind]
                                 mode_table[inst] = modes
                             if kind=='float_saturating':
                                 self.floating_environment(function,operation)
@@ -2267,6 +2274,48 @@ class Lowering:
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
+
+    def floating_ldexp(self, data, scale, modes):
+        if isinstance(data,tuple):
+            return tuple(self.floating_ldexp(lane,exponent,modes) for lane,exponent in zip(data,scale))
+        c = self.c
+        output_mode,input_mode = modes
+        data = self.flush_float_subnormal(data,input_mode)
+        width = data.value.width
+        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        magnitude = Value(data.value.bits[:-1])
+        sign = data.value.bits[-1]
+        significand,input_exponent = self.floating_significand(magnitude,fraction_width)
+        significand,distance = self.normalize_unsigned(significand)
+        base_width = exponent_width+1
+        base = c.add(self.resize(input_exponent,base_width),self.resize(distance,base_width),True)
+
+        # Adding the effective exponent can take INT_MIN/INT_MAX scales
+        # beyond signed i32. Keep both the sum and the underflow shift wide.
+        exponent_bits = scale.value.width+1
+        exponent = c.add(self.resize(base,exponent_bits,signed=True),
+                         self.resize(scale.value,exponent_bits,signed=True))
+        one = c.const(1,exponent_bits)
+        subnormal = c.lt(exponent,one,signed=True)
+        shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
+        retained = Value((0,0)+significand.bits)
+        rounded = self.round_float_significand(
+            self.shift_right_jam(retained,shift),exponent,exponent_width,subnormal)
+
+        infinite_exponent = (1<<exponent_width)-1
+        infinity = c.const(infinite_exponent<<fraction_width,width-1)
+        overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
+        result_magnitude = c.mux(overflow,infinity,rounded)
+        poison = c.OR(data.poison,scale.poison)
+        origins = self.merge_origins(data.origins,scale.origins)
+        result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
+
+        # Zeros, infinities and NaNs retain their input bits, including the
+        # quiet/signaling bit of a NaN. Neither path suppresses operand poison.
+        special = c.OR(c.NOT(significand.bits[-1]),
+                       c.eq(Value(magnitude.bits[fraction_width:]),c.const(infinite_exponent,exponent_width)))
+        original = Scalar(data.value,poison,origins=data.origins)
+        return self.flush_float_subnormal(self.mux(special,original,result),output_mode)
 
     def floating_sqrt(self, data, input_mode):
         if isinstance(data,tuple):
@@ -4476,7 +4525,8 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
-                                   'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
+                                   'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
+                                   'float_ldexp'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4490,9 +4540,12 @@ class Lowering:
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
                     result = self.floating_fma(*args,self.float_fma_modes[inst])
+                elif kind=='float_ldexp':
+                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst])
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma'):
+                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
+                                   'float_fma','float_ldexp'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
