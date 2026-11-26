@@ -1413,7 +1413,7 @@ class Lowering:
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
                    'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
-                   'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','atomicrmw','cmpxchg','fence'}
+                   'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','frem','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
@@ -1471,9 +1471,11 @@ class Lowering:
                     if modes[0]=='dynamic':
                         raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
                     self.float_conversion_modes[inst] = modes
-                if inst.opcode in ('fadd','fsub','fmul','fdiv'):
-                    operation = {'fmul':'floating multiplication','fdiv':'floating division'}.get(
-                        inst.opcode,'floating addition and subtraction')
+                if inst.opcode in ('fadd','fsub','fmul','fdiv','frem'):
+                    if inst.opcode=='frem' and str(inst.type)!='float':
+                        raise LLVMError('floating remainder requires scalar binary32')
+                    operation = {'fmul':'floating multiplication','fdiv':'floating division',
+                                 'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     modes = self.floating_denormal_modes(function,inst.type,operation)
                     if modes[0]=='dynamic':
                         raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
@@ -2292,6 +2294,43 @@ class Lowering:
         nan = c.OR(invalid,c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)))
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
+        return self.flush_float_subnormal(result,output_mode)
+
+    def floating_remainder(self, left, right, modes):
+        c = self.c
+        output_mode,input_mode = modes
+        left = self.flush_float_subnormal(left,input_mode)
+        right = self.flush_float_subnormal(right,input_mode)
+        a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
+        sign = left.value.bits[-1]
+        a_significand,a_exponent = self.floating_significand(a_mag,23)
+        b_significand,b_exponent = self.floating_significand(b_mag,23)
+
+        # Reduce the significands in units of the divisor's least significant
+        # bit. For finite magnitudes |a| >= |b| > 0 the exponent gap is 0..253.
+        gap = c.add(a_exponent,b_exponent,True)
+        dividend = self.shift('shl',self.resize(a_significand,24+253),gap)
+        remainder = c.unsigned_remainder(dividend,b_significand)
+        significand,distance = self.normalize_unsigned(remainder)
+        exponent = c.add(self.resize(b_exponent,9),self.resize(distance,9),True)
+        one = c.const(1,9)
+        subnormal = c.lt(exponent,one,signed=True)
+        shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,9))
+        # The divisor's least significant bit is at least the smallest
+        # subnormal, so re-encoding the remainder never requires rounding.
+        significand = self.shift('shr_u',significand,shift)
+        normal = c.AND(significand.bits[-1],c.NOT(subnormal))
+        encoded_exponent = c.mux(normal,self.resize(exponent,8),c.const(0,8))
+        packed = Value(significand.bits[:23]+encoded_exponent.bits+(sign,))
+        poison = c.OR(left.poison,right.poison)
+        origins = self.merge_origins(left.origins,right.origins)
+        result = self.mux(c.lt(a_mag,b_mag),Scalar(left.value,poison,origins=left.origins),
+                          Scalar(packed,poison,origins=origins))
+
+        infinity = c.const(0x7f800000,a_mag.width)
+        bad_dividend = c.NOT(c.lt(a_mag,infinity))
+        bad_divisor = c.OR(c.NOT(c.nonzero(b_mag)),self.floating_is_nan(b_mag))
+        result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(0x7fc00000,32),poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
     def floating_ldexp(self, data, scale, modes):
@@ -4664,6 +4703,8 @@ class Lowering:
             if isinstance(data,tuple):
                 return tuple(self.floating_convert(lane,modes) for lane in data)
             return self.floating_convert(data,modes)
+        if op=='frem':
+            return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
         if op in ('fadd','fsub','fmul','fdiv'):
             modes = self.float_arithmetic_modes[inst]
             left,right = args

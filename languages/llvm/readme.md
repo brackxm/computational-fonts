@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-362 executable fonts, paired manifests and benchmark results.
+363 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -194,6 +194,7 @@ tests and further backend work.
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
+| Floating remainder | Scalar binary32 `frem` with exact remainder and dividend sign |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -677,6 +678,17 @@ Division applies the same denormal, poison and pointer-origin rules as
 multiplication.
 See the [LLVM division rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fdiv-instruction).
 
+`frem` computes the exact scalar binary32 remainder, with the dividend's
+sign even for a zero result. It aligns the significands as integers and
+reduces the dividend while keeping only one divisor-width remainder.
+A finite dividend stays the same if its magnitude is smaller than the
+divisor's or the divisor is infinite. Infinite dividends, zero divisors,
+and NaN operands produce the preferred quiet NaN. Static input and output
+denormal modes apply, and poison propagates from either operand.
+See the [LLVM remainder rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#frem-instruction).
+The fully dynamic Clang example fits the default limits with 14,273 live
+gates, 42,951 glyphs, and a 3,442,224-byte font.
+
 `llvm.sqrt` computes scalar and fixed-vector square roots in binary32 and
 binary64. It uses an integer square root to compute the guard bit and tests
 the remaining radicand for ties-to-even rounding. It preserves signed zero
@@ -825,6 +837,8 @@ python languages/llvm/run.py languages/llvm/fonts/clang_floating_multiply.ttf 1 
 # 0 (the smallest subnormal times 0.5 rounds to positive zero)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_divide.ttf 1065353216 1077936128
 # 1051372203 (the binary32 quotient of 1.0 and 3.0)
+python languages/llvm/run.py languages/llvm/fonts/clang_floating_remainder.ttf 1088421888 1073741824
+# 1065353216 (the binary32 remainder of 7.0 and 2.0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_sqrt.ttf 1073741824
 # 1068827891 (the binary32 square root of 2.0)
 python languages/llvm/run.py languages/llvm/fonts/clang_floating_fma.ttf 1065353217 1065353214 3212836864
@@ -3159,7 +3173,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 362 fonts and manifests, writes
+The example builder validates outputs, rebuilds 363 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.

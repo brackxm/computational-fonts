@@ -321,6 +321,19 @@ class Circuit:
                          x if h or borrow_out(x,y,c) else x ^ y ^ c)
         return take,Value(low+(last,))
 
+    def unsigned_remainder(self, dividend: Value, divisor: Value) -> Value:
+        """Reduce a wide dividend for a nonzero divisor at divisor width."""
+        split = dividend.width-divisor.width
+        if split<0:
+            raise ValueError('remainder requires a dividend at least as wide as the divisor')
+        _,remainder = self.unsigned_divmod(Value(dividend.bits[split:]),divisor)
+        padded = Value(divisor.bits+(0,))
+        for bit in reversed(dividend.bits[:split]):
+            shifted = Value((bit,)+remainder.bits)
+            _,restored = self._restore_step(shifted,padded)
+            remainder = Value(restored.bits[:-1])
+        return remainder
+
     def fractional_divmod(self, remainder: Value, divisor: Value, bits: int) -> tuple[Value,Value]:
         """Return quotient and remainder for (remainder << bits) / divisor.
 

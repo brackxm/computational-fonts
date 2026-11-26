@@ -20,6 +20,7 @@ DEMOS = [
     ('clang_floating_reduce_extrema','clang-floating-reduce-extrema.ll','floating_reduce_extrema',(1065353216,2139095041,3212836864,1),1065353216),
     ('clang_floating_canonicalize','clang-floating-canonicalize.ll','floating_canonicalize',(4286578689,),4290772993),
     ('clang_floating_frexp','clang-floating-frexp.ll','floating_frexp',(4619004367821864960,),(4605493568939753472,3)),
+    ('clang_floating_remainder','clang-floating-remainder.ll','floating_remainder',(0x40e00000,0x40000000),0x3f800000),
     ('clang_floating_ldexp','clang-floating-ldexp.ll','floating_ldexp',(8388608,-1),4194304),
     ('floating_vector_bits','floating-vector-bits.ll','floating_vector_bits',(4286578689,2147483649,0,2147483648),(2139095041,1,2139095041,2147483649,1,1)),
     ('clang_floating_fma','clang-floating-fma.ll','floating_fma',(1065353217,1065353214,3212836864),2826960896),
@@ -383,6 +384,7 @@ DEMOS = [
 
 
 def demo_limits(source):
+    if source=='clang-floating-remainder.ll': return Limits()
     if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)
     if source=='noalias-scopes.ll': return Limits(max_steps=4)
     if source=='clang-noalias-scopes.ll': return Limits(max_steps=10,max_memory_bytes=128)
