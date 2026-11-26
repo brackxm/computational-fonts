@@ -331,6 +331,22 @@ class Circuit:
             remainder = Value(restored.bits[:-1])
         return Value(tuple(quotient)), remainder
 
+    def unsigned_sqrtrem(self, value: Value) -> tuple[Value,Value]:
+        """Return floor(sqrt(value)) and the remainder after squaring it."""
+        if value.width % 2:
+            value = Value(value.bits + (0,))
+        root = Value(())
+        remainder = Value((0,))
+        for index in reversed(range(0,value.width,2)):
+            shifted = Value(value.bits[index:index+2] + remainder.bits)
+            # Appending a one costs (2*root+1)^2 - (2*root)^2.
+            trial = Value((1,0) + root.bits + (0,))
+            next_bit,restored = self._restore_step(shifted,trial)
+            root = Value((next_bit,) + root.bits)
+            # After the step, the remainder is at most 2*root.
+            remainder = Value(restored.bits[:-1])
+        return root,remainder
+
     def materialize(self, value: Value) -> Value:
         """Copy to canonical output cells inside GSUB, never in the host decoder."""
         outputs=[]
