@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-359 executable fonts, paired manifests and benchmark results.
+360 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -189,6 +189,7 @@ tests and further backend work.
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar and fixed-vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
+| Floating extrema reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating scaling | Scalar and fixed-vector binary32/binary64 `llvm.ldexp` with signed i32 exponents and matching lane counts |
@@ -697,6 +698,15 @@ Clang can emit `llvm.fmuladd` for a multiply-add expression with contraction
 enabled. The font compiler chooses the fused result LLVM permits, using the
 same single rounding and denormal policy as `llvm.fma`.
 See the [LLVM contraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fmuladd-intrinsic).
+
+The fixed-vector `llvm.vector.reduce.fmin` and `fmax` intrinsics select a
+numeric extremum unless every lane is NaN. The compiler selects negative zero
+for a mixed-zero minimum and positive zero for a mixed-zero maximum.
+`fminimum` and `fmaximum` propagate any NaN and require the same zero
+ordering. The compiler applies the input denormal mode to each lane and the
+output mode to the final extremum. Each lane contributes poison, and only
+the selected numeric lane contributes virtual pointer origins.
+See the [LLVM extrema reduction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-reduce-fmax-intrinsic).
 
 `llvm.ldexp` scales a binary32 or binary64 value by an integer power of two.
 Each lane takes a signed i32 exponent. The compiler rounds tiny results to
@@ -3127,7 +3137,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 359 fonts and manifests, writes
+The example builder validates outputs, rebuilds 360 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
