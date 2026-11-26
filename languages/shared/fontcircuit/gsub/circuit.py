@@ -424,6 +424,10 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
         if circuit.wires[i].kind == 'gate': names.append(glyph(i,'u'))
     if len(names) >= 65535:
         raise ResourceLimit('OpenType glyph-count limit exceeded')
+    # .notdef and space are standard Macintosh names. Format 2 of the post
+    # table assigns every register name a uint16 index starting at 258.
+    if len(names) - 2 > (1 << 16) - 258:
+        raise ResourceLimit('OpenType post glyph-name index limit exceeded')
     # Machine registers use empty glyph outlines and a fixed PUA mapping.
     fb = FontBuilder(1000,isTTF=True)
     fb.setupGlyphOrder(names)

@@ -15,8 +15,25 @@ from fontTools.ttLib.tables.otTables import ChainContextSubst
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fontcircuit.gsub import tables
-from fontcircuit.gsub.circuit import Circuit, Value, emit_font
+from fontcircuit.gsub.circuit import Circuit, ResourceLimit, Value, emit_font
 from fontcircuit.runtime import IncompleteShaping, NativeFont
+
+
+@pytest.mark.parametrize('argument_width,message', [
+    (32638, 'OpenType post glyph-name index limit exceeded'),
+    (32765, 'OpenType glyph-count limit exceeded'),
+])
+def test_large_register_fonts_report_the_first_glyph_capacity_limit(argument_width, message, tmp_path):
+    circuit = Circuit()
+    argument = circuit.argument(0, argument_width)
+    # Two standard glyphs, two glyphs per argument bit and three for the
+    # copied result. These widths produce 65,281 and 65,535 glyphs.
+    output = tmp_path / 'too-many-glyphs.ttf'
+    result = Value(argument.bits[:1])
+    with pytest.raises(ResourceLimit, match=message):
+        emit_font(circuit, [result], {}, [f'i{argument_width}'], ['i1'], output)
+    assert not output.exists()
+    assert not output.with_suffix('.json').exists()
 
 
 def xml(table, font):
