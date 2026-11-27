@@ -238,6 +238,7 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
+FLOAT_FUSED = frozenset(('fma','fmuladd'))
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -291,7 +292,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
-    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt') or
+    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
+                     vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
                      vp_float[1].startswith('reduce.') and vp_float[1][7:] in VP_FLOAT_REDUCTIONS):
         return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
@@ -1976,6 +1978,10 @@ class Lowering:
         sign = self.c.NOT(value.value.bits[-1]) if negate else 0
         return Scalar(Value(value.value.bits[:-1]+(sign,)),value.poison,origins=value.origins)
 
+    def floating_copy_sign(self, magnitude, donor):
+        bits = magnitude.value.bits[:-1]+donor.value.bits[-1:]
+        return Scalar(Value(bits),self.c.OR(magnitude.poison,donor.poison),origins=magnitude.origins)
+
     def floating_class(self, magnitude, mask):
         c = self.c
         fraction_width = 23 if magnitude.value.width==32 else 52
@@ -2842,8 +2848,7 @@ class Lowering:
                 return self.floating_class(magnitude,args[1])
             if not name.startswith('llvm.copysign.'):
                 return self.floating_sign(magnitude,negate=False)
-            sign = args[1].value.bits[-1]
-            return Scalar(Value(magnitude.value.bits[:-1]+(sign,)),self.any_poison(tuple(args)),origins=magnitude.origins)
+            return self.floating_copy_sign(*args)
         if kind=='invariant':
             poison = self.any_poison(tuple(args))
             if poison!=0: self.flag('trap.unsupported_poison_invariant',poison,active)
@@ -3358,16 +3363,20 @@ class Lowering:
         data_type = f'<{lanes} x {scalar_type}>'
         mask_type = f'<{lanes} x i1>'
         reduction = op.startswith('reduce.')
+        selection = op in ('select','merge')
+        arity = 3 if op in FLOAT_FUSED else 1+int(op in VP_FLOAT_BINARY or op=='copysign')
         data_parameters = {
             'fcmp': (data_type,data_type,'metadata'),
             'is.fpclass': (data_type,'i32'),
-        }.get(op,(data_type,)*(2 if op in VP_FLOAT_BINARY else 1))
+        }.get(op,(data_type,)*arity)
         expected = data_parameters+(mask_type,'i32')
         result_type = mask_type if op in ('fcmp','is.fpclass') else data_type
         if reduction:
             expected = (scalar_type,data_type,mask_type,'i32')
             result_type = scalar_type
-        if op in VP_FLOAT_CASTS:
+        elif selection:
+            expected = (mask_type,data_type,data_type,'i32')
+        elif op in VP_FLOAT_CASTS:
             target_lanes,target = re.fullmatch(r'(\d+)([if]\d+)',overloads[0]).groups()
             if target_lanes!=lanes:
                 raise LLVMError('VP floating casts require matching source and result lane counts')
@@ -3383,7 +3392,7 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
         if reduction:
             vector_elements(operands[1].type)
-        if reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in ('fcmp','sqrt'):
+        if reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in FLOAT_FUSED or op in ('fcmp','sqrt'):
             operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError(f'strictfp {operation} is unsupported')
@@ -3399,7 +3408,7 @@ class Lowering:
             else:
                 self.check_floating_arithmetic(inst,function,operation)
         else:
-            self.floating_type(operands[0].type,f'VP {op}')
+            self.floating_type(operands[1 if selection else 0].type,f'VP {op}')
             if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
                                      operands[1].get_constant_value()>1023):
                 raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
@@ -3471,6 +3480,10 @@ class Lowering:
                 value = self.floating_class(*values)
             elif op in ('fneg','fabs'):
                 value = self.floating_sign(values[0],negate=op=='fneg')
+            elif op=='copysign':
+                value = self.floating_copy_sign(*values)
+            elif op in FLOAT_FUSED:
+                value = self.floating_fma(*values,modes)
             elif op=='sqrt':
                 value = self.floating_sqrt(values[0],modes[1])
             elif op in VP_FLOAT_MINMAX:
