@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-366 executable fonts, paired manifests and benchmark results.
+367 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -241,7 +241,7 @@ tests and further backend work.
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; binary32/binary64 `vp.fcmp` and `vp.is.fpclass`; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary32/binary64 arithmetic, sign operations, comparison and classification; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -2946,7 +2946,7 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector subset supports 52 `llvm.vp.*` families plus two experimental
+The fixed-vector subset supports 58 `llvm.vp.*` families plus two experimental
 strided families. Vectors have 1–16 lanes. The supported element types depend
 on the operation.
 
@@ -2956,6 +2956,7 @@ on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
+| Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fneg`, and `fabs` |
 | Floating-point predicates | Binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Reduction | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Selection | `select` and `merge`, also for internal default-space pointer vectors |
@@ -2983,6 +2984,15 @@ conditions instead have ordinary per-lane select poison semantics.
 positive multiples of 16 bits. Integer conversions must strictly shrink or
 grow their elements. Validation precedes optimization.
 Manifests list retained operations in `vp_intrinsics`.
+
+`llvm.vp.fadd`, `vp.fsub`, `vp.fmul`, and `vp.fdiv` use the ordinary
+floating-point arithmetic circuits on enabled lanes, including round-to-nearest
+ties-to-even and the calling function's static input and output denormal modes.
+`vp.fneg` flips the sign bit, and `vp.fabs` clears it. Both preserve the
+remaining payload bits, including those of NaNs and subnormals. Circuit and font
+capacity limits apply to the complete vector operation. The `vp-floating-add.ll`
+demo adds two binary32 vectors and selects zero for lanes disabled by the mask
+or explicit length before returning the integer bit patterns.
 
 `llvm.vp.fcmp` supports the fourteen predicates accepted by LLVM 20.1 and uses
 the calling function's static input denormal mode, including a binary32 override.
@@ -3189,7 +3199,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 366 fonts and manifests, writes
+The example builder validates outputs, rebuilds 367 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3303,7 +3313,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 366 bundled fonts also execute in the independent browser HarfBuzz build
+The 367 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

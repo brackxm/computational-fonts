@@ -237,6 +237,7 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
              'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
+FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
 
 
 def vp_memory_parts(name):
@@ -282,7 +283,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:fcmp|is\.fpclass)\.v[1-9][0-9]*f(?:32|64)',name): return 'vp_float_predicate'
+    if re.fullmatch(r'llvm\.vp\.(?:fadd|fsub|fmul|fdiv|fneg|fabs|fcmp|is\.fpclass)\.v[1-9][0-9]*f(?:32|64)',name): return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
@@ -1444,7 +1445,7 @@ class Lowering:
                         if not predicate: raise LLVMError('vp.icmp requires a constant integer comparison metadata string')
                         self.vp_predicates[inst] = predicate[1]
                         continue
-                    if callee_name.startswith('llvm.vp.fcmp.') and index==2 and kind=='vp_float_predicate':
+                    if callee_name.startswith('llvm.vp.fcmp.') and index==2 and kind=='vp_float':
                         predicate = re.fullmatch(r'!"([a-z]+)"',str(operand))
                         if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
                             raise LLVMError('vp.fcmp requires a constant floating comparison metadata string')
@@ -1479,15 +1480,12 @@ class Lowering:
                     if modes[0]=='dynamic':
                         raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
                     self.float_conversion_modes[inst] = modes
-                if inst.opcode in ('fadd','fsub','fmul','fdiv','frem'):
+                if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
                     if inst.opcode=='frem' and str(inst.type)!='float':
                         raise LLVMError('floating remainder requires scalar binary32')
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
-                    modes = self.floating_denormal_modes(function,inst.type,operation)
-                    if modes[0]=='dynamic':
-                        raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
-                    self.float_arithmetic_modes[inst] = modes
+                    self.check_floating_arithmetic(inst,function,operation)
                 if inst.opcode in ('sitofp','uitofp','fptosi','fptoui'):
                     integer_type,float_type = operands[0].type,inst.type
                     if inst.opcode in ('fptosi','fptoui'):
@@ -1778,8 +1776,8 @@ class Lowering:
                         if kind=='vp':
                             self.check_vp(inst,callee_name,operands)
                             self.vp_intrinsics.add(callee_name)
-                        if kind=='vp_float_predicate':
-                            self.check_vp_float_predicate(inst,definition,operands,function,parameters)
+                        if kind=='vp_float':
+                            self.check_vp_float(inst,definition,operands,function,parameters)
                             self.vp_intrinsics.add(callee_name)
                         if kind in ('vector_shape','stepvector','active_mask'):
                             self.check_vector_structure(inst,callee_name,operands)
@@ -1947,9 +1945,19 @@ class Lowering:
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
         return output_mode,input_mode
 
+    def check_floating_arithmetic(self, inst, function, operation):
+        modes = self.floating_denormal_modes(function,inst.type,operation)
+        if modes[0]=='dynamic':
+            raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
+        self.float_arithmetic_modes[inst] = modes
+
     def floating_is_nan(self, magnitude):
         infinity = 0x7f800000 if magnitude.width==31 else 0x7ff0000000000000
         return self.c.lt(self.c.const(infinity,magnitude.width),magnitude)
+
+    def floating_sign(self, value, *, negate):
+        sign = self.c.NOT(value.value.bits[-1]) if negate else 0
+        return Scalar(Value(value.value.bits[:-1]+(sign,)),value.poison,origins=value.origins)
 
     def floating_class(self, magnitude, mask):
         c = self.c
@@ -2074,6 +2082,13 @@ class Lowering:
         encoded_exponent = c.mux(subnormal,c.const(0,exponent_width),self.resize(exponent,exponent_width))
         packed = Value(significand.bits[2:-1]+encoded_exponent.bits)
         return c.add_if(packed,c.const(1,packed.width),increment)
+
+    def floating_binary(self, op, left, right, modes):
+        if op=='fmul':
+            return self.floating_multiply(left,right,modes)
+        if op=='fdiv':
+            return self.floating_divide(left,right,modes)
+        return self.floating_add(left,right,modes,subtract=op=='fsub')
 
     def floating_add(self, left, right, modes, *, subtract):
         c = self.c
@@ -2808,7 +2823,9 @@ class Lowering:
                 return tuple(self.intrinsic_value(name,operands,active) for operands in lane_args)
             if classify:
                 return self.floating_class(magnitude,args[1])
-            sign = args[1].value.bits[-1] if name.startswith('llvm.copysign.') else 0
+            if not name.startswith('llvm.copysign.'):
+                return self.floating_sign(magnitude,negate=False)
+            sign = args[1].value.bits[-1]
             return Scalar(Value(magnitude.value.bits[:-1]+(sign,)),self.any_poison(tuple(args)),origins=magnitude.origins)
         if kind=='invariant':
             poison = self.any_poison(tuple(args))
@@ -3316,35 +3333,42 @@ class Lowering:
         if op=='bswap' and integer_width(vector_elements(inst.type)[0])%16:
             raise LLVMError('VP bswap requires element widths divisible by 16')
 
-    def check_vp_float_predicate(self, inst, definition, operands, function, parameters):
-        name = definition.name
-        compare = name.startswith('llvm.vp.fcmp.')
-        overload = name.rsplit('.',1)[1]
+    def check_vp_float(self, inst, definition, operands, function, parameters):
+        op,overload = definition.name[8:].rsplit('.',1)
         lanes = overload[1:-3]
         element = 'float' if overload.endswith('f32') else 'double'
         data_type = f'<{lanes} x {element}>'
         mask_type = f'<{lanes} x i1>'
-        expected = (data_type,data_type,'metadata',mask_type,'i32') if compare else (
-            data_type,'i32',mask_type,'i32')
+        data_parameters = {
+            'fcmp': (data_type,data_type,'metadata'),
+            'is.fpclass': (data_type,'i32'),
+        }.get(op,(data_type,)*(2 if op in FLOAT_BINARY else 1))
+        expected = data_parameters+(mask_type,'i32')
+        result_type = mask_type if op in ('fcmp','is.fpclass') else data_type
         signature = definition.global_value_type
-        if (str(inst.type)!=mask_type or signature.is_function_vararg or
-                str(signature.get_function_return())!=mask_type or
+        if (str(inst.type)!=result_type or signature.is_function_vararg or
+                str(signature.get_function_return())!=result_type or
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(operand.type) for operand in operands[:-1])!=expected):
-            raise LLVMError('VP floating predicates require matching data, mask and result shapes')
+            raise LLVMError('VP floating intrinsics require matching data, mask and result shapes')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
-            raise LLVMError('unsupported ABI attribute on VP floating predicate')
-        if compare:
+            raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
+        if op=='fcmp' or op in FLOAT_BINARY:
+            operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
-                raise LLVMError('strictfp VP floating comparisons are unsupported')
-            self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'VP floating comparisons')[1]
+                raise LLVMError(f'strictfp {operation} is unsupported')
+            if op=='fcmp':
+                self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)[1]
+            else:
+                self.check_floating_arithmetic(inst,function,operation)
         else:
-            self.floating_type(operands[0].type,'VP floating classification')
-            if operands[1].value_kind.name!='constant_int' or operands[1].get_constant_value()>1023:
+            self.floating_type(operands[0].type,f'VP {op}')
+            if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
+                                     operands[1].get_constant_value()>1023):
                 raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
 
-    def vector_predication(self, name, args, active, *, input_mode='ieee'):
+    def vector_predication(self, name, args, active, *, modes=('ieee','ieee')):
         """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
         c = self.c
         op,shape = name[8:].rsplit('.v',1)
@@ -3399,9 +3423,13 @@ class Lowering:
                 value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
             elif op=='fcmp':
                 a,b,predicate = values
-                value = self.floating_compare(predicate,a,b,input_mode)
+                value = self.floating_compare(predicate,a,b,modes[1])
             elif op=='is.fpclass':
                 value = self.floating_class(*values)
+            elif op in ('fneg','fabs'):
+                value = self.floating_sign(values[0],negate=op=='fneg')
+            elif op in FLOAT_BINARY:
+                value = self.floating_binary(op,*values,modes)
             elif op=='icmp':
                 a,b,predicate = values
                 if isinstance(a,Pointer):
@@ -4701,7 +4729,7 @@ class Lowering:
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
-                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float_predicate'):
+                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4723,13 +4751,14 @@ class Lowering:
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst])
-                elif kind=='vp_float_predicate':
-                    result = self.vector_predication(definition.name,args,active,input_mode=self.fcmp_modes.get(inst,'ieee'))
+                elif kind=='vp_float':
+                    modes = self.float_arithmetic_modes.get(inst,('ieee',self.fcmp_modes.get(inst,'ieee')))
+                    result = self.vector_predication(definition.name,args,active,modes=modes)
                 else:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
                                    'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'vp_float_predicate'):
+                                   'vp_float'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
@@ -4766,18 +4795,12 @@ class Lowering:
             return self.floating_convert(data,modes)
         if op=='frem':
             return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
-        if op in ('fadd','fsub','fmul','fdiv'):
+        if op in FLOAT_BINARY:
             modes = self.float_arithmetic_modes[inst]
             left,right = args
-            def calculate(a,b):
-                if op=='fmul':
-                    return self.floating_multiply(a,b,modes)
-                if op=='fdiv':
-                    return self.floating_divide(a,b,modes)
-                return self.floating_add(a,b,modes,subtract=op=='fsub')
             if isinstance(left,tuple):
-                return tuple(calculate(a,b) for a,b in zip(left,right))
-            return calculate(left,right)
+                return tuple(self.floating_binary(op,a,b,modes) for a,b in zip(left,right))
+            return self.floating_binary(op,left,right,modes)
         if op in ('sitofp','uitofp','fptosi','fptoui'):
             data = args[0]
             lane_type = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
@@ -4814,9 +4837,10 @@ class Lowering:
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
         if op=='fneg':
-            def negate(value):
-                return Scalar(Value(value.value.bits[:-1]+(c.NOT(value.value.bits[-1]),)),value.poison,origins=value.origins)
-            return tuple(map(negate,args[0])) if isinstance(args[0],tuple) else negate(args[0])
+            data = args[0]
+            if isinstance(data,tuple):
+                return tuple(self.floating_sign(lane,negate=True) for lane in data)
+            return self.floating_sign(data,negate=True)
         if op=='bitcast': return self.bitcast(args[0],inst.type)
         if op in ('ptrtoint','inttoptr'):
             result = self.pointer_cast(args[0],inst.type)
