@@ -242,7 +242,7 @@ FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_cast','constrained_round',
-                                     'constrained_integer_round'))
+                                     'constrained_integer_round','constrained_minmax','constrained_ldexp'))
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -282,6 +282,10 @@ def intrinsic_kind(name):
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
+    if constrained and constrained[1] in VP_FLOAT_MINMAX:
+        return 'constrained_minmax'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name):
+        return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
     if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
@@ -1639,6 +1643,9 @@ class Lowering:
                         if kind=='constrained_cast':
                             self.check_constrained_cast(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
+                        if kind in ('constrained_minmax','constrained_ldexp'):
+                            self.check_constrained_minmax_ldexp(inst,definition,operands,function,parameters,kind)
+                            self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
@@ -2044,6 +2051,33 @@ class Lowering:
                 function,inst.type,'constrained square root',allow_strictfp=True)[1]
         else:
             self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
+
+    def check_constrained_minmax_ldexp(self, inst, definition, operands, function, parameters, kind):
+        scaling = kind=='constrained_ldexp'
+        overload = definition.name.rsplit('.',2)[-2 if scaling else -1]
+        element = 'float' if overload.endswith('f32') else 'double'
+        lanes = overload[1:-3]
+        floating = f'<{lanes} x {element}>' if lanes else element
+        exponent = f'<{lanes} x i32>' if lanes else 'i32'
+        expected = (floating,exponent,'metadata','metadata') if scaling else (floating,floating,'metadata')
+        operation = 'constrained ldexp' if scaling else 'constrained min/max'
+        signature = definition.global_value_type
+        if (str(inst.type)!=floating or str(signature.get_function_return())!=floating or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(argument.type) for argument in operands[:-1])!=expected):
+            raise LLVMError(f'{operation} requires its standard signature')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError(f'unsupported ABI attribute on {operation}')
+        if str(operands[-2])!='!"fpexcept.ignore"':
+            raise LLVMError(f'{operation} requires fpexcept.ignore')
+        if scaling and str(operands[-3])!='!"round.tonearest"':
+            raise LLVMError(f'{operation} requires round.tonearest')
+        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True)
+        if modes[0]=='dynamic':
+            raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
+        mode_table = self.float_arithmetic_modes if scaling else self.float_minmax_modes
+        mode_table[inst] = modes
 
     def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
@@ -2621,9 +2655,10 @@ class Lowering:
         result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(0x7fc00000,32),poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def floating_ldexp(self, data, scale, modes):
+    def floating_ldexp(self, data, scale, modes, *, quiet_nan=False):
         if isinstance(data,tuple):
-            return tuple(self.floating_ldexp(lane,exponent,modes) for lane,exponent in zip(data,scale))
+            return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan)
+                         for lane,exponent in zip(data,scale))
         c = self.c
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
@@ -2656,11 +2691,13 @@ class Lowering:
         origins = self.merge_origins(data.origins,scale.origins)
         result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
 
-        # Zeros, infinities and NaNs retain their input bits, including the
-        # quiet/signaling bit of a NaN. Neither path suppresses operand poison.
+        # Zeros, infinities and NaN payloads pass through. The constrained form
+        # also quiets signaling NaNs. Neither path suppresses operand poison.
         special = c.OR(c.NOT(significand.bits[-1]),
                        c.eq(Value(magnitude.bits[fraction_width:]),c.const(infinite_exponent,exponent_width)))
         original = Scalar(data.value,poison,origins=data.origins)
+        if quiet_nan:
+            original = self.quiet_float_nan(original)
         return self.flush_float_subnormal(self.mux(special,original,result),output_mode)
 
     def quiet_float_nan(self, data):
@@ -2966,7 +3003,7 @@ class Lowering:
 
         return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)
 
-    def floating_minmax(self, operation, args, modes):
+    def floating_minmax(self, operation, args, modes, *, propagate_snan=False):
         c = self.c
         output_mode,input_mode = modes
 
@@ -2983,6 +3020,11 @@ class Lowering:
                 result_nan = c.OR(a_nan,b_nan)
             else:
                 result_nan = c.AND(a_nan,b_nan)
+                if propagate_snan:
+                    # Constrained minNum and maxNum follow IEEE-754-2008 for signaling NaNs.
+                    quiet_bit = 22 if a.width==32 else 51
+                    signaling_nan = c.OR(c.AND(a_nan,c.NOT(a.bits[quiet_bit])),c.AND(b_nan,c.NOT(b.bits[quiet_bit])))
+                    result_nan = c.OR(result_nan,signaling_nan)
                 take_left = c.OR(b_nan,c.AND(c.NOT(a_nan),take_left))
             preferred_nan = 0x7fc00000 if a.width==32 else 0x7ff8000000000000
             numeric = self.mux(take_left,left,right)
@@ -5184,8 +5226,9 @@ class Lowering:
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
-                if kind=='float_minmax':
-                    result = self.floating_minmax(definition.name.split('.')[1],args,self.float_minmax_modes[inst])
+                if kind in ('float_minmax','constrained_minmax'):
+                    result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
+                                                  propagate_snan=kind=='constrained_minmax')
                 elif kind in ('float_round','constrained_round'):
                     policy,input_mode = self.float_rounding[inst]
                     result = self.floating_round(policy,args[0],input_mode)
@@ -5200,8 +5243,8 @@ class Lowering:
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
                     result = self.floating_fma(*args,self.float_fma_modes[inst])
-                elif kind=='float_ldexp':
-                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst])
+                elif kind in ('float_ldexp','constrained_ldexp'):
+                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],quiet_nan=kind=='constrained_ldexp')
                 elif kind=='float_frexp':
                     result = self.floating_frexp(args[0],self.float_frexp_modes[inst])
                 elif kind=='float_canonicalize':
