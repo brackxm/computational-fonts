@@ -240,7 +240,7 @@ VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult 
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
-VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX
+VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
@@ -3362,6 +3362,8 @@ class Lowering:
         scalar_type = floating.get(element,element)
         data_type = f'<{lanes} x {scalar_type}>'
         mask_type = f'<{lanes} x i1>'
+        if op=='frem' and element!='f32':
+            raise LLVMError('VP floating remainder requires binary32')
         reduction = op.startswith('reduce.')
         selection = op in ('select','merge')
         arity = 3 if op in FLOAT_FUSED else 1+int(op in VP_FLOAT_BINARY or op=='copysign')
@@ -3488,6 +3490,8 @@ class Lowering:
                 value = self.floating_sqrt(values[0],modes[1])
             elif op in VP_FLOAT_MINMAX:
                 value = self.floating_minmax(op,values,modes)
+            elif op=='frem':
+                value = self.floating_remainder(*values,modes)
             elif op in FLOAT_BINARY:
                 value = self.floating_binary(op,*values,modes)
             elif op=='icmp':
