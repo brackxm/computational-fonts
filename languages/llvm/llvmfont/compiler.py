@@ -285,7 +285,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'vector_search'
+    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
     vp_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64)|p0)'
@@ -323,7 +323,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:expandload|compressstore)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'masked_memory'
-    if re.fullmatch(r'llvm\.experimental\.vector\.compress\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'compress'
+    if re.fullmatch(r'llvm\.experimental\.vector\.compress\.'+shape,name): return 'compress'
     scalar = re.fullmatch(r'llvm\.([su](?:min|max)|ctpop|ctlz|cttz|abs|fshl|fshr|bitreverse|bswap|expect|expect\.with\.probability)\.i([1-9][0-9]*)',name)
     if scalar and 1<=int(scalar[2])<=128:
         if scalar[1]=='bswap' and int(scalar[2])%16: return None
