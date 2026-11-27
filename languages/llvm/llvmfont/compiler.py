@@ -307,6 +307,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.ptrtoint\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*p0',name): return 'vp'
     if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))'
+    if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
     if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
@@ -1787,6 +1788,10 @@ class Lowering:
                         if kind=='vp_float':
                             self.check_vp_float(inst,definition,operands,function,parameters)
                             self.vp_intrinsics.add(callee_name)
+                        if kind=='vp_structure':
+                            self.check_vp_structure(inst,definition,operands,parameters)
+                            self.vp_intrinsics.add(callee_name)
+                            self.vector_structure_intrinsics.add(callee_name)
                         if kind in ('vector_shape','stepvector','active_mask'):
                             self.check_vector_structure(inst,callee_name,operands)
                             self.vector_structure_intrinsics.add(callee_name)
@@ -3543,6 +3548,78 @@ class Lowering:
                 any_enabled = self.c.OR(any_enabled,on)
         return self.mux(any_enabled,self.flush_float_subnormal(result,output_mode),start)
 
+    def check_vp_structure(self, inst, definition, operands, parameters):
+        lanes = vector_elements(inst.type)
+        if str(lanes[0]) in ('float','double'):
+            self.floating_type(inst.type,'VP vector structure')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')
+        if definition.name.startswith('llvm.experimental.vp.splice.'):
+            immediate = operands[2]
+            if immediate.value_kind.name!='constant_int' or str(immediate.type)!='i32':
+                raise LLVMError('VP splice requires a constant i32 offset')
+            offset = immediate.get_constant_value()
+            if offset>>31: offset -= 1<<32
+            if not -len(lanes)<=offset<len(lanes):
+                raise LLVMError('VP splice offset must be in [-N,N)')
+
+    def vp_structure(self, op, typ, args, active):
+        """Copy selected payload lanes while keeping the EVL and mask controls separate."""
+        c = self.c
+        lanes = vector_elements(typ)
+        count = len(lanes)
+        zero = self.zero(lanes[0])
+        poison = self.add_poison(zero,1)
+        evl = args[-1]
+        bad_length = c.lt(c.const(count,32),evl.value)
+        control_poison = evl.poison
+        if op=='splice':
+            left,right,immediate,mask,source_length,_ = args
+            offset = c.known(immediate.value)
+            if offset>>31: offset -= 1<<32
+            minimum = -offset if offset<0 else offset+1
+            source_bad = c.OR(c.lt(c.const(count,32),source_length.value),
+                              c.lt(source_length.value,c.const(minimum,32)))
+            bad_length = c.OR(bad_length,source_bad)
+            control_poison = c.OR(control_poison,c.OR(source_length.poison,immediate.poison))
+        else:
+            value,mask,_ = args
+        self.flag('trap.unsupported_poison_vp_control',control_poison,active)
+        self.flag('trap.undefined_behavior',c.AND(c.NOT(control_poison),bad_length),active)
+        active = c.AND(active,c.NOT(c.OR(control_poison,bad_length)))
+
+        # Decode the bounded prefix length once. Each possible length describes
+        # a constant lane mapping, so the multiplexers preserve lane provenance.
+        routes = []
+        if op=='reverse':
+            for length in range(1,count+1):
+                hit = c.eq(evl.value,c.const(length,32))
+                if hit!=0: routes.append((hit,value[:length][::-1]))
+        elif op=='splice':
+            for length in range(minimum,count+1):
+                hit = c.eq(source_length.value,c.const(length,32))
+                if hit!=0:
+                    start = offset if offset>=0 else length+offset
+                    routes.append((hit,left[start:length]+right))
+
+        result = []
+        for i,condition in enumerate(mask):
+            within = c.lt(c.const(i,32),evl.value)
+            self.flag('trap.unsupported_poison_vp_control',condition.poison,c.AND(active,within))
+            enabled = c.AND(within,c.AND(c.NOT(condition.poison),condition.value.bits[0]))
+            lane = poison
+            if enabled!=0:
+                if op=='splat':
+                    lane = value
+                else:
+                    for hit,values in routes:
+                        if i<len(values): lane = self.mux(hit,values[i],lane)
+                lane = self.mux(enabled,lane,poison)
+            # LLVM 20 specifies an undefined splice tail. Refine it to zero.
+            result.append(self.mux(within,lane,zero) if op=='splice' else lane)
+        return tuple(result)
+
     def check_vector_structure(self, inst, name, operands):
         """Validate static lane wiring and immediates before optimization."""
         kind = intrinsic_kind(name)
@@ -4827,7 +4904,7 @@ class Lowering:
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
-                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float'):
+                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4852,11 +4929,13 @@ class Lowering:
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
+                elif kind=='vp_structure':
+                    result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 else:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
                                    'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'vp_float'):
+                                   'vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
