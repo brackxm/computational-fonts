@@ -243,6 +243,7 @@ VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
+F32_NARROWING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 VP_FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
@@ -259,6 +260,10 @@ def intrinsic_kind(name):
         return 'constrained_compare'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)f64\.\1f32',name):
         return 'constrained_fpext'
+    if (re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.(v[1-9][0-9]*|)f32\.\1f64',name) or
+            re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name) or
+            re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i[1-9][0-9]*',name)):
+        return 'constrained_cast'
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.(v[1-9][0-9]*|)f32\.\1f64',name):
@@ -1488,7 +1493,8 @@ class Lowering:
                         self.vp_predicates[inst] = predicate[1]
                         continue
                     if ((kind in ('constrained_arithmetic','constrained_compare') and index in (2,3)) or
-                            (kind in ('constrained_fpext','float_fptrunc_round') and index==1)):
+                            (kind in ('constrained_fpext','float_fptrunc_round') and index==1) or
+                            (kind=='constrained_cast' and index in (1,2))):
                         continue  # Checked metadata is a compile-time control.
                     if kind in ('constrained_round','constrained_integer_round') and str(operand.type)=='metadata':
                         continue  # The intrinsic checks the number and values of the compile-time controls.
@@ -1626,6 +1632,9 @@ class Lowering:
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_round','constrained_integer_round'):
                             self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
+                            self.floating_bit_intrinsics.add(definition.name)
+                        if kind=='constrained_cast':
+                            self.check_constrained_cast(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
@@ -2069,7 +2078,7 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on fptrunc.round')
         if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
             raise LLVMError('strictfp floating conversions are unsupported')
-        rounding = re.fullmatch(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"',str(operands[1]))
+        rounding = F32_NARROWING_MODE.fullmatch(str(operands[1]))
         if not rounding:
             raise LLVMError('fptrunc.round requires a static IEEE rounding mode')
         self.check_float_precision_cast(inst,operands[0].type,function)
@@ -2103,11 +2112,45 @@ class Lowering:
             self.float_round_modes[inst] = self.floating_denormal_modes(
                 function,operands[0].type,'constrained floating rounding',allow_strictfp=True)[1]
 
-    def check_integer_float_cast(self, op, source, target, function):
+    def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
         integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
         self.floating_type(floating,'integer/float conversions')
-        self.floating_environment(function,'integer/float conversions')
+        self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
+
+    def check_constrained_cast(self, inst, definition, operands, parameters, function):
+        _,op,target,source = definition.name.rsplit('.',3)
+
+        def overloaded_type(overload):
+            lanes,element = re.fullmatch(r'(?:v([1-9][0-9]*))?([if][0-9]+)',overload).groups()
+            element = {'f32':'float','f64':'double'}.get(element,element)
+            return f'<{lanes} x {element}>' if lanes else element
+
+        target,source = overloaded_type(target),overloaded_type(source)
+        rounding_required = op in ('fptrunc','sitofp','uitofp')
+        expected = (source,'metadata','metadata') if rounding_required else (source,'metadata')
+        signature = definition.global_value_type
+        if (str(inst.type)!=target or str(signature.get_function_return())!=target or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(value.type) for value in operands[:-1])!=expected):
+            raise LLVMError(f'constrained {op} requires its standard signature')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError(f'unsupported ABI attribute on constrained {op}')
+        if str(operands[-2])!='!"fpexcept.ignore"':
+            raise LLVMError(f'constrained {op} requires fpexcept.ignore')
+        if op=='fptrunc':
+            rounding = F32_NARROWING_MODE.fullmatch(str(operands[1]))
+            if not rounding:
+                raise LLVMError('constrained fptrunc requires a static IEEE rounding mode')
+            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
+            self.fptrunc_round_modes[inst] = rounding[1]
+        else:
+            if rounding_required and str(operands[1])!='!"round.tonearest"':
+                raise LLVMError(f'constrained {op} requires round.tonearest')
+            # Integer inputs cannot produce subnormals, and subnormal floating
+            # inputs always truncate to zero in the integer format.
+            self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_strictfp=True)
 
     def floating_is_nan(self, magnitude):
         infinity = 0x7f800000 if magnitude.width==31 else 0x7ff0000000000000
@@ -2789,6 +2832,8 @@ class Lowering:
         return Value(magnitude.bits+(sign,))
 
     def floating_convert(self, data, modes, *, rounding='tonearest'):
+        if isinstance(data,tuple):
+            return tuple(self.floating_convert(lane,modes,rounding=rounding) for lane in data)
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
         widening = data.value.width==32
@@ -2798,6 +2843,17 @@ class Lowering:
         nan = self.floating_is_nan(Value(data.value.bits[:-1]))
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
+
+    def integer_float_cast(self, op, data, typ, *, nneg=False):
+        lane_type = vector_elements(typ)[0] if typ.is_vector else typ
+        width = bit_width(lane_type)
+        if op in ('sitofp','uitofp'):
+            def convert(lane):
+                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg)
+        else:
+            def convert(lane):
+                return self.float_to_integer(lane,width,signed=op=='fptosi')
+        return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
 
     def integer_to_float(self, data, width, *, signed, nneg):
         c = self.c
@@ -5085,7 +5141,8 @@ class Lowering:
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
             if kind in ('constrained_arithmetic','constrained_compare'): runtime_operands = runtime_operands[:2]
-            elif kind in ('constrained_fpext','float_fptrunc_round','constrained_round','constrained_integer_round'):
+            elif kind in ('constrained_fpext','float_fptrunc_round','constrained_cast',
+                          'constrained_round','constrained_integer_round'):
                 runtime_operands = runtime_operands[:1]
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
@@ -5099,7 +5156,7 @@ class Lowering:
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext',
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext','constrained_cast',
                                    'constrained_round','constrained_integer_round'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
@@ -5111,9 +5168,8 @@ class Lowering:
                 elif kind in ('float_round','constrained_round'):
                     result = self.floating_round(definition.name.split('.')[-2],args[0],self.float_round_modes[inst])
                 elif kind=='float_fptrunc_round':
-                    data,modes,rounding = args[0],self.float_conversion_modes[inst],self.fptrunc_round_modes[inst]
-                    result = (tuple(self.floating_convert(lane,modes,rounding=rounding) for lane in data)
-                              if isinstance(data,tuple) else self.floating_convert(data,modes,rounding=rounding))
+                    result = self.floating_convert(args[0],self.float_conversion_modes[inst],
+                                                   rounding=self.fptrunc_round_modes[inst])
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     result = self.floating_round_to_integer(definition.name.split('.')[-3],args[0],integer_width(element))
@@ -5137,10 +5193,14 @@ class Lowering:
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
                 elif kind=='constrained_fpext':
-                    data, = args
-                    modes = self.float_conversion_modes[inst]
-                    result = (tuple(self.floating_convert(lane,modes) for lane in data) if isinstance(data,tuple)
-                              else self.floating_convert(data,modes))
+                    result = self.floating_convert(args[0],self.float_conversion_modes[inst])
+                elif kind=='constrained_cast':
+                    operation = definition.name.split('.')[3]
+                    if operation=='fptrunc':
+                        result = self.floating_convert(args[0],self.float_conversion_modes[inst],
+                                                       rounding=self.fptrunc_round_modes[inst])
+                    else:
+                        result = self.integer_float_cast(operation,args[0],inst.type)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
@@ -5151,7 +5211,7 @@ class Lowering:
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext',
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext','constrained_cast',
                                    'constrained_round','constrained_integer_round'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
@@ -5178,27 +5238,14 @@ class Lowering:
             predicate = rhs_text(inst).split()[1]
             return self.floating_compare(predicate,*args,self.fcmp_modes[inst])
         if op in FLOAT_PRECISION_CASTS:
-            data = args[0]
-            modes = self.float_conversion_modes[inst]
-            if isinstance(data,tuple):
-                return tuple(self.floating_convert(lane,modes) for lane in data)
-            return self.floating_convert(data,modes)
+            return self.floating_convert(args[0],self.float_conversion_modes[inst])
         if op=='frem':
             return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
         if op in FLOAT_BINARY:
             return self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
         if op in INT_FLOAT_CASTS:
-            data = args[0]
-            lane_type = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-            width = bit_width(lane_type)
-            if op in ('sitofp','uitofp'):
-                nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
-                def convert(lane):
-                    return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg)
-            else:
-                def convert(lane):
-                    return self.float_to_integer(lane,width,signed=op=='fptosi')
-            return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
+            nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
+            return self.integer_float_cast(op,args[0],inst.type,nneg=nneg)
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
