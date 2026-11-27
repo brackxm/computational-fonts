@@ -156,7 +156,7 @@ define i32 @compute(i1 %lane) strictfp {{
 
 
 @pytest.mark.parametrize('operation,options,message', [
-    ('ldexp', {'rounding': 'upward'}, 'requires round.tonearest'),
+    ('ldexp', {'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
     ('ldexp', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ('minnum', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ('minimum', {'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),

@@ -248,7 +248,7 @@ VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
-F32_NARROWING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
+STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
 INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.tonearestaway"':'round',
                               '!"round.downward"':'floor','!"round.upward"':'ceil','!"round.towardzero"':'trunc'}
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
@@ -607,6 +607,7 @@ class Lowering:
         self.float_fma_modes = {}
         self.float_conversion_modes = {}
         self.fptrunc_round_modes = {}
+        self.float_rounding_modes = {}
         self.float_arithmetic_modes = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
@@ -2070,7 +2071,7 @@ class Lowering:
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         # LLVM verifies the rounding metadata. Remainder is exact in every mode.
-        if operation!='frem' and str(operands[-3])!='!"round.tonearest"':
+        if operation not in ('frem','sqrt') and str(operands[-3])!='!"round.tonearest"':
             raise LLVMError('constrained arithmetic requires round.tonearest')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained arithmetic requires fpexcept.ignore')
@@ -2078,6 +2079,7 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         if operation=='sqrt':
+            self.check_static_float_rounding(inst,operands[-3],'constrained sqrt')
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                 function,inst.type,'constrained square root',allow_strictfp=True)[1]
         else:
@@ -2102,13 +2104,19 @@ class Lowering:
             raise LLVMError(f'unsupported ABI attribute on {operation}')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError(f'{operation} requires fpexcept.ignore')
-        if scaling and str(operands[-3])!='!"round.tonearest"':
-            raise LLVMError(f'{operation} requires round.tonearest')
+        if scaling:
+            self.check_static_float_rounding(inst,operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         mode_table = self.float_arithmetic_modes if scaling else self.float_minmax_modes
         mode_table[inst] = modes
+
+    def check_static_float_rounding(self, inst, operand, operation):
+        rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operand))
+        if not rounding:
+            raise LLVMError(f'{operation} requires a static IEEE rounding mode')
+        self.float_rounding_modes[inst] = rounding[1]
 
     def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
@@ -2161,7 +2169,7 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on fptrunc.round')
         if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
             raise LLVMError('strictfp floating conversions are unsupported')
-        rounding = F32_NARROWING_MODE.fullmatch(str(operands[1]))
+        rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
         if not rounding:
             raise LLVMError('fptrunc.round requires a static IEEE rounding mode')
         self.check_float_precision_cast(inst,operands[0].type,function)
@@ -2230,7 +2238,7 @@ class Lowering:
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError(f'constrained {op} requires fpexcept.ignore')
         if op=='fptrunc':
-            rounding = F32_NARROWING_MODE.fullmatch(str(operands[1]))
+            rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
             if not rounding:
                 raise LLVMError('constrained fptrunc requires a static IEEE rounding mode')
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
@@ -2372,10 +2380,23 @@ class Lowering:
         effective_exponent = c.mux(hidden,exponent,c.const(1,exponent.width))
         return Value(magnitude.bits[:fraction_width]+(hidden,)),effective_exponent
 
-    def round_float_significand(self, significand, exponent, exponent_width, subnormal):
+    def floating_round_away(self, rounding, sign):
+        """Return whether directed rounding increases the result magnitude."""
+        if rounding=='upward': return self.c.NOT(sign)
+        if rounding=='downward': return sign
+        return 0
+
+    def floating_round_increment(self, significand, rounding, away):
         c = self.c
         sticky,guard,odd = significand.bits[:3]
-        increment = c.AND(guard,c.OR(sticky,odd))
+        if rounding=='tonearest': return c.AND(guard,c.OR(sticky,odd))
+        if rounding=='tonearestaway': return guard
+        if rounding=='towardzero': return 0
+        return c.AND(away,c.OR(sticky,guard))
+
+    def round_float_significand(self, significand, exponent, exponent_width, subnormal, *, rounding='tonearest', away=0):
+        c = self.c
+        increment = self.floating_round_increment(significand,rounding,away)
         encoded_exponent = c.mux(subnormal,c.const(0,exponent_width),self.resize(exponent,exponent_width))
         packed = Value(significand.bits[2:-1]+encoded_exponent.bits)
         return c.add_if(packed,c.const(1,packed.width),increment)
@@ -2701,9 +2722,9 @@ class Lowering:
         result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(0x7fc00000,32),poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def floating_ldexp(self, data, scale, modes, *, quiet_nan=False):
+    def floating_ldexp(self, data, scale, modes, *, quiet_nan=False, rounding='tonearest'):
         if isinstance(data,tuple):
-            return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan)
+            return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan,rounding=rounding)
                          for lane,exponent in zip(data,scale))
         c = self.c
         output_mode,input_mode = modes
@@ -2726,13 +2747,18 @@ class Lowering:
         subnormal = c.lt(exponent,one,signed=True)
         shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
         retained = Value((0,0)+significand.bits)
+        away = self.floating_round_away(rounding,sign)
         rounded = self.round_float_significand(
-            self.shift_right_jam(retained,shift),exponent,exponent_width,subnormal)
+            self.shift_right_jam(retained,shift),exponent,exponent_width,subnormal,rounding=rounding,away=away)
 
         infinite_exponent = (1<<exponent_width)-1
-        infinity = c.const(infinite_exponent<<fraction_width,width-1)
+        infinite_magnitude = infinite_exponent<<fraction_width
+        overflow_magnitude = c.const(infinite_magnitude,width-1)
+        if rounding in ('upward','downward','towardzero'):
+            largest_finite = c.const(infinite_magnitude-1,width-1)
+            overflow_magnitude = c.mux(away,overflow_magnitude,largest_finite)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
-        result_magnitude = c.mux(overflow,infinity,rounded)
+        result_magnitude = c.mux(overflow,overflow_magnitude,rounded)
         poison = c.OR(data.poison,scale.poison)
         origins = self.merge_origins(data.origins,scale.origins)
         result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
@@ -2790,9 +2816,9 @@ class Lowering:
         exponent = c.mux(special,c.const(0,32),exponent)
         return self.mux(special,special_fraction,fraction),Scalar(exponent,data.poison)
 
-    def floating_sqrt(self, data, input_mode):
+    def floating_sqrt(self, data, input_mode, *, rounding='tonearest'):
         if isinstance(data,tuple):
-            return tuple(self.floating_sqrt(lane,input_mode) for lane in data)
+            return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding) for lane in data)
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
@@ -2816,7 +2842,8 @@ class Lowering:
         root,remainder = c.unsigned_sqrtrem(radicand)
         retained = Value((c.nonzero(remainder),)+root.bits)
         # Even the smallest nonzero input has a normal square root.
-        rounded = self.round_float_significand(retained,result_exponent,exponent_width,0)
+        rounded = self.round_float_significand(
+            retained,result_exponent,exponent_width,0,rounding=rounding,away=int(rounding=='upward'))
         value = Scalar(Value(rounded.bits+(0,)),data.poison,origins=data.origins)
         zero = c.NOT(c.nonzero(magnitude))
         infinity = c.const(((1<<exponent_width)-1)<<fraction_width,width-1)
@@ -2912,16 +2939,10 @@ class Lowering:
         distance = c.mux(normal,c.const(0,5),distance)
         significand = self.shift_right_jam(Value((c.nonzero(Value(fraction[:28])),)+fraction[28:]+(1,)),distance)
 
-        sticky,guard,odd = significand.bits[:3]
         directed = rounding in ('upward','downward','towardzero')
         sign = data.bits[-1]
-        away = c.NOT(sign) if rounding=='upward' else sign if rounding=='downward' else 0
-        if rounding=='tonearest':
-            increment = c.AND(guard,c.OR(sticky,odd))
-        elif rounding=='tonearestaway':
-            increment = guard
-        else:
-            increment = c.AND(away,c.OR(sticky,guard)) if rounding!='towardzero' else 0
+        away = self.floating_round_away(rounding,sign)
+        increment = self.floating_round_increment(significand,rounding,away)
         # Adding to the packed magnitude lets a carry promote the largest
         # subnormal to normal, or round the largest finite value to infinity.
         magnitude = Value(significand.bits[2:25]+result_exponent.bits)
@@ -5296,7 +5317,9 @@ class Lowering:
                     result = self.floating_powi(args[0],exponent,self.float_arithmetic_modes[inst])
                     result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
-                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],quiet_nan=kind=='constrained_ldexp')
+                    rounding = self.float_rounding_modes.get(inst,'tonearest')
+                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
+                                                 quiet_nan=kind=='constrained_ldexp',rounding=rounding)
                 elif kind=='float_frexp':
                     result = self.floating_frexp(args[0],self.float_frexp_modes[inst])
                 elif kind=='float_canonicalize':
@@ -5309,7 +5332,8 @@ class Lowering:
                 elif kind=='constrained_arithmetic':
                     operation = definition.name.split('.')[3]
                     if operation=='sqrt':
-                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
+                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],
+                                                    rounding=self.float_rounding_modes[inst])
                     elif operation in FLOAT_FUSED:
                         result = self.floating_fma(*args,self.float_arithmetic_modes[inst])
                     elif operation=='frem':
