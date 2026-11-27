@@ -305,7 +305,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     if re.fullmatch(r'llvm\.vp\.ptrtoint\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*p0',name): return 'vp'
     if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
-    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0)'
+    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))'
     if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
@@ -2894,7 +2894,7 @@ class Lowering:
                 start = signed%len(args[0])
                 return (args[0]+args[1])[start:start+len(args[0])]
             if op=='insert': return args[0][:index]+args[1]+args[0][index+len(args[1]):]
-            count = int(re.fullmatch(r'v([0-9]+)(?:i[0-9]+|p0)',name.split('.')[3])[1])
+            count = int(re.match(r'v([0-9]+)',name.split('.')[3])[1])
             return args[0][index:index+count]
         if kind=='stepvector':
             count,width = map(int,re.fullmatch(r'v([0-9]+)i([0-9]+)',name.split('.')[2]).groups())
