@@ -239,6 +239,10 @@ VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','um
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
+CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
+FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
+                                     'constrained_fpext','constrained_cast','constrained_round',
+                                     'constrained_integer_round'))
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -273,7 +277,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_canonicalize'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:fadd|fsub|fmul|fdiv)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
+    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
@@ -1492,11 +1497,7 @@ class Lowering:
                             raise LLVMError('vp.fcmp requires a constant floating comparison metadata string')
                         self.vp_predicates[inst] = predicate[1]
                         continue
-                    if ((kind in ('constrained_arithmetic','constrained_compare') and index in (2,3)) or
-                            (kind in ('constrained_fpext','float_fptrunc_round') and index==1) or
-                            (kind=='constrained_cast' and index in (1,2))):
-                        continue  # Checked metadata is a compile-time control.
-                    if kind in ('constrained_round','constrained_integer_round') and str(operand.type)=='metadata':
+                    if kind in FLOAT_METADATA_CONTROLS and str(operand.type)=='metadata':
                         continue  # The intrinsic checks the number and values of the compile-time controls.
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
@@ -2011,21 +2012,32 @@ class Lowering:
         self.float_arithmetic_modes[inst] = modes
 
     def check_constrained_arithmetic(self, inst, definition, operands, function, parameters):
-        result = str(inst.type)
-        expected = (result,result,'metadata','metadata')
+        operation,overload = definition.name.split('.')[3:]
+        arity = 3 if operation in FLOAT_FUSED else 1 if operation=='sqrt' else 2
+        scalar_float = 'float' if overload.endswith('f32') else 'double'
+        lanes = overload[1:-3]
+        floating = f'<{lanes} x {scalar_float}>' if lanes else scalar_float
+        if operation=='frem' and scalar_float!='float':
+            raise LLVMError('constrained floating remainder requires binary32')
+        expected = (floating,)*arity+('metadata','metadata')
         signature = definition.global_value_type
-        if (signature.is_function_vararg or str(signature.get_function_return())!=result or
+        if (str(inst.type)!=floating or signature.is_function_vararg or str(signature.get_function_return())!=floating or
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
-        if str(operands[2])!='!"round.tonearest"':
+        # LLVM verifies the rounding metadata. Remainder is exact in every mode.
+        if operation!='frem' and str(operands[-3])!='!"round.tonearest"':
             raise LLVMError('constrained arithmetic requires round.tonearest')
-        if str(operands[3])!='!"fpexcept.ignore"':
+        if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained arithmetic requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
-        self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
+        if operation=='sqrt':
+            self.float_sqrt_modes[inst] = self.floating_denormal_modes(
+                function,inst.type,'constrained square root',allow_strictfp=True)[1]
+        else:
+            self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
 
     def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
@@ -2558,6 +2570,8 @@ class Lowering:
         return self.flush_float_subnormal(result,output_mode)
 
     def floating_remainder(self, left, right, modes):
+        if isinstance(left,tuple):
+            return tuple(self.floating_remainder(a,b,modes) for a,b in zip(left,right))
         c = self.c
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
@@ -5140,10 +5154,8 @@ class Lowering:
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
-            if kind in ('constrained_arithmetic','constrained_compare'): runtime_operands = runtime_operands[:2]
-            elif kind in ('constrained_fpext','float_fptrunc_round','constrained_cast',
-                          'constrained_round','constrained_integer_round'):
-                runtime_operands = runtime_operands[:1]
+            elif kind in FLOAT_METADATA_CONTROLS:
+                runtime_operands = [value for value in runtime_operands if str(value.type)!='metadata']
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -5152,12 +5164,11 @@ class Lowering:
                 definition = self.functions[name]
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
-                if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
+                if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
+                                   'vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext','constrained_cast',
-                                   'constrained_round','constrained_integer_round'):
+                                   'float_matrix','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -5189,7 +5200,15 @@ class Lowering:
                     modes = self.float_arithmetic_modes[inst] if definition.name.startswith('llvm.matrix.multiply.') else None
                     result = self.matrix(definition.name,args,active,modes=modes)
                 elif kind=='constrained_arithmetic':
-                    result = self.floating_binary(definition.name.split('.')[3],*args,self.float_arithmetic_modes[inst])
+                    operation = definition.name.split('.')[3]
+                    if operation=='sqrt':
+                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
+                    elif operation in FLOAT_FUSED:
+                        result = self.floating_fma(*args,self.float_arithmetic_modes[inst])
+                    elif operation=='frem':
+                        result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
+                    else:
+                        result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst])
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
                 elif kind=='constrained_fpext':
@@ -5208,11 +5227,10 @@ class Lowering:
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
+                if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
+                                   'annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext','constrained_cast',
-                                   'constrained_round','constrained_integer_round'):
+                                   'float_matrix','vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
