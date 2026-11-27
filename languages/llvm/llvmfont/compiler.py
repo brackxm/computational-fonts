@@ -262,6 +262,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_canonicalize'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:fadd|fsub|fmul|fdiv)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'constrained_arithmetic'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
     if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
@@ -1473,6 +1475,8 @@ class Lowering:
                             raise LLVMError('vp.fcmp requires a constant floating comparison metadata string')
                         self.vp_predicates[inst] = predicate[1]
                         continue
+                    if kind=='constrained_arithmetic' and index in (2,3):
+                        continue  # The call validator checks the two metadata controls.
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -1596,6 +1600,9 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if kind=='constrained_arithmetic':
+                            self.check_constrained_arithmetic(inst,definition,operands,function,parameters)
+                            self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
@@ -1938,14 +1945,14 @@ class Lowering:
         self.floating_bits_used = True
         return str(element)
 
-    def floating_environment(self, function, operation):
+    def floating_environment(self, function, operation, *, allow_strictfp=False):
         attributes = self.function_attributes.get(function,'')
-        if re.search(r'\bstrictfp\b',mask_strings(attributes)):
+        if not allow_strictfp and re.search(r'\bstrictfp\b',mask_strings(attributes)):
             raise LLVMError(f'strictfp {operation} is unsupported')
         return attributes
 
-    def floating_denormal_modes(self, function, typ, operation, *, result_type=None):
-        attributes = self.floating_environment(function,operation)
+    def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False):
+        attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
         def modes_for_type(typ):
@@ -1964,11 +1971,28 @@ class Lowering:
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
         return output_mode,input_mode
 
-    def check_floating_arithmetic(self, inst, function, operation):
-        modes = self.floating_denormal_modes(function,inst.type,operation)
+    def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False):
+        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=allow_strictfp)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
+
+    def check_constrained_arithmetic(self, inst, definition, operands, function, parameters):
+        result = str(inst.type)
+        expected = (result,result,'metadata','metadata')
+        signature = definition.global_value_type
+        if (signature.is_function_vararg or str(signature.get_function_return())!=result or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(value.type) for value in operands[:-1])!=expected):
+            raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
+        if str(operands[2])!='!"round.tonearest"':
+            raise LLVMError('constrained arithmetic requires round.tonearest')
+        if str(operands[3])!='!"fpexcept.ignore"':
+            raise LLVMError('constrained arithmetic requires fpexcept.ignore')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
+        self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
 
     def check_float_precision_cast(self, inst, source, function):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type)
@@ -2119,6 +2143,8 @@ class Lowering:
         return c.add_if(packed,c.const(1,packed.width),increment)
 
     def floating_binary(self, op, left, right, modes):
+        if isinstance(left,tuple):
+            return tuple(self.floating_binary(op,a,b,modes) for a,b in zip(left,right))
         if op=='fmul':
             return self.floating_multiply(left,right,modes)
         if op=='fdiv':
@@ -4937,6 +4963,7 @@ class Lowering:
             # glyph representation or add general floating-point support.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
+            if kind=='constrained_arithmetic': runtime_operands = operands[:2]
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -4948,7 +4975,7 @@ class Lowering:
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure'):
+                                   'float_matrix','constrained_arithmetic','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4976,6 +5003,8 @@ class Lowering:
                 elif kind=='float_matrix':
                     modes = self.float_arithmetic_modes[inst] if definition.name.startswith('llvm.matrix.multiply.') else None
                     result = self.matrix(definition.name,args,active,modes=modes)
+                elif kind=='constrained_arithmetic':
+                    result = self.floating_binary(definition.name.split('.')[3],*args,self.float_arithmetic_modes[inst])
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
@@ -4985,7 +5014,7 @@ class Lowering:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure'):
+                                   'float_matrix','constrained_arithmetic','vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
@@ -5023,11 +5052,7 @@ class Lowering:
         if op=='frem':
             return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
         if op in FLOAT_BINARY:
-            modes = self.float_arithmetic_modes[inst]
-            left,right = args
-            if isinstance(left,tuple):
-                return tuple(self.floating_binary(op,a,b,modes) for a,b in zip(left,right))
-            return self.floating_binary(op,left,right,modes)
+            return self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
         if op in INT_FLOAT_CASTS:
             data = args[0]
             lane_type = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
