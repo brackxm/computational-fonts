@@ -283,9 +283,12 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
-    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64))\.i[1-9][0-9]*',name): return 'matrix_memory'
-    if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
-    if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
+    matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64))'
+    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
+        return 'matrix_memory'
+    if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
+                    r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
+        return 'float_matrix' if name.split('.')[3].endswith(('f32','f64')) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
@@ -1776,8 +1779,8 @@ class Lowering:
                                     scalable.get_constant_value()!=0):
                                 raise LLVMError('vector length requires a constant false scalable flag')
                             self.vector_length_intrinsics.add(callee_name)
-                        if kind=='matrix':
-                            self.check_matrix(inst,callee_name,operands)
+                        if kind in ('matrix','float_matrix'):
+                            self.check_matrix(inst,definition,operands,function,parameters)
                             self.matrix_intrinsics.add(callee_name)
                         if kind=='matrix_memory':
                             self.check_matrix_memory(inst,callee_name,operands,definition)
@@ -3201,14 +3204,25 @@ class Lowering:
                 self.write_memory_location(identity,start,hit,active,stored)
         return ()
 
-    def check_matrix(self, inst, name, operands):
+    def check_matrix(self, inst, definition, operands, function, parameters):
         """Check column-major shapes before optional LLVM normalization."""
-        multiply = name.startswith('llvm.matrix.multiply.')
+        multiply = definition.name.startswith('llvm.matrix.multiply.')
         data = operands[:2 if multiply else 1]
         elements = [vector_elements(typ) for typ in [inst.type,*[x.type for x in data]]]
-        for lanes in elements: integer_width(lanes[0])
         if len({str(lanes[0]) for lanes in elements})!=1:
-            raise LLVMError('matrix operands and result require matching integer elements')
+            raise LLVMError('matrix operands and result require matching element types')
+        element = elements[0][0]
+        if str(element) in ('float','double'):
+            self.floating_type(inst.type,'floating matrix operations')
+            attributes = ' '.join(parameters)+' '+self.function_header(definition)
+            if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+                raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
+            if multiply:
+                if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+                    raise LLVMError('strictfp floating matrix multiplication is unsupported')
+                self.check_floating_arithmetic(inst,function,'floating matrix multiplication')
+        else:
+            integer_width(element)
         dimensions = operands[len(data):-1]
         if len(dimensions)!=(3 if multiply else 2) or any(
                 str(value.type)!='i32' or value.value_kind.name!='constant_int' or
@@ -3221,7 +3235,7 @@ class Lowering:
         if [len(lanes) for lanes in elements]!=expected:
             raise LLVMError('matrix dimensions do not match operand/result lane counts')
 
-    def matrix(self, name, args, active):
+    def matrix(self, name, args, active, *, modes=None):
         # Literal dimensions can still acquire poison from call-site ranges.
         if name.startswith('llvm.matrix.transpose.'):
             values,rows,columns = args
@@ -3239,10 +3253,17 @@ class Lowering:
         result = []
         for column in range(columns):
             for row in range(rows):
-                value = Scalar(self.c.const(0,a[0].value.width))
-                for k in range(inner):
-                    product = self.binary(None,a[k*rows+row],b[column*inner+k],active,opcode='mul')
-                    value = self.binary(None,value,product,active,opcode='add')
+                if modes is None:
+                    value = Scalar(self.c.const(0,a[0].value.width))
+                    for k in range(inner):
+                        product = self.binary(None,a[k*rows+row],b[column*inner+k],active,opcode='mul')
+                        value = self.binary(None,value,product,active,opcode='add')
+                else:
+                    # Start at the first product to preserve its zero sign.
+                    value = self.floating_multiply(a[row],b[column*inner],modes)
+                    for k in range(1,inner):
+                        product = self.floating_multiply(a[k*rows+row],b[column*inner+k],modes)
+                        value = self.floating_add(value,product,modes,subtract=False)
                 result.append(value)
         return self.add_poison(tuple(result),poison)
 
@@ -4927,7 +4948,7 @@ class Lowering:
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'vp_float','vp_structure'):
+                                   'float_matrix','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4952,6 +4973,9 @@ class Lowering:
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst])
+                elif kind=='float_matrix':
+                    modes = self.float_arithmetic_modes[inst] if definition.name.startswith('llvm.matrix.multiply.') else None
+                    result = self.matrix(definition.name,args,active,modes=modes)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
@@ -4961,7 +4985,7 @@ class Lowering:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'vp_float','vp_structure'):
+                                   'float_matrix','vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
