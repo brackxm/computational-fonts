@@ -248,6 +248,8 @@ VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 F32_NARROWING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
+INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.tonearestaway"':'round',
+                              '!"round.downward"':'floor','!"round.upward"':'ceil','!"round.towardzero"':'trunc'}
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 VP_FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
@@ -591,7 +593,7 @@ class Lowering:
         self.fcmp_modes = {}
         self.constrained_fcmp_predicates = {}
         self.float_minmax_modes = {}
-        self.float_round_modes = {}
+        self.float_rounding = {}
         self.float_sqrt_modes = {}
         self.float_frexp_modes = {}
         self.float_fma_modes = {}
@@ -1707,7 +1709,11 @@ class Lowering:
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
-                                self.float_round_modes[inst] = self.floating_denormal_modes(function,inst.type,operation)[1]
+                                input_mode = self.floating_denormal_modes(function,inst.type,operation)[1]
+                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode
+                            if kind=='float_integer_round':
+                                policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
+                                self.float_rounding[inst] = policy,'ieee'
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(function,inst.type,operation)[1]
                             if kind=='float_frexp':
@@ -2110,19 +2116,26 @@ class Lowering:
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(argument.type) for argument in operands[:-1])!=expected):
             raise LLVMError('constrained rounding requires its standard signature')
-        if has_rounding_mode and str(operands[1])!='!"round.tonearest"':
-            raise LLVMError('constrained rounding requires round.tonearest')
+        policy = 'round' if integer_result else operation
+        if has_rounding_mode:
+            policy = INTEGRAL_ROUNDING_POLICIES.get(str(operands[1]))
+            if policy is None:
+                raise LLVMError('constrained rounding requires a static IEEE rounding mode')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         if integer_result:
-            self.floating_type(operands[0].type,'constrained floating-to-integer rounding')
             integer_width(inst.type)
+        operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
+        if not integer_result or policy in ('floor','ceil'):
+            input_mode = self.floating_denormal_modes(function,operands[0].type,operation,allow_strictfp=True)[1]
         else:
-            self.float_round_modes[inst] = self.floating_denormal_modes(
-                function,operands[0].type,'constrained floating rounding',allow_strictfp=True)[1]
+            # Nearest and toward-zero integer rounding map every subnormal to zero.
+            self.floating_type(operands[0].type,operation)
+            input_mode = 'ieee'
+        self.float_rounding[inst] = policy,input_mode
 
     def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
@@ -2944,12 +2957,9 @@ class Lowering:
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
         return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
 
-    def floating_round_to_integer(self, operation, data, width):
-        # Either nearest-integer policy maps every subnormal to zero.
-        policy = 'round' if operation in ('lround','llround') else 'roundeven'
-
+    def floating_round_to_integer(self, policy, data, width, input_mode):
         def lane(value):
-            rounded = self.floating_round(policy,value,'ieee')
+            rounded = self.floating_round(policy,value,input_mode)
             # For an invalid conversion LLVM permits an arbitrary integer.
             # An actual poison operand still propagates.
             return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
@@ -5177,13 +5187,15 @@ class Lowering:
                 if kind=='float_minmax':
                     result = self.floating_minmax(definition.name.split('.')[1],args,self.float_minmax_modes[inst])
                 elif kind in ('float_round','constrained_round'):
-                    result = self.floating_round(definition.name.split('.')[-2],args[0],self.float_round_modes[inst])
+                    policy,input_mode = self.float_rounding[inst]
+                    result = self.floating_round(policy,args[0],input_mode)
                 elif kind=='float_fptrunc_round':
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
                                                    rounding=self.fptrunc_round_modes[inst])
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-                    result = self.floating_round_to_integer(definition.name.split('.')[-3],args[0],integer_width(element))
+                    policy,input_mode = self.float_rounding[inst]
+                    result = self.floating_round_to_integer(policy,args[0],integer_width(element),input_mode)
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
