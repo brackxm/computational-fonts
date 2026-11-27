@@ -236,6 +236,7 @@ VP_BINARY = frozenset(('add','sub','mul','and','or','xor','shl','lshr','ashr','u
 VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':1,'ctpop':1,'ctlz':2,'cttz':2,
              'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
+VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 
 
 def vp_memory_parts(name):
@@ -281,6 +282,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:fcmp|is\.fpclass)\.v[1-9][0-9]*f(?:32|64)',name): return 'vp_float_predicate'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
@@ -1442,6 +1444,12 @@ class Lowering:
                         if not predicate: raise LLVMError('vp.icmp requires a constant integer comparison metadata string')
                         self.vp_predicates[inst] = predicate[1]
                         continue
+                    if callee_name.startswith('llvm.vp.fcmp.') and index==2 and kind=='vp_float_predicate':
+                        predicate = re.fullmatch(r'!"([a-z]+)"',str(operand))
+                        if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
+                            raise LLVMError('vp.fcmp requires a constant floating comparison metadata string')
+                        self.vp_predicates[inst] = predicate[1]
+                        continue
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -1770,6 +1778,9 @@ class Lowering:
                         if kind=='vp':
                             self.check_vp(inst,callee_name,operands)
                             self.vp_intrinsics.add(callee_name)
+                        if kind=='vp_float_predicate':
+                            self.check_vp_float_predicate(inst,definition,operands,function,parameters)
+                            self.vp_intrinsics.add(callee_name)
                         if kind in ('vector_shape','stepvector','active_mask'):
                             self.check_vector_structure(inst,callee_name,operands)
                             self.vector_structure_intrinsics.add(callee_name)
@@ -1939,6 +1950,30 @@ class Lowering:
     def floating_is_nan(self, magnitude):
         infinity = 0x7f800000 if magnitude.width==31 else 0x7ff0000000000000
         return self.c.lt(self.c.const(infinity,magnitude.width),magnitude)
+
+    def floating_class(self, magnitude, mask):
+        c = self.c
+        fraction_width = 23 if magnitude.value.width==32 else 52
+        fraction = Value(magnitude.value.bits[:fraction_width])
+        exponent = Value(magnitude.value.bits[fraction_width:-1])
+        sign = magnitude.value.bits[-1]
+        zero_exp = c.NOT(c.nonzero(exponent))
+        full_exp = c.eq(exponent,c.const((1<<exponent.width)-1,exponent.width))
+        nonzero_fraction = c.nonzero(fraction)
+        nan = c.AND(full_exp,nonzero_fraction)
+        quiet = fraction.bits[-1]
+        classes = [c.AND(nan,c.NOT(quiet)),c.AND(nan,quiet)]
+        infinity = c.AND(full_exp,c.NOT(nonzero_fraction))
+        normal = c.NOT(c.OR(zero_exp,full_exp))
+        subnormal = c.AND(zero_exp,nonzero_fraction)
+        zero = c.AND(zero_exp,c.NOT(nonzero_fraction))
+        classes += [c.AND(sign,test) for test in (infinity,normal,subnormal,zero)]
+        classes += [c.AND(c.NOT(sign),test) for test in (zero,subnormal,normal,infinity)]
+        mask_bits = c.known(mask.value)
+        result = 0
+        for i,test in enumerate(classes):
+            if mask_bits & (1<<i): result = c.OR(result,test)
+        return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
     def floating_order(self, a_sign, b_sign, a_mag, b_mag):
         """Choose the smaller operand, with negative zero before positive zero."""
@@ -2772,28 +2807,7 @@ class Lowering:
                 lane_args = ((lane,args[1]) for lane in magnitude) if classify else zip(*args)
                 return tuple(self.intrinsic_value(name,operands,active) for operands in lane_args)
             if classify:
-                width = magnitude.value.width
-                fraction_width = 23 if width==32 else 52
-                fraction = Value(magnitude.value.bits[:fraction_width])
-                exponent = Value(magnitude.value.bits[fraction_width:-1])
-                sign = magnitude.value.bits[-1]
-                zero_exp = c.NOT(c.nonzero(exponent))
-                full_exp = c.eq(exponent,c.const((1<<exponent.width)-1,exponent.width))
-                nonzero_fraction = c.nonzero(fraction)
-                nan = c.AND(full_exp,nonzero_fraction)
-                quiet = fraction.bits[-1]
-                classes = [c.AND(nan,c.NOT(quiet)),c.AND(nan,quiet)]
-                infinity = c.AND(full_exp,c.NOT(nonzero_fraction))
-                normal = c.NOT(c.OR(zero_exp,full_exp))
-                subnormal = c.AND(zero_exp,nonzero_fraction)
-                zero = c.AND(zero_exp,c.NOT(nonzero_fraction))
-                classes += [c.AND(sign,test) for test in (infinity,normal,subnormal,zero)]
-                classes += [c.AND(c.NOT(sign),test) for test in (zero,subnormal,normal,infinity)]
-                mask = c.known(args[1].value)
-                result = 0
-                for i,test in enumerate(classes):
-                    if mask & (1<<i): result = c.OR(result,test)
-                return Scalar(Value((result,)),c.OR(magnitude.poison,args[1].poison))
+                return self.floating_class(magnitude,args[1])
             sign = args[1].value.bits[-1] if name.startswith('llvm.copysign.') else 0
             return Scalar(Value(magnitude.value.bits[:-1]+(sign,)),self.any_poison(tuple(args)),origins=magnitude.origins)
         if kind=='invariant':
@@ -3302,7 +3316,35 @@ class Lowering:
         if op=='bswap' and integer_width(vector_elements(inst.type)[0])%16:
             raise LLVMError('VP bswap requires element widths divisible by 16')
 
-    def vector_predication(self, name, args, active):
+    def check_vp_float_predicate(self, inst, definition, operands, function, parameters):
+        name = definition.name
+        compare = name.startswith('llvm.vp.fcmp.')
+        overload = name.rsplit('.',1)[1]
+        lanes = overload[1:-3]
+        element = 'float' if overload.endswith('f32') else 'double'
+        data_type = f'<{lanes} x {element}>'
+        mask_type = f'<{lanes} x i1>'
+        expected = (data_type,data_type,'metadata',mask_type,'i32') if compare else (
+            data_type,'i32',mask_type,'i32')
+        signature = definition.global_value_type
+        if (str(inst.type)!=mask_type or signature.is_function_vararg or
+                str(signature.get_function_return())!=mask_type or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(operand.type) for operand in operands[:-1])!=expected):
+            raise LLVMError('VP floating predicates require matching data, mask and result shapes')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on VP floating predicate')
+        if compare:
+            if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+                raise LLVMError('strictfp VP floating comparisons are unsupported')
+            self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'VP floating comparisons')[1]
+        else:
+            self.floating_type(operands[0].type,'VP floating classification')
+            if operands[1].value_kind.name!='constant_int' or operands[1].get_constant_value()>1023:
+                raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
+
+    def vector_predication(self, name, args, active, *, input_mode='ieee'):
         """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
         c = self.c
         op,shape = name[8:].rsplit('.v',1)
@@ -3345,7 +3387,7 @@ class Lowering:
                          for on,lane in zip(enabled,args[0]))
         if op in ('trunc','zext','sext'):
             width = int(re.fullmatch(r'[0-9]+i([0-9]+)',shape)[1])
-        else: width = 1 if op=='icmp' else args[0][0].value.width
+        else: width = 1 if op in ('icmp','fcmp','is.fpclass') else args[0][0].value.width
         result = []
         for i,on in enumerate(enabled):
             zero = Scalar(c.const(0,width),1)
@@ -3355,6 +3397,11 @@ class Lowering:
             values = [a[i] if isinstance(a,tuple) else a for a in args[:-2]]
             if op in ('trunc','zext','sext'):
                 value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
+            elif op=='fcmp':
+                a,b,predicate = values
+                value = self.floating_compare(predicate,a,b,input_mode)
+            elif op=='is.fpclass':
+                value = self.floating_class(*values)
             elif op=='icmp':
                 a,b,predicate = values
                 if isinstance(a,Pointer):
@@ -4654,7 +4701,7 @@ class Lowering:
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
-                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize'):
+                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float_predicate'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4676,10 +4723,13 @@ class Lowering:
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst])
+                elif kind=='vp_float_predicate':
+                    result = self.vector_predication(definition.name,args,active,input_mode=self.fcmp_modes.get(inst,'ieee'))
                 else:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
-                                   'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
+                                   'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
+                                   'vp_float_predicate'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:

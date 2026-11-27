@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-365 executable fonts, paired manifests and benchmark results.
+366 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -241,7 +241,7 @@ tests and further backend work.
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; binary32/binary64 `vp.fcmp` and `vp.is.fpclass`; integer/pointer `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -1124,7 +1124,7 @@ unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
-VP FP/other unlisted intrinsics and target-specific SIMD intrinsics remain
+unlisted intrinsics and target-specific SIMD intrinsics remain
 unsupported. Unlisted floating arithmetic, other
 floating formats, fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
@@ -2946,9 +2946,9 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector subset supports 50 `llvm.vp.*` families plus two experimental
-strided families. Vectors have 1–16 lanes; supported elements are i1–i128 integers
-and default-space pointers for the operations below:
+The fixed-vector subset supports 52 `llvm.vp.*` families plus two experimental
+strided families. Vectors have 1–16 lanes. The supported element types depend
+on the operation.
 
 | VP family | Supported operations after `llvm.vp.` |
 | --- | --- |
@@ -2956,6 +2956,7 @@ and default-space pointers for the operations below:
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
+| Floating-point predicates | Binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Reduction | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Selection | `select` and `merge`, also for internal default-space pointer vectors |
 | Memory | `load`, `store`, `gather`, `scatter`, including typed pointer payloads |
@@ -2963,7 +2964,7 @@ and default-space pointers for the operations below:
 The two additional families are `llvm.experimental.vp.strided.load/store`,
 described below; their names use the experimental prefix.
 
-Ordinary VP arithmetic, casts and comparisons produce poison on disabled
+Ordinary VP arithmetic, casts, comparisons and class tests produce poison on disabled
 lanes. Only lanes selected by both the mask and explicit vector length execute;
 disabled zero divisors and signed division overflows do not trigger faults.
 Reductions ignore disabled operands and retain the scalar start at length zero.
@@ -2980,9 +2981,16 @@ in a mask lane below the explicit length, reports the support diagnostic
 conditions instead have ordinary per-lane select poison semantics.
 `ctlz`/`cttz` require constant i1 zero-poison flags; `bswap` elements must be
 positive multiples of 16 bits. Integer conversions must strictly shrink or
-grow their elements. Validation precedes optimization. Unlisted VP operations,
-scalable vectors and FP remain unsupported.
+grow their elements. Validation precedes optimization.
 Manifests list retained operations in `vp_intrinsics`.
+
+`llvm.vp.fcmp` supports the fourteen predicates accepted by LLVM 20.1 and uses
+the calling function's static input denormal mode, including a binary32 override.
+`llvm.vp.is.fpclass` tests the stored IEEE payload, including the sign of zeros
+and whether a NaN is signaling. The `vp-floating-predicates.ll` demo accepts
+integer bit patterns and selects zero in disabled lanes before returning both
+predicate vectors. Native tests compare it with ordinary LLVM comparisons and
+classification under the same mask and length.
 
 `llvm.vp.ptrtoint.vNiW.vNp0` and `llvm.vp.inttoptr.vNp0.vNiW` support integer
 widths i1–i128 with `--pointer-model virtual`. They use the same 64-bit truncation,
@@ -3181,7 +3189,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 365 fonts and manifests, writes
+The example builder validates outputs, rebuilds 366 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3295,7 +3303,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 365 bundled fonts also execute in the independent browser HarfBuzz build
+The 366 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
