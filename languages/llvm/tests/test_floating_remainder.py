@@ -8,7 +8,7 @@ import random
 
 import pytest
 
-from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
+from test_llvm import HERE, LLVMError, Limits, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
 from test_vectors import native_vector
@@ -83,7 +83,7 @@ def test_remainder_rejects_unsupported_modes(attributes, flags, message):
         compile_ir(remainder_ir(attributes, flags), optimize=True)
 
 
-def test_dynamic_vector_remainder_is_outside_the_profile():
+def test_dynamic_vector_remainder_has_independent_lanes_and_respects_the_gate_limit(tmp_path):
     source = '''define <2 x i32> @compute(<2 x i32> %x, <2 x i32> %y) {
         %a = bitcast <2 x i32> %x to <2 x float>
         %b = bitcast <2 x i32> %y to <2 x float>
@@ -91,8 +91,15 @@ def test_dynamic_vector_remainder_is_outside_the_profile():
         %bits = bitcast <2 x float> %r to <2 x i32>
         ret <2 x i32> %bits
     }'''
-    with pytest.raises(LLVMError, match='floating remainder requires scalar binary32'):
+    with pytest.raises(ResourceLimit, match='max_gates=24000'):
         compile_ir(source)
+    program = compile_ir(bitcode(source), limits=Limits(max_gates=32000))
+    pairs = [(0x40e00000, 0x40000000), (0xc0800000, 0x40000000),
+             (0x7f7fffff, 0x00800001), (0x80000007, 3), (0x7f800000, 0x3f800000)]
+    with native_vector(tmp_path, remainder_ir(), link_flags=('-lm',)) as native:
+        for (a0, b0), (a1, b1) in zip(pairs, reversed(pairs)):
+            expected = preferred_nan(native(a0, b0)), preferred_nan(native(a1, b1))
+            assert evaluate(program, (a0, a1, b0, b1)) == (expected, set())
 
 
 def test_clang_remainder_bitcode_builds_and_runs_at_default_limits(tmp_path):

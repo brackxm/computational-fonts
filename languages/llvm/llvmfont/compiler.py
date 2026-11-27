@@ -1537,8 +1537,8 @@ class Lowering:
                 if inst.opcode in FLOAT_PRECISION_CASTS:
                     self.check_float_precision_cast(inst,operands[0].type,function)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
-                    if inst.opcode=='frem' and str(inst.type)!='float':
-                        raise LLVMError('floating remainder requires scalar binary32')
+                    if inst.opcode=='frem':
+                        self.check_floating_remainder(operands[1])
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation)
@@ -2032,6 +2032,24 @@ class Lowering:
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
 
+    def check_floating_remainder(self, divisor):
+        if self.floating_type(divisor.type,'floating remainder')=='float':
+            return
+        error = 'binary64 remainder requires literal power-of-two or special divisors'
+        if divisor.value_kind.name not in ('constant_fp','constant_vector','constant_data_vector',
+                                           'constant_aggregate_zero','poison_value','undef_value'):
+            raise LLVMError(error)
+        data = self.operand(divisor,{})
+        lanes = data if isinstance(data,tuple) else (data,)
+        for lane in lanes:
+            magnitude = self.c.known(Value(lane.value.bits[:-1]))
+            if magnitude is None:
+                raise LLVMError(error)
+            fraction = magnitude & ((1<<52)-1)
+            if 0<magnitude<0x7ff0000000000000 and fraction:
+                if magnitude>>52 or fraction & (fraction-1):
+                    raise LLVMError(error)
+
     def check_powi(self, inst, definition, operands, parameters, function, constrained):
         overload = definition.name.split('.')[-1 if constrained else -2]
         element = 'float' if overload.endswith('f32') else 'double'
@@ -2062,14 +2080,14 @@ class Lowering:
         scalar_float = 'float' if overload.endswith('f32') else 'double'
         lanes = overload[1:-3]
         floating = f'<{lanes} x {scalar_float}>' if lanes else scalar_float
-        if operation=='frem' and scalar_float!='float':
-            raise LLVMError('constrained floating remainder requires binary32')
         expected = (floating,)*arity+('metadata','metadata')
         signature = definition.global_value_type
         if (str(inst.type)!=floating or signature.is_function_vararg or str(signature.get_function_return())!=floating or
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
+        if operation=='frem':
+            self.check_floating_remainder(operands[1])
         # LLVM verifies the rounding metadata. Remainder is exact in every mode.
         if operation not in ('frem','sqrt') and str(operands[-3])!='!"round.tonearest"':
             raise LLVMError('constrained arithmetic requires round.tonearest')
@@ -2690,6 +2708,8 @@ class Lowering:
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
         right = self.flush_float_subnormal(right,input_mode)
+        if left.value.width==64:
+            return self.floating_remainder_f64(left,right,output_mode)
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         sign = left.value.bits[-1]
         a_significand,a_exponent = self.floating_significand(a_mag,23)
@@ -2700,17 +2720,7 @@ class Lowering:
         gap = c.add(a_exponent,b_exponent,True)
         dividend = self.shift('shl',self.resize(a_significand,24+253),gap)
         remainder = c.unsigned_remainder(dividend,b_significand)
-        significand,distance = self.normalize_unsigned(remainder)
-        exponent = c.add(self.resize(b_exponent,9),self.resize(distance,9),True)
-        one = c.const(1,9)
-        subnormal = c.lt(exponent,one,signed=True)
-        shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,9))
-        # The divisor's least significant bit is at least the smallest
-        # subnormal, so re-encoding the remainder never requires rounding.
-        significand = self.shift('shr_u',significand,shift)
-        normal = c.AND(significand.bits[-1],c.NOT(subnormal))
-        encoded_exponent = c.mux(normal,self.resize(exponent,8),c.const(0,8))
-        packed = Value(significand.bits[:23]+encoded_exponent.bits+(sign,))
+        packed = self.pack_floating_remainder(remainder,b_exponent,sign)
         poison = c.OR(left.poison,right.poison)
         origins = self.merge_origins(left.origins,right.origins)
         result = self.mux(c.lt(a_mag,b_mag),Scalar(left.value,poison,origins=left.origins),
@@ -2720,6 +2730,48 @@ class Lowering:
         bad_dividend = c.NOT(c.lt(a_mag,infinity))
         bad_divisor = c.OR(c.NOT(c.nonzero(b_mag)),self.floating_is_nan(b_mag))
         result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(0x7fc00000,32),poison),result)
+        return self.flush_float_subnormal(result,output_mode)
+
+    def pack_floating_remainder(self, remainder, unit_exponent, sign):
+        c = self.c
+        exponent_width = unit_exponent.width
+        width = exponent_width+1
+        significand,distance = self.normalize_unsigned(remainder)
+        exponent = c.add(self.resize(unit_exponent,width),self.resize(distance,width),True)
+        one = c.const(1,width)
+        subnormal = c.lt(exponent,one,signed=True)
+        shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,width))
+        # The unit of the remainder is at least the smallest subnormal.
+        # Re-encoding therefore never requires rounding.
+        significand = self.shift('shr_u',significand,shift)
+        normal = c.AND(significand.bits[-1],c.NOT(subnormal))
+        encoded_exponent = c.mux(normal,self.resize(exponent,exponent_width),c.const(0,exponent_width))
+        return Value(significand.bits[:-1]+encoded_exponent.bits+(sign,))
+
+    def floating_remainder_f64(self, left, right, output_mode):
+        c = self.c
+        a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
+        divisor = c.known(b_mag)
+        poison = c.OR(left.poison,right.poison)
+        nan = Scalar(c.const(0x7ff8000000000000,64),poison)
+        infinity = 0x7ff0000000000000
+        if divisor==0 or divisor>infinity:
+            return nan
+
+        result = Scalar(left.value,poison,origins=left.origins)
+        if divisor!=infinity:
+            a_significand,a_exponent = self.floating_significand(a_mag,52)
+            encoded_exponent = divisor>>52
+            # These are the divisor's exponent plus the bias and fraction
+            # width. Only significand bits strictly below this cutoff remain.
+            cutoff = encoded_exponent+52 if encoded_exponent else divisor.bit_length()
+            effective_exponent = self.resize(a_exponent,12)
+            retained = Value(tuple(c.AND(bit,c.lt(effective_exponent,c.const(max(0,cutoff-i),12)))
+                                   for i,bit in enumerate(a_significand.bits)))
+            packed = self.pack_floating_remainder(retained,a_exponent,left.value.bits[-1])
+            remainder = Scalar(packed,poison,origins=self.merge_origins(left.origins,right.origins))
+            result = self.mux(c.lt(a_mag,b_mag),result,remainder)
+        result = self.mux(c.lt(a_mag,c.const(infinity,63)),result,nan)
         return self.flush_float_subnormal(result,output_mode)
 
     def floating_ldexp(self, data, scale, modes, *, quiet_nan=False, rounding='tonearest'):
@@ -3748,8 +3800,6 @@ class Lowering:
         scalar_type = floating.get(element,element)
         data_type = f'<{lanes} x {scalar_type}>'
         mask_type = f'<{lanes} x i1>'
-        if op=='frem' and element!='f32':
-            raise LLVMError('VP floating remainder requires binary32')
         reduction = op.startswith('reduce.')
         selection = op in ('select','merge')
         arity = 3 if op in FLOAT_FUSED else 1+int(op in VP_FLOAT_BINARY or op=='copysign')
@@ -3775,6 +3825,8 @@ class Lowering:
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(operand.type) for operand in operands[:-1])!=expected):
             raise LLVMError('VP floating intrinsics require matching data, mask and result shapes')
+        if op=='frem':
+            self.check_floating_remainder(operands[1])
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
