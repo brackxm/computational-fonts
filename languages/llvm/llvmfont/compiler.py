@@ -274,6 +274,10 @@ def intrinsic_kind(name):
         return 'float_round'
     if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
         return 'float_integer_round'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'constrained_round'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.f(?:32|64)',name):
+        return 'constrained_integer_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -1486,6 +1490,8 @@ class Lowering:
                     if ((kind in ('constrained_arithmetic','constrained_compare') and index in (2,3)) or
                             (kind in ('constrained_fpext','float_fptrunc_round') and index==1)):
                         continue  # Checked metadata is a compile-time control.
+                    if kind in ('constrained_round','constrained_integer_round') and str(operand.type)=='metadata':
+                        continue  # The intrinsic checks the number and values of the compile-time controls.
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -1617,6 +1623,9 @@ class Lowering:
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
+                            self.floating_bit_intrinsics.add(definition.name)
+                        if kind in ('constrained_round','constrained_integer_round'):
+                            self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
@@ -2065,6 +2074,34 @@ class Lowering:
             raise LLVMError('fptrunc.round requires a static IEEE rounding mode')
         self.check_float_precision_cast(inst,operands[0].type,function)
         self.fptrunc_round_modes[inst] = rounding[1]
+
+    def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind):
+        parts = definition.name.split('.')
+        operation, overload = parts[3],parts[-1]
+        element = 'float' if overload.endswith('f32') else 'double'
+        source = f'<{overload[1:-3]} x {element}>' if overload.startswith('v') else element
+        integer_result = kind=='constrained_integer_round'
+        result = parts[-2] if integer_result else source
+        has_rounding_mode = operation in ('rint','nearbyint','lrint','llrint')
+        expected = (source,)+('metadata',)*(2 if has_rounding_mode else 1)
+        signature = definition.global_value_type
+        if (str(inst.type)!=result or str(signature.get_function_return())!=result or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(argument.type) for argument in operands[:-1])!=expected):
+            raise LLVMError('constrained rounding requires its standard signature')
+        if has_rounding_mode and str(operands[1])!='!"round.tonearest"':
+            raise LLVMError('constrained rounding requires round.tonearest')
+        if str(operands[-2])!='!"fpexcept.ignore"':
+            raise LLVMError('constrained rounding requires fpexcept.ignore')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
+        if integer_result:
+            self.floating_type(operands[0].type,'constrained floating-to-integer rounding')
+            integer_width(inst.type)
+        else:
+            self.float_round_modes[inst] = self.floating_denormal_modes(
+                function,operands[0].type,'constrained floating rounding',allow_strictfp=True)[1]
 
     def check_integer_float_cast(self, op, source, target, function):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
@@ -5048,7 +5085,8 @@ class Lowering:
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
             if kind in ('constrained_arithmetic','constrained_compare'): runtime_operands = runtime_operands[:2]
-            elif kind in ('constrained_fpext','float_fptrunc_round'): runtime_operands = runtime_operands[:1]
+            elif kind in ('constrained_fpext','float_fptrunc_round','constrained_round','constrained_integer_round'):
+                runtime_operands = runtime_operands[:1]
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -5061,7 +5099,8 @@ class Lowering:
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext'):
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext',
+                                   'constrained_round','constrained_integer_round'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -5069,15 +5108,15 @@ class Lowering:
                         args.append(Scalar(c.const(alignments[inst],64)))
                 if kind=='float_minmax':
                     result = self.floating_minmax(definition.name.split('.')[1],args,self.float_minmax_modes[inst])
-                elif kind=='float_round':
-                    result = self.floating_round(definition.name.split('.')[1],args[0],self.float_round_modes[inst])
+                elif kind in ('float_round','constrained_round'):
+                    result = self.floating_round(definition.name.split('.')[-2],args[0],self.float_round_modes[inst])
                 elif kind=='float_fptrunc_round':
                     data,modes,rounding = args[0],self.float_conversion_modes[inst],self.fptrunc_round_modes[inst]
                     result = (tuple(self.floating_convert(lane,modes,rounding=rounding) for lane in data)
                               if isinstance(data,tuple) else self.floating_convert(data,modes,rounding=rounding))
-                elif kind=='float_integer_round':
+                elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-                    result = self.floating_round_to_integer(definition.name.split('.')[1],args[0],integer_width(element))
+                    result = self.floating_round_to_integer(definition.name.split('.')[-3],args[0],integer_width(element))
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
@@ -5112,7 +5151,8 @@ class Lowering:
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure','float_fptrunc_round',
-                                   'constrained_arithmetic','constrained_compare','constrained_fpext'):
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext',
+                                   'constrained_round','constrained_integer_round'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
