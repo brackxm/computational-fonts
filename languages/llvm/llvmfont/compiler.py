@@ -281,7 +281,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
-    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*i[1-9][0-9]*\.i[1-9][0-9]*',name): return 'matrix_memory'
+    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64))\.i[1-9][0-9]*',name): return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.transpose\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.matrix\.multiply\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
@@ -3093,8 +3093,12 @@ class Lowering:
     def check_matrix_memory(self, inst, name, operands, definition):
         load = name.startswith('llvm.matrix.column.major.load.')
         typ = inst.type if load else operands[0].type
-        element = vector_elements(typ)[0]
-        integer_width(element)
+        lanes = vector_elements(typ)
+        element = lanes[0]
+        if str(element) in ('float','double'):
+            self.floating_type(element,'matrix memory')
+        else:
+            integer_width(element)
         self.validate_memory_type(typ)
         dimensions = operands[-3:-1]
         if any(str(x.type)!='i32' or x.value_kind.name!='constant_int' or
@@ -3102,7 +3106,7 @@ class Lowering:
             raise LLVMError('matrix dimensions must be constant i32 values between 1 and 16')
         rows,columns = [x.get_constant_value() for x in dimensions]
         if rows*columns>16: raise ResourceLimit('matrix exceeds 16 lanes')
-        if rows*columns!=len(vector_elements(typ)):
+        if rows*columns!=len(lanes):
             raise LLVMError('matrix dimensions do not match the memory vector lane count')
         pointer_index = 0 if load else 1
         stride = operands[pointer_index+1]
@@ -3124,9 +3128,10 @@ class Lowering:
         """Packed row vectors separated by scalar-GEP column strides."""
         c = self.c
         load = name.startswith('llvm.matrix.column.major.load.')
-        shape = re.fullmatch(r'v([0-9]+)i([0-9]+)',name.split('.')[5])
-        count,width = map(int,shape.groups())
-        typ = self.typed_source(f'<{count} x i{width}>')
+        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|f32|f64)',name.split('.')[5])
+        count,code = int(shape[1]),shape[2]
+        element_name = {'f32':'float','f64':'double'}.get(code,code)
+        typ = self.typed_source(f'<{count} x {element_name}>')
         element = vector_elements(typ)[0]
         if load: pointer,stride,volatile,rows,columns,alignment = args
         else: payload,pointer,stride,volatile,rows,columns,alignment = args
@@ -3142,7 +3147,7 @@ class Lowering:
         if active==0: return self.zero(typ) if load else ()
         self.lowered += count
         if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
-        column_type = self.typed_source(f'<{rows} x i{width}>')
+        column_type = self.typed_source(f'<{rows} x {element_name}>')
         # Scalar GEPs include allocation padding; each column's vector access
         # packs the row elements (e.g. four-byte i24 stride, three-byte rows).
         allocation_stride = self.layout.get_abi_size(element)
