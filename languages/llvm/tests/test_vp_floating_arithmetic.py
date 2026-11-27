@@ -3,6 +3,7 @@
 """Predicated floating-point arithmetic through native and font execution."""
 from itertools import product
 import json
+import math
 
 import pytest
 
@@ -10,10 +11,13 @@ from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import DEMOS, demo_options
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
+from test_floating_integer import float_bits
+from test_floating_minmax import NATIVE_OPERATIONS, number, reference
 from test_vectors import native_vector
 
 
 EXAMPLE = HERE / 'examples/vp-floating-add.ll'
+EXTREMA_EXAMPLE = HERE / 'examples/vp-floating-extrema-sqrt.ll'
 BINARY = ('fadd', 'fsub', 'fmul', 'fdiv')
 SIGN = ('fneg', 'fabs')
 
@@ -24,7 +28,7 @@ def vp_arithmetic_source(op, width, lanes, *, native=False, attributes=''):
     mask = f'<{lanes} x i1>'
     lengths = f'<{lanes} x i32>'
     indices = ', '.join(f'i32 {lane}' for lane in range(lanes))
-    binary = op in BINARY
+    binary = op in BINARY + NATIVE_OPERATIONS
     inputs = f'{ints} %x' + (f', {ints} %y' if binary else '')
     rhs = f'%b = bitcast {ints} %y to {floats}' if binary else ''
     decl = ''
@@ -34,10 +38,12 @@ def vp_arithmetic_source(op, width, lanes, *, native=False, attributes=''):
         args = f'{floats} %a, ' + (f'{floats} %b, ' if binary else '')
         decl = f'declare {floats} {name}({params})'
         operation = f'call {floats} {name}({args}{mask} %mask, i32 %evl)'
-    elif op == 'fabs':
-        name = f'@llvm.fabs.v{lanes}f{width}'
-        decl = f'declare {floats} {name}({floats})'
-        operation = f'call {floats} {name}({floats} %a)'
+    elif op in NATIVE_OPERATIONS + ('fabs', 'sqrt'):
+        name = f'@llvm.{op}.v{lanes}f{width}'
+        params = ', '.join([floats] * (2 if binary else 1))
+        args = f'{floats} %a' + (f', {floats} %b' if binary else '')
+        decl = f'declare {floats} {name}({params})'
+        operation = f'call {floats} {name}({args})'
     else:
         operation = f'{op} {floats} %a' + (', %b' if binary else '')
     return f'''{decl}
@@ -96,18 +102,22 @@ def test_vp_multiply_applies_static_denormal_modes(attributes, expected):
     assert evaluate(program, args) == (expected, set())
 
 
-@pytest.mark.parametrize('op,expected', [('fdiv', 0xff800000), ('fneg', 0xc0000000), ('fabs', 0x40000000)])
+@pytest.mark.parametrize('op,expected', [
+    ('fdiv', 0xff800000), ('fneg', 0xc0000000), ('fabs', 0x40000000),
+    ('minimum', 0x3f800000), ('sqrt', 0x3fb504f3),
+])
 def test_vp_arithmetic_poison_and_control(op, expected, tmp_path):
-    binary = op == 'fdiv'
-    divisor_type = '<2 x float>, ' if binary else ''
-    divisor = '<2 x float> <float -0.0, float 1.0>, ' if binary else ''
+    binary = op in ('fdiv', 'minimum')
+    right_type = '<2 x float>, ' if binary else ''
+    first = '-0.0' if op == 'fdiv' else '1.0'
+    right = f'<2 x float> <float {first}, float 1.0>, ' if binary else ''
     name = f'@llvm.vp.{op}.v2f32'
-    source = f'''declare <2 x float> {name}(<2 x float>, {divisor_type}<2 x i1>, i32)
+    source = f'''declare <2 x float> {name}(<2 x float>, {right_type}<2 x i1>, i32)
 define i32 @compute(i1 %lane, i1 %enable, i1 %poison_mask, i1 %poison_length, i32 %evl) {{
   %tail = select i1 %poison_mask, i1 poison, i1 %enable
   %mask = insertelement <2 x i1> <i1 true, i1 poison>, i1 %tail, i32 1
   %length = select i1 %poison_length, i32 poison, i32 %evl
-  %result = call <2 x float> {name}(<2 x float> <float 2.0, float poison>, {divisor}<2 x i1> %mask, i32 %length)
+  %result = call <2 x float> {name}(<2 x float> <float 2.0, float poison>, {right}<2 x i1> %mask, i32 %length)
   %value = extractelement <2 x float> %result, i1 %lane
   %bits = bitcast float %value to i32
   ret i32 %bits
@@ -139,10 +149,93 @@ def test_vp_arithmetic_rejects_unsupported_environment(old, new, error):
         compile_ir(EXAMPLE.read_text().replace(old, new), optimize=True)
 
 
-def test_vp_floating_add_bundle(tmp_path):
-    name, source, function, inputs, expected = next(demo for demo in DEMOS if demo[1] == EXAMPLE.name)
+@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('op', NATIVE_OPERATIONS)
+def test_vp_extrema_matches_reference_and_native(op, width, tmp_path):
+    source = vp_arithmetic_source(op, width, 2)
+    native_source = vp_arithmetic_source(op, width, 2, native=True)
+    values = payloads(width)
+    sign = 1 << (width - 1)
+    pairs = list(zip(values, reversed(values)))
+    one = float_bits(1.0, width)
+    pairs += [(one, nan) for nan in values[7:10]]
+    pairs += [(nan, one) for nan in values[7:10]]
+    pairs += [(values[7], values[9]), (0, sign), (sign, 0)]
+    with native_vector(tmp_path, native_source, link_flags=('-lm',)) as native, font(
+        tmp_path, bitcode(source) if width == 64 else source, optimize=width == 64
+    ) as machine:
+        assert machine.manifest['vp_intrinsics'] == [f'llvm.vp.{op}.v2f{width}']
+        for i, (left, right) in enumerate(pairs):
+            other_left, other_right = pairs[(i + 7) % len(pairs)]
+            lanes = ((left, right), (other_left, other_right))
+            for mask, evl in [((1, 1), 2), ((0, 1), 2), ((1, 1), 1), ((1, 0), 0)]:
+                args = left, other_left, right, other_right, *mask, evl
+                expected = tuple(
+                    reference(op, a, b, width) if lane < evl and mask[lane] else 0
+                    for lane, (a, b) in enumerate(lanes)
+                )
+                assert machine.invoke(*args) == expected
+                for lane, result in enumerate(native(*args)):
+                    a, b = (number(bits, width) for bits in lanes[lane])
+                    # Native lowering may choose a different NaN payload or
+                    # legacy zero sign. The bit reference covers both cases.
+                    if lane >= evl or not mask[lane] or not (math.isnan(a) or math.isnan(b) or a == b == 0.0):
+                        assert result == expected[lane]
+
+
+@pytest.mark.parametrize('width', [32, 64])
+def test_vp_square_root_matches_native(width, tmp_path):
+    source = vp_arithmetic_source('sqrt', width, 2)
+    native_source = vp_arithmetic_source('sqrt', width, 2, native=True)
+    values = payloads(width) + [float_bits(value, width) for value in (0.25, 2.0, 4.0, 9.0)]
+    sign_mask = (1 << (width - 1)) - 1
+    infinity, preferred_nan = values[6], values[8]
+    with native_vector(tmp_path, native_source, link_flags=('-lm',)) as native, font(
+        tmp_path, bitcode(source) if width == 64 else source, optimize=width == 64
+    ) as machine:
+        assert machine.manifest['vp_intrinsics'] == [f'llvm.vp.sqrt.v2f{width}']
+        for i, left in enumerate(values):
+            right = values[(i + 5) % len(values)]
+            for mask, evl in [((1, 1), 2), ((0, 1), 2), ((1, 1), 1), ((1, 0), 0)]:
+                args = left, right, *mask, evl
+                expected = tuple(preferred_nan if (value & sign_mask) > infinity else value for value in native(*args))
+                assert machine.invoke(*args) == expected
+
+
+def test_vp_extrema_flushes_input_and_output_independently():
+    args = (0x80000001, 1, 0x3f800000, 0x3f800000, 1, 1, 2)
+    for modes, expected in [
+        ('ieee,positive-zero', (0, 0)),
+        ('preserve-sign,ieee', (0x80000000, 0)),
+        ('ieee,ieee', (0x80000001, 1)),
+    ]:
+        source = vp_arithmetic_source('minimum', 32, 2, attributes=f'"denormal-fp-math"="{modes}"')
+        assert evaluate(compile_ir(source), args) == (expected, set())
+
+
+def test_vp_square_root_uses_only_input_denormal_mode():
+    attributes = '"denormal-fp-math"="dynamic,preserve-sign"'
+    source = vp_arithmetic_source('sqrt', 32, 2, attributes=attributes)
+    args = (0x80000001, 1, 1, 1, 2)
+    assert evaluate(compile_ir(source), args) == ((0x80000000, 0), set())
+
+
+@pytest.mark.parametrize('op,attributes,error', [
+    ('minimum', '"denormal-fp-math"="dynamic,ieee"', 'dynamic output denormal mode'),
+    ('minimum', 'strictfp', 'strictfp'),
+    ('sqrt', '"denormal-fp-math"="ieee,dynamic"', 'dynamic input denormal mode'),
+    ('sqrt', 'strictfp', 'strictfp'),
+])
+def test_vp_extrema_and_sqrt_validate_environment(op, attributes, error):
+    with pytest.raises(LLVMError, match=error):
+        compile_ir(vp_arithmetic_source(op, 32, 2, attributes=attributes), optimize=True)
+
+
+@pytest.mark.parametrize('example', [EXAMPLE, EXTREMA_EXAMPLE], ids=lambda path: path.stem)
+def test_vp_floating_arithmetic_bundle(example, tmp_path):
+    name, source, function, inputs, expected = next(demo for demo in DEMOS if demo[1] == example.name)
     bundled = HERE / 'fonts' / f'{name}.ttf'
-    with font(tmp_path, EXAMPLE.with_suffix('.bc'), function=function, **demo_options(source)) as machine:
+    with font(tmp_path, example.with_suffix('.bc'), function=function, **demo_options(source)) as machine:
         assert machine.path.read_bytes() == bundled.read_bytes()
         assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
         assert machine.invoke(*inputs) == expected

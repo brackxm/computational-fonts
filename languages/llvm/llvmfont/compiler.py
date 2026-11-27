@@ -238,6 +238,8 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
+VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
+VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX
 
 
 def vp_memory_parts(name):
@@ -283,7 +285,9 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:fadd|fsub|fmul|fdiv|fneg|fabs|fcmp|is\.fpclass)\.v[1-9][0-9]*f(?:32|64)',name): return 'vp_float'
+    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
+    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt')):
+        return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
@@ -3342,7 +3346,7 @@ class Lowering:
         data_parameters = {
             'fcmp': (data_type,data_type,'metadata'),
             'is.fpclass': (data_type,'i32'),
-        }.get(op,(data_type,)*(2 if op in FLOAT_BINARY else 1))
+        }.get(op,(data_type,)*(2 if op in VP_FLOAT_BINARY else 1))
         expected = data_parameters+(mask_type,'i32')
         result_type = mask_type if op in ('fcmp','is.fpclass') else data_type
         signature = definition.global_value_type
@@ -3354,12 +3358,12 @@ class Lowering:
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
-        if op=='fcmp' or op in FLOAT_BINARY:
+        if op in VP_FLOAT_BINARY or op in ('fcmp','sqrt'):
             operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError(f'strictfp {operation} is unsupported')
-            if op=='fcmp':
-                self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)[1]
+            if op in ('fcmp','sqrt'):
+                self.float_arithmetic_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)
             else:
                 self.check_floating_arithmetic(inst,function,operation)
         else:
@@ -3428,6 +3432,10 @@ class Lowering:
                 value = self.floating_class(*values)
             elif op in ('fneg','fabs'):
                 value = self.floating_sign(values[0],negate=op=='fneg')
+            elif op=='sqrt':
+                value = self.floating_sqrt(values[0],modes[1])
+            elif op in VP_FLOAT_MINMAX:
+                value = self.floating_minmax(op,values,modes)
             elif op in FLOAT_BINARY:
                 value = self.floating_binary(op,*values,modes)
             elif op=='icmp':
@@ -4752,7 +4760,7 @@ class Lowering:
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst])
                 elif kind=='vp_float':
-                    modes = self.float_arithmetic_modes.get(inst,('ieee',self.fcmp_modes.get(inst,'ieee')))
+                    modes = self.float_arithmetic_modes.get(inst,('ieee','ieee'))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
                 else:
                     result = self.call_function(definition,args,active,depth+1)
