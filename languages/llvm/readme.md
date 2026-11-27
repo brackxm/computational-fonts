@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-380 executable fonts, paired manifests and benchmark results.
+382 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -194,11 +194,12 @@ tests and further backend work.
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
+| Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar compile-time signed i32 exponent |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Scalar `frem` and fixed-vector `llvm.vp.frem` for binary32, with exact remainder and dividend sign |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
-| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add and rounding with `fpexcept.ignore`, plus binary32 remainder |
+| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus binary32 remainder |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -835,11 +836,29 @@ binary32 and binary64 with `round.tonearest`. `fmuladd` uses the fused result.
 Constrained `frem` supports scalar and fixed-vector binary32. Its exact
 remainder is independent of the rounding mode metadata.
 
+Constrained `minnum`, `maxnum`, `minimum`, `maximum`, and `ldexp` support
+scalars and fixed vectors in binary32 and binary64. `ldexp` takes matching
+signed i32 exponents and requires `round.tonearest`. Constrained `minnum` and
+`maxnum` return a quiet NaN for a signaling-NaN operand, including when the
+other operand is numeric. Constrained `ldexp` quiets signaling NaNs while
+preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
+
+`llvm.powi` and `llvm.experimental.constrained.powi` raise a scalar or fixed
+vector of binary32 or binary64 values to a single compile-time signed i32
+exponent. The circuit uses exponentiation by squaring and takes the reciprocal
+after multiplication for negative exponents. The constrained form requires
+`round.tonearest` and `fpexcept.ignore`. The `floating-powi.ll` demo cubes a
+binary32 input. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
+
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 `nearbyint` return scalar or fixed-vector binary32 and binary64 values.
 Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar binary32
 and binary64 inputs to signed i1–i128 results.
-The operations with a rounding mode operand require `round.tonearest`.
+`rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
+modes. In IEEE denormal mode, rounding toward positive or negative infinity
+can turn a subnormal input into `1` or `-1`. The
+`constrained-scaling-rounding.ll` demo selects a minimum, scales it by a
+power of two, and compares several rounding modes.
 The `constrained-math-rounding.ll` demo combines fused multiply-add and square
 root with three ways to round to an integer. [LLVM constrained math and rounding](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
@@ -3328,7 +3347,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 380 fonts and manifests, writes
+The example builder validates outputs, rebuilds 382 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3442,7 +3461,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 380 bundled fonts also execute in the independent browser HarfBuzz build
+The 382 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

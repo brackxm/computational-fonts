@@ -13,6 +13,7 @@ from test_floating_integer import float_bits
 
 @pytest.mark.parametrize('demo', [
     'directed_fptrunc', 'constrained_floating', 'constrained_casts', 'constrained_math_rounding',
+    'constrained_scaling_rounding', 'floating_powi',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
@@ -37,3 +38,16 @@ def test_constrained_widen_add_and_compare_share_static_denormal_modes(flush):
     program = compile_ir(source, function='constrained_floating')
     expected = float_bits(-0.0 if flush else -2**-149, 64)
     assert evaluate(program, (0x80000001, float_bits(-0.0, 64))) == ((expected, expected, 0, 0), set())
+
+
+@pytest.mark.parametrize('mode,expected', [
+    ('ieee', (0x80000001, 0x80000000, 0xbf800000, 0x80000000, 0xffffffff)),
+    ('preserve-sign', (0x80000000, 0x80000000, 0x80000000, 0x80000000, 0)),
+    ('positive-zero', (0, 0, 0, 0, 0)),
+])
+def test_constrained_extrema_scaling_and_rounding_share_denormal_modes(mode, expected):
+    source = (HERE / 'examples/constrained-scaling-rounding.ll').read_text()
+    attributes = f'strictfp "denormal-fp-math-f32"="ieee,{mode}"'
+    source = source.replace(') strictfp {', f') {attributes} {{')
+    program = compile_ir(source, function='constrained_scaling_rounding')
+    assert evaluate(program, (0x7fc00000, 0x80000001, 0)) == (expected, set())
