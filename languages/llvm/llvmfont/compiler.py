@@ -264,6 +264,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_canonicalize'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_round'
+    if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
+        return 'float_integer_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -1591,8 +1593,8 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
-                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_sqrt',
-                                    'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
+                        if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
+                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
                             overload = definition.name.rsplit('.',2)[-2 if with_exponent else -1]
                             scalar_float = 'float' if overload.endswith('f32') else 'double'
@@ -1615,10 +1617,10 @@ class Lowering:
                                     expected = floating,exponent_type
                                 else:
                                     expected_result = f'{{ {floating}, {exponent_type} }}'
-                            if kind=='float_saturating':
+                            if kind in ('float_saturating','float_integer_round'):
                                 shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
                                 if shape!=overload[:-3]:
-                                    raise LLVMError('saturating float-to-integer casts require matching lane counts')
+                                    raise LLVMError('float-to-integer intrinsics require matching lane counts')
                                 expected_result = f'<{shape[1:]} x i{width}>' if shape else f'i{width}'
                             typ = definition.global_value_type
                             if (str(inst.type)!=expected_result or typ.is_function_vararg or
@@ -1631,11 +1633,12 @@ class Lowering:
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
-                            if kind in ('float_minmax','float_saturating','float_round','float_sqrt',
-                                        'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
+                            if kind in ('float_minmax','float_saturating','float_round','float_integer_round',
+                                        'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                                 operation = {'float_minmax':'floating min/max',
                                              'float_saturating':'saturating float-to-integer casts',
                                              'float_round':'floating rounding',
+                                             'float_integer_round':'floating-to-integer rounding',
                                              'float_sqrt':'floating square root',
                                              'float_fma':'floating fused multiply-add',
                                              'float_ldexp':'floating exponent scaling',
@@ -1654,7 +1657,7 @@ class Lowering:
                                               'float_reduce':self.float_arithmetic_modes,
                                               'float_canonicalize':self.float_arithmetic_modes}[kind]
                                 mode_table[inst] = modes
-                            if kind=='float_saturating':
+                            if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation)
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
@@ -2675,7 +2678,7 @@ class Lowering:
         poison = c.OR(data.poison,source.bits[-1]) if nneg else data.poison
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
-    def float_to_integer(self, data, width, *, signed, saturating=False):
+    def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False):
         c = self.c
         bits = data.value.bits
         fraction_width = 23 if data.value.width==32 else 52
@@ -2709,6 +2712,8 @@ class Lowering:
             invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
             result = magnitude
         # NaN and infinity exponents exceed both finite range limits.
+        if invalid_to_zero:
+            return self.mux(invalid,Scalar(zero,data.poison),Scalar(result,data.poison,origins=data.origins))
         if not saturating:
             return Scalar(result,c.OR(data.poison,invalid),origins=data.origins)
         low = c.const(1<<(width-1),width) if signed else zero
@@ -2717,6 +2722,18 @@ class Lowering:
         nan = self.floating_is_nan(Value(bits[:-1]))
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
         return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
+
+    def floating_round_to_integer(self, operation, data, width):
+        # Either nearest-integer policy maps every subnormal to zero.
+        policy = 'round' if operation in ('lround','llround') else 'roundeven'
+
+        def lane(value):
+            rounded = self.floating_round(policy,value,'ieee')
+            # For an invalid conversion LLVM permits an arbitrary integer.
+            # An actual poison operand still propagates.
+            return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
+
+        return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)
 
     def floating_minmax(self, operation, args, modes):
         c = self.c
@@ -4908,8 +4925,9 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
-                                   'float_bits','float_minmax','float_saturating','float_round','float_sqrt','float_fma',
-                                   'float_ldexp','float_frexp','float_reduce','float_canonicalize','vp_float','vp_structure'):
+                                   'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
+                                   'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
+                                   'vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -4919,6 +4937,9 @@ class Lowering:
                     result = self.floating_minmax(definition.name.split('.')[1],args,self.float_minmax_modes[inst])
                 elif kind=='float_round':
                     result = self.floating_round(definition.name.split('.')[1],args[0],self.float_round_modes[inst])
+                elif kind=='float_integer_round':
+                    element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                    result = self.floating_round_to_integer(definition.name.split('.')[1],args[0],integer_width(element))
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
@@ -4938,8 +4959,8 @@ class Lowering:
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 else:
                     result = self.call_function(definition,args,active,depth+1)
-                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_sqrt',
-                                   'float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
+                if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
+                                   'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
