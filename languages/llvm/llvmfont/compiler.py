@@ -242,7 +242,8 @@ FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_cast','constrained_round',
-                                     'constrained_integer_round','constrained_minmax','constrained_ldexp'))
+                                     'constrained_integer_round','constrained_minmax','constrained_ldexp',
+                                     'constrained_powi'))
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -275,6 +276,9 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.fptrunc\.round\.(v[1-9][0-9]*|)f32\.\1f64',name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
+    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)\.i32',name): return 'float_powi'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'constrained_powi'
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
@@ -1646,6 +1650,9 @@ class Lowering:
                         if kind in ('constrained_minmax','constrained_ldexp'):
                             self.check_constrained_minmax_ldexp(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
+                        if kind in ('float_powi','constrained_powi'):
+                            self.check_powi(inst,definition,operands,parameters,function,kind=='constrained_powi')
+                            self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
@@ -2023,6 +2030,30 @@ class Lowering:
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
+
+    def check_powi(self, inst, definition, operands, parameters, function, constrained):
+        overload = definition.name.split('.')[-1 if constrained else -2]
+        element = 'float' if overload.endswith('f32') else 'double'
+        floating = f'<{overload[1:-3]} x {element}>' if overload.startswith('v') else element
+        expected = (floating,'i32')+('metadata','metadata')*constrained
+        signature = definition.global_value_type
+        if (str(inst.type)!=floating or str(signature.get_function_return())!=floating or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(value.type) for value in operands[:-1])!=expected):
+            raise LLVMError('powi requires its standard floating type and scalar i32 exponent signature')
+        if operands[1].value_kind.name not in ('constant_int','undef_value','poison_value'):
+            raise LLVMError('powi requires a constant i32 exponent')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on powi')
+        if constrained:
+            if str(operands[2])!='!"round.tonearest"':
+                raise LLVMError('constrained powi requires round.tonearest')
+            if str(operands[3])!='!"fpexcept.ignore"':
+                raise LLVMError('constrained powi requires fpexcept.ignore')
+        elif any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+            raise LLVMError('strictfp powi is unsupported')
+        self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained)
 
     def check_constrained_arithmetic(self, inst, definition, operands, function, parameters):
         operation,overload = definition.name.split('.')[3:]
@@ -2481,6 +2512,21 @@ class Lowering:
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
+
+    def floating_powi(self, base, exponent, modes):
+        if isinstance(base,tuple):
+            return tuple(self.floating_powi(value,exponent,modes) for value in base)
+        width = base.value.width
+        one = Scalar(self.c.const(0x3f800000 if width==32 else 0x3ff0000000000000,width))
+        result,power = one,abs(exponent)
+        # Use the compiler-rt order, including a final reciprocal for negative powers.
+        while power:
+            if power & 1:
+                result = self.floating_multiply(result,base,modes)
+            power >>= 1
+            if power:
+                base = self.floating_multiply(base,base,modes)
+        return self.floating_divide(one,result,modes) if exponent<0 else result
 
     def floating_fma(self, left, right, addend, modes):
         if isinstance(left,tuple):
@@ -5219,7 +5265,7 @@ class Lowering:
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
-                                   'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
+                                   'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
@@ -5243,6 +5289,12 @@ class Lowering:
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
                     result = self.floating_fma(*args,self.float_fma_modes[inst])
+                elif kind in ('float_powi','constrained_powi'):
+                    power = operands[1]
+                    exponent = power.get_constant_value() if power.value_kind.name=='constant_int' else 0
+                    if exponent & (1<<31): exponent -= 1<<32
+                    result = self.floating_powi(args[0],exponent,self.float_arithmetic_modes[inst])
+                    result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
                     result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],quiet_nan=kind=='constrained_ldexp')
                 elif kind=='float_frexp':
@@ -5284,7 +5336,7 @@ class Lowering:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
-                                   'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
+                                   'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_matrix','vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
