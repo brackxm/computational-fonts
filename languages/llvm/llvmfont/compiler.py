@@ -1751,7 +1751,7 @@ class Lowering:
                                 if (str(operand.type)!='i32' or operand.value_kind.name!='constant_int' or
                                         operand.get_constant_value()>maximum):
                                     raise LLVMError('prefetch requires constant i32 read/write, locality and cache hints')
-                        if kind=='masked_memory': self.check_masked_memory(inst,callee_name,operands)
+                        if kind=='masked_memory': self.check_masked_memory(inst,callee_name,operands,definition)
                         if kind=='histogram':
                             self.check_histogram(inst,operands,definition)
                             self.histogram_intrinsics.add(callee_name)
@@ -3671,7 +3671,7 @@ class Lowering:
         else: arguments = [args[0],args[1],alignment,tuple(enabled)]
         return self.masked_memory('llvm.masked.'+op,arguments,active,element=element)
 
-    def check_masked_memory(self, inst, name, operands):
+    def check_masked_memory(self, inst, name, operands, definition):
         op = name.split('.')[2]
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = vector_elements(typ)[0]
@@ -3679,6 +3679,10 @@ class Lowering:
         if str(element) in ('float','double'): self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
             raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary32/binary64, or pointer lanes without scalar allocation padding')
+        _,parameters,_ = call_parts(inst)
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on masked memory intrinsic')
         if op in ('load','store','gather','scatter'):
             alignment = operands[1 if op in ('load','gather') else 2]
             if alignment.value_kind.name!='constant_int': raise LLVMError('masked memory alignment must be constant')

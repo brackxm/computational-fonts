@@ -154,6 +154,21 @@ def test_floating_masked_memory_rejects_padded_scalar_layout(family):
         compile_ir(source, optimize=True)
 
 
+@pytest.mark.parametrize('attribute', ['byval(i64)', 'sret(i64)'])
+def test_floating_compressstore_rejects_unsupported_pointer_abi_attributes(attribute):
+    source = f'''declare void @llvm.masked.compressstore.v2f32(<2 x float>, ptr, <2 x i1>)
+define i32 @compute() {{
+  %bank = alloca i64, align 8
+  store i64 0, ptr %bank, align 8
+  call void @llvm.masked.compressstore.v2f32(<2 x float> <float 1.0, float 0.0>,
+                                            ptr {attribute} %bank, <2 x i1> <i1 true, i1 false>)
+  %bits = load i32, ptr %bank, align 8
+  ret i32 %bits
+}}'''
+    with pytest.raises(LLVMError, match='unsupported ABI attribute on masked memory intrinsic'):
+        compile_ir(source, optimize=True)
+
+
 def test_floating_indexed_memory_uses_scalar_store_span_on_padded_layout(tmp_path):
     vector, load, store, declaration, _, alignment = memory_intrinsics('indexed', 64, 16)
     mask = '<2 x i1> <i1 true, i1 false>'
