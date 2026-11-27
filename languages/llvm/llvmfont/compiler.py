@@ -243,6 +243,8 @@ VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
+FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
+VP_FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
 
 
 def vp_memory_parts(name):
@@ -289,7 +291,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
-    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt')):
+    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt') or
+                     vp_float[1].startswith('reduce.') and vp_float[1][7:] in VP_FLOAT_REDUCTIONS):
         return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)',name)
@@ -2743,7 +2746,7 @@ class Lowering:
             return result
 
         lanes, = args
-        operation = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}[operation]
+        operation = FLOAT_EXTREMA_REDUCTIONS[operation]
         output_mode,input_mode = modes
         values = tuple(self.flush_float_subnormal(lane,input_mode) for lane in lanes)
         result = values[0]
@@ -3351,14 +3354,19 @@ class Lowering:
         op,*overloads = definition.name[8:].rsplit('.v',2)
         lanes,element = re.fullmatch(r'(\d+)([if]\d+)',overloads[-1]).groups()
         floating = {'f32':'float','f64':'double'}
-        data_type = f'<{lanes} x {floating.get(element,element)}>'
+        scalar_type = floating.get(element,element)
+        data_type = f'<{lanes} x {scalar_type}>'
         mask_type = f'<{lanes} x i1>'
+        reduction = op.startswith('reduce.')
         data_parameters = {
             'fcmp': (data_type,data_type,'metadata'),
             'is.fpclass': (data_type,'i32'),
         }.get(op,(data_type,)*(2 if op in VP_FLOAT_BINARY else 1))
         expected = data_parameters+(mask_type,'i32')
         result_type = mask_type if op in ('fcmp','is.fpclass') else data_type
+        if reduction:
+            expected = (scalar_type,data_type,mask_type,'i32')
+            result_type = scalar_type
         if op in VP_FLOAT_CASTS:
             target_lanes,target = re.fullmatch(r'(\d+)([if]\d+)',overloads[0]).groups()
             if target_lanes!=lanes:
@@ -3373,7 +3381,9 @@ class Lowering:
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
-        if op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in ('fcmp','sqrt'):
+        if reduction:
+            vector_elements(operands[1].type)
+        if reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in ('fcmp','sqrt'):
             operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError(f'strictfp {operation} is unsupported')
@@ -3425,8 +3435,11 @@ class Lowering:
             return self.intrinsic(f'llvm.{operation}.i{values[0].value.width}',values,when)
         if op.startswith('reduce.'):
             result,values = args[:2]
+            operation = op[7:]
+            if operation in VP_FLOAT_REDUCTIONS:
+                return self.vp_floating_reduce(operation,result,values,enabled,modes)
             for on,lane in zip(enabled,values):
-                if on!=0: result = self.mux(on,calculate(op[7:],[result,lane],c.AND(active,on)),result)
+                if on!=0: result = self.mux(on,calculate(operation,[result,lane],c.AND(active,on)),result)
             return result
         if op in ('ptrtoint','inttoptr'):
             typ = self.typed_source('ptr' if op=='inttoptr' else 'i'+shape.split('i')[1])
@@ -3489,6 +3502,28 @@ class Lowering:
             else: value = calculate(op,values,c.AND(active,on))
             result.append(self.mux(on,value,zero))
         return tuple(result)
+
+    def vp_floating_reduce(self, operation, start, values, enabled, modes):
+        extreme = FLOAT_EXTREMA_REDUCTIONS.get(operation)
+        if not extreme:
+            result = start
+            for on,lane in zip(enabled,values):
+                if on!=0:
+                    result = self.mux(on,self.floating_binary(operation,result,lane,modes),result)
+            return result
+        if not any(enabled):
+            return start
+        output_mode,input_mode = modes
+        result = self.flush_float_subnormal(start,input_mode)
+        any_enabled = 0
+        # Keep intermediates in the input domain until the final output flush.
+        for on,lane in zip(enabled,values):
+            if on!=0:
+                lane = self.flush_float_subnormal(lane,input_mode)
+                value = self.floating_minmax(extreme,(result,lane),('ieee','ieee'))
+                result = self.mux(on,value,result)
+                any_enabled = self.c.OR(any_enabled,on)
+        return self.mux(any_enabled,self.flush_float_subnormal(result,output_mode),start)
 
     def check_vector_structure(self, inst, name, operands):
         """Validate static lane wiring and immediates before optimization."""
