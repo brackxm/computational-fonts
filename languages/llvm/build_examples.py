@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vp_floating_conversions','vp-floating-conversions.ll','vp_floating_conversions',
+     (4615626668101337088,4616752568008179712,4294967295,16777217,1,1,2),
+     (4615626668101337088,4616752568008179712,3,4,3,4,3212836864,1266679808,1333788672,1266679808)),
     ('vp_floating_extrema_sqrt','vp-floating-extrema-sqrt.ll','vp_floating_extrema_sqrt',(2143289345,2147483648,1073741824,0,1,1,2,2),(1073741824,2147483648)),
     ('vp_floating_add','vp-floating-add.ll','vp_floating_add',(1065353216,1073741824,1073741824,1077936128,1,1,2),(1077936128,1084227584)),
     ('vp_floating_predicates','vp-floating-predicates.ll','vp_floating_predicates',(3212836864,2139095041,0,0,1,1,2),(1,0,0,1)),
