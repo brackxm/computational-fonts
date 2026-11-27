@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-378 executable fonts, paired manifests and benchmark results.
+380 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -198,7 +198,7 @@ tests and further backend work.
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Scalar `frem` and fixed-vector `llvm.vp.frem` for binary32, with exact remainder and dividend sign |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
-| Constrained floating-point operations | Binary32/binary64 `llvm.experimental.constrained.{fadd,fsub,fmul,fdiv,fcmp,fcmps}` and binary32-to-binary64 `fpext`, with `fpexcept.ignore` and explicit `round.tonearest` for arithmetic |
+| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add and rounding with `fpexcept.ignore`, plus binary32 remainder |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -821,6 +821,27 @@ with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
 poison follow the supported arithmetic, comparison, and conversion rules.
 The `constrained-floating.ll` demo widens, adds, and compares in a single
 `strictfp` function. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
+
+Constrained `fptrunc` supports the same five static modes as `llvm.fptrunc.round`.
+Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
+out-of-range results. Constrained `sitofp` and `uitofp` require `round.tonearest`.
+These casts support scalars and fixed vectors, with binary32 or binary64 and
+integer widths from i1 through i128 for the integer conversions. The
+`constrained-casts.ll` demo rounds upward before converting to integers and
+interprets the same i32 input as signed and unsigned. [LLVM constrained casts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fptrunc-intrinsic)
+
+Constrained `sqrt`, `fma`, and `fmuladd` support scalar and fixed-vector
+binary32 and binary64 with `round.tonearest`. `fmuladd` uses the fused result.
+Constrained `frem` supports scalar and fixed-vector binary32. Its exact
+remainder is independent of the rounding mode metadata.
+
+Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
+`nearbyint` return scalar or fixed-vector binary32 and binary64 values.
+Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar binary32
+and binary64 inputs to signed i1–i128 results.
+The operations with a rounding mode operand require `round.tonearest`.
+The `constrained-math-rounding.ll` demo combines fused multiply-add and square
+root with three ways to round to an integer. [LLVM constrained math and rounding](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
 The ordinary forms of comparisons, min/max, rounding, numeric casts and
 arithmetic reject `strictfp`. Comparisons and floating-result rounding require
@@ -3307,7 +3328,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 378 fonts and manifests, writes
+The example builder validates outputs, rebuilds 380 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3421,7 +3442,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 378 bundled fonts also execute in the independent browser HarfBuzz build
+The 380 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

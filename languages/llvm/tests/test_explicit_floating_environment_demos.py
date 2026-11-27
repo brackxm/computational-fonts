@@ -11,7 +11,9 @@ from build_examples import DEMOS, demo_options
 from test_floating_integer import float_bits
 
 
-@pytest.mark.parametrize('demo', ['directed_fptrunc', 'constrained_floating'])
+@pytest.mark.parametrize('demo', [
+    'directed_fptrunc', 'constrained_floating', 'constrained_casts', 'constrained_math_rounding',
+])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     path = HERE / 'examples' / source
