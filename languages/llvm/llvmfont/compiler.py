@@ -248,6 +248,7 @@ VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
+FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
 INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.tonearestaway"':'round',
                               '!"round.downward"':'floor','!"round.upward"':'ceil','!"round.towardzero"':'trunc'}
@@ -275,6 +276,8 @@ def intrinsic_kind(name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.(v[1-9][0-9]*|)f32\.\1f64',name):
         return 'float_fptrunc_round'
+    if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
+        return 'float_half_conversion'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
     if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)\.i32',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
@@ -1642,6 +1645,9 @@ class Lowering:
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
+                        if kind=='float_half_conversion':
+                            self.check_half_conversion(inst,definition,operands,parameters,function)
+                            self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_round','constrained_integer_round'):
                             self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
@@ -2006,13 +2012,14 @@ class Lowering:
             raise LLVMError(f'strictfp {operation} is unsupported')
         return attributes
 
-    def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False):
+    def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
+                                half_payload=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
         def modes_for_type(typ):
             mode = strings.get('denormal-fp-math','ieee')
-            if self.floating_type(typ,operation)=='float':
+            if (not half_payload or str(typ)!='i16') and self.floating_type(typ,operation)=='float':
                 mode = strings.get('denormal-fp-math-f32',mode)
             # LLVM lets a missing input mode inherit the output mode.
             output,_,input_ = mode.partition(',')
@@ -2136,12 +2143,27 @@ class Lowering:
             raise LLVMError(f'{operation} requires a static IEEE rounding mode')
         self.float_rounding_modes[inst] = rounding[1]
 
-    def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False):
+    def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False, half_payload=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
-                                             allow_strictfp=allow_strictfp)
+                                             allow_strictfp=allow_strictfp,half_payload=half_payload)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
+
+    def check_half_conversion(self, inst, definition, operands, parameters, function):
+        floating = 'float' if definition.name.endswith('.f32') else 'double'
+        source,target = (floating,'i16') if definition.name.startswith('llvm.convert.to.') else ('i16',floating)
+        signature = definition.global_value_type
+        if (str(inst.type)!=target or str(signature.get_function_return())!=target or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=(source,) or
+                tuple(str(value.type) for value in operands[:-1])!=(source,)):
+            raise LLVMError('fp16 conversion requires its standard scalar signature')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on fp16 conversion')
+        if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+            raise LLVMError('strictfp floating conversions are unsupported')
+        self.check_float_precision_cast(inst,operands[0].type,function,half_payload=True)
 
     def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind):
         compare = kind=='constrained_compare'
@@ -2269,7 +2291,8 @@ class Lowering:
             self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_strictfp=True)
 
     def floating_is_nan(self, magnitude):
-        infinity = 0x7f800000 if magnitude.width==31 else 0x7ff0000000000000
+        fraction_width = FLOAT_FRACTION_WIDTHS[magnitude.width+1]
+        infinity = ((1<<(magnitude.width-fraction_width))-1)<<fraction_width
         return self.c.lt(self.c.const(infinity,magnitude.width),magnitude)
 
     def floating_sign(self, value, *, negate):
@@ -2355,7 +2378,7 @@ class Lowering:
         if mode=='ieee': return data
         c = self.c
         bits = data.value.bits
-        fraction_width = 23 if len(bits)==32 else 52
+        fraction_width = FLOAT_FRACTION_WIDTHS[len(bits)]
         exponent = Value(bits[fraction_width:-1])
         fraction = Value(bits[:fraction_width])
         subnormal = c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(fraction))
@@ -2954,42 +2977,59 @@ class Lowering:
         preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
         return self.mux(self.floating_is_nan(magnitude),Scalar(c.const(preferred_nan,width),data.poison),value)
 
-    def widen_float(self, data):
-        """Convert binary32 to binary64, leaving NaN selection to the caller."""
+    def widen_float(self, data, result_width):
+        """Exactly widen an IEEE format, leaving NaN selection to the caller."""
         c = self.c
-        fraction,exponent = Value(data.bits[:23]),Value(data.bits[23:31])
-        bias_delta = 1023-127
-        normal_exponent = c.add(self.resize(exponent,11),c.const(bias_delta,11))
-        normal = Value((0,)*29+fraction.bits+normal_exponent.bits)
+        fraction_width = FLOAT_FRACTION_WIDTHS[data.width]
+        result_fraction_width = FLOAT_FRACTION_WIDTHS[result_width]
+        exponent_width = data.width-fraction_width-1
+        result_exponent_width = result_width-result_fraction_width-1
+        fraction,exponent = Value(data.bits[:fraction_width]),Value(data.bits[fraction_width:-1])
+        bias_delta = (1<<(result_exponent_width-1))-(1<<(exponent_width-1))
+        extension = (0,)*(result_fraction_width-fraction_width)
+        normal_exponent = c.add(self.resize(exponent,result_exponent_width),c.const(bias_delta,result_exponent_width))
+        normal = Value(extension+fraction.bits+normal_exponent.bits)
 
         # Move the leading one of a nonzero subnormal to the implicit-bit
         # position and decrease the exponent by the same number of places.
         significand = Value(fraction.bits+(0,))
-        distance = self.resize(c.count('clz',significand),5)
+        distance = self.resize(c.count('clz',significand),fraction_width.bit_length())
         shifted = self.shift('shl',significand,distance)
-        subnormal_exponent = c.add(c.const(bias_delta+1,11),self.resize(distance,11),True)
-        subnormal = Value((0,)*29+shifted.bits[:23]+subnormal_exponent.bits)
-        tiny = c.mux(c.nonzero(fraction),subnormal,c.const(0,63))
+        subnormal_exponent = c.add(c.const(bias_delta+1,result_exponent_width),
+                                   self.resize(distance,result_exponent_width),True)
+        subnormal = Value(extension+shifted.bits[:fraction_width]+subnormal_exponent.bits)
+        tiny = c.mux(c.nonzero(fraction),subnormal,c.const(0,result_width-1))
         magnitude = c.mux(c.nonzero(exponent),normal,tiny)
-        magnitude = c.mux(c.eq(exponent,c.const(255,8)),c.const(0x7ff0000000000000,63),magnitude)
+        infinite_exponent = (1<<exponent_width)-1
+        infinity = ((1<<result_exponent_width)-1)<<result_fraction_width
+        magnitude = c.mux(c.eq(exponent,c.const(infinite_exponent,exponent_width)),
+                          c.const(infinity,result_width-1),magnitude)
         return Value(magnitude.bits+data.bits[-1:])
 
-    def narrow_float(self, data, *, rounding='tonearest'):
-        """Convert binary64 to binary32 in a single IEEE rounding step."""
+    def narrow_float(self, data, result_width, *, rounding='tonearest'):
+        """Narrow an IEEE format in a single rounding step."""
         c = self.c
-        fraction,exponent = data.bits[:52],Value(data.bits[52:63])
-        bias_delta = 1023-127
+        fraction_width = FLOAT_FRACTION_WIDTHS[data.width]
+        result_fraction_width = FLOAT_FRACTION_WIDTHS[result_width]
+        exponent_width = data.width-fraction_width-1
+        result_exponent_width = result_width-result_fraction_width-1
+        fraction,exponent = data.bits[:fraction_width],Value(data.bits[fraction_width:-1])
+        bias_delta = (1<<(exponent_width-1))-(1<<(result_exponent_width-1))
         min_normal = bias_delta+1
-        normal = c.NOT(c.lt(exponent,c.const(min_normal,11)))
-        normal_exponent = c.add(self.resize(exponent,8),c.const(bias_delta,8),True)
-        result_exponent = c.mux(normal,normal_exponent,c.const(0,8))
+        normal = c.NOT(c.lt(exponent,c.const(min_normal,exponent_width)))
+        normal_exponent = c.add(self.resize(exponent,result_exponent_width),
+                                c.const(bias_delta,result_exponent_width),True)
+        result_exponent = c.mux(normal,normal_exponent,c.const(0,result_exponent_width))
 
-        # Keep the 24 candidate significand bits, guard, and sticky. A
-        # subnormal needs 1–24 extra right shifts. Exponents below that
-        # range are handled by the final underflow test.
-        distance = c.add(c.const(min_normal,5),self.resize(exponent,5),True)
-        distance = c.mux(normal,c.const(0,5),distance)
-        significand = self.shift_right_jam(Value((c.nonzero(Value(fraction[:28])),)+fraction[28:]+(1,)),distance)
+        # Keep the candidate significand, guard, and sticky. The final
+        # underflow test handles exponents below the subnormal shift range.
+        precision = result_fraction_width+1
+        distance_width = precision.bit_length()
+        distance = c.add(c.const(min_normal,distance_width),self.resize(exponent,distance_width),True)
+        distance = c.mux(normal,c.const(0,distance_width),distance)
+        discarded = fraction_width-precision
+        sticky = c.nonzero(Value(fraction[:discarded]))
+        significand = self.shift_right_jam(Value((sticky,)+fraction[discarded:]+(1,)),distance)
 
         directed = rounding in ('upward','downward','towardzero')
         sign = data.bits[-1]
@@ -2997,32 +3037,39 @@ class Lowering:
         increment = self.floating_round_increment(significand,rounding,away)
         # Adding to the packed magnitude lets a carry promote the largest
         # subnormal to normal, or round the largest finite value to infinity.
-        magnitude = Value(significand.bits[2:25]+result_exponent.bits)
-        magnitude = c.add(magnitude,Value((increment,)+(0,)*30))
-        underflow = c.lt(exponent,c.const(min_normal-24,11))
-        overflow = c.lt(c.const(bias_delta+254,11),exponent)
-        tiny = c.const(0,31)
-        huge = c.const(0x7f800000,31)
+        magnitude_width = result_width-1
+        magnitude = Value(significand.bits[2:precision+1]+result_exponent.bits)
+        magnitude = c.add(magnitude,Value((increment,)+(0,)*(magnitude_width-1)))
+        underflow = c.lt(exponent,c.const(min_normal-precision,exponent_width))
+        infinite_exponent = (1<<result_exponent_width)-1
+        overflow = c.lt(c.const(bias_delta+infinite_exponent-1,exponent_width),exponent)
+        infinity = infinite_exponent<<result_fraction_width
+        tiny = c.const(0,magnitude_width)
+        huge = c.const(infinity,magnitude_width)
         if directed:
             # A nonzero magnitude below half the smallest subnormal can
             # still round up. Preserve infinities in all rounding modes.
             if rounding!='towardzero':
-                tiny = Value((c.AND(away,c.nonzero(Value(data.bits[:-1]))),)+(0,)*30)
-            infinite = c.eq(exponent,c.const(2047,11))
-            huge = c.mux(c.OR(away,infinite),huge,c.const(0x7f7fffff,31))
+                tiny = Value((c.AND(away,c.nonzero(Value(data.bits[:-1]))),)+(0,)*(magnitude_width-1))
+            infinite = c.eq(exponent,c.const((1<<exponent_width)-1,exponent_width))
+            huge = c.mux(c.OR(away,infinite),huge,c.const(infinity-1,magnitude_width))
         magnitude = c.mux(underflow,tiny,magnitude)
         magnitude = c.mux(overflow,huge,magnitude)
         return Value(magnitude.bits+(sign,))
 
-    def floating_convert(self, data, modes, *, rounding='tonearest'):
+    def floating_convert(self, data, modes, *, result_width=None, rounding='tonearest'):
         if isinstance(data,tuple):
-            return tuple(self.floating_convert(lane,modes,rounding=rounding) for lane in data)
+            return tuple(self.floating_convert(lane,modes,result_width=result_width,rounding=rounding) for lane in data)
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
-        widening = data.value.width==32
-        value = self.widen_float(data.value) if widening else self.narrow_float(data.value,rounding=rounding)
+        width = data.value.width
+        result_width = result_width or (64 if width==32 else 32)
+        value = (self.widen_float(data.value,result_width) if width<result_width else
+                 self.narrow_float(data.value,result_width,rounding=rounding))
         result = Scalar(value,data.poison,origins=data.origins)
-        preferred_nan = 0x7ff8000000000000 if widening else 0x7fc00000
+        result_fraction_width = FLOAT_FRACTION_WIDTHS[result_width]
+        # All exponent bits and the top fraction (quiet) bit are set.
+        preferred_nan = ((1<<(result_width-result_fraction_width))-1)<<(result_fraction_width-1)
         nan = self.floating_is_nan(Value(data.value.bits[:-1]))
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
@@ -5339,7 +5386,7 @@ class Lowering:
                                    'vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure'):
+                                   'float_half_conversion','float_matrix','vp_float','vp_structure'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -5354,6 +5401,9 @@ class Lowering:
                 elif kind=='float_fptrunc_round':
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
                                                    rounding=self.fptrunc_round_modes[inst])
+                elif kind=='float_half_conversion':
+                    result = self.floating_convert(args[0],self.float_conversion_modes[inst],
+                                                   result_width=bit_width(inst.type))
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     policy,input_mode = self.float_rounding[inst]
@@ -5413,7 +5463,7 @@ class Lowering:
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','vp_float','vp_structure'):
+                                   'float_half_conversion','float_matrix','vp_float','vp_structure'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
