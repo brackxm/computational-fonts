@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-374 executable fonts, paired manifests and benchmark results.
+376 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -192,6 +192,7 @@ tests and further backend work.
 | Floating extrema reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
+| Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
@@ -240,7 +241,7 @@ tests and further backend work.
 | Vector structure | Fixed integer, default-space pointer, and binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary32/binary64 `llvm.experimental.vector.extract.last.active` |
-| Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
+| Matrices | Fixed integer and binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary32/binary64 arithmetic, fused multiply-add, square root, min/max, sign operations, comparison, classification, casts and reductions; integer, pointer and floating `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -312,26 +313,30 @@ python languages/llvm/run.py languages/llvm/fonts/histogram_pointer_bytes.ttf 42
 # 19
 ~~~
 
-Integer matrices use i1–i128 elements and the existing fixed-vector ABI.
+Matrices use i1–i128 or binary32/binary64 elements in fixed vectors.
 `llvm.matrix.transpose` permutes an R×C input into C×R order;
 `llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
 All three vectors must fit the 16-lane limit. Dimensions must be positive
 constant i32 values matching the vector lengths, checked before optional
-optimization. Floating-point and pointer matrix elements remain outside this
-subset.
+optimization.
 
 Lanes follow LLVM's column-major convention: a 2×3 input is
 `[a00,a10,a01,a11,a02,a12]`; its transpose is
-`[a00,a01,a02,a10,a11,a12]`. Products and sums wrap at the element width.
+`[a00,a01,a02,a10,a11,a12]`. Integer products and sums wrap at the element
+width. Floating products and sums round separately to nearest with ties to
+even, using the static denormal modes. Each dot product starts with its first
+product and adds later products in increasing inner-dimension order.
 Each output depends only on its contributing input row and column; poison in
 another row/column does not taint it. Poison terms still propagate when a
-numeric factor is zero. Transposition preserves each lane's poison and virtual
-pointer authority. Multiplication retains authority only from that output's
-factors. Reinterpreting pointer bytes still requires virtual-pointer mode.
+numeric factor is zero. Transposition preserves each lane's exact bits, poison,
+and virtual pointer authority. Multiplication retains authority only from the
+factors that contribute to each output. Reinterpreting pointer bytes still
+requires virtual-pointer mode.
 
 `llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
-byte-aligned integer elements, nonvolatile accesses and the default pointer
-address space. They read/write packed vectors of R rows, with each column
+byte-aligned integer or binary32/binary64 elements, nonvolatile accesses, and
+the default pointer address space. Floating memory preserves the stored payload
+bits. These intrinsics read/write packed vectors of R rows, with each column
 starting `stride` scalar allocation units from the preceding column. This
 distinction matters for padded integer types: i24 columns advance in four-byte
 units, while rows inside a column occupy three bytes each. Stores preserve
@@ -360,6 +365,10 @@ apply. Supporting i128 does not promise that a large
 dynamic i128 matrix product fits the circuit budget. Used overloads appear in
 `matrix_intrinsics`. See LLVM's [matrix intrinsic specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#matrix-intrinsics)
 and Clang's [matrix type extension](https://clang.llvm.org/docs/MatrixTypes.html).
+`floating-matrix.ll` stores and reloads a binary32 matrix with a runtime column
+stride, transposes it, and multiplies the transpose by a fixed column vector.
+It returns both the transpose and the product as integer bit patterns.
+
 `matrices.c` exercises actual Clang matrix multiplication and transpose at
 `-fenable-matrix`; frontend fixtures retain the intrinsics using
 `-Xclang -disable-llvm-passes`. Fourteen paired text/bitcode examples include
@@ -652,6 +661,15 @@ Numeric results retain their virtual pointer origin. A NaN or a zero produced
 by input flushing carries no origin.
 See the [LLVM rounding specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-floor-intrinsic).
 
+`llvm.lround` and `llvm.llround` round to the nearest signed integer with ties
+away from zero. `llvm.lrint` and `llvm.llrint` use ties to even in the default
+rounding environment. The backend chooses zero for the unspecified integer
+result when the rounded value is out of range or the input is nonfinite.
+Actual input poison still propagates per lane. Subnormal inputs round to
+integer zero under either policy. The `floating-integer-rounding.ll` demo
+compares all four intrinsics.
+[LLVM integer-result rounding rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-lround-intrinsic)
+
 `fadd` and `fsub` align the significands, normalize the result and round once
 to nearest with ties to even. They preserve gradual underflow in IEEE mode
 and apply the configured static input and output denormal modes. Opposite
@@ -787,8 +805,9 @@ bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
 The compiler rejects `strictfp` for comparisons, min/max, rounding, numeric
-casts and arithmetic. Comparisons and rounding require a static input denormal
-mode. Min/max, format casts and arithmetic require static input and output modes.
+casts and arithmetic. Comparisons and floating-result rounding require a static
+input denormal mode. Min/max, format casts and arithmetic require static input
+and output modes.
 Other floating arithmetic instructions, half and extended formats, fast-math
 flags and `nofpclass` promises remain outside this profile.
 Modules containing floating values lower directly from
@@ -3270,7 +3289,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 374 fonts and manifests, writes
+The example builder validates outputs, rebuilds 376 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3384,7 +3403,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 374 bundled fonts also execute in the independent browser HarfBuzz build
+The 376 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

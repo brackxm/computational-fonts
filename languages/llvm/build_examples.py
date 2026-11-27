@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('floating_matrix','floating-matrix.ll','floating_matrix',
+     (1073741824,1077936128,1082130432,1084227584,3),
+     (1073741824,1082130432,1077936128,1084227584,1088421888,1095761920)),
+    ('floating_integer_rounding','floating-integer-rounding.ll','floating_integer_rounding',
+     (4612811918334230528,),(3,3,2,2)),
     ('floating_masked_lanes','floating-masked-lanes.ll','floating_masked_lanes',
      (2139095041,2147483648,1,2143289410,2147483649,0,1,0,1,4),
      (2147483648,2143289410,2147483649,2147483649,2147483649,2147483648,2147483649,2143289410,2143289410)),
