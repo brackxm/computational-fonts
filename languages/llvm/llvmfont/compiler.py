@@ -288,9 +288,10 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
-    if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:load|store)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)\.v[1-9][0-9]*p0',name): return 'vp_memory'
+    vp_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64)|p0)'
+    if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+vp_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+vp_payload+r'\.p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+vp_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
     if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
                      vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
@@ -3609,9 +3610,10 @@ class Lowering:
         op,_,strided = vp_memory_parts(name)
         typ = inst.type if op in ('load','gather') else operands[0].type
         element = vector_elements(typ)[0]
-        width = 64 if element.is_pointer else integer_width(element)
+        width = 64 if element.is_pointer else bit_width(element)
+        if str(element) in ('float','double'): self.floating_bits_used = True
         if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
-            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128 or pointer lanes without scalar allocation padding')
+            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -3626,8 +3628,9 @@ class Lowering:
         """VP memory is masked memory with a finite, checked length predicate."""
         c = self.c
         op,shape,strided = vp_memory_parts(name)
-        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|p0)',shape)
-        count = int(shape[1]);element = self.typed_source('ptr' if shape[2]=='p0' else shape[2])
+        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|f32|f64|p0)',shape)
+        count = int(shape[1])
+        element = self.typed_source({'p0':'ptr','f32':'float','f64':'double'}.get(shape[2],shape[2]))
         mask,evl,alignment = args[-3:]
         self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
         self.flag('trap.undefined_behavior',c.AND(c.NOT(evl.poison),c.lt(c.const(count,32),evl.value)),active)
@@ -3663,7 +3666,7 @@ class Lowering:
         if op in ('load','gather'):
             arguments = [args[0],alignment,tuple(enabled),tuple(self.zero(element,1) for _ in range(count))]
         else: arguments = [args[0],args[1],alignment,tuple(enabled)]
-        return self.masked_memory('llvm.masked.'+op,arguments,active)
+        return self.masked_memory('llvm.masked.'+op,arguments,active,element=element)
 
     def check_masked_memory(self, inst, name, operands):
         op = name.split('.')[2]
@@ -3678,7 +3681,7 @@ class Lowering:
             number = alignment.get_constant_value()
             if not number or number&(number-1): raise LLVMError('masked memory alignment must be a positive power of two')
 
-    def masked_memory(self, name, args, active):
+    def masked_memory(self, name, args, active, *, element=None):
         c = self.c
         op = name.split('.')[2]
         load = op in ('load','expandload','gather')
@@ -3690,7 +3693,8 @@ class Lowering:
             payload,pointer = args[:2]
             mask = args[-1]
         indirect = op in ('gather','scatter')
-        element = self.typed_source('ptr' if isinstance(payload[0],Pointer) else f'i{payload[0].value.width}')
+        if element is None:
+            element = self.typed_source('ptr' if isinstance(payload[0],Pointer) else f'i{payload[0].value.width}')
         stride = self.store_size(element)
         alignment = 1 if packed else c.known(args[1 if load else 2].value)
         # A poison predicate is outside this bounded memory subset. Diagnose
