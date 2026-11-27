@@ -14,6 +14,7 @@ from test_floating_integer import float_bits
 @pytest.mark.parametrize('demo', [
     'directed_fptrunc', 'constrained_floating', 'constrained_casts', 'constrained_math_rounding',
     'constrained_scaling_rounding', 'floating_powi',
+    'fp16_roundtrip', 'constrained_directed_math', 'floating_remainder_power_of_two',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
