@@ -17,6 +17,10 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('directed_fptrunc','directed-fptrunc.ll','directed_fptrunc',
+     (4607182419068452864,),(1065353216,1065353217,1065353216,1065353217,1065353216)),
+    ('constrained_floating','constrained-floating.ll','constrained_floating',
+     (1073741824,4602678819172646912),(4611686018427387904,4612811918334230528,1,0)),
     ('floating_matrix','floating-matrix.ll','floating_matrix',
      (1073741824,1077936128,1082130432,1084227584,3),
      (1073741824,1082130432,1077936128,1084227584,1088421888,1095761920)),

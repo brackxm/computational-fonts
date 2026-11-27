@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-376 executable fonts, paired manifests and benchmark results.
+378 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -197,7 +197,8 @@ tests and further backend work.
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Scalar `frem` and fixed-vector `llvm.vp.frem` for binary32, with exact remainder and dividend sign |
-| Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
+| Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
+| Constrained floating-point operations | Binary32/binary64 `llvm.experimental.constrained.{fadd,fsub,fmul,fdiv,fcmp,fcmps}` and binary32-to-binary64 `fpext`, with `fpexcept.ignore` and explicit `round.tonearest` for arithmetic |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -784,6 +785,14 @@ format. Numeric results retain the input's virtual pointer origin. Canonical
 NaNs and zeros produced by flushing carry no pointer origin.
 See the [LLVM conversion specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptrunc-to-instruction).
 
+`llvm.fptrunc.round` narrows binary64 to binary32 with literal rounding
+metadata. It supports nearest-even, nearest with ties away from zero,
+toward zero, toward positive infinity, and toward negative infinity.
+In IEEE denormal mode the rounding direction determines whether overflow
+yields infinity or the largest finite value, and whether underflow yields a
+subnormal or signed zero. The `directed-fptrunc.ll` demo returns the same input
+rounded in all five modes as binary32 bit patterns. [LLVM explicit narrowing rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptrunc-round-intrinsic)
+
 `sitofp` and `uitofp` round signed and unsigned integers to the destination
 format using round-to-nearest, ties-to-even. Rounding can produce positive
 infinity at the upper end of unsigned i128 when converting to binary32.
@@ -804,10 +813,19 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-The compiler rejects `strictfp` for comparisons, min/max, rounding, numeric
-casts and arithmetic. Comparisons and floating-result rounding require a static
-input denormal mode. Min/max, format casts and arithmetic require static input
-and output modes.
+The constrained `fadd`, `fsub`, `fmul`, and `fdiv` intrinsics require
+`round.tonearest` with ties to even. Constrained `fcmp` and `fcmps` accept the
+fourteen ordered and unordered comparison predicates, and constrained
+`fpext` widens binary32 to binary64. These operations accept `strictfp`
+with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
+poison follow the supported arithmetic, comparison, and conversion rules.
+The `constrained-floating.ll` demo widens, adds, and compares in a single
+`strictfp` function. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
+
+The ordinary forms of comparisons, min/max, rounding, numeric casts and
+arithmetic reject `strictfp`. Comparisons and floating-result rounding require
+a static input denormal mode. Min/max, format casts and arithmetic require
+static input and output modes.
 Other floating arithmetic instructions, half and extended formats, fast-math
 flags and `nofpclass` promises remain outside this profile.
 Modules containing floating values lower directly from
@@ -3289,7 +3307,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 376 fonts and manifests, writes
+The example builder validates outputs, rebuilds 378 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3403,7 +3421,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 376 bundled fonts also execute in the independent browser HarfBuzz build
+The 378 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
