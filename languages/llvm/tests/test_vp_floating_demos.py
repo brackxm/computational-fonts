@@ -1,6 +1,7 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Replay the floating memory/structure and remainder examples from LLVM bitcode."""
+"""Replay floating vector examples from bitcode and check composed masks."""
+from itertools import product
 import json
 
 import pytest
@@ -10,7 +11,7 @@ from build_examples import DEMOS, demo_options
 from test_bits_hints import bitcode
 
 
-@pytest.mark.parametrize('demo', ['vp_floating_memory_structure', 'vp_floating_remainder'])
+@pytest.mark.parametrize('demo', ['vp_floating_memory_structure', 'vp_floating_remainder', 'floating_masked_lanes'])
 def test_vp_floating_example_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     ir = HERE / 'examples' / source
@@ -21,3 +22,18 @@ def test_vp_floating_example_reproduces_font(demo, tmp_path):
         assert machine.path.read_bytes() == bundled.read_bytes()
         assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
         assert machine.invoke(*inputs) == expected
+
+
+def test_composed_floating_lane_operations_for_all_masks_and_lengths(tmp_path):
+    source = 'floating-masked-lanes.ll'
+    binary = HERE / 'examples/floating-masked-lanes.bc'
+    bits, fill = (0x7f800001, 0x80000000, 1, 0x7fc00042), 0x80000001
+    with font(tmp_path, binary, **demo_options(source)) as machine:
+        for mask, evl in product(product(range(2), repeat=4), range(5)):
+            enabled = [lane < evl and bit for lane, bit in enumerate(mask)]
+            selected = [value for value, active in zip(bits, enabled) if active]
+            passthru = [fill if lane < evl else 0 for lane in range(4)]
+            compact = selected + passthru[len(selected):]
+            expanded = [value if active else fallback for value, active, fallback in zip(bits, enabled, passthru)]
+            last = selected[-1] if selected else fill
+            assert machine.invoke(*bits, fill, *mask, evl) == (*compact, *expanded, last)

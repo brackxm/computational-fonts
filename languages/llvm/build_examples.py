@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('floating_masked_lanes','floating-masked-lanes.ll','floating_masked_lanes',
+     (2139095041,2147483648,1,2143289410,2147483649,0,1,0,1,4),
+     (2147483648,2143289410,2147483649,2147483649,2147483649,2147483648,2147483649,2143289410,2143289410)),
     ('vp_floating_memory_structure','vp-floating-memory-structure.ll','vp_floating_memory_structure',
      (2139095041,2147483648,1,1,2),(2147483648,2139095041)),
     ('vp_floating_remainder','vp-floating-remainder.ll','vp_floating_remainder',
