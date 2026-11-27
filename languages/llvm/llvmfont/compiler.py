@@ -255,6 +255,10 @@ def vp_memory_parts(name):
 
 
 def intrinsic_kind(name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+        return 'constrained_compare'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)f64\.\1f32',name):
+        return 'constrained_fpext'
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
@@ -569,6 +573,7 @@ class Lowering:
         self.floating_bit_intrinsics = set()
         self.floating_constants = {}
         self.fcmp_modes = {}
+        self.constrained_fcmp_predicates = {}
         self.float_minmax_modes = {}
         self.float_round_modes = {}
         self.float_sqrt_modes = {}
@@ -1475,8 +1480,9 @@ class Lowering:
                             raise LLVMError('vp.fcmp requires a constant floating comparison metadata string')
                         self.vp_predicates[inst] = predicate[1]
                         continue
-                    if kind=='constrained_arithmetic' and index in (2,3):
-                        continue  # The call validator checks the two metadata controls.
+                    if ((kind in ('constrained_arithmetic','constrained_compare') and index in (2,3)) or
+                            (kind=='constrained_fpext' and index==1)):
+                        continue  # Checked metadata is a compile-time control.
                     if kind=='expect_probability' and index==2:
                         if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -1602,6 +1608,9 @@ class Lowering:
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
                         if kind=='constrained_arithmetic':
                             self.check_constrained_arithmetic(inst,definition,operands,function,parameters)
+                            self.floating_bit_intrinsics.add(definition.name)
+                        if kind in ('constrained_compare','constrained_fpext'):
+                            self.check_constrained_compare_extend(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
@@ -1994,11 +2003,41 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
 
-    def check_float_precision_cast(self, inst, source, function):
-        modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type)
+    def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False):
+        modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
+                                             allow_strictfp=allow_strictfp)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
+
+    def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind):
+        compare = kind=='constrained_compare'
+        overload = definition.name.rsplit('.',1)[1]
+        shape = overload[:-3]
+        source_element = 'float' if overload.endswith('f32') else 'double'
+        result_element = 'i1' if compare else 'double'
+        source = f'<{shape[1:]} x {source_element}>' if shape else source_element
+        target = f'<{shape[1:]} x {result_element}>' if shape else result_element
+        expected = (source,source,'metadata','metadata') if compare else (source,'metadata')
+        signature = definition.global_value_type
+        if (str(inst.type)!=target or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(x.type) for x in operands[:-1])!=expected):
+            raise LLVMError('constrained comparisons and extensions require their standard signatures')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on constrained floating comparison or extension')
+        if str(operands[-2])!='!"fpexcept.ignore"':
+            raise LLVMError('constrained floating comparisons and extensions require fpexcept.ignore')
+        if compare:
+            predicate = re.fullmatch(r'!"([a-z]+)"',str(operands[2]))
+            if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
+                raise LLVMError('constrained fcmp/fcmps requires a constant floating comparison metadata string')
+            self.constrained_fcmp_predicates[inst] = predicate[1]
+            self.fcmp_modes[inst] = self.floating_denormal_modes(
+                function,operands[0].type,'constrained comparisons',allow_strictfp=True)[1]
+        else:
+            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
 
     def check_integer_float_cast(self, op, source, target, function):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
@@ -2049,6 +2088,8 @@ class Lowering:
         return c.MUX(c.XOR(a_sign,b_sign),a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
 
     def floating_compare(self, predicate, a, b, input_mode):
+        if isinstance(a,tuple):
+            return tuple(self.floating_compare(predicate,left,right,input_mode) for left,right in zip(a,b))
         c = self.c
         if predicate in ('true','false'):
             return Scalar(c.const(int(predicate=='true'),1))
@@ -4963,7 +5004,8 @@ class Lowering:
             # glyph representation or add general floating-point support.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
-            if kind=='constrained_arithmetic': runtime_operands = operands[:2]
+            if kind in ('constrained_arithmetic','constrained_compare'): runtime_operands = runtime_operands[:2]
+            elif kind=='constrained_fpext': runtime_operands = runtime_operands[:1]
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
@@ -4975,7 +5017,8 @@ class Lowering:
                 if memory_kind in ('vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
                                    'float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','constrained_arithmetic','vp_float','vp_structure'):
+                                   'float_matrix','vp_float','vp_structure',
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext'):
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
                             for arg,parameter in zip(args,definition.arguments)]
                     if memory_kind in ('vp_memory','matrix_memory'):
@@ -5005,6 +5048,13 @@ class Lowering:
                     result = self.matrix(definition.name,args,active,modes=modes)
                 elif kind=='constrained_arithmetic':
                     result = self.floating_binary(definition.name.split('.')[3],*args,self.float_arithmetic_modes[inst])
+                elif kind=='constrained_compare':
+                    result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
+                elif kind=='constrained_fpext':
+                    data, = args
+                    modes = self.float_conversion_modes[inst]
+                    result = (tuple(self.floating_convert(lane,modes) for lane in data) if isinstance(data,tuple)
+                              else self.floating_convert(data,modes))
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
@@ -5014,7 +5064,8 @@ class Lowering:
                     result = self.call_function(definition,args,active,depth+1)
                 if memory_kind in ('annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize',
-                                   'float_matrix','constrained_arithmetic','vp_float','vp_structure'):
+                                   'float_matrix','vp_float','vp_structure',
+                                   'constrained_arithmetic','constrained_compare','constrained_fpext'):
                     header = self.function_header(definition)
                     result = self.call_argument(result,header[:callee_span(header)[0]],self.live(active))
             else:
@@ -5038,11 +5089,7 @@ class Lowering:
         if is_atomic(inst): return self.atomic_instruction(inst,args,active)
         if op=='fcmp':
             predicate = rhs_text(inst).split()[1]
-            mode = self.fcmp_modes[inst]
-            left,right = args
-            if inst.type.is_vector:
-                return tuple(self.floating_compare(predicate,a,b,mode) for a,b in zip(left,right))
-            return self.floating_compare(predicate,left,right,mode)
+            return self.floating_compare(predicate,*args,self.fcmp_modes[inst])
         if op in FLOAT_PRECISION_CASTS:
             data = args[0]
             modes = self.float_conversion_modes[inst]

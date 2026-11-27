@@ -1,0 +1,152 @@
+# Copyright 2026 Michael Brackx
+# SPDX-License-Identifier: Apache-2.0
+"""Constrained floating predicates and widening with ignored exceptions."""
+from itertools import product
+
+import pytest
+
+from test_llvm import LLVMError, WasmTrap, compile_ir, font
+from test_bits_hints import bitcode
+from test_floating_bits import payloads
+from test_floating_compare import PREDICATES, predicate_mask_ir
+from test_floating_convert import convert_ir, double_bits
+from test_vectors import native_vector
+
+
+def constrained_predicate_mask_ir(op, width):
+    typ = 'float' if width == 32 else 'double'
+    intrinsic = f'@llvm.experimental.constrained.{op}.f{width}'
+    lines = [
+        f'declare i1 {intrinsic}({typ}, {typ}, metadata, metadata)',
+        f'define i14 @compute(i{width} %a, i{width} %b) strictfp {{',
+        f'%left = bitcast i{width} %a to {typ}',
+        f'%right = bitcast i{width} %b to {typ}',
+    ]
+    previous = '0'
+    for index, predicate in enumerate(PREDICATES[1:-1]):
+        lines.extend([
+            f'%test{index} = call i1 {intrinsic}({typ} %left, {typ} %right, '
+            f'metadata !"{predicate}", metadata !"fpexcept.ignore") strictfp',
+            f'%bit{index} = zext i1 %test{index} to i14',
+            f'%shift{index} = shl i14 %bit{index}, {index}',
+            f'%mask{index} = or i14 {previous}, %shift{index}',
+        ])
+        previous = f'%mask{index}'
+    return '\n'.join(lines + [f'ret i14 {previous}', '}'])
+
+
+@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('op', ['fcmp', 'fcmps'])
+def test_constrained_predicates_against_native(op, width, tmp_path):
+    source = constrained_predicate_mask_ir(op, width)
+    with native_vector(tmp_path, predicate_mask_ir(width)) as native, font(
+        tmp_path, bitcode(source) if width == 64 else source, optimize=True
+    ) as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == [f'llvm.experimental.constrained.{op}.f{width}']
+        for a, b in product(payloads(width), repeat=2):
+            assert machine.invoke(a, b) == (native(a, b) & 0x7ffe) >> 1, (op, hex(a), hex(b))
+
+
+@pytest.mark.parametrize('op,width', [('fcmp', 32), ('fcmps', 64)])
+def test_vector_compare_uses_static_denormal_mode_and_lane_poison(op, width, tmp_path):
+    typ = 'float' if width == 32 else 'double'
+    floats, ints = f'<3 x {typ}>', f'<3 x i{width}>'
+    intrinsic = f'@llvm.experimental.constrained.{op}.v3f{width}'
+    source = f'''declare <3 x i1> {intrinsic}({floats}, {floats}, metadata, metadata)
+define i1 @compute({ints} %bits, i32 %lane) strictfp "denormal-fp-math"="ieee,preserve-sign" {{
+  %a = bitcast {ints} %bits to {floats}
+  %b = insertelement {floats} %a, {typ} poison, i32 2
+  %cmp = call <3 x i1> {intrinsic}({floats} %b, {floats} zeroinitializer,
+      metadata !"oeq", metadata !"fpexcept.ignore") strictfp
+  %r = extractelement <3 x i1> %cmp, i32 %lane
+  ret i1 %r
+}}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        args = 1, 1 << (width - 1) | 1, 0
+        assert machine.invoke(*args, 0) == 1
+        assert machine.invoke(*args, 1) == 1
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(*args, 2)
+
+
+def extension_ir(lanes=0, *, attributes='strictfp', behavior='fpexcept.ignore', flags=''):
+    source, target, source_bits, target_bits = 'float', 'double', 'i32', 'i64'
+    shape = f'v{lanes}' if lanes else ''
+    if lanes:
+        source, target, source_bits, target_bits = (
+            f'<{lanes} x {typ}>' for typ in (source, target, source_bits, target_bits)
+        )
+    intrinsic = f'@llvm.experimental.constrained.fpext.{shape}f64.{shape}f32'
+    return f'''declare {target} {intrinsic}({source}, metadata)
+define {target_bits} @compute({source_bits} %bits) {attributes} {{
+  %a = bitcast {source_bits} %bits to {source}
+  %r = call {flags}{target} {intrinsic}({source} %a, metadata !"{behavior}") strictfp
+  %b = bitcast {target} %r to {target_bits}
+  ret {target_bits} %b
+}}'''
+
+
+@pytest.mark.parametrize('lanes', [0, 3])
+def test_constrained_extension_against_native(lanes, tmp_path):
+    inputs = payloads(32)
+    source = extension_ir(lanes)
+    with native_vector(tmp_path, convert_ir('fpext', lanes=lanes)) as native, font(
+        tmp_path, bitcode(source) if lanes else source, optimize=True
+    ) as machine:
+        name = 'v3f64.v3f32' if lanes else 'f64.f32'
+        assert machine.manifest['floating_bit_intrinsics'] == [f'llvm.experimental.constrained.fpext.{name}']
+        for index in range(len(inputs)):
+            args = tuple(inputs[(index + offset) % len(inputs)] for offset in range(lanes or 1))
+            native_bits = native(*args)
+            native_bits = native_bits if lanes else (native_bits,)
+            expected = tuple(
+                0x7ff8000000000000 if (bits & 0x7fffffff) > 0x7f800000 else result
+                for bits, result in zip(args, native_bits)
+            )
+            assert machine.invoke(*args) == (expected if lanes else expected[0])
+
+
+@pytest.mark.parametrize('mode,expected', [
+    ('ieee', double_bits(-2**-149)), ('preserve-sign', 0x8000000000000000), ('positive-zero', 0),
+])
+def test_constrained_extension_uses_binary32_input_override(mode, expected, tmp_path):
+    attributes = f'strictfp "denormal-fp-math"="ieee" "denormal-fp-math-f32"="ieee,{mode}"'
+    with font(tmp_path, extension_ir(attributes=attributes)) as machine:
+        assert machine.invoke(0x80000001) == expected
+        assert machine.invoke(0x80000000) == 0x8000000000000000
+
+
+def test_constrained_extension_keeps_poison_in_its_lane(tmp_path):
+    source = '''declare <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float>, metadata)
+define i64 @compute(i1 %lane) strictfp {
+  %a = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(
+      <2 x float> <float -0.0, float poison>, metadata !"fpexcept.ignore") strictfp
+  %b = extractelement <2 x double> %a, i1 %lane
+  %c = bitcast double %b to i64
+  ret i64 %c
+}'''
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0) == 0x8000000000000000
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
+@pytest.mark.parametrize('op', ['fcmp', 'fcmps', 'fpext'])
+@pytest.mark.parametrize('behavior', ['fpexcept.strict', 'fpexcept.maytrap'])
+def test_constrained_comparisons_and_extension_reject_observable_exceptions(op, behavior):
+    source = extension_ir() if op == 'fpext' else constrained_predicate_mask_ir(op, 32)
+    with pytest.raises(LLVMError, match='require fpexcept.ignore'):
+        compile_ir(source.replace('fpexcept.ignore', behavior), optimize=True)
+
+
+@pytest.mark.parametrize('op', ['fcmp', 'fpext'])
+def test_constrained_comparisons_and_extension_require_static_input_denormals(op):
+    source = extension_ir() if op == 'fpext' else constrained_predicate_mask_ir(op, 32)
+    source = source.replace('strictfp {', 'strictfp "denormal-fp-math"="ieee,dynamic" {')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source, optimize=True)
+
+
+def test_constrained_extension_rejects_fast_math():
+    with pytest.raises(LLVMError, match='fast-math'):
+        compile_ir(extension_ir(flags='nnan '), optimize=True)
