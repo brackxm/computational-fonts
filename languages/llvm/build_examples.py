@@ -17,6 +17,10 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vp_floating_memory_structure','vp-floating-memory-structure.ll','vp_floating_memory_structure',
+     (2139095041,2147483648,1,1,2),(2147483648,2139095041)),
+    ('vp_floating_remainder','vp-floating-remainder.ll','vp_floating_remainder',
+     (1088421888,3233808384,1,1,2),(1065353216,2147483648)),
     ('vp_floating_fused_selection','vp-floating-fused-selection.ll','vp_floating_fused_selection',
      (1065353217,1073741824,1065353214,3225419776,3212836864,1065353216,1,1,2),
      (2826960896,3231711232,2826960896,3231711232,1065353217,3221225472,1065353217,1073741824,1065353217,1073741824)),

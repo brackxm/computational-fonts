@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-371 executable fonts, paired manifests and benchmark results.
+373 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -195,7 +195,7 @@ tests and further backend work.
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Scalar binary32 `frem` with exact remainder and dividend sign |
+| Floating remainder | Scalar `frem` and fixed-vector `llvm.vp.frem` for binary32, with exact remainder and dividend sign |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -237,7 +237,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
-| Vector structure | Fixed integer/pointer `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector structure | Fixed integer, default-space pointer, and binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked `llvm.experimental.vector.match`; integer/pointer `llvm.experimental.vector.extract.last.active` |
 | Integer matrices | Fixed transpose/multiply and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides, wrapping arithmetic and per-output poison |
@@ -259,7 +259,7 @@ tests and further backend work.
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128 or pointers, default address space, no scalar allocation padding |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128 or default-space pointers; guarded scalar accesses, including odd widths and padded scalar stride |
 | Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
-| Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer/pointer vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
+| Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer, default-space pointer, and binary32/binary64 vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
 | Vector compaction | `llvm.experimental.vector.compress` at supported fixed integer/pointer types; lane-ordered packing with passthrough suffixes |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
@@ -2883,9 +2883,10 @@ fonts and manifests remain unchanged.
 
 Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
 operations. `reverse`, `splice`, `insert`, `extract`, `interleave2` and
-`deinterleave2` support i1–i128 or default-space pointer lanes. Every source,
-subvector and result must fit the lane limit, including doubled interleave
-results. These operations rewire existing lanes and retain each selected lane's
+`deinterleave2` support i1–i128, default-space pointer, and binary32/binary64
+lanes. Floating data move as raw bits, including signaling NaNs and signed
+zeros. Every source, subvector and result must fit the lane limit, including
+doubled interleave results. These operations retain each selected lane's
 poison and pointer provenance; unused poisoned lanes do not taint the result.
 There is no input/output enumeration or runtime host-library call.
 
@@ -2946,7 +2947,7 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector subset supports 78 `llvm.vp.*` families plus two experimental
+The fixed-vector subset supports 79 `llvm.vp.*` families plus two experimental
 strided families. Vectors have 1–16 lanes. The supported element types depend
 on the operation.
 
@@ -2957,13 +2958,14 @@ on the operation.
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
 | Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
+| Floating-point remainder | Binary32 `frem` |
 | Floating-point min/max | Binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` between binary32 and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Floating-point reductions | Binary32/binary64 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
 | Selection | `select` and `merge` for integer, default-space pointer, and binary32/binary64 vectors |
-| Memory | `load`, `store`, `gather`, `scatter`, including typed pointer payloads |
+| Memory | `load`, `store`, `gather`, `scatter`, including typed pointer and binary32/binary64 payloads |
 
 The two additional families are `llvm.experimental.vp.strided.load/store`,
 described below; their names use the experimental prefix.
@@ -3005,6 +3007,14 @@ Floating `vp.select` and `vp.merge` preserve the selected bit pattern, including
 signaling NaNs and signed zeros. The `vp-floating-fused-selection.ll` demo shows
 all five operations and the difference between a zeroed `vp.select` tail and
 a `vp.merge` tail drawn from the fallback vector.
+
+`vp.frem` applies the exact binary32 remainder circuit to each enabled lane,
+including static denormal modes and dividend sign on a zero remainder. The
+circuit and font limits determine how many dynamic lanes can fit. One fully
+dynamic lane fits the default limits. Two lanes with independent dynamic
+dividends and divisors exceed the OpenType glyph limit even with the
+construction budget raised. The
+`vp-floating-remainder.ll` demo fits two lanes using constant divisors.
 
 `vp.minimum` and `vp.maximum` propagate NaNs. `vp.minnum` and `vp.maxnum`
 return the numeric operand when exactly one operand is NaN. Minimum operations
@@ -3114,9 +3124,10 @@ PY
 ~~~
 
 VP memory operations use the existing bounded glyph-memory backend. `load`
-and `store` support fixed lanes of i8/i16/i32/i64/i128 or default-space pointers;
-`gather` and `scatter` also support odd/sub-byte integer widths through i128,
-with independent scalar accesses and ABI-sized GEP strides. Every vector has
+and `store` support fixed lanes of i8/i16/i32/i64/i128, default-space pointers,
+or binary32/binary64. `gather` and `scatter` also support odd/sub-byte integer
+widths through i128, with independent scalar accesses and ABI-sized GEP
+strides. Every vector has
 1–16 lanes. Both the mask bit and `lane < evl` must be true for an access.
 Disabled loads/gathers return poison; disabled stores/scatters have no effect.
 Disabled null, poison, out-of-bounds and misaligned addresses are not accessed.
@@ -3135,12 +3146,16 @@ Unsupported ABI attributes reject before optional optimization.
 
 Typed pointer payloads retain opaque provenance across VP load/store and
 indexed gather/scatter, including function-pointer tables followed by indirect
-calls. Aliasing scatter lanes execute in ascending lane order; the last enabled
+calls. Floating accesses preserve the stored IEEE payload bits. Aliasing
+scatter lanes execute in ascending lane order; the last enabled
 lane wins. Existing bounds, lifetime, readonly and poison checks remain in force
 for enabled accesses. Length/control-poison diagnostics match the arithmetic
-VP profile. Contiguous odd/sub-byte layouts, other address spaces, FP/scalable
+VP profile. Contiguous odd/sub-byte layouts, other address spaces, scalable
 vectors, VP atomic/volatile forms and other unlisted intrinsics remain
 outside this subset.
+
+The `vp-floating-memory-structure.ll` demo reverses a masked binary32 load,
+reverses its activity mask, and stores the enabled values to a zeroed vector.
 
 `vp-memory.ll` demonstrates a tail sum from a masked load, overlapping byte
 scatter, and a copied callback table loaded/stored/gathered through VP memory.
@@ -3185,8 +3200,8 @@ extended or truncated to the supported 64-bit pointer index width. Arithmetic
 wraps at that width, as ordinary non-inbounds byte GEP arithmetic does.
 Negative strides traverse backward; zero strides broadcast loads or make the
 last enabled stored lane win. Partially overlapping stores also run in lane
-order. Scalar i1–i128 and default-space pointer elements are supported, including
-odd scalar storage widths; these are scalar accesses, not packed vector loads.
+order. Each access uses one i1–i128, default-space pointer, or binary32/binary64
+element. Odd integer widths use their scalar storage size.
 
 Only lanes enabled by both controls access memory. Disabled load results are
 poison and must be selected away or frozen before being returned. A base
@@ -3195,7 +3210,7 @@ because of the stride. Without a promise, the base uses scalar ABI alignment.
 Bounds, lifetimes, readonly storage and pointer representation checks apply to
 enabled accesses. A poison stride with an enabled lane produces
 `trap.unsupported_poison_vp_stride`; an empty operation ignores it unless an
-explicit `noundef` contract applies. FP/scalable lanes, other address spaces and
+explicit `noundef` contract applies. Scalable lanes, other address spaces and
 unsupported ABI attributes remain rejected. Wide dynamic byte-addressed stores
 can exceed the explicit circuit budget; naturally aligned address calculations
 often reduce the generated circuit substantially.
@@ -3237,7 +3252,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 371 fonts and manifests, writes
+The example builder validates outputs, rebuilds 373 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3351,7 +3366,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 371 bundled fonts also execute in the independent browser HarfBuzz build
+The 373 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
