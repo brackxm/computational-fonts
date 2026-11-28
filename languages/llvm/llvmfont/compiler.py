@@ -362,14 +362,13 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign|fcmp|is\.fpclass|select|merge|sqrt|fadd|fsub|fmul|fdiv|frem)'
-                    r'\.v[1-9][0-9]*f16',name):
-        return 'vp_float'
-    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
-    if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
-                     vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
-                     vp_float[1].startswith('reduce.') and vp_float[1][7:] in VP_FLOAT_REDUCTIONS):
-        return 'vp_float'
+    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(16|32|64)',name)
+    if vp_float:
+        op,width = vp_float.groups()
+        if op in FLOAT_MATH_OPS or op in FLOAT_FUSED or op in ('fabs','fcmp','is.fpclass','sqrt','copysign','select','merge'):
+            return 'vp_float'
+        if width!='16' and (op in VP_FLOAT_MINMAX or op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS):
+            return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
