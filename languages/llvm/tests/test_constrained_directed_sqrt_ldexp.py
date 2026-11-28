@@ -12,7 +12,7 @@ from test_bits_hints import bitcode
 from test_constrained_math import constrained_ir as math_ir
 from test_constrained_minmax_ldexp import constrained_ir as scale_ir
 from test_floating_integer import FLOATS, float_bits
-from test_llvm import WasmTrap, compile_ir, evaluate, font
+from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
 
 
 MODES = ('tonearest', 'tonearestaway', 'upward', 'downward', 'towardzero')
@@ -66,6 +66,64 @@ def test_sqrt_static_rounding(width, vector, mode):
         inputs = cases[index:index + lanes]
         expected = tuple(sqrt_reference(value, width, mode) for value in inputs)
         assert evaluate(program, inputs) == (expected, set()), (width, mode, inputs)
+
+
+@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('vector', [False, True])
+def test_binary16_sqrt_static_rounding_in_harfbuzz(vector, mode, tmp_path):
+    source, name = math_ir('sqrt', 16, vector, rounding=mode)
+    bits = (0, 0x8000, 1, 2, 0x03ff, 0x0400, 0x3bff, 0x3c00, 0x3c01, 0x4000,
+            0x43ff, 0x4400, 0x4401, 0x7bff, 0x7c00, 0xfc00, 0x7c01, 0xfe01,
+            0xbc00, 0x8001)
+    lanes = 2 if vector else 1
+    with font(tmp_path, bitcode(source) if vector else source, optimize=True) as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == [name]
+        for offset in range(0, len(bits), lanes):
+            inputs = bits[offset:offset + lanes]
+            expected = tuple(sqrt_reference(value, 16, mode) for value in inputs)
+            assert machine.invoke(*inputs) == (expected if vector else expected[0]), (mode, inputs)
+
+
+@pytest.mark.parametrize('denormals,expected', [
+    ('dynamic,ieee', (0x0c00, 0x7e00)),
+    ('dynamic,preserve-sign', (0, 0x8000)),
+    ('ieee,positive-zero', (0, 0)),
+])
+def test_binary16_sqrt_input_denormals_use_generic_mode(denormals, expected):
+    source, _ = math_ir('sqrt', 16, vector=True, rounding='upward',
+                        attributes=f'"denormal-fp-math"="{denormals}" "denormal-fp-math-f32"="ieee"')
+    program = compile_ir(bitcode(source))
+    assert evaluate(program, (1, 0x8001)) == (expected, set())
+    assert evaluate(program, (0x8000, 0x7c00)) == ((0x8000, 0x7c00), set())
+
+
+def test_binary16_sqrt_keeps_vector_poison_local(tmp_path):
+    source = """declare <2 x half> @llvm.experimental.constrained.sqrt.v2f16(<2 x half>, metadata, metadata)
+define i16 @compute(i1 %lane) strictfp {
+  %root = call <2 x half> @llvm.experimental.constrained.sqrt.v2f16(
+      <2 x half> <half 2.0, half poison>, metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+  %selected = extractelement <2 x half> %root, i1 %lane
+  %bits = bitcast half %selected to i16
+  ret i16 %bits
+}"""
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0) == 0x3da9
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
+@pytest.mark.parametrize('options,error', [
+    ({'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
+    ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
+    ({'attributes': '"denormal-fp-math"="ieee,dynamic" "denormal-fp-math-f32"="ieee"'},
+     'dynamic input denormal mode'),
+    ({'flags': 'nnan '}, 'fast-math'),
+])
+def test_binary16_sqrt_rejects_unsupported_controls(options, error):
+    source, _ = math_ir('sqrt', 16, **options)
+    with pytest.raises(LLVMError, match=error):
+        compile_ir(source, optimize=True)
 
 
 def ldexp_cases(width, mode):

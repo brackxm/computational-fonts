@@ -316,7 +316,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(16|32|64)',name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
-            constrained[2]!='16' or constrained[1] in FLOAT_BINARY | {'frem'}):
+            constrained[2]!='16' or constrained[1] not in FLOAT_FUSED):
         return 'constrained_arithmetic'
     if constrained and constrained[2]!='16' and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
@@ -2177,7 +2177,7 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         if operation=='sqrt':
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                function,inst.type,'constrained square root',allow_strictfp=True)[1]
+                function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True)[1]
         else:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True)
