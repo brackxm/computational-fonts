@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_half_add','clang-half-arithmetic.ll','half_add',(15360,4096),15360),
+    ('clang_half_subtract','clang-half-arithmetic.ll','half_subtract',(1024,1023),1),
+    ('clang_half_multiply','clang-half-arithmetic.ll','half_multiply',(32769,14336),32768),
     ('vp_half_predicates_selection','vp-half-predicates-selection.ll','vp_half_predicates_selection',
      (48640,64513,16384,32768,3,2),(1,0,0,1,48640,64513,48640,64513)),
     ('half_masked_memory','half-masked-memory.ll','half_masked_memory',
@@ -493,7 +496,8 @@ def demo_options(source):
     if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll',
                   'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll',
                   'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll',
-                  'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll'):
+                  'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll',
+                  'clang-half-arithmetic.ll'):
         options['float_entry'] = True
     return options
 

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-408 executable fonts, paired manifests and benchmark results.
+411 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -221,7 +221,7 @@ tests and further backend work.
 | Ordered floating reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
-| Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary16/binary32/binary64 `fadd`, `fsub`, and `fmul`, plus binary32/binary64 `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar signed i32 literal or an exponent directly extended from a narrower integer |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
@@ -723,7 +723,7 @@ pointer origins, while the preferred NaN and zeros produced by flushing
 carry no origin.
 See the [LLVM floating addition and subtraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fadd-instruction).
 
-`fmul` keeps the full 48-bit or 106-bit significand product through
+`fmul` keeps the full 22-bit, 48-bit, or 106-bit significand product through
 normalization. It shifts tiny products into the subnormal range before a
 single ties-to-even rounding step. The result sign comes from both operands,
 including when the magnitude is zero or infinity. Zero times infinity
@@ -972,8 +972,9 @@ double, store and select half values, and widen the selected value. The bundled
 call-site and callee masks on an internal call both apply, and violating a mask
 produces poison in the affected lane. A `noundef` contract on that value reports
 undefined behavior when the boundary executes. `nnan` and `ninf` likewise
-poison lanes for forbidden operands or results of plain `fneg`, `fadd`, `fsub`,
-`fmul`, `fdiv`, and `frem`. On binary32 and binary64 `fcmp`, the flags
+poison binary32 and binary64 lanes for forbidden operands or results of
+plain `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem`.
+On binary32 and binary64 `fcmp`, the flags
 check both operands. For precision casts between binary32 and binary64, they
 check the input and converted result, including a finite double that narrows
 to infinity under `ninf`. These instructions also accept `nsz` and preserve
@@ -981,8 +982,8 @@ the computed zero signs. The `floating-contracts.ll` and
 `float-compare-cast-flags.ll` demos exercise arithmetic, comparison, cast,
 parameter, and return contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
 
-Floating arithmetic uses binary32 or binary64. The opt-in floating entry ABI
-exposes typed entry values through the existing integer register carriers.
+The opt-in floating entry ABI exposes typed entry values through the existing
+integer register carriers.
 Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
 normalization is bypassed.
@@ -1010,8 +1011,12 @@ or ties away from zero (nonzero).
 or subtraction (nonzero). Clang uses `fadd` with a sign change for subtraction
 in the checked-in example.
 `floating-multiply.c` multiplies two binary32 payloads and returns the product
-through the integer register interface.
-`floating-divide.c` uses the same interface to divide two binary32 payloads.
+through the integer register interface. `floating-divide.c` uses the same
+interface to divide two binary32 payloads.
+`half-arithmetic.c` uses `_Float16` for addition, subtraction, and multiplication.
+The checked-in Clang `-O1` output retains the three direct `half` operations.
+The demo fonts expose typed binary16 inputs and results and cover halfway
+rounding, cancellation, and signed underflow.
 
 ~~~sh
 python languages/llvm/build.py languages/llvm/examples/clang-floating-bits.bc \
@@ -3496,7 +3501,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 408 fonts and manifests, writes
+The example builder validates outputs, rebuilds 411 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3610,7 +3615,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 408 bundled fonts also execute in the independent browser HarfBuzz build
+The 411 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
