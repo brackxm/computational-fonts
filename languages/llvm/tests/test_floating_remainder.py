@@ -76,7 +76,7 @@ def test_remainder_propagates_poison_even_for_zero_dividend(operands, tmp_path):
     ('"denormal-fp-math"="ieee,dynamic"', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', 'dynamic output denormal mode'),
     ('strictfp', '', 'strictfp floating remainder'),
-    ('', 'nnan ', 'fast-math'),
+    ('', 'nnan nsz ', 'fast-math'),
 ])
 def test_remainder_rejects_unsupported_modes(attributes, flags, message):
     with pytest.raises(LLVMError, match=message):

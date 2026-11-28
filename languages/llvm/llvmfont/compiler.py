@@ -213,6 +213,16 @@ def syntax_text(text):
     return mask_strings(text)
 
 
+def nofpclass_mask(attributes):
+    if 'nofpclass' not in attributes: return 0
+    match = re.search(r'\bnofpclass\(([^)]+)\)',attributes)
+    if not match: return 0
+    mask = 0
+    for token in match[1].split():
+        mask |= int(token) if token.isdecimal() else FLOAT_CLASS_MASKS[token]
+    return mask
+
+
 def mask_strings(text):
     """Hide string contents while preserving offsets into canonical LLVM text."""
     return re.sub(r'"(?:[^"\\]|\\.)*"',lambda match:' '*len(match[0]),text)
@@ -241,6 +251,11 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
+FLOAT_MATH_OPS = FLOAT_BINARY | {'fneg','frem'}
+FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'pzero':64,
+                     'psub':128,'pnorm':256,'pinf':512,'nan':3,'inf':516,'norm':264,'sub':144,'zero':96,'all':1023}
+FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf']}
+FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
@@ -564,6 +579,7 @@ class Lowering:
         self.call_targets = {}
         self.callee_constraints = {}
         self.result_contracts = {}
+        self.float_math_masks = {}
         self.assumptions = {}
         self.initializers = []
         self.destructors = []
@@ -1452,21 +1468,24 @@ class Lowering:
         if function.is_declaration: raise LLVMError(f'external function: {symbol_spelling(key)}')
         self.check_definition(function)
         if function.global_value_type.is_function_vararg: raise LLVMError('variadic functions are unsupported')
-        header = self.function_header(function).rsplit('{',1)[0]
-        header = syntax_text(header)
+        declaration = self.function_header(function)
+        header = syntax_text(declaration.rsplit('{',1)[0])
         # Frontends can leave a personality after all EH paths are removed.
         # The closed supported graph cannot unwind: EH instructions and calls
         # to unknown runtimes are still rejected below and during closure.
         if re.search(r'\bpersonality\b',header): self.inert_personality_functions.add(key)
-        if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|nofpclass|alignstack)\b', header):
+        if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         calling_convention(header)
         for arg in function.arguments:
             self.zero(arg.type)
-            attribute = abi_attribute(' '.join(x.decode() for x in arg.attributes))
+            attributes = ' '.join(x.decode() for x in arg.attributes)
+            self.check_nofpclass_type(arg.type,attributes)
+            attribute = abi_attribute(attributes)
             if attribute: self.abi_type(attribute)
         result_type = function.global_value_type.get_function_return()
         self.zero(result_type)
+        self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
         invariant_starts = {inst:tuple(inst.operands)[:-1] for inst in instruction_map if inst.opcode=='call' and
@@ -1534,9 +1553,13 @@ class Lowering:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand.value_kind.name})')
                 if re.search(r'\b(?:volatile|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
-                if re.match(r'(?:(?:tail|notail)\s+)?\w+\s+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s',
-                            rhs_text(inst)):
-                    raise LLVMError('fast-math flags are unsupported for floating bit operations')
+                flags = FAST_MATH_FLAGS.match(rhs_text(inst))
+                if flags:
+                    flags = set(flags[1].split())
+                    if inst.opcode not in FLOAT_MATH_OPS or flags-FLOAT_MATH_FLAGS.keys():
+                        raise LLVMError('unsupported fast-math flags on floating bit operation')
+                    self.check_float_class_type(inst.type,'fast-math flags')
+                    self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'floating comparisons')[1]
@@ -1609,11 +1632,13 @@ class Lowering:
                     if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
-                    prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror|nofpclass)\b'
+                    prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror)\b'
                     if re.search(prohibited,syntax_text(prefix+' '+ ' '.join(parameters))):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     convention = calling_convention(prefix)
-                    for parameter in parameters:
+                    self.check_nofpclass_type(inst.type,prefix)
+                    for operand,parameter in zip(operands,parameters):
+                        self.check_nofpclass_type(operand.type,parameter)
                         attribute = abi_attribute(parameter)
                         if attribute: self.abi_type(attribute)
                     if '!callees' in tags:
@@ -1630,6 +1655,9 @@ class Lowering:
                     declaration = declaration[:callee_span(declaration)[0]]
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
+                        attributes = prefix+' '+' '.join(parameters)+' '+self.function_header(definition)
+                        if 'nofpclass' in attributes and re.search(r'\bnofpclass\b',syntax_text(attributes)):
+                            raise LLVMError('nofpclass on intrinsics is unsupported')
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
                         if kind=='ptrmask' and not self.virtual_pointers:
@@ -2333,6 +2361,21 @@ class Lowering:
         for i,test in enumerate(classes):
             if mask_bits & (1<<i): result = c.OR(result,test)
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
+
+    def check_float_class_type(self, typ, operation):
+        element = vector_elements(typ)[0] if typ.is_vector else typ
+        if str(element) not in ('float','double'):
+            raise LLVMError(f'{operation} requires scalar or fixed-vector binary32 or binary64')
+
+    def check_nofpclass_type(self, typ, attributes):
+        if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
+            self.check_float_class_type(typ,'nofpclass')
+
+    def poison_float_classes(self, data, mask):
+        if not mask: return data
+        if isinstance(data,tuple): return tuple(self.poison_float_classes(lane,mask) for lane in data)
+        class_mask = Scalar(self.c.const(mask,32))
+        return self.add_poison(data,self.floating_class(data,class_mask).value.bits[0])
 
     def floating_order(self, a_sign, b_sign, a_mag, b_mag):
         """Choose the smaller operand, with negative zero before positive zero."""
@@ -4976,7 +5019,7 @@ class Lowering:
             valid = c.OR(valid,c.AND(hit,self.alive.get(identity,1)))
         return valid
 
-    def call_argument(self, data, parameter, active):
+    def call_argument(self, data, parameter, active, *, float_attributes=''):
         c = self.c
         parameter = syntax_text(parameter)
         if isinstance(data,tuple) and data and all(isinstance(lane,Pointer) for lane in data):
@@ -5005,7 +5048,15 @@ class Lowering:
                 valid = self.valid_span(data,c.const(int(deref[2]),64))
                 if deref[1].endswith('_or_null'): valid = c.OR(valid,null)
                 self.flag('trap.undefined_behavior',c.OR(data.poison,c.NOT(valid)),active)
-        if re.search(r'\bnoundef\b',parameter): self.flag('trap.undefined_behavior',self.any_poison(data),active)
+        # An ordinary call boundary may carry class and noundef contracts on
+        # either side. Check the combined class mask before either noundef.
+        mask = nofpclass_mask(parameter)
+        if mask or 'nofpclass' in float_attributes:
+            float_attributes = syntax_text(float_attributes)
+            mask |= nofpclass_mask(float_attributes)
+            data = self.poison_float_classes(data,mask)
+        if re.search(r'\bnoundef\b',parameter) or (mask and re.search(r'\bnoundef\b',float_attributes)):
+            self.flag('trap.undefined_behavior',self.any_poison(data),active)
         return data
 
     def lifetime(self, name, args, active):
@@ -5365,7 +5416,7 @@ class Lowering:
         if facts is not None: self.record_pointer_facts(result,facts)
         return result
 
-    def call_function(self, function, args, active, depth):
+    def call_function(self, function, args, active, depth, *, call_contracts=('', ())):
         name = self.symbol_key(function)
         if function.name.startswith('llvm.'): return self.intrinsic(function.name,args,active)
         if function.is_declaration:
@@ -5378,7 +5429,7 @@ class Lowering:
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
-        return self.invoke(function,args,active,depth)
+        return self.invoke(function,args,active,depth,call_contracts=call_contracts)
 
     def instruction(self, inst, env, active, depth, allocations):
         c, op = self.c, inst.opcode
@@ -5481,7 +5532,7 @@ class Lowering:
                 elif kind=='vp_structure':
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 else:
-                    result = self.call_function(definition,args,active,depth+1)
+                    result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters))
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
@@ -5498,7 +5549,7 @@ class Lowering:
                     hit = c.AND(hit,c.NOT(callee.poison))
                     target_active = c.AND(active,hit)
                     if candidate.is_declaration: target_active = self.live(target_active)
-                    value = self.call_function(candidate,args,target_active,depth+1)
+                    value = self.call_function(candidate,args,target_active,depth+1,call_contracts=(prefix,parameters))
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
@@ -5513,10 +5564,18 @@ class Lowering:
         if op in FLOAT_PRECISION_CASTS:
             element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
             return self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
-        if op=='frem':
-            return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
-        if op in FLOAT_BINARY:
-            return self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
+        if op in FLOAT_MATH_OPS:
+            mask = self.float_math_masks.get(inst,0)
+            if mask: args = [self.poison_float_classes(arg,mask) for arg in args]
+            if op=='fneg':
+                data = args[0]
+                result = (tuple(self.floating_sign(lane,negate=True) for lane in data) if isinstance(data,tuple)
+                          else self.floating_sign(data,negate=True))
+            elif op=='frem':
+                result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
+            else:
+                result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
+            return self.poison_float_classes(result,mask)
         if op in INT_FLOAT_CASTS:
             nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
             return self.integer_float_cast(op,args[0],inst.type,nneg=nneg)
@@ -5543,11 +5602,6 @@ class Lowering:
             element = vector_elements(inst.type)[0]
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
-        if op=='fneg':
-            data = args[0]
-            if isinstance(data,tuple):
-                return tuple(self.floating_sign(lane,negate=True) for lane in data)
-            return self.floating_sign(data,negate=True)
         if op=='bitcast': return self.bitcast(args[0],inst.type)
         if op in ('ptrtoint','inttoptr'):
             result = self.pointer_cast(args[0],inst.type)
@@ -5668,7 +5722,7 @@ class Lowering:
         return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value),
                       origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
 
-    def invoke(self, function, args, active=1, depth=1, *, copy_byval=True):
+    def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ())):
         active = self.live(active)
         c = self.c
         result_type = function.global_value_type.get_function_return()
@@ -5681,8 +5735,9 @@ class Lowering:
         instructions = {b:list(b.instructions) for b in blocks}
         header = self.function_header(function)
         return_attributes = header[:callee_span(header)[0]]
+        call_return,call_parameters = call_contracts
         env = dict(zip(function.arguments,args))
-        for parameter,arg in zip(function.arguments,args):
+        for i,(parameter,arg) in enumerate(zip(function.arguments,args)):
             attributes = ' '.join(x.decode() for x in parameter.attributes)
             attribute = abi_attribute(attributes)
             if attribute:
@@ -5696,7 +5751,8 @@ class Lowering:
                         copied,arg,Scalar(c.const(self.layout.get_abi_size(typ),64)),Scalar(c.const(0,1))],active)
                     arg = copied
                 elif attribute[0]=='sret': self.sret_contract(arg,typ,attributes,active)
-            env[parameter] = self.call_argument(arg,attributes,active)
+            caller = call_parameters[i] if i<len(call_parameters) else ''
+            env[parameter] = self.call_argument(arg,attributes,active,float_attributes=caller)
         for block in blocks:
             for inst in instructions[block]:
                 if str(inst.type)!='void': env[inst] = self.zero(inst.type,1)
@@ -5772,7 +5828,7 @@ class Lowering:
                         self.flag('trap.invalid_indirect_branch',c.OR(pointer.poison,c.NOT(valid)),enabled)
                     elif op == 'ret':
                         value = self.operand(operands[0],local) if operands else ()
-                        value = self.call_argument(value,return_attributes,enabled)
+                        value = self.call_argument(value,return_attributes,enabled,float_attributes=call_return)
                         result = self.mux(enabled,value,result)
                     elif op == 'unreachable': self.flag('trap.undefined_behavior',1,enabled)
                     else: local[inst] = self.instruction(inst,local,enabled,depth,allocations)
