@@ -110,7 +110,7 @@ def test_binary16_subtraction_propagates_poison_per_lane(tmp_path):
     ('strictfp', '', 'strictfp floating addition and subtraction'),
     ('"denormal-fp-math"="ieee,dynamic"', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', 'dynamic output denormal mode'),
-    ('', 'nnan ', 'fast-math'),
+    ('', 'reassoc ', 'fast-math'),
 ])
 def test_binary16_subtraction_rejects_unsupported_environment(attributes, flags, error):
     with pytest.raises(LLVMError, match=error):

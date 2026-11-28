@@ -1581,7 +1581,8 @@ class Lowering:
                     flags = set(flags[1].split())
                     if inst.opcode not in FLOAT_MATH_FLAG_OPS or flags-FLOAT_MATH_FLAGS.keys():
                         raise LLVMError('unsupported fast-math flags on floating bit operation')
-                    self.check_float_class_type(operands[0].type,'fast-math flags')
+                    self.check_float_class_type(operands[0].type,'fast-math flags',
+                                                allow_half=inst.opcode in FLOAT_MATH_OPS)
                     if inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
