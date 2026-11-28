@@ -25,6 +25,7 @@ from test_floating_integer import float_bits
     'floating_entry',
     'float_compare_cast_flags', 'half_sign_class_compare',
     'half_directed_casts', 'vp_half_sign',
+    'half_integer_casts', 'half_extrema',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)

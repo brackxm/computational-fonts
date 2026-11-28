@@ -17,6 +17,8 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('half_integer_casts','half-integer-casts.ll','half_integer_casts',(2049,17280),(26624,26624,3,3)),
+    ('half_extrema','half-extrema.ll','half_extrema',(32768,0),(32768,0,32768,0,32768,0)),
     ('clang_substring_search','clang-substring-search.ll','substring_search',(0x62616261,0x6162,97),0x02010103),
     ('half_directed_casts','half-directed-casts.ll','half_directed_casts',
      (4607184617823272960,),(15361,15360,1065361408)),
@@ -477,7 +479,7 @@ def demo_options(source):
     options = {'limits':demo_limits(source),
                'pointer_model':'virtual' if source in virtual else 'opaque'}
     if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll',
-                  'half-directed-casts.ll','vp-half-sign.ll'):
+                  'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll'):
         options['float_entry'] = True
     return options
 

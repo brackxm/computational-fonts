@@ -10,6 +10,19 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  half_integer_casts: [
+    [['2049','17280'],['26624','26624','3','3']],
+    [['4294967295','47104'],['48128','31744','0','0']],
+    [['65519','31743'],['31743','31743','65504','65504']],
+    [['65520','32768'],['31744','31744','0','0']],
+  ],
+  half_extrema: [
+    [['32768','0'],['32768','0','32768','0','32768','0']],
+    [['48640','16384'],['48640','16384','48640','16384','48640','16384']],
+    [['64513','15872'],['32256','32256','15872','15872','15872','15872']],
+    [['1','32256'],['32256','32256','1','1','1','1']],
+    [['64513','32256'],['32256','32256','32256','32256','32256','32256']],
+  ],
   clang_substring_search: [
     [['1650549345','24930','97'],'33620227'],[['1650524257','24832','98'],'33554948'],
     [['2155839615','32895','384'],'16777732'],[['1650549345','31096','120'],'66816'],
@@ -757,6 +770,11 @@ for (const [name, inputs] of Object.entries(cases)) {
       assert.deepEqual(typed.slice(0, 4).map(result => result.value), [2,4,-0,0.5]);
       assert.equal(typed[2].hex, '0x8000000000000000');
       assert.equal(typed[4].unsigned, '7');
+    }
+    if (name==='half_integer_casts') {
+      for (const bits of ['48128','31744','32256']) {
+        assert.throws(() => font.invoke(['0',bits]), {name:'WasmTrap',message:'poison_result'});
+      }
     }
     if (name==='vp_half_sign') {
       assert.throws(() => font.invoke(['64513','32768','0','32768','3','3']),

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-400 executable fonts, paired manifests and benchmark results.
+402 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -216,7 +216,7 @@ tests and further backend work.
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar and fixed-vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage and bitcasts; integer entry wrappers |
-| Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary32/binary64 |
+| Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
 | Floating extrema reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
@@ -232,7 +232,7 @@ tests and further backend work.
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
 | Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above and precision casts to and from binary16 |
 | Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
-| Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
+| Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
@@ -685,6 +685,8 @@ either sign. See the [LLVM min/max specifications](https://releases.llvm.org/20.
 
 Min/max applies the function's static denormal mode to both inputs and the
 output. Flushing applies to subnormals and preserves existing signed zeros.
+Binary16 uses the generic denormal attribute. The `half-extrema.ll` demo
+returns the results of all six operations for the same pair of binary16 inputs.
 Each lane propagates poison from either operand, and a numeric result retains
 the selected operand's virtual pointer origin. NaNs produced by the operation
 and zeros produced by flushing carry no pointer origin.
@@ -857,6 +859,7 @@ through binary32 would produce a different binary16 payload. [LLVM half storage 
 `sitofp` and `uitofp` round signed and unsigned integers to the destination
 format using round-to-nearest, ties-to-even. Rounding can produce positive
 infinity at the upper end of unsigned i128 when converting to binary32.
+For binary16, integer magnitudes of 65520 and above round to signed infinity.
 `uitofp nneg` produces poison if the source sign bit is set.
 `fptosi` and `fptoui` truncate toward zero before checking whether the
 integer fits. For example, `fptoui` of −0.5 yields zero, and `fptosi` of
@@ -864,7 +867,8 @@ integer fits. For example, `fptoui` of −0.5 yields zero, and `fptosi` of
 poison in the affected lane. Any floating subnormal truncates to integer zero,
 and an integer can only convert to zero, a normal float, or infinity, so
 denormal modes do not affect these four casts. Valid results retain the input's
-virtual pointer origin. See the [LLVM integer/float cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptoui-to-instruction).
+virtual pointer origin. The `half-integer-casts.ll` demo returns all four
+conversions through a typed binary16 entry. See the [LLVM integer/float cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptoui-to-instruction).
 
 `llvm.fptosi.sat` and `llvm.fptoui.sat` truncate toward zero and clamp the
 integer to the destination range. NaNs return zero. Infinities return the
@@ -3481,7 +3485,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 400 fonts and manifests, writes
+The example builder validates outputs, rebuilds 402 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3595,7 +3599,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 400 bundled fonts also execute in the independent browser HarfBuzz build
+The 402 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
