@@ -5047,14 +5047,15 @@ class Lowering:
             valid = c.AND(valid,c.NOT(c.eq(pointer.object,c.const(identity,32))))
         self.flag('trap.undefined_behavior',c.OR(pointer.poison,c.NOT(valid)),active)
 
-    def entry_arguments(self, entry):
-        """Expose integer leaves; materialize ABI-only pointers in glyph RAM."""
+    def entry_arguments(self, entry, *, float_entry=False):
+        """Expose scalar leaves as integer registers and ABI pointers as glyph RAM."""
         types,names,args,adapter = [],[],[],{}
         result_buffer = None
         input_bits = 0
+        entry_width = bit_width if float_entry else integer_width
         def scalar(typ, name):
             nonlocal input_bits
-            width = integer_width(typ)
+            width = entry_width(typ)
             input_bits += width
             if input_bits>MAX_ENTRY_INPUT_BITS:
                 raise ResourceLimit('entry arguments exceed OpenType glyph-count capacity')
@@ -5063,7 +5064,9 @@ class Lowering:
                 carrier = min(64,width-offset)
                 bits.extend(self.c.argument(len(types),carrier).bits)
                 types.append(f'i{carrier}'); names.append(name if width<=64 else f'{name}.{offset//64}')
-            if width>64:
+            if str(typ) in FLOAT_BIT_WIDTHS:
+                adapter.setdefault('float_parameters',[]).append({'argument':start,'name':name,'type':str(typ)})
+            elif width>64:
                 adapter.setdefault('wide_parameters',[]).append({
                     'name':name,'type':f'i{width}','arguments':list(range(start,len(types))),
                     'order':'least-significant-first'})
@@ -5087,11 +5090,11 @@ class Lowering:
                 continue
             typ = self.abi_type(attribute)
             # The external register ABI cannot supply or decode pointers.
-            def integers_only(t):
+            def validate_entry_fields(t):
                 if t.is_struct or t.is_array or t.is_vector:
-                    for element in aggregate_elements(t): integers_only(element)
-                else: integer_width(t)
-            integers_only(typ)
+                    for element in aggregate_elements(t): validate_entry_fields(element)
+                else: entry_width(t)
+            validate_entry_fields(typ)
             pointer = self.allocate_bytes(self.layout.get_abi_size(typ))
             self.frames[0].append(self.c.known(pointer.object))
             args.append(pointer)
@@ -5962,14 +5965,14 @@ class Program:
     metadata: dict
 
 
-def compile_ir(source, *, function=None, limits=None, optimize=False, pointer_model='opaque'):
-    """Lower a closed module; virtual pointers enable numeric casts and byte views."""
+def compile_ir(source, *, function=None, limits=None, optimize=False, pointer_model='opaque', float_entry=False):
+    """Lower a closed module with optional virtual pointers and floating entry types."""
     if pointer_model not in ('opaque','virtual'): raise LLVMError("pointer_model must be 'opaque' or 'virtual'")
     limits = limits or Limits()
     module = parse(source)
     lowerings = []
     try:
-        return compile_module(module,function,limits,optimize,lowerings,pointer_model)
+        return compile_module(module,function,limits,optimize,lowerings,pointer_model,float_entry=float_entry)
     finally:
         # LLVM contexts must outlive their modules, including on exceptions
         # retained by Python tracebacks/GC. Dispose modules explicitly in order.
@@ -5979,7 +5982,7 @@ def compile_ir(source, *, function=None, limits=None, optimize=False, pointer_mo
         module.close()
 
 
-def compile_module(module, function, limits, optimize, lowerings, pointer_model='opaque'):
+def compile_module(module, function, limits, optimize, lowerings, pointer_model='opaque', *, float_entry=False):
     lowering = Lowering(module,limits,pointer_model)
     lowerings.append(lowering)
     definitions = [f for f in module.functions if not f.is_declaration]
@@ -6034,7 +6037,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
         lowerings.append(lowering)
         entry = lowering.function_symbol(function)
         lowering.prepare(entry)
-    args,parameter_types,parameter_names,result_buffer,adapter = lowering.entry_arguments(entry)
+    args,parameter_types,parameter_names,result_buffer,adapter = lowering.entry_arguments(entry,float_entry=float_entry)
     for item in lowering.initializers:
         lowering.invoke(lowering.functions[item['function']],[])
     result = lowering.invoke(entry,args,copy_byval=False)
@@ -6044,6 +6047,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     lowering.finish_module()
     lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
+    entry_width = bit_width if float_entry else integer_width
     def flatten(value, typ, path=()):
         if isinstance(value,tuple):
             if str(typ)=='void': return
@@ -6054,10 +6058,12 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
         else:
-            integer_width(typ)  # Entry results use integer bitcast wrappers too.
+            entry_width(typ)
             start = len(results)
             for offset in range(0,value.value.width,64): results.append(Value(value.value.bits[offset:offset+64]))
-            if value.value.width>64:
+            if str(typ) in FLOAT_BIT_WIDTHS:
+                adapter.setdefault('float_results',[]).append({'result':start,'path':list(path),'type':str(typ)})
+            elif value.value.width>64:
                 adapter.setdefault('wide_results',[]).append({
                     'type':f'i{value.value.width}','path':list(path),'results':list(range(start,len(results))),
                     'order':'least-significant-first'})
