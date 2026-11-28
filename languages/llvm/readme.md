@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches including class bases and pointers, catch-all, rethrow, and exception-object destruction |
+| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches including class bases, pointers, and member pointers, catch-all, rethrow, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
@@ -3245,15 +3245,24 @@ caught pointer. Rethrow and exception-object destruction use the complete
 object.
 Cleanup landing pads run during propagation when the enclosing calls supply
 a matching handler. Typed catches use `llvm.eh.typeid.for` with RTTI for
-fundamental types, enums, classes, and object and function pointers. A throw
+fundamental types, enums, classes, and object, function, and member pointers. A throw
 may select its type from supported RTTI addresses in the closed module,
 including through a PHI node or a constant table. Class and class-pointer
 handlers match an unambiguous public base through single, multiple, or
 virtual inheritance. Object pointer handlers also allow qualification
-conversions and conversion to appropriately qualified `void*`. Function
-pointer handlers allow dropping `noexcept`. Either kind of pointer handler can
-match a `nullptr_t` exception. Clang's exact pointer reference catches access
-the stored pointer, so assigning through the reference affects a rethrow.
+conversions and conversion to appropriately qualified `void*`. Function and
+member-function pointer handlers allow dropping `noexcept`. A member pointer
+handler preserves the declaring class in RTTI and receives the address of the
+stored representation. Pointer and member-pointer handlers can match a
+`nullptr_t` exception. In that case a member pointer handler reads a static
+null representation with a data-member offset of −1 or a zero member-function
+pointer. Clang's exact pointer and member-pointer reference catches access the
+stored value, so assigning through the reference affects a rethrow. Member
+function dispatch through a pointer encoded as an integer uses the virtual
+pointer model.
+RTTI for pointers involving incomplete classes can be duplicated in linked IR.
+The matcher compares emitted mangled names when the runtime permits name-based
+comparison, while each landing-pad clause retains its own selector.
 The search phase adjusts base pointers before unwinding runs cleanups.
 Virtual-base offsets come from classic Itanium vtables. Clang's
 pointer-encoded vtable offsets use `--pointer-model virtual`. Catch-all,
@@ -3261,8 +3270,7 @@ nested handlers, bare rethrow, and defined `void(ptr)` exception-object
 destructors use the bounded exception runtime. Apple arm64 exception
 destructors can return `this` as `ptr(ptr)`. An exception that escapes the
 module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
-reports `undefined_behavior`. EH filters, member-pointer catches, incomplete
-pointer RTTI, foreign personalities, funclets, relative vtables, and
+reports `undefined_behavior`. EH filters, foreign personalities, funclets, relative vtables, and
 exception-pointer ownership APIs remain outside this profile. Manifests record
 `itanium-cxx` under `exception_handling`, and optional LLVM optimization skips
 exception modules.

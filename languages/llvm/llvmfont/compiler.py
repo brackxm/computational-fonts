@@ -509,10 +509,12 @@ EH_RTTI_VTABLES = {
     '_ZTVN10__cxxabiv117__array_type_infoE':'leaf',
     '_ZTVN10__cxxabiv120__function_type_infoE':'function',
     '_ZTVN10__cxxabiv119__pointer_type_infoE':'pointer',
+    '_ZTVN10__cxxabiv129__pointer_to_member_type_infoE':'member',
 }
 EH_FUNDAMENTAL_TYPES = frozenset(('v','b','c','a','h','w','s','t','i','j','l','m','x','y','n','o',
                                   'f','d','e','Ds','Di','Du','Dn','DF16_'))
 EH_POINTER_CV = 0x07
+EH_POINTER_INCOMPLETE = 0x18
 EH_POINTER_FUNCTION = 0x60
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
@@ -644,6 +646,7 @@ class Lowering:
         self.variadic_frame_stack = []
         self.next_variadic_frame = 1
         triple = module.triple.split('-')
+        self.apple_exception_rtti = triple[1:2]==['apple']
         self.va_list_abi = None
         if module.triple in ('','unknown-unknown-unknown'):
             self.va_list_abi = 'portable'
@@ -718,8 +721,10 @@ class Lowering:
         self.exception_handlers = []
         self.exception_continuations = []
         self.exception_types = {}
+        self.exception_type_names = {}
         self.exception_pointer_types = {}
         self.exception_function_types = set()
+        self.exception_null_members = {}
         self.exception_bases = {}
         self.exception_base_paths = {}
         self.exception_throw_types = set()
@@ -1668,6 +1673,7 @@ class Lowering:
         info = self.globals.get(name)
         suffix = name[4:]
         bases = ()
+        fields = []
         kind = 'leaf'
         pointer = None
         if suffix not in EH_FUNDAMENTAL_TYPES:
@@ -1683,12 +1689,15 @@ class Lowering:
                 const = suffix.startswith('PK')
                 pointee = self.exception_type_id('_ZTI'+suffix[2 if const else 1:],parents+(name,))
                 pointer = ExceptionPointerType(pointee,int(const))
-            elif kind=='pointer' and len(fields)==4 and fields[3].startswith('ptr @'):
+            elif (kind in ('pointer','member') and len(fields)==(5 if kind=='member' else 4) and
+                    all(field.startswith('ptr @') for field in fields[3:])):
                 flags = re.fullmatch(r'i32 ([0-9]+)',fields[2])
-                if not flags or int(flags[1])&~(EH_POINTER_CV|EH_POINTER_FUNCTION):
+                if not flags or int(flags[1])&~(EH_POINTER_CV|EH_POINTER_INCOMPLETE|EH_POINTER_FUNCTION):
                     raise LLVMError(f'unsupported Itanium exception pointer flags: {name}')
                 pointee = self.exception_type_id(self.global_name(fields[3][4:]),parents+(name,))
-                pointer = ExceptionPointerType(pointee,int(flags[1]))
+                context = (self.exception_type_id(self.global_name(fields[4][4:]),parents+(name,))
+                           if kind=='member' else None)
+                pointer = ExceptionPointerType(pointee,int(flags[1]),context)
             elif kind in ('leaf','function') and len(fields)==2:
                 pass
             elif kind=='single' and len(fields)==3:
@@ -1706,9 +1715,29 @@ class Lowering:
         identity = len(self.exception_types)+1
         self.exception_types[name] = identity
         self.exception_bases[identity] = tuple(records)
+        if fields: self.exception_type_names[identity] = self.exception_rtti_name(fields[1])
         if pointer is not None: self.exception_pointer_types[identity] = pointer
         if kind=='function': self.exception_function_types.add(identity)
         return identity
+
+    def exception_rtti_name(self, field):
+        # Use the bytes of the name, since LLVM's linker can rename internal
+        # RTTI records and their name globals independently.
+        reference = re.search(r'@(_ZTS[-a-zA-Z0-9$._]+)',field)
+        if reference is None: return None
+        value = self.globals.get(reference[1])
+        if value is None: return None
+        initializer = re.search(r'\bconstant \[\d+ x i8\] c"([^"]*)"',str(value))
+        if initializer is None: return None
+        encoded = self.llvm_bytes(initializer[1])
+        name,terminator,_ = encoded.partition(b'\0')
+        return name if name and terminator and not name.startswith(b'*') else None
+
+    def same_exception_type(self, left, right, compare_names):
+        if left==right: return True
+        if not compare_names: return False
+        name = self.exception_type_names.get(left)
+        return name is not None and name==self.exception_type_names.get(right)
 
     def exception_rtti_bases(self, fields, name):
         count = re.fullmatch(r'i32 ([0-9]+)',fields[3]) if len(fields)>=4 else None
@@ -1760,26 +1789,38 @@ class Lowering:
 
     def exception_conversion(self, thrown, caught):
         if caught==EH_CATCH_ALL: return ()
-        source = self.exception_pointer_types.get(thrown)
-        target = self.exception_pointer_types.get(caught)
-        if target is None: return self.exception_paths(thrown).get(caught)
+        if caught not in self.exception_pointer_types: return self.exception_paths(thrown).get(caught)
         if thrown==self.exception_types.get('_ZTIDn'): return ()
         outer = True
-        while source is not None and target is not None:
-            if (source.flags & ~target.flags & EH_POINTER_CV or
+        while thrown in self.exception_pointer_types and caught in self.exception_pointer_types:
+            source = self.exception_pointer_types[thrown]
+            target = self.exception_pointer_types[caught]
+            incomplete = bool((source.flags|target.flags)&EH_POINTER_INCOMPLETE)
+            compare_names = incomplete and not self.apple_exception_rtti
+            if self.same_exception_type(thrown,caught,incomplete and (outer or compare_names)): return ()
+            if self.apple_exception_rtti:
+                # libc++abi ignores incomplete flags for an outer conversion,
+                # then uses RTTI identity for the referenced types.
+                retained = EH_POINTER_CV if outer else EH_POINTER_CV|EH_POINTER_INCOMPLETE|EH_POINTER_FUNCTION
+            elif source.flags & ~target.flags & EH_POINTER_FUNCTION:
+                # libsupc++ resets the flags when dropping a function qualifier.
+                retained = 0
+            else:
+                retained = EH_POINTER_CV|EH_POINTER_INCOMPLETE
+            if (not self.same_exception_type(source.context,target.context,compare_names) or
+                    source.flags & ~target.flags & retained or
                     target.flags & ~source.flags & EH_POINTER_FUNCTION):
                 return None
-            if source.pointee==target.pointee: return ()
-            if outer:
+            if self.same_exception_type(source.pointee,target.pointee,compare_names): return ()
+            if outer and target.context is None:
                 if target.pointee==self.exception_types.get('_ZTIv'):
                     return () if source.pointee not in self.exception_function_types else None
                 path = self.exception_paths(source.pointee).get(target.pointee)
                 if path is not None: return path
             # Different nested pointer types require const at all preceding
             # pointer levels. Base and void conversions apply only at the top.
-            if not target.flags&1: return None
-            source = self.exception_pointer_types.get(source.pointee)
-            target = self.exception_pointer_types.get(target.pointee)
+            if not target.flags&1 or (self.apple_exception_rtti and target.context is not None): return None
+            thrown,caught = source.pointee,target.pointee
             outer = False
         return None
 
@@ -5587,7 +5628,11 @@ class Lowering:
 
     def exception_catch_pointer(self, root, thrown, caught, path, active):
         c = self.c
-        if thrown in self.exception_pointer_types:
+        source = self.exception_pointer_types.get(thrown)
+        if source is not None:
+            # Catching a member pointer returns the address of its stored
+            # representation, including when the handler binds a reference.
+            if source.context is not None: return root
             value = self.memory_access(root,self.typed_source('ptr'),active,alignment=8)
             if not path: return value
             adjustable = c.NOT(c.OR(value.poison,self.pointer_is_null(value)))
@@ -5595,8 +5640,19 @@ class Lowering:
             if adjust==0: return value
             base = self.exception_adjustment(value,path,adjust)
             return self.mux(adjustable,base,value)
-        if caught in self.exception_pointer_types:
-            return self.zero(self.typed_source('ptr'))  # A nullptr_t exception.
+        target = self.exception_pointer_types.get(caught)
+        if target is not None:  # A nullptr_t exception.
+            if target.context is None: return self.zero(self.typed_source('ptr'))
+            function = target.pointee in self.exception_function_types
+            if function not in self.exception_null_members:
+                # The native runtimes return a pointer to static null-member
+                # storage. Data offsets use -1; function pointers use zero.
+                null = self.allocate_bytes(16 if function else 8)
+                identity = c.known(null.object)
+                if not function: self.memory[identity] = [Scalar(c.const(255,8))]*8
+                self.readonly.add(identity)
+                self.exception_null_members[function] = null
+            return self.exception_null_members[function]
         return self.exception_adjustment(root,path,active) if path else root
 
     def prepare_exception_catch(self, pointer, active):
@@ -7343,6 +7399,7 @@ class ExceptionBase:
 class ExceptionPointerType:
     pointee: int
     flags: int
+    context: int | None = None
 
 
 @dataclass

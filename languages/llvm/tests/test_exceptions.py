@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_bits_hints import bitcode
 from test_llvm import ExecutionBoundExceeded, Limits, WasmTrap, font
@@ -214,6 +215,131 @@ extern "C" int catch_null_function_pointer(int which,int unused) {
 }
 '''
 
+MEMBER_POINTER_PROGRAM = r'''
+struct MemberOwner {
+    int first, second;
+    int plain() noexcept { return first; }
+    virtual int method() noexcept { return second; }
+};
+struct MemberPrefix { virtual int spare() noexcept { return 101; } int prefix; };
+struct MemberDerived : MemberPrefix, MemberOwner {
+    int method() noexcept override { return second+17; }
+};
+
+extern "C" int catch_data_member(int which,int x) {
+    MemberOwner value;
+    value.first=x;
+    value.second=x+4;
+    using Member = int MemberOwner::*;
+    try {
+        if (which==0) throw &MemberOwner::first;
+        if (which==1) throw static_cast<const int MemberOwner::*>(&MemberOwner::second);
+        if (which==2) throw nullptr;
+        if (which==3) throw static_cast<int MemberDerived::*>(&MemberOwner::first);
+        throw static_cast<Member>(nullptr);
+    } catch (Member const& member) { return member ? value.*member : -30; }
+      catch (const int MemberOwner::* member) { return member ? value.*member : -31; }
+      catch (...) { return -32; }
+}
+
+extern "C" int catch_function_member(int which,int x) {
+    MemberOwner value;
+    value.first=x;
+    value.second=x+4;
+    using Method = int (MemberOwner::*)();
+    using Noexcept = int (MemberOwner::*)() noexcept;
+    Noexcept selected = which==0 ? &MemberOwner::plain : which==1 ? &MemberOwner::method : nullptr;
+    try {
+        if (which==2) throw nullptr;
+        throw selected;
+    } catch (Method method) { return method ? (value.*method)() : -33; }
+}
+
+extern "C" int catch_adjusted_member_function(int which,int x) {
+    // The extra storage satisfies the call site's dereferenceable attribute
+    // when the member function adjusts this to the secondary base.
+    struct Arena { MemberDerived object; int padding[8]; } arena;
+    auto &value=arena.object;
+    value.first=x;
+    value.second=x+4;
+    using Method = int (MemberDerived::*)() noexcept;
+    Method selected = which ? static_cast<Method>(&MemberOwner::method) : static_cast<Method>(&MemberOwner::plain);
+    try { throw selected; }
+    catch (Method method) { return (value.*method)(); }
+}
+
+extern "C" int rethrow_member_reference(int which,int x) {
+    MemberOwner value;
+    value.first=x;
+    value.second=x+4;
+    using Member = int MemberOwner::*;
+    try {
+        try { throw &MemberOwner::first; }
+        catch (Member& member) { member = which ? nullptr : &MemberOwner::second; throw; }
+    } catch (const int MemberOwner::* member) { return member ? value.*member : -35; }
+}
+
+extern "C" int catch_nested_member_pointer(int which,int x) {
+    MemberOwner value;
+    value.first=x;
+    value.second=x+7;
+    using Member = int MemberOwner::*;
+    Member member = which ? &MemberOwner::second : &MemberOwner::first;
+    try { throw &member; }
+    catch (const int MemberOwner::**) { return -36; }
+    catch (const int MemberOwner::* const* pointer) { return value.*(*pointer); }
+    catch (...) { return -37; }
+}
+'''
+
+INCOMPLETE_RTTI_PROGRAM = (r'''
+struct Forward;
+struct Other;
+extern "C" void throw_complete(int);
+extern "C" void throw_incomplete(int which) {
+    if (which==0) throw static_cast<Forward**>(nullptr);
+    if (which==1) throw static_cast<int Forward::*>(nullptr);
+    if (which==2) throw static_cast<Forward***>(nullptr);
+    if (which==3) throw static_cast<int (Forward::*)() noexcept>(nullptr);
+    throw static_cast<Other**>(nullptr);
+}
+extern "C" int catch_incomplete_rtti(int which) {
+    try { throw_complete(which); }
+    catch (const Forward* const*) { return 101; }
+    catch (const int Forward::*member) { return member ? 102 : 104; }
+    catch (Forward***) { return 103; }
+    catch (...) { return 199; }
+    return 0;
+}
+''', r'''
+struct Forward { int member; };
+extern "C" void throw_incomplete(int);
+extern "C" void throw_complete(int which) {
+    if (which==0) throw static_cast<Forward**>(nullptr);
+    if (which==1) throw &Forward::member;
+    if (which==2) throw static_cast<Forward***>(nullptr);
+    throw 41;
+}
+extern "C" int catch_complete_rtti(int which) {
+    try { throw_incomplete(which); }
+    catch (Forward** pointer) { return pointer ? 1 : 201; }
+    catch (int Forward::*member) { return member ? 2 : 202; }
+    catch (const Forward* const* const*) { return 203; }
+    catch (int (Forward::*method)()) { return method ? 3 : 204; }
+    catch (...) { return 299; }
+    return 0;
+}
+''')
+
+
+def native_exception_library(directory, options):
+    library = directory/'reference.so'
+    compiler = shutil.which('clang++')
+    runtime = [] if compiler else ['-lc++' if sys.platform=='darwin' else '-lstdc++']
+    subprocess.run([compiler or 'clang',*options,'-shared','-fPIC',*runtime,'-o',str(library)],
+                   capture_output=True,check=True)
+    return ctypes.CDLL(str(library))
+
 
 @pytest.fixture(scope='module', params=[(0, False, 'opaque'), (1, True, 'virtual')])
 def clang_exceptions(request, tmp_path_factory):
@@ -222,14 +348,32 @@ def clang_exceptions(request, tmp_path_factory):
     level,binary,pointer_model = request.param
     directory = tmp_path_factory.mktemp('itanium-exceptions')
     source = directory/'exceptions.cc'
-    source.write_text(PROGRAM+INHERITANCE_PROGRAM+POINTER_PROGRAM)
+    source.write_text(PROGRAM+INHERITANCE_PROGRAM+POINTER_PROGRAM+MEMBER_POINTER_PROGRAM)
     options = [f'-O{level}', '-std=c++17', '-fexceptions', str(source)]
     ir = subprocess.run([compiler,*options,'-S','-emit-llvm','-o','-'],text=True,capture_output=True,check=True).stdout
-    library = directory/'reference.so'
-    linker = shutil.which('clang++')
-    runtime = [] if linker else ['-lc++' if sys.platform=='darwin' else '-lstdc++']
-    subprocess.run([linker or compiler,*options,'-shared','-fPIC',*runtime,'-o',str(library)],capture_output=True,check=True)
-    return bitcode(ir) if binary else ir,pointer_model,ctypes.CDLL(str(library))
+    return bitcode(ir) if binary else ir,pointer_model,native_exception_library(directory,options)
+
+
+@pytest.fixture(scope='module')
+def linked_incomplete_rtti(tmp_path_factory):
+    compiler = shutil.which('clang')
+    if not compiler: pytest.skip('Clang unavailable')
+    directory = tmp_path_factory.mktemp('incomplete-exception-rtti')
+    options = ['-O1','-std=c++17','-fexceptions']
+    paths,sources = [],[]
+    for index,text in enumerate(INCOMPLETE_RTTI_PROGRAM):
+        path = directory/f'exception-{index}.cc'
+        path.write_text(text)
+        paths.append(str(path))
+        sources.append(subprocess.run([compiler,*options,str(path),'-S','-emit-llvm','-o','-'],
+                                      text=True,capture_output=True,check=True).stdout)
+    with (llvm.create_context() as ctx,
+          llvm.parse_assembly(sources[0],context=ctx) as incomplete,
+          llvm.parse_assembly(sources[1],context=ctx) as complete):
+        incomplete.link_in(complete,preserve=True)
+        incomplete.verify()
+        binary = incomplete.as_bitcode()
+    return binary,native_exception_library(directory,options+paths)
 
 
 @pytest.mark.parametrize('name', ['compute','rethrow'])
@@ -287,6 +431,35 @@ def test_clang_pointer_exception_catches_match_native(clang_exceptions, name, tm
                             max_heap_alloc_bytes=128,max_gates=32000)) as machine:
         for which,value in ((0,-22),(1,11),(2,73),(3,-19),(0,57)):
             assert machine.invoke(which,value&0xffffffff) == native(which,value), (name,which,value)
+
+
+@pytest.mark.parametrize('name', [
+    'catch_data_member','catch_function_member','catch_adjusted_member_function',
+    'rethrow_member_reference','catch_nested_member_pointer',
+])
+def test_clang_member_pointer_catches_match_native(clang_exceptions, name, tmp_path):
+    ir,pointer_model,library = clang_exceptions
+    if name in ('catch_function_member','catch_adjusted_member_function'): pointer_model = 'virtual'
+    native = getattr(library,name)
+    native.argtypes = [ctypes.c_int32,ctypes.c_int32]
+    native.restype = ctypes.c_uint32
+    with font(tmp_path,ir,function=name,pointer_model=pointer_model,
+              limits=Limits(max_steps=64,max_call_depth=8,max_memory_bytes=1024,
+                            max_heap_alloc_bytes=128,max_gates=32000)) as machine:
+        for which,value in ((0,-22),(1,11),(2,73),(3,-19),(4,57)):
+            assert machine.invoke(which,value&0xffffffff) == native(which,value), (name,which,value)
+
+
+@pytest.mark.parametrize('name', ['catch_incomplete_rtti','catch_complete_rtti'])
+def test_linked_incomplete_rtti_matches_native(linked_incomplete_rtti, name, tmp_path):
+    ir,library = linked_incomplete_rtti
+    native = getattr(library,name)
+    native.argtypes = [ctypes.c_int32]
+    native.restype = ctypes.c_uint32
+    with font(tmp_path,ir,function=name,pointer_model='virtual',
+              limits=Limits(max_steps=64,max_call_depth=8,max_memory_bytes=1024)) as machine:
+        for which in range(5):
+            assert machine.invoke(which) == native(which), (name,which)
 
 
 def test_virtual_pointer_catch_adjusts_before_unwind_cleanup(tmp_path):
