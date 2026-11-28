@@ -278,6 +278,7 @@ FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIO
 SYSV_GP_LIMIT = 48
 SYSV_SSE_LIMIT = 176
 SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
+WIN64_VA_SLOT_SIZE = 8
 
 
 def vp_memory_parts(name):
@@ -600,9 +601,15 @@ class Lowering:
         self.variadic_frame_stack = []
         self.next_variadic_frame = 1
         triple = module.triple.split('-')
-        self.sysv_va_list = (triple[0]=='x86_64' and 'linux' in triple
-                             and not any('x32' in part for part in triple))
-        self.sysv_va_start_functions = set()
+        self.va_list_abi = None
+        if module.triple in ('','unknown-unknown-unknown'):
+            self.va_list_abi = 'portable'
+        elif triple[0]=='x86_64':
+            if 'linux' in triple and not any('x32' in part for part in triple):
+                self.va_list_abi = 'sysv'
+            elif 'windows' in triple:
+                self.va_list_abi = 'win64'
+        self.abi_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
         self.block_ids = {}
@@ -1051,7 +1058,7 @@ class Lowering:
     def check_va_list(self, pointer):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if not self.sysv_va_list and self.module.triple not in ('','unknown-unknown-unknown'):
+        if self.va_list_abi is None:
             raise LLVMError('target-specific va_list layouts are unsupported')
         self.variadic_ir_used = True
 
@@ -1659,7 +1666,8 @@ class Lowering:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg':
                     self.check_va_list(operands[0])
-                    if self.sysv_va_list: self.sysv_argument_class(inst.type)
+                    if self.va_list_abi=='sysv': self.sysv_argument_class(inst.type)
+                    elif self.va_list_abi=='win64': self.win64_argument_layout(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -1700,7 +1708,7 @@ class Lowering:
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
-                            if abi and (not self.sysv_va_list or abi[0]!='byval'):
+                            if abi and (self.va_list_abi!='sysv' or abi[0]!='byval'):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -1738,7 +1746,7 @@ class Lowering:
                             if callee.name=='llvm.va_start.p0':
                                 if not function.global_value_type.is_function_vararg:
                                     raise LLVMError('va_start requires a variadic function')
-                                if self.sysv_va_list: self.sysv_va_start_functions.add(key)
+                                if self.va_list_abi!='portable': self.abi_va_start_functions.add(key)
                         if kind=='terminate':
                             self.terminators_used.add(callee_name)
                             if callee_name=='llvm.ubsantrap':
@@ -5853,8 +5861,64 @@ class Lowering:
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result
 
+    def win64_argument_layout(self, typ):
+        if typ.is_vector:
+            self.validate_memory_type(typ)
+            if typ.element_count==1:
+                return self.win64_argument_layout(vector_elements(typ)[0])
+            # LLVM's Win64 calling convention passes multi-lane vectors by reference.
+            return WIN64_VA_SLOT_SIZE,True
+        if typ.is_struct or typ.is_array:
+            raise LLVMError(f'Windows x64 variadic argument requires an ABI-lowered type: {typ}')
+        size = self.store_size(typ)
+        # Raw LLVM integers wider than 64 bits occupy consecutive slots.
+        return (size+WIN64_VA_SLOT_SIZE-1)&-WIN64_VA_SLOT_SIZE,False
+
+    def win64_argument_area(self, args, types, active, owned):
+        """Each unnamed argument has an eight-byte home or stack slot."""
+        c = self.c
+        layouts = [self.win64_argument_layout(typ) for typ in types]
+        area = self.allocate_bytes(max(1,sum(size for size,_ in layouts)),active)
+        owned.append(c.known(area.object))
+        pointer_type = self.typed_source('ptr')
+        offset = 0
+        for typ,value,(size,indirect) in zip(types,args,layouts):
+            slot = Pointer(area.object,c.const(offset,64))
+            if indirect:
+                copy = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+                owned.append(c.known(copy.object))
+                self.memory_access(copy,typ,active,value)
+                typ,value = pointer_type,copy
+            self.memory_access(slot,typ,active,value)
+            offset += size
+        return area
+
+    def win64_va_list_intrinsic(self, name, args, active):
+        if name=='llvm.va_end.p0': return ()
+        pointer_type = self.typed_source('ptr')
+        if name=='llvm.va_start.p0':
+            cursor = self.variadic_frames[self.variadic_frame_stack[-1]]
+        else:
+            cursor = self.memory_access(args[1],pointer_type,active,alignment=WIN64_VA_SLOT_SIZE)
+        return self.memory_access(args[0],pointer_type,active,cursor,alignment=WIN64_VA_SLOT_SIZE)
+
+    def win64_va_arg(self, pointer, typ, active):
+        c = self.c
+        pointer_type = self.typed_source('ptr')
+        cursor = self.memory_access(pointer,pointer_type,active,alignment=WIN64_VA_SLOT_SIZE)
+        size,indirect = self.win64_argument_layout(typ)
+        next_offset = c.add(cursor.offset,c.const(size,64))
+        advanced = Pointer(cursor.object,next_offset,cursor.poison,cursor.origins)
+        argument = cursor
+        if indirect:
+            argument = self.memory_access(cursor,pointer_type,active,alignment=WIN64_VA_SLOT_SIZE)
+        result = self.memory_access(argument,typ,active)
+        self.memory_access(pointer,pointer_type,active,advanced,alignment=WIN64_VA_SLOT_SIZE)
+        return result
+
     def va_list_intrinsic(self, name, args, active):
-        if self.sysv_va_list: return self.sysv_va_list_intrinsic(name,args,active)
+        if self.va_list_abi=='sysv': return self.sysv_va_list_intrinsic(name,args,active)
+        if self.va_list_abi=='win64': return self.win64_va_list_intrinsic(name,args,active)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
         c = self.c
@@ -5878,7 +5942,8 @@ class Lowering:
         return self.memory_access(destination,storage_type,active,cursor,alignment=8)
 
     def va_arg(self, pointer, typ, active):
-        if self.sysv_va_list: return self.sysv_va_arg(pointer,typ,active)
+        if self.va_list_abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
+        if self.va_list_abi=='win64': return self.win64_va_arg(pointer,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6241,11 +6306,14 @@ class Lowering:
             variadic_frame = self.next_variadic_frame
             self.next_variadic_frame += 1
             fixed_count = len(self.function_signature(function)[1])
-            if self.sysv_va_list:
-                if self.symbol_key(function) in self.sysv_va_start_functions:
+            if self.symbol_key(function) in self.abi_va_start_functions:
+                if self.va_list_abi=='sysv':
                     self.variadic_frames[variadic_frame] = self.sysv_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
-            else:
+                else:
+                    self.variadic_frames[variadic_frame] = self.win64_argument_area(
+                        args[fixed_count:],variadic_types,active,owned)
+            elif self.va_list_abi=='portable':
                 self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
         self.variadic_frame_stack.append(variadic_frame)
         allocations = {}

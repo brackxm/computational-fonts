@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR and Linux x86-64 System V |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, and Windows x64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1353,7 +1353,7 @@ zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
 external variadic calls and platform `va_list` layouts outside Linux x86-64
-System V, calling conventions
+System V and Windows x64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
@@ -1963,6 +1963,16 @@ ordinary loads and stores can read and advance this list, and
 count toward `max_memory_bytes`. Clang IR using `llvm.ptrmask` to align a
 wide stack argument requires `--pointer-model virtual`.
 [System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex)
+
+Windows x64 modules use a pointer cursor over consecutive eight-byte slots
+for the default C calling convention. Clang's lowered integer, floating,
+and pointer arguments occupy their home or stack slots. Raw wider LLVM
+integers occupy consecutive slots. Single-lane LLVM vectors use the scalar's
+layout, and multi-lane vectors use slots pointing to copies. Clang lowers C
+aggregates to integers or pointers before the call. `llvm.va_copy` copies the
+cursor, so each list advances independently.
+The slot area and vector copies count toward `max_memory_bytes` and remain
+live through the variadic call. [Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#varargs)
 
 The compiler lowers variadic modules directly from verified IR and records
 `variadic-calls` when it skips optional optimization.
