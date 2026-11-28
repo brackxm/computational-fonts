@@ -360,7 +360,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign)\.v[1-9][0-9]*f16',name):
+    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign|fcmp|is\.fpclass|select|merge)\.v[1-9][0-9]*f16',name):
         return 'vp_float'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
     if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
@@ -4083,7 +4083,8 @@ class Lowering:
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError(f'strictfp {operation} is unsupported')
             if op in ('fcmp','sqrt'):
-                self.float_arithmetic_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)
+                self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
+                    function,operands[0].type,operation,allow_half=op=='fcmp')
             elif op in FLOAT_PRECISION_CASTS:
                 expected_widths = ('f32','f64') if op=='fpext' else ('f64','f32')
                 if (element,target)!=expected_widths:

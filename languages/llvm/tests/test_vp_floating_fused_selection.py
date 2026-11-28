@@ -23,7 +23,8 @@ EXAMPLE = HERE / 'examples/vp-floating-fused-selection.ll'
 
 def vector_ir(op, width, lanes, *, native=False, attributes=''):
     ints = f'<{lanes} x i{width}>'
-    floats = f'<{lanes} x {"float" if width == 32 else "double"}>'
+    typ = {16: 'half', 32: 'float', 64: 'double'}[width]
+    floats = f'<{lanes} x {typ}>'
     mask, lengths = f'<{lanes} x i1>', f'<{lanes} x i32>'
     selection = op in SELECTION
     operands = ('a', 'b', 'c') if op in FUSED else ('a', 'b')
@@ -68,11 +69,12 @@ define {ints} @compute({inputs}, {mask} %mask, i32 %evl) {attributes} {{
 }}'''
 
 
-@pytest.mark.parametrize('op', FUSED + ('copysign',) + SELECTION)
-@pytest.mark.parametrize('width', [32, 64])
-def test_vp_fused_and_selection_match_native(op, width, tmp_path):
+@pytest.mark.parametrize('op,width,binary', [
+    *((op, width, width == 64) for op in FUSED + ('copysign',) + SELECTION for width in (32, 64)),
+    *((op, 16, binary) for op in SELECTION for binary in (False, True)),
+])
+def test_vp_fused_and_selection_match_native(op, width, binary, tmp_path):
     lanes = 1 if op in FUSED and width == 64 else 2
-    binary = width == 64
     source = vector_ir(op, width, lanes)
     source = bitcode(source) if binary else source
     bits = payloads(width)
@@ -112,6 +114,13 @@ def test_vp_bit_operations_preserve_payload_through_denormal_attributes(op, expe
     assert evaluate(program, args) == (expected, set())
 
 
+@pytest.mark.parametrize('op', SELECTION)
+def test_vp_half_selection_preserves_payload_through_denormal_attributes(op, tmp_path):
+    attributes = '"denormal-fp-math"="positive-zero" "denormal-fp-math-f32"="ieee"'
+    with font(tmp_path, bitcode(vector_ir(op, 16, 2, attributes=attributes))) as machine:
+        assert machine.invoke(1, 0xFC01, 0x8000, 0, 1, 1, 2) == (1, 0xFC01)
+
+
 @pytest.mark.parametrize('op', FUSED)
 def test_vp_fused_arithmetic_applies_static_denormal_mode(op):
     attributes = '"denormal-fp-math-f32"="ieee,preserve-sign"'
@@ -121,22 +130,24 @@ def test_vp_fused_arithmetic_applies_static_denormal_mode(op):
 
 
 @pytest.mark.parametrize('op', SELECTION)
-def test_vp_selection_ignores_tail_condition_and_preserves_fallback_poison(op, tmp_path):
-    name = f'@llvm.vp.{op}.v2f32'
-    source = f'''declare <2 x float> {name}(<2 x i1>, <2 x float>, <2 x float>, i32)
-define i32 @compute(i1 %lane, i1 %pick, i1 %poison_fallback, i32 %evl) {{
+@pytest.mark.parametrize('width,typ,one', [(16, 'half', 0x3C00), (32, 'float', 0x3F800000)])
+def test_vp_selection_ignores_tail_condition_and_preserves_fallback_poison(op, width, typ, one, tmp_path):
+    name = f'@llvm.vp.{op}.v2f{width}'
+    floats = f'<2 x {typ}>'
+    source = f'''declare {floats} {name}(<2 x i1>, {floats}, {floats}, i32)
+define i{width} @compute(i1 %lane, i1 %pick, i1 %poison_fallback, i32 %evl) {{
   %condition = insertelement <2 x i1> poison, i1 %pick, i32 0
-  %fallback = select i1 %poison_fallback, float poison, float -0.0
-  %second = insertelement <2 x float> poison, float %fallback, i32 1
-  %value = call <2 x float> {name}(<2 x i1> %condition, <2 x float> <float 1.0, float poison>,
-                                   <2 x float> %second, i32 %evl)
-  %selected = extractelement <2 x float> %value, i1 %lane
-  %bits = bitcast float %selected to i32
-  ret i32 %bits
+  %fallback = select i1 %poison_fallback, {typ} poison, {typ} -0.0
+  %second = insertelement {floats} poison, {typ} %fallback, i32 1
+  %value = call {floats} {name}(<2 x i1> %condition, {floats} <{typ} 1.0, {typ} poison>,
+                                {floats} %second, i32 %evl)
+  %selected = extractelement {floats} %value, i1 %lane
+  %bits = bitcast {typ} %selected to i{width}
+  ret i{width} %bits
 }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0, 1, 0, 1) == 0x3f800000
-        assert machine.invoke(1, 1, 0, 1) == (0x80000000 if op == 'merge' else 0)
+        assert machine.invoke(0, 1, 0, 1) == one
+        assert machine.invoke(1, 1, 0, 1) == ((1 << (width - 1)) if op == 'merge' else 0)
         for args in ((0, 0, 0, 1), (1, 1, 0, 2)):
             with pytest.raises(WasmTrap, match='poison_result'):
                 machine.invoke(*args)
@@ -147,6 +158,42 @@ define i32 @compute(i1 %lane, i1 %pick, i1 %poison_fallback, i32 %evl) {{
             assert machine.invoke(1, 1, 1, 1) == 0
         with pytest.raises(WasmTrap, match='unsupported_vp_pivot' if op == 'merge' else 'undefined_behavior'):
             machine.invoke(0, 1, 0, 3)
+
+
+@pytest.mark.parametrize('op', SELECTION)
+def test_vp_half_selection_retains_only_selected_pointer_origins(op, tmp_path):
+    name = f'@llvm.vp.{op}.v2f16'
+    source = f'''declare <2 x half> {name}(<2 x i1>, <2 x half>, <2 x half>, i32)
+define i32 @compute(i32 %data, i1 %pick, i1 %lane, i32 %evl) {{
+  %target = alloca i32
+  store i32 %data, ptr %target
+  %address = ptrtoint ptr %target to i64
+  %high = lshr i64 %address, 32
+  %id = trunc i64 %high to i16
+  %materialized = bitcast i16 %id to half
+  %yes = insertelement <2 x half> <half poison, half 0xH0001>, half %materialized, i32 0
+  %no = insertelement <2 x half> <half 0xH0001, half poison>, half %materialized, i32 1
+  %condition = insertelement <2 x i1> <i1 poison, i1 true>, i1 %pick, i32 0
+  %result = call <2 x half> {name}(<2 x i1> %condition, <2 x half> %yes, <2 x half> %no, i32 %evl)
+  %selected = extractelement <2 x half> %result, i1 %lane
+  %bits = bitcast half %selected to i16
+  %restored_high = zext i16 %bits to i64
+  %restored_address = shl i64 %restored_high, 32
+  %ptr = inttoptr i64 %restored_address to ptr
+  %loaded = load i32, ptr %ptr
+  ret i32 %loaded
+}}'''
+    with font(tmp_path, bitcode(source), pointer_model='virtual') as machine:
+        assert machine.invoke(109, 1, 0, 2) == 109
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(109, 0, 0, 2)
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(109, 1, 1, 2)
+        if op == 'merge':
+            assert machine.invoke(109, 1, 1, 1) == 109
+        else:
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(109, 1, 1, 1)
 
 
 @pytest.mark.parametrize('op,expected', [('fma', 0x40e00000), ('fmuladd', 0x40e00000), ('copysign', 0x40000000)])
