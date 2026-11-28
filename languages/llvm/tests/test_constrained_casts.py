@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Constrained floating-point conversions through integer registers."""
 
+import random
+
 import pytest
 
 from test_bits_hints import bitcode
 from test_directed_fptrunc import MODES, cases, reference
 from test_floating_integer import FLOATS, float_bits
-from test_llvm import LLVMError, WasmTrap, compile_ir, font
+from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
 from test_masked_memory import encode
 from test_vectors import native_vector
 
@@ -88,6 +90,71 @@ def test_constrained_integer_to_float_against_native(op, ints, floats, lanes, tm
             assert machine.invoke(*args) == native(*args)
 
 
+def integer_to_float_reference(value, width, mode):
+    precision = {32: 24, 64: 53}[width]
+    magnitude = abs(value)
+    step = 1 << max(0, magnitude.bit_length() - precision)
+    retained, discarded = divmod(magnitude, step)
+    if mode in ('tonearest', 'tonearestaway'):
+        midpoint = 2 * discarded - step
+        increment = midpoint > 0 or (midpoint == 0 and (mode == 'tonearestaway' or retained % 2))
+    else:
+        increment = bool(discarded) and mode == ('downward' if value < 0 else 'upward')
+    # Round in the integer domain first, so the host's final packing receives
+    # an exactly representable value or a power of two beyond the float range.
+    rounded = (retained + increment) * step
+    return float_bits(float(-rounded if value < 0 else rounded), width)
+
+
+@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('op', ['sitofp', 'uitofp'])
+@pytest.mark.parametrize('floats', [32, 64])
+@pytest.mark.parametrize('ints,lanes', [(1, 0), (27, 3), (65, 3), (128, 0), (128, 2)])
+def test_constrained_integer_to_float_rounding_modes(mode, op, ints, floats, lanes):
+    source = cast_ir(op, ints, floats, lanes=lanes, rounding=mode)
+    program = compile_ir(bitcode(source) if lanes else source, optimize=True)
+    signed = op == 'sitofp'
+    limit = 1 << (ints - signed)
+    minimum = -limit if signed else 0
+    mask = (1 << ints) - 1
+    precision = {32: 24, 64: 53}[floats]
+    values = {minimum, minimum + 1, 0, 1, limit - 1}
+    for exponent in {precision, precision + 1, ints - 1, ints - 2}:
+        if exponent < precision:
+            continue
+        step = 1 << (exponent - precision + 1)
+        for midpoint in (2**exponent + step // 2, 2**exponent + 3 * step // 2,
+                         2**(exponent + 1) - step // 2):
+            for adjacent in range(midpoint - 1, midpoint + 2):
+                values.update((adjacent, -adjacent))
+    rng = random.Random(741)
+    values.update(rng.randrange(minimum, limit) for _ in range(20))
+    values = sorted(value for value in values if minimum <= value < limit)
+    group_size = lanes or 1
+    for start in range(0, len(values), group_size):
+        group = [values[(start + lane) % len(values)] for lane in range(group_size)]
+        args = encode([value & mask for value in group], ints)
+        expected = tuple(integer_to_float_reference(value, floats, mode) for value in group)
+        actual, traps = evaluate(program, args)
+        assert (actual, traps) == (expected, set()), (op, ints, floats, mode, group)
+
+
+def test_directed_integer_to_float_poison_is_lane_local(tmp_path):
+    source = '''declare <2 x float> @llvm.experimental.constrained.uitofp.v2f32.v2i32(<2 x i32>, metadata, metadata)
+    define i32 @compute(i1 %lane) strictfp {
+        %values = call <2 x float> @llvm.experimental.constrained.uitofp.v2f32.v2i32(
+            <2 x i32> <i32 16777217, i32 poison>,
+            metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+        %value = extractelement <2 x float> %values, i1 %lane
+        %bits = bitcast float %value to i32
+        ret i32 %bits
+    }'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0) == 0x4b800001
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
 @pytest.mark.parametrize('op', ['fptosi', 'fptoui'])
 @pytest.mark.parametrize('ints,floats', [(1, 32), (17, 64), (128, 32), (128, 64)])
 def test_constrained_float_to_integer_range_after_truncation(op, ints, floats, tmp_path):
@@ -125,7 +192,8 @@ def test_constrained_integer_conversion_poison_is_lane_local(tmp_path):
                 machine.invoke(lane)
 
 
-def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(tmp_path):
+@pytest.mark.parametrize('mode', MODES)
+def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(mode, tmp_path):
     source = '''declare double @llvm.experimental.constrained.uitofp.f64.i64(i64, metadata, metadata)
     declare float @llvm.experimental.constrained.fptrunc.f32.f64(double, metadata, metadata)
     declare i64 @llvm.experimental.constrained.fptoui.i64.f32(float, metadata)
@@ -145,7 +213,7 @@ def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(tmp_path):
         %result = load i32, ptr %ptr
         ret i32 %result
     }'''
-    with font(tmp_path, source, pointer_model='virtual') as machine:
+    with font(tmp_path, source.replace('round.tonearest', f'round.{mode}'), pointer_model='virtual') as machine:
         assert machine.invoke(42) == 42
 
 
@@ -161,8 +229,8 @@ def test_constrained_narrowing_uses_source_input_and_result_output_denormal_mode
 
 @pytest.mark.parametrize('op,options,message', [
     ('fptrunc', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
-    ('sitofp', {'rounding': 'upward'}, 'requires round.tonearest'),
-    ('uitofp', {'rounding': 'dynamic'}, 'requires round.tonearest'),
+    ('sitofp', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
+    ('uitofp', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
     ('fptrunc', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ('fptosi', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ('fptoui', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),

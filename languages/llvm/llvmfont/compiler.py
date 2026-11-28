@@ -2317,8 +2317,8 @@ class Lowering:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
             self.fptrunc_round_modes[inst] = rounding[1]
         else:
-            if rounding_required and str(operands[1])!='!"round.tonearest"':
-                raise LLVMError(f'constrained {op} requires round.tonearest')
+            if rounding_required:
+                self.check_static_float_rounding(inst,operands[1],f'constrained {op}')
             # Integer inputs cannot produce subnormals, and subnormal floating
             # inputs always truncate to zero in the integer format.
             self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_strictfp=True)
@@ -3144,18 +3144,18 @@ class Lowering:
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def integer_float_cast(self, op, data, typ, *, nneg=False):
+    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest'):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         if op in ('sitofp','uitofp'):
             def convert(lane):
-                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg)
+                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding)
         else:
             def convert(lane):
                 return self.float_to_integer(lane,width,signed=op=='fptosi')
         return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
 
-    def integer_to_float(self, data, width, *, signed, nneg):
+    def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest'):
         c = self.c
         source = data.value
         sign = source.bits[-1] if signed else 0
@@ -3173,7 +3173,9 @@ class Lowering:
             fraction = normalized.bits[discarded:-1]
             guard = normalized.bits[discarded-1]
             sticky = c.nonzero(Value(normalized.bits[:discarded-1]))
-            increment = c.AND(guard,c.OR(sticky,fraction[0]))
+            significand = Value((sticky,guard)+normalized.bits[discarded:])
+            away = self.floating_round_away(rounding,sign)
+            increment = self.floating_round_increment(significand,rounding,away)
         else:
             fraction = (0,)*(-discarded)+normalized.bits[:-1]
             increment = 0
@@ -5532,7 +5534,8 @@ class Lowering:
                         result = self.floating_convert(args[0],self.float_conversion_modes[inst],
                                                        rounding=self.fptrunc_round_modes[inst])
                     else:
-                        result = self.integer_float_cast(operation,args[0],inst.type)
+                        rounding = self.float_rounding_modes.get(inst,'tonearest')
+                        result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes)
