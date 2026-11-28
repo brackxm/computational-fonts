@@ -422,6 +422,9 @@ BYTE_LIBRARY = {
     'strncmp': ('i32',('ptr','ptr','i64')),
     'strchr': ('ptr',('ptr','i32')),
     'strrchr': ('ptr',('ptr','i32')),
+    'strspn': ('i64',('ptr','ptr')),
+    'strcspn': ('i64',('ptr','ptr')),
+    'strpbrk': ('ptr',('ptr','ptr')),
     'strcpy': ('ptr',('ptr','ptr')),
     'stpcpy': ('ptr',('ptr','ptr')),
     'strncpy': ('ptr',('ptr','ptr','i64')),
@@ -4718,6 +4721,8 @@ class Lowering:
             result = dest
         elif name in ('strcpy','stpcpy','strncpy','stpncpy','strcat','strncat'):
             result = self.copy_string(name,args,active)
+        elif name in ('strspn','strcspn','strpbrk'):
+            result = self.scan_string_set(name,args,active)
         else:
             result = self.scan_bytes(name,args,active)
         header = self.function_header(function)
@@ -4781,6 +4786,54 @@ class Lowering:
         # available; never silently truncate the library operation.
         exhausted = c.lt(c.const(count,64),length.value) if bounded else 1
         self.flag('trap.invalid_memory',c.AND(running,exhausted),active)
+        return result
+
+    def scan_string_set(self, name, args, active):
+        c = self.c
+        source,members = args
+        search = name=='strpbrk'
+        byte_type = self.typed_source('i8')
+        capacity = max((len(cells) for cells in self.memory.values()),default=0)
+
+        def scan_capacity(base):
+            identity = c.known(base.object)
+            size = capacity if identity is None else len(self.memory.get(identity,()))
+            return max(0,size-(c.known(base.offset) or 0))
+
+        def read_byte(base, index, enabled, cost):
+            self.lowered += cost
+            if self.lowered > self.limits.max_lowered_instructions:
+                raise ResourceLimit('max_lowered_instructions exceeded')
+            pointer = Pointer(base.object,c.add(base.offset,c.const(index,64)),base.poison,base.origins)
+            byte = self.memory_access(pointer,byte_type,enabled)
+            self.flag('trap.unsupported_poison_bytes',byte.poison,enabled)
+            return pointer,byte.value
+
+        # Each entry's guard excludes the terminator and any bytes after it.
+        entries = []
+        running = active
+        for i in range(scan_capacity(members)):
+            if running==0: break
+            _,value = read_byte(members,i,running,1)
+            running = c.AND(running,c.nonzero(value))
+            if running!=0: entries.append((running,value))
+        self.flag('trap.invalid_memory',running,active)
+
+        running = active
+        result = self.zero(self.typed_source('ptr' if search else 'i64'))
+        for i in range(scan_capacity(source)):
+            if running==0: break
+            pointer,value = read_byte(source,i,running,1+len(entries))
+            matches = 0
+            for present,member in entries:
+                matches = c.OR(matches,c.AND(present,c.eq(value,member)))
+            if search:
+                result = self.mux(c.AND(running,matches),pointer,result)
+            keep_scanning = matches if name=='strspn' else c.NOT(matches)
+            running = c.AND(running,c.AND(c.nonzero(value),keep_scanning))
+            if not search:
+                result = self.mux(running,Scalar(c.const(i+1,64)),result)
+        self.flag('trap.invalid_memory',running,active)
         return result
 
     def copy_string(self, name, args, active, *, bound=None):
