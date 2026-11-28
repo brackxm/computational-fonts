@@ -10,6 +10,10 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  floating_entry: [
+    [['1069547520','4612811918334230528','9223372036854775808','14336','7'],
+     ['1073741824','4616189618054758400','9223372036854775808','14336','7']],
+  ],
   floating_powi_runtime: [
     [['1069547520','0'],'1065353216'],
     [['1069547520','1'],'1069547520'],
@@ -714,6 +718,13 @@ for (const [name, inputs] of Object.entries(cases)) {
                             ['2139095039','1073741824'],['1065353216','2143289344']]) {
         assert.throws(() => font.invoke(inputs), {name:'WasmTrap',message:'poison_result'});
       }
+    }
+    if (name==='floating_entry') {
+      const typed = font.invokeTyped([1.5, 2.5, -0, 0.5, 7n]).results;
+      assert.deepEqual(typed.map(result => result.type), ['float','double','double','half','i32']);
+      assert.deepEqual(typed.slice(0, 4).map(result => result.value), [2,4,-0,0.5]);
+      assert.equal(typed[2].hex, '0x8000000000000000');
+      assert.equal(typed[4].unsigned, '7');
     }
     if (name==='histogram_pointer_bytes') {
       assert.throws(() => font.invoke(['42','19','1','1']), {name:'WasmTrap',message:'invalid_memory'});

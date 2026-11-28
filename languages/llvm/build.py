@@ -15,6 +15,7 @@ def main():
     parser.add_argument('--optimize',action='store_true',help='run LLVM SROA, instcombine and simplifycfg')
     parser.add_argument('--pointer-model',choices=('opaque','virtual'),default='opaque',
                         help='virtual enables numeric pointer casts and byte reinterpretation')
+    parser.add_argument('--float-entry',action='store_true',help='expose half, float and double at the entry boundary')
     defaults = Limits()
     for field in vars(defaults):
         parser.add_argument('--'+field.replace('_','-'),type=int,default=getattr(defaults,field))
@@ -25,7 +26,8 @@ def main():
         parser.error('font and manifest must not overwrite source')
     try:
         limits = Limits(**{field:getattr(args,field) for field in vars(defaults)})
-        manifest = build(args.source,output,function=args.function,limits=limits,optimize=args.optimize,pointer_model=args.pointer_model)
+        manifest = build(args.source,output,function=args.function,limits=limits,optimize=args.optimize,
+                         pointer_model=args.pointer_model,float_entry=args.float_entry)
     except (ValueError,OSError) as error: parser.exit(2,f'LLVM build error: {error}\n')
     print(f"{manifest['function']}: {manifest['metrics']['gates']} gates, {manifest['metrics']['font_bytes']} bytes → {output}")
     print(f'Keep the paired manifest: {output.with_suffix(".json")}')

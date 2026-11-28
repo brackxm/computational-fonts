@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('floating_entry','floating-entry.ll','floating_entry',
+     (1069547520,4612811918334230528,9223372036854775808,14336,7),
+     (1073741824,4616189618054758400,9223372036854775808,14336,7)),
     ('floating_powi_runtime','floating-powi-runtime.ll','floating_powi_runtime',(1069547520,3),1079508992),
     ('floating_remainder_three','floating-remainder-three.ll','floating_remainder_three',
      (4623930179914301440,),4610560118520545280),
@@ -457,8 +460,10 @@ def demo_limits(source):
 
 
 def demo_options(source):
-    return {'limits':demo_limits(source),
-            'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll') else 'opaque'}
+    options = {'limits':demo_limits(source),
+               'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll') else 'opaque'}
+    if source=='floating-entry.ll': options['float_entry'] = True
+    return options
 
 
 def main():

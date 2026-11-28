@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-393 executable fonts, paired manifests and benchmark results.
+394 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -129,7 +129,7 @@ uninitialized and decoding fails.
 Default output is unsigned bit patterns. `--signed` displays two's-complement
 integers; LLVM integer types themselves are signless. Arguments are reduced
 modulo their declared width by the shared encoder. Aggregate results are
-flattened in element order. Entry parameters are individual integers or the
+flattened in element order. Default entry parameters are individual integers or the
 flattened integer fields of a `byval` parameter. An `sret` entry's hidden result
 pointer is supplied by the font and its stored fields become the outputs.
 
@@ -156,6 +156,34 @@ Manifests describe direct vector inputs in `entry_abi.vector_parameters` and
 vector outputs, including nested fields, in `vector_results`. Byval/sret vector
 fields follow the same lane order. The runtime continues to receive scalar
 registers and all lane computations execute through GSUB.
+
+### Floating-point entry values
+
+Build with `--float-entry` or pass `float_entry=True` to `build` or `compile_ir`
+to expose LLVM `half`, `float`, and `double` directly at the entry boundary.
+This supports scalars, fixed-vector lanes, and fields flattened from `byval`,
+`sret`, and aggregate results. The manifest lists the floating register
+indices and LLVM types in `entry_abi.float_parameters` and
+`entry_abi.float_results`. The carriers are `i16`, `i32`, and `i64` IEEE bit
+patterns.
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/build.py --float-entry \
+  languages/llvm/examples/floating-entry.ll -o /tmp/floating-entry.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/run.py --typed \
+  /tmp/floating-entry.ttf 1.5 2.5 -0.0 0.5 7
+# 2.0 4.0 -0.0 0.5 7
+~~~
+
+`NativeFont.invoke_typed(*args)` accepts Python numbers for floating registers
+and integers for integer registers. The browser's `RegisterFont.invokeTyped`
+accepts JavaScript numbers in floating slots and exposes decoded numbers as
+`value` on floating results. Both accept flattened inputs in register order.
+Typed calls round to the register's IEEE format and preserve signed zero and
+infinities. Use `invoke` or omit `--typed` to pass and recover exact bits,
+including NaN payloads. With `--typed --signed`, signed display applies to
+integer results. Use `--` before argument values such as `-inf` if the CLI
+would otherwise parse them as options.
 
 ~~~sh
 /tmp/llvmfont-env/bin/python languages/llvm/run.py \
@@ -201,6 +229,7 @@ tests and further backend work.
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, and `fpext`/`fptrunc` between `half` and `float` or `double` |
+| Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
 | Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above |
 | Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`/`ninf` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
@@ -224,8 +253,8 @@ tests and further backend work.
 | Module cleanup | Descending-priority `llvm.global_dtors`, immutable ELF `.fini_array[.N]` and Mach-O finalizer cells/arrays; cleanup after the entry result is captured |
 | C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
 | Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
-| Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened integer results |
-| Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened integer entry adapters |
+| Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened results |
+| Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
@@ -602,8 +631,8 @@ python languages/llvm/run.py languages/llvm/fonts/scope_branch.ttf 42 0
 
 Binary32 `float` and binary64 `double` values can flow internally through
 bitcasts, constants, selects/phis, freeze, fixed vectors, aggregates, calls and
-ordinary typed memory. Entry parameters and result leaves remain integers:
-wrap a floating operation with `bitcast i32 ... to float` / `bitcast float ...
+ordinary typed memory. For the default integer entry ABI, wrap a floating
+operation with `bitcast i32 ... to float` / `bitcast float ...
 to i32`, or the corresponding i64/double pair. This preserves the existing
 register ABI and represents every payload, including signaling NaNs, exactly.
 Float constants are decoded using an LLVM constant-folded integer bitcast,
@@ -930,8 +959,8 @@ poison lanes for forbidden operands or results of plain `fneg`, `fadd`, `fsub`,
 `fmul`, `fdiv`, and `frem`. The `floating-contracts.ll` demo exercises
 parameter, return, and arithmetic contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
 
-Floating arithmetic uses binary32 or binary64. Entry parameters and results
-expose floating bit patterns through integer wrappers.
+Floating arithmetic uses binary32 or binary64. The opt-in floating entry ABI
+exposes typed entry values through the existing integer register carriers.
 Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
 normalization is bypassed.
@@ -1269,7 +1298,8 @@ Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
 byte-aligned integer lanes, pointers or supported floating payloads; sub-byte/odd-bit-width vector loads and stores,
 unlisted intrinsics and target-specific SIMD intrinsics remain
 unsupported. Unlisted floating arithmetic, other
-floating formats, other fast-math flags and floating entry values remain unsupported.
+floating formats, other fast-math flags and floating entry values without
+`--float-entry` remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
 and bundles attached to calls other than `llvm.assume`. Bundle sizes, alignments
@@ -1564,7 +1594,7 @@ used. One-past pointers cannot be dereferenced. Frames release their allocations
 at return. Internal calls may return pointers to caller/global storage; returning
 a pointer to an expired local does not keep that allocation alive. Dereferencing
 it reports `trap.invalid_memory`. Object sizes remain available for permitted
-pointer arithmetic/comparison after deallocation. Entry results must be integers.
+pointer arithmetic/comparison after deallocation.
 
 Typed loads/stores use LLVM's store size, independently of allocation size and
 GEP stride. For example, an `i32` still writes four bytes when its ABI allocation
@@ -1584,7 +1614,7 @@ inside it still refer to their original pointees. The hidden copy belongs to
 the caller's frame and stays alive until that caller returns, including when a
 callee returns its address. Such copies consume the shared memory budget;
 bounded repeated calls can exhaust it even when the source object is small.
-Entry `byval` storage is constructed directly from integer input fields and is
+Entry `byval` storage is constructed directly from the flattened input fields and is
 already private. Other pointer entry parameters remain unsupported.
 
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
@@ -1594,14 +1624,14 @@ also compare `byval`/`sret` pointee types and declared `byval` alignment; mismat
 direct calls fail compilation and incompatible indirect targets cannot dispatch.
 
 For an `sret` entry, the adapter allocates result storage before execution,
-passes its hidden pointer, then reads its integer leaves after return. For a
+passes its hidden pointer, then reads its scalar leaves after return. For a
 `byval` entry, input fields flatten in structure/array element order. Manifests
 record parameter paths and `entry_abi` storage types/sizes. This interface follows
 the LLVM storage type: Rust often emits `sret([24 x i8])` for a three-word struct,
 so that entry returns 24 byte outputs rather than three inferred 64-bit fields.
 The Clang example emits a named three-`i64` struct and returns three fields.
-Internal ABI storage can contain pointers; entry adapters accept integer leaves
-only. Zero-sized and oversized ABI storage is rejected explicitly.
+Internal ABI storage can contain pointers. Entry adapters accept integer leaves
+and opt-in floating leaves. Zero-sized and oversized ABI storage is rejected explicitly.
 
 Globals occupy byte objects with LLVM ABI padding. Initial
 data is parsed from LLVM-verified constants, never from program input/output
@@ -2112,8 +2142,8 @@ data objects and function targets have distinct identities. These values are
 chosen by the compiler and do not expose native process addresses. Alignment,
 relative offsets and portable callback behavior can be compared with native
 execution; absolute addresses and ordering between unrelated objects depend
-on this model. Register entry arguments/results still carry integer leaves;
-ordinary pointer entry parameters/results remain unsupported.
+on this model. The entry ABI carries values in integer registers. Ordinary
+pointer entry parameters and results remain unsupported.
 
 Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation or
 zero extension at the 64-bit pointer boundary. All integer-style pointer
@@ -3412,7 +3442,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 393 fonts and manifests, writes
+The example builder validates outputs, rebuilds 394 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3526,7 +3556,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 393 bundled fonts also execute in the independent browser HarfBuzz build
+The 394 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

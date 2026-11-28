@@ -5,6 +5,7 @@ import ctypes
 import json
 import shutil
 import subprocess
+import sys
 
 import pytest
 from llvmlite import binding as llvm
@@ -21,6 +22,7 @@ from test_floating_integer import float_bits
     'constrained_directed_arithmetic', 'floating_contracts', 'clang_half_ir',
     'constrained_directed_division', 'constrained_directed_fused', 'constrained_directed_integer_to_float',
     'floating_powi_runtime', 'floating_remainder_three',
+    'floating_entry',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
@@ -34,6 +36,10 @@ def test_floating_environment_demo_reproduces_font(demo, tmp_path):
         assert machine.path.read_bytes() == bundled.read_bytes()
         assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
         assert machine.invoke(*inputs) == expected
+        if demo == 'floating_entry':
+            values = machine.invoke_typed(1.5, 2.5, -0.0, 0.5, 7)
+            assert values == (2.0, 4.0, -0.0, 0.5, 7)
+            assert float_bits(values[2], 64) == 0x8000000000000000
 
 
 @pytest.mark.parametrize('flush', [False, True])
@@ -138,3 +144,17 @@ def test_directed_integer_conversion_division_and_fma_compose(tmp_path):
     with font(tmp_path, source, function='compute') as machine:
         expected = tuple(float_bits(value, 32) for value in (16777218, 3355443.5, 3355443.75))
         assert machine.invoke(16777217) == expected
+
+
+def test_floating_entry_command_line(tmp_path):
+    target = tmp_path / 'entry.ttf'
+    source = HERE / 'examples/floating-entry.ll'
+    subprocess.run([sys.executable, str(HERE / 'build.py'), '--float-entry', '-o', str(target), str(source)],
+                   check=True, capture_output=True, text=True)
+    run = [sys.executable, str(HERE / 'run.py')]
+    typed = subprocess.check_output(run + ['--typed', '--signed', str(target), '--', '1.5', '2.5', '-0.0', '0.5', '-7'],
+                                    text=True)
+    assert typed.strip() == '2.0 4.0 -0.0 0.5 -7'
+    raw = subprocess.check_output(run + [str(target), '0x3fc00000', '0x4004000000000000',
+                                         '0x8000000000000000', '0x3800', '-7'], text=True)
+    assert tuple(map(int, raw.split())) == (1073741824, 4616189618054758400, 9223372036854775808, 14336, 4294967289)
