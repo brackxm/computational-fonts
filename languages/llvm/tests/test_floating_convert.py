@@ -154,7 +154,8 @@ def test_numeric_cast_roundtrip_preserves_pointer_origin_without_donating_nan_or
     ('fpext', '"denormal-fp-math-f32"="ieee,dynamic"', '', 'dynamic input denormal mode'),
     ('fptrunc', '"denormal-fp-math-f32"="dynamic,ieee"', '', 'dynamic output denormal mode'),
     ('fpext', 'strictfp', '', 'strictfp floating conversions'),
-    ('fptrunc', '', 'nnan ', 'fast-math'),
+    ('fpext', '', 'afn ', 'fast-math'),
+    ('fptrunc', '', 'ninf reassoc ', 'fast-math'),
 ])
 def test_conversion_rejects_unsupported_modes(op, attributes, flags, message):
     with pytest.raises(LLVMError, match=message):
@@ -169,6 +170,19 @@ def test_conversion_rejects_other_formats():
     }'''
     with pytest.raises(LLVMError, match='expected binary16, binary32 or binary64'):
         compile_ir(source)
+
+
+@pytest.mark.parametrize('expression', [
+    'fpext nnan half undef to float',
+    'fptrunc nsz float undef to half',
+])
+def test_precision_cast_flags_require_binary32_and_binary64(expression):
+    source = f'''define i1 @compute() {{
+        %converted = {expression}
+        ret i1 false
+    }}'''
+    with pytest.raises(LLVMError, match='fast-math flags requires scalar or fixed-vector binary32 or binary64'):
+        compile_ir(source, optimize=True)
 
 
 def test_clang_floating_convert_bitcode(tmp_path):

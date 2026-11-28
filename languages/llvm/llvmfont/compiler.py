@@ -254,7 +254,8 @@ FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
 FLOAT_MATH_OPS = FLOAT_BINARY | {'fneg','frem'}
 FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'pzero':64,
                      'psub':128,'pnorm':256,'pinf':512,'nan':3,'inf':516,'norm':264,'sub':144,'zero':96,'all':1023}
-FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf']}
+# Preserve the computed sign of zero, an allowed choice for nsz.
+FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf'],'nsz':0}
 FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
@@ -265,6 +266,7 @@ FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmet
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
+FLOAT_MATH_FLAG_OPS = FLOAT_MATH_OPS | FLOAT_PRECISION_CASTS | {'fcmp'}
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
@@ -1561,9 +1563,11 @@ class Lowering:
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
                     flags = set(flags[1].split())
-                    if inst.opcode not in FLOAT_MATH_OPS or flags-FLOAT_MATH_FLAGS.keys():
+                    if inst.opcode not in FLOAT_MATH_FLAG_OPS or flags-FLOAT_MATH_FLAGS.keys():
                         raise LLVMError('unsupported fast-math flags on floating bit operation')
-                    self.check_float_class_type(inst.type,'fast-math flags')
+                    self.check_float_class_type(operands[0].type,'fast-math flags')
+                    if inst.opcode in FLOAT_PRECISION_CASTS:
+                        self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='fcmp':
@@ -2395,14 +2399,23 @@ class Lowering:
         # Magnitude order reverses within the negative values. Identical bits may pick either input.
         return c.MUX(c.XOR(a_sign,b_sign),a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
 
-    def floating_compare(self, predicate, a, b, input_mode):
+    def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0):
         if isinstance(a,tuple):
-            return tuple(self.floating_compare(predicate,left,right,input_mode) for left,right in zip(a,b))
+            return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask)
+                         for left,right in zip(a,b))
         c = self.c
-        if predicate in ('true','false'):
-            return Scalar(c.const(int(predicate=='true'),1))
+        constant = predicate in ('true','false')
+        poison = 0 if constant else c.OR(a.poison,b.poison)
+        if class_mask:
+            mask = Scalar(c.const(class_mask,32))
+            for operand in (a,b):
+                classified = self.floating_class(operand,mask)
+                forbidden = classified.value.bits[0]
+                # A constant predicate ignores the operand's poison and its arbitrary bits.
+                if constant: forbidden = c.AND(forbidden,c.NOT(classified.poison))
+                poison = c.OR(poison,forbidden)
+        if constant: return Scalar(c.const(int(predicate=='true'),1),poison)
 
-        poison = c.OR(a.poison,b.poison)
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
         fraction_width = 23 if a.value.width==32 else 52
@@ -5720,15 +5733,16 @@ class Lowering:
             return self.call_argument(self.result_metadata(inst,result,active),prefix,active)
         args = [self.operand(x,env) for x in operands]
         if is_atomic(inst): return self.atomic_instruction(inst,args,active)
+        mask = self.float_math_masks.get(inst,0)
         if op=='fcmp':
-            predicate = rhs_text(inst).split()[1]
-            return self.floating_compare(predicate,*args,self.fcmp_modes[inst])
+            predicate = next(token for token in rhs_text(inst).split()[1:] if token not in FLOAT_MATH_FLAGS)
+            return self.floating_compare(predicate,*args,self.fcmp_modes[inst],class_mask=mask)
+        if mask: args = [self.poison_float_classes(arg,mask) for arg in args]
         if op in FLOAT_PRECISION_CASTS:
             element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-            return self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
+            result = self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
+            return self.poison_float_classes(result,mask)
         if op in FLOAT_MATH_OPS:
-            mask = self.float_math_masks.get(inst,0)
-            if mask: args = [self.poison_float_classes(arg,mask) for arg in args]
             if op=='fneg':
                 data = args[0]
                 result = (tuple(self.floating_sign(lane,negate=True) for lane in data) if isinstance(data,tuple)

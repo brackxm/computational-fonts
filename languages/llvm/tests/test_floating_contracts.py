@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Floating-point class promises at calls and on arithmetic instructions."""
+"""Floating-point class promises on calls, comparisons, conversions and arithmetic."""
 
 import pytest
 
@@ -166,3 +166,109 @@ def test_binary64_arithmetic_fast_math_is_lane_local(tmp_path):
         assert machine.invoke(0x3ff0000000000000, 0x7ff0000000000000, 0) == 0xbff0000000000000
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(0x3ff0000000000000, 0x7ff0000000000000, 1)
+
+
+@pytest.mark.parametrize('width,flags,forbidden,allowed', [
+    (32, 'nnan', 0x7f800001, 0x7f800000),
+    (64, 'ninf', 0xfff0000000000000, 0x7ff8000000000000),
+])
+def test_comparison_flags_check_each_operand(width, flags, forbidden, allowed):
+    floating = 'float' if width == 32 else 'double'
+    integer = f'i{width}'
+    source = f'''define i1 @compute({integer} %left, {integer} %right, i1 %use) {{
+        %a = bitcast {integer} %left to {floating}
+        %b = bitcast {integer} %right to {floating}
+        %comparison = fcmp {flags} ueq {floating} %a, %b
+        %result = select i1 %use, i1 %comparison, i1 false
+        ret i1 %result
+    }}'''
+    program = compile_ir(source, optimize=True)
+    assert evaluate(program, (allowed, allowed, 1)) == ((1,), set())
+    assert evaluate(program, (forbidden, 0, 0)) == ((0,), set())
+    for args in ((forbidden, 0, 1), (0, forbidden, 1)):
+        assert evaluate(program, args)[1] == {'trap.poison_result'}
+
+
+@pytest.mark.parametrize('predicate', ['false', 'true'])
+def test_constant_comparison_predicate_checks_only_defined_lanes(tmp_path, predicate):
+    source = f'''define i1 @compute(<2 x i32> %bits, i1 %lane) {{
+        %data = bitcast <2 x i32> %bits to <2 x float>
+        %nan = fneg nnan float 0x7FF8000000000000
+        %right = insertelement <2 x float> undef, float %nan, i32 1
+        %comparison = fcmp nnan ninf nsz {predicate} <2 x float> %data, %right
+        %result = extractelement <2 x i1> %comparison, i1 %lane
+        ret i1 %result
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        result = int(predicate == 'true')
+        for zero in (0, 0x80000000):
+            assert machine.invoke(zero, 0x7f800000, 0) == result
+            assert machine.invoke(0x7fc00000, zero, 1) == result
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x7fc00000, 0, 0)
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0, 0x7f800000, 1)
+
+
+def test_no_signed_zeros_only_comparison_has_no_class_checks():
+    source = '''define i1 @compute(i32 %bits) {
+        %value = bitcast i32 %bits to float
+        %comparison = fcmp nsz uno float %value, -0.0
+        ret i1 %comparison
+    }'''
+    program = compile_ir(source)
+    assert evaluate(program, (0x80000000,)) == ((0,), set())
+    assert evaluate(program, (0x7fc00000,)) == ((1,), set())
+
+
+@pytest.mark.parametrize('op,source_type,result_type,source_width,result_width', [
+    ('fpext', 'float', 'double', 32, 64),
+    ('fptrunc', 'double', 'float', 64, 32),
+])
+def test_precision_conversion_class_checks_are_lane_local(op, source_type, result_type,
+                                                         source_width, result_width):
+    source = f'''define i{result_width} @compute(<2 x i{source_width}> %bits, i1 %lane) {{
+        %data = bitcast <2 x i{source_width}> %bits to <2 x {source_type}>
+        %converted = {op} nnan ninf nsz <2 x {source_type}> %data to <2 x {result_type}>
+        %value = extractelement <2 x {result_type}> %converted, i1 %lane
+        %result = bitcast {result_type} %value to i{result_width}
+        ret i{result_width} %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    zero = float_bits(-0.0, source_width)
+    for value in (float('nan'), float('inf'), float('-inf')):
+        forbidden = float_bits(value, source_width)
+        assert evaluate(program, (zero, forbidden, 0)) == ((float_bits(-0.0, result_width),), set())
+        assert evaluate(program, (zero, forbidden, 1))[1] == {'trap.poison_result'}
+
+
+@pytest.mark.parametrize('flags,overflow_poison', [('ninf', True), ('nnan', False)])
+def test_narrowing_class_check_includes_rounded_result(flags, overflow_poison):
+    source = f'''define i32 @compute(i64 %bits, i1 %use) {{
+        %data = bitcast i64 %bits to double
+        %converted = fptrunc {flags} double %data to float
+        %encoded = bitcast float %converted to i32
+        %result = select i1 %use, i32 %encoded, i32 42
+        ret i32 %result
+    }}'''
+    program = compile_ir(source)
+    overflow = float_bits(1e100, 64)
+    assert evaluate(program, (overflow, 0)) == ((42,), set())
+    result, traps = evaluate(program, (overflow, 1))
+    if overflow_poison:
+        assert traps == {'trap.poison_result'}
+    else:
+        assert (result, traps) == ((0x7f800000,), set())
+
+
+@pytest.mark.parametrize('flags', ['nsz', 'nnan nsz', 'ninf nsz', 'nnan ninf nsz'])
+def test_arithmetic_can_preserve_exact_signed_zero_with_nsz(flags):
+    source = f'''define i32 @compute(i32 %bits) {{
+        %value = bitcast i32 %bits to float
+        %negated = fneg {flags} float %value
+        %result = bitcast float %negated to i32
+        ret i32 %result
+    }}'''
+    program = compile_ir(source)
+    assert evaluate(program, (0,)) == ((0x80000000,), set())
+    assert evaluate(program, (0x80000000,)) == ((0,), set())

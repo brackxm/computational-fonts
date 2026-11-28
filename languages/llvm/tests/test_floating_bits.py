@@ -301,7 +301,7 @@ def test_unsupported_floating_profiles_rejected_before_normalization(invalid,opt
     with pytest.raises(LLVMError):compile_ir(invalid,function='compute',optimize=optimize)
 
 
-@pytest.mark.parametrize('flag',['fast','nsz','nnan nsz','arcp','contract','afn','reassoc'])
+@pytest.mark.parametrize('flag',['fast','nnan reassoc','arcp','contract','afn','reassoc'])
 def test_fast_math_flags_remain_rejected(flag):
     with pytest.raises(LLVMError,match='fast-math'):
         compile_ir(f'define i32 @compute(i32 %x){{%f=bitcast i32 %x to float\n%v=fneg {flag} float %f\n%r=bitcast float %v to i32\nret i32 %r}}',optimize=True)

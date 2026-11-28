@@ -106,12 +106,13 @@ def test_comparison_uses_input_denormal_mode_by_type(attributes, subnormal, tmp_
         assert machine.invoke(0x7f800001, 0x7ff8000000000042) == 0
 
 
-def test_vector_comparison_poison_is_lane_local(tmp_path):
-    source = '''define i1 @compute(i1 %lane) {
-        %mask = fcmp oeq <2 x float> <float -0.0, float 1.0>, <float 0.0, float poison>
+@pytest.mark.parametrize('flags', ['', 'nnan ninf nsz '])
+def test_vector_comparison_poison_is_lane_local(tmp_path, flags):
+    source = f'''define i1 @compute(i1 %lane) {{
+        %mask = fcmp {flags}oeq <2 x float> <float -0.0, float 1.0>, <float 0.0, float poison>
         %value = extractelement <2 x i1> %mask, i1 %lane
         ret i1 %value
-    }'''
+    }}'''
     with font(tmp_path, source) as machine:
         assert machine.invoke(0) == 1
         with pytest.raises(WasmTrap, match='poison_result'):
@@ -160,7 +161,7 @@ def test_comparison_cannot_supply_virtual_pointer_origin(tmp_path):
 @pytest.mark.parametrize('attributes,flag,error', [
     ('"denormal-fp-math"="ieee,dynamic"', '', 'dynamic input denormal mode'),
     ('strictfp', '', 'strictfp floating comparisons'),
-    ('', 'nnan ', 'fast-math'),
+    ('', 'nnan arcp ', 'fast-math'),
 ])
 def test_unsupported_comparison_environment(attributes, flag, error):
     source = f'''define i1 @compute(i32 %bits) {attributes} {{
