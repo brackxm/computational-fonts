@@ -333,7 +333,9 @@ def intrinsic_kind(name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_minmax'
-    if re.fullmatch(r'llvm\.vector\.reduce\.f(?:min|max|minimum|maximum|add|mul)\.v[1-9][0-9]*f(?:32|64)',name):
+    reduction = re.fullmatch(r'llvm\.vector\.reduce\.(f[a-z]+)\.v[1-9][0-9]*f(16|32|64)',name)
+    if reduction and (reduction[1] in FLOAT_EXTREMA_REDUCTIONS or
+                      (reduction[2]!='16' and reduction[1] in ('fadd','fmul'))):
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
@@ -1775,7 +1777,7 @@ class Lowering:
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 modes = self.floating_denormal_modes(
                                     function,inst.type,operation,
-                                    allow_half=kind in ('float_minmax','float_fma','float_canonicalize'))
+                                    allow_half=kind in ('float_minmax','float_fma','float_reduce','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
