@@ -315,8 +315,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(16|32|64)',name)
-    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
-            constrained[2]!='16' or constrained[1] not in FLOAT_FUSED):
+    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
     if constrained and constrained[2]!='16' and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'

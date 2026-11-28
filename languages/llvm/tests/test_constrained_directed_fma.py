@@ -13,7 +13,7 @@ from test_bits_hints import bitcode
 from test_constrained_directed_arithmetic import FRACTION_AND_BIAS, MODES
 from test_constrained_math import constrained_ir
 from test_floating_integer import FLOATS, float_bits
-from test_llvm import WasmTrap, compile_ir, evaluate, font
+from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
 
 
 def reference(left, right, addend, width, rounding):
@@ -98,51 +98,85 @@ def cases(width):
 
 
 @pytest.mark.parametrize('operation', ['fma', 'fmuladd'])
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('rounding', MODES)
 @pytest.mark.parametrize('vector', [False, True])
-def test_directed_fma_rounds_once(operation, width, rounding, vector):
+def test_directed_fma_rounds_once(operation, width, rounding, vector, tmp_path):
     source, name = constrained_ir(operation, width, vector, rounding=rounding)
-    program = compile_ir(bitcode(source) if vector else source, optimize=True)
-    assert program.metadata['floating_bit_intrinsics'] == [name]
+    source = bitcode(source) if vector else source
     inputs = list(cases(width))
     lanes = 2 if vector else 1
+    examples = []
     for index in range(0, len(inputs), lanes):
         group = inputs[index:index + lanes]
         args = tuple(value for operands in zip(*group) for value in operands)
         expected = tuple(reference(*lane, width, rounding) for lane in group)
-        assert evaluate(program, args) == (expected, set()), (operation, width, rounding, group)
+        examples.append((args, expected))
+
+    if width == 16:
+        with font(tmp_path, source, optimize=True) as machine:
+            assert machine.manifest['floating_bit_intrinsics'] == [name]
+            for args, expected in examples:
+                assert machine.invoke(*args) == (expected if vector else expected[0]), args
+        return
+
+    program = compile_ir(source, optimize=True)
+    assert program.metadata['floating_bit_intrinsics'] == [name]
+    for args, expected in examples:
+        assert evaluate(program, args) == (expected, set()), args
 
 
-@pytest.mark.parametrize('mode,expected', [
-    ('ieee', 0x80000001),
-    ('preserve-sign,ieee', 0x80000000),
-    ('positive-zero,ieee', 0),
-    ('ieee,preserve-sign', 0x80000000),
-    ('ieee,positive-zero', 0),
+@pytest.mark.parametrize('width', [16, 32])
+@pytest.mark.parametrize('mode,negative,subnormal', [
+    ('ieee', True, True),
+    ('preserve-sign,ieee', True, False),
+    ('positive-zero,ieee', False, False),
+    ('ieee,preserve-sign', True, False),
+    ('ieee,positive-zero', False, False),
 ])
-def test_directed_fma_applies_denormal_modes(mode, expected):
-    source, _ = constrained_ir('fma', 32, rounding='downward',
-                               attributes=f'"denormal-fp-math-f32"="{mode}"')
-    assert evaluate(compile_ir(source), (0x80000001, 0x3f000000, 0)) == ((expected,), set())
+def test_directed_fma_applies_denormal_modes(width, mode, negative, subnormal):
+    sign = 1 << (width - 1)
+    attributes = f'"denormal-fp-math-f32"="{mode}"'
+    if width == 16:
+        attributes = f'"denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic"'
+    source, _ = constrained_ir('fma', width, rounding='downward', attributes=attributes)
+    expected = (sign if negative else 0) | subnormal
+    assert evaluate(compile_ir(source), (sign | 1, float_bits(0.5, width), 0)) == ((expected,), set())
 
 
-def test_directed_fma_in_harfbuzz_and_lane_poison(tmp_path):
-    source = """
-    declare <2 x float> @llvm.experimental.constrained.fmuladd.v2f32(
-        <2 x float>, <2 x float>, <2 x float>, metadata, metadata)
-    define i32 @compute(i32 %bits, i1 %index) strictfp {
-        %data = bitcast i32 %bits to float
-        %left = insertelement <2 x float> poison, float %data, i32 0
-        %result = call <2 x float> @llvm.experimental.constrained.fmuladd.v2f32(
-            <2 x float> %left, <2 x float> <float 1.0, float 1.0>, <2 x float> <float -1.0, float -1.0>,
+@pytest.mark.parametrize('width', [16, 32])
+def test_directed_fma_in_harfbuzz_and_lane_poison(width, tmp_path):
+    typ = FLOATS[width][0]
+    vector = f'<2 x {typ}>'
+    name = f'@llvm.experimental.constrained.fmuladd.v2f{width}'
+    source = f"""
+    declare {vector} {name}({vector}, {vector}, {vector}, metadata, metadata)
+    define i{width} @compute(i{width} %bits, i1 %index) strictfp {{
+        %data = bitcast i{width} %bits to {typ}
+        %left = insertelement {vector} poison, {typ} %data, i32 0
+        %result = call {vector} {name}(
+            {vector} %left, {vector} <{typ} 1.0, {typ} 1.0>, {vector} <{typ} -1.0, {typ} -1.0>,
             metadata !"round.downward", metadata !"fpexcept.ignore") strictfp
-        %lane = extractelement <2 x float> %result, i1 %index
-        %raw = bitcast float %lane to i32
-        ret i32 %raw
-    }"""
+        %lane = extractelement {vector} %result, i1 %index
+        %raw = bitcast {typ} %lane to i{width}
+        ret i{width} %raw
+    }}"""
+    one = float_bits(1.0, width)
+    fraction, _ = FRACTION_AND_BIAS[width]
     with font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(0x3f800000, 0) == 0x80000000
-        assert machine.invoke(0x3f800001, 0) == 0x34000000
+        assert machine.invoke(one, 0) == 1 << (width - 1)
+        assert machine.invoke(one + 1, 0) == float_bits(2.0**(-fraction), width)
         with pytest.raises(WasmTrap, match='poison_result'):
-            machine.invoke(0x3f800000, 1)
+            machine.invoke(one, 1)
+
+
+@pytest.mark.parametrize('operation', ['fma', 'fmuladd'])
+@pytest.mark.parametrize('options,error', [
+    ({'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
+    ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
+])
+def test_directed_half_fma_rejects_unsupported_modes(operation, options, error):
+    source, _ = constrained_ir(operation, 16, **options)
+    with pytest.raises(LLVMError, match=error):
+        compile_ir(source, optimize=True)
