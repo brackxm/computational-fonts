@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vp_half_predicates_selection','vp-half-predicates-selection.ll','vp_half_predicates_selection',
+     (48640,64513,16384,32768,3,2),(1,0,0,1,48640,64513,48640,64513)),
+    ('half_masked_memory','half-masked-memory.ll','half_masked_memory',
+     (64513,32768,3,1),(15360,16384,64513,32768,64513,32768)),
+    ('vp_half_memory','vp-half-memory.ll','vp_half_memory',
+     (64513,32768,3,2,1),(15360,16384,64513,32768,32768,64513,32768,64513)),
     ('half_integral_rounding','half-integral-rounding.ll','half_integral_rounding',
      (16640,),(16384,16896,16384,16896,16384,16384,16384)),
     ('half_saturating_casts','half-saturating-casts.ll','half_saturating_casts',
@@ -486,7 +492,8 @@ def demo_options(source):
                'pointer_model':'virtual' if source in virtual else 'opaque'}
     if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll',
                   'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll',
-                  'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll'):
+                  'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll',
+                  'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll'):
         options['float_entry'] = True
     return options
 
