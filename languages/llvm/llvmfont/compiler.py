@@ -355,7 +355,7 @@ def intrinsic_kind(name):
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
         return 'float_matrix' if name.split('.')[3].endswith(('f32','f64')) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))',name): return 'vector_search'
+    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
     memory_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64)|p0)'
