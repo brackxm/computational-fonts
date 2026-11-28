@@ -1597,7 +1597,7 @@ class Lowering:
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(
-                        inst,function,operation,allow_half=inst.opcode in ('fadd','fsub'))
+                        inst,function,operation,allow_half=inst.opcode in ('fadd','fsub','fmul'))
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
@@ -2640,7 +2640,8 @@ class Lowering:
         left = self.flush_float_subnormal(left,input_mode)
         right = self.flush_float_subnormal(right,input_mode)
         width = left.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         precision = fraction_width+1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
@@ -2673,7 +2674,7 @@ class Lowering:
                        origins=self.merge_origins(left.origins,right.origins))
         invalid = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
         nan = c.OR(invalid,c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)))
-        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 

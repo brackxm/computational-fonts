@@ -11,7 +11,7 @@ import pytest
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
-from test_floating_bits import payloads
+from test_floating_bits import IEEE_FIELDS, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_vectors import native_vector
 
@@ -27,10 +27,10 @@ def multiply_ir(width, attributes='', flags=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
-def test_multiplication_against_native_and_rounding_boundaries(width, tmp_path):
+@pytest.mark.parametrize('width,binary', [(16, False), (16, True), (32, False), (64, True)])
+def test_multiplication_against_native_and_rounding_boundaries(width, binary, tmp_path):
     source = multiply_ir(width)
-    fraction_width, exponent_width = (23, 8) if width == 32 else (52, 11)
+    fraction_width, exponent_width = IEEE_FIELDS[width]
     bias = (1 << (exponent_width - 1)) - 1
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
@@ -49,7 +49,7 @@ def test_multiplication_against_native_and_rounding_boundaries(width, tmp_path):
         pairs.append((a, b | (sign if rng.randrange(2) else 0)))
 
     with native_vector(tmp_path, source) as native, font(
-        tmp_path, bitcode(source) if width == 64 else source, optimize=width == 64
+        tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
         for a, b in pairs:
             result = native(a, b)
@@ -61,8 +61,12 @@ def test_multiplication_against_native_and_rounding_boundaries(width, tmp_path):
         assert machine.invoke(sign | 1, half) == sign
         assert machine.invoke(1, half + 1) == 1
         assert machine.invoke(3, half) == 2
+        smallest_normal = 1 << fraction_width
+        assert machine.invoke(smallest_normal, one - 1) == smallest_normal
         assert machine.invoke(infinity - 1, one + 1) == infinity
         assert machine.invoke(1, float_bits(2.0**bias, width)) == float_bits(2.0**(1 - fraction_width), width)
+        if width == 16:
+            assert machine.invoke(float_bits(63.0, width), float_bits(1040.0, width)) == infinity
 
 
 @pytest.mark.parametrize('attributes,scaled,halved,infinite', [
@@ -82,28 +86,49 @@ def test_multiplication_applies_input_and_output_denormal_modes(attributes, scal
     assert evaluate(program, (1, 0x7f800000)) == ((infinite,), set())
 
 
-def test_vector_multiplication_rounds_and_preserves_sign_per_lane(tmp_path):
-    source = '''define <2 x i32> @compute(<2 x i32> %x, <2 x i32> %y) {
-        %a = bitcast <2 x i32> %x to <2 x float>
-        %b = bitcast <2 x i32> %y to <2 x float>
-        %product = fmul <2 x float> %a, %b
-        %bits = bitcast <2 x float> %product to <2 x i32>
-        ret <2 x i32> %bits
-    }'''
-    args = (0x80000000, 0x3fc00000, float_bits(-2.0, 32), 0x3f800001)
+@pytest.mark.parametrize('mode,scaled,halved,infinite', [
+    ('ieee', 0x9800, 0x8200, 0x7c00),
+    ('ieee,positive-zero', 0, 0x8200, 0x7e00),
+    ('ieee,preserve-sign', 0x8000, 0x8200, 0x7e00),
+    ('preserve-sign,ieee', 0x9800, 0x8000, 0x7c00),
+    ('positive-zero,ieee', 0x9800, 0, 0x7c00),
+])
+def test_half_multiplication_uses_generic_denormal_modes(mode, scaled, halved, infinite):
+    attributes = f'"denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic"'
+    program = compile_ir(multiply_ir(16, attributes))
+    assert evaluate(program, (0x8001, 0x7800)) == ((scaled,), set())
+    assert evaluate(program, (0x8400, 0x3800)) == ((halved,), set())
+    assert evaluate(program, (1, 0x7c00)) == ((infinite,), set())
+
+
+@pytest.mark.parametrize('width', [16, 32])
+def test_vector_multiplication_rounds_and_preserves_sign_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''define <2 x i{width}> @compute(<2 x i{width}> %x, <2 x i{width}> %y) {{
+        %a = bitcast <2 x i{width}> %x to <2 x {typ}>
+        %b = bitcast <2 x i{width}> %y to <2 x {typ}>
+        %product = fmul <2 x {typ}> %a, %b
+        %bits = bitcast <2 x {typ}> %product to <2 x i{width}>
+        ret <2 x i{width}> %bits
+    }}'''
+    midpoint_factor = float_bits(1.0, width) + 1
+    significand = float_bits(1.5, width)
+    args = (float_bits(-0.0, width), significand, float_bits(-2.0, width), midpoint_factor)
     with native_vector(tmp_path, source) as native, font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(*args) == native(*args) == (0, 0x3fc00002)
+        assert machine.invoke(*args) == native(*args) == (0, significand + 2)
 
 
-def test_multiplication_propagates_poison_per_lane(tmp_path):
-    source = '''define i64 @compute(i1 %index) {
-        %product = fmul <2 x double> <double 2.0, double poison>, <double 3.0, double 0.0>
-        %value = extractelement <2 x double> %product, i1 %index
-        %bits = bitcast double %value to i64
-        ret i64 %bits
-    }'''
+@pytest.mark.parametrize('width', [16, 64])
+def test_multiplication_propagates_poison_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''define i{width} @compute(i1 %index) {{
+        %product = fmul <2 x {typ}> <{typ} 2.0, {typ} poison>, <{typ} 3.0, {typ} 0.0>
+        %value = extractelement <2 x {typ}> %product, i1 %index
+        %bits = bitcast {typ} %value to i{width}
+        ret i{width} %bits
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == float_bits(6.0, 64)
+        assert machine.invoke(0) == float_bits(6.0, width)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
@@ -136,24 +161,25 @@ def test_multiplication_preserves_numeric_origins_and_drops_nan_origins(tmp_path
             machine.invoke(42, 1)
 
 
+@pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('attributes,flags,error', [
     ('"denormal-fp-math"="ieee,dynamic"', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', 'dynamic output denormal mode'),
     ('strictfp', '', 'strictfp floating multiplication'),
     ('', 'fast ', 'fast-math'),
 ])
-def test_multiplication_rejects_unsupported_environment(attributes, flags, error):
+def test_multiplication_rejects_unsupported_environment(width, attributes, flags, error):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(multiply_ir(64, attributes, flags), optimize=True)
+        compile_ir(multiply_ir(width, attributes, flags), optimize=True)
 
 
 def test_multiplication_rejects_other_float_formats():
     source = '''define i16 @compute() {
-        %product = fmul half poison, undef
-        %bits = bitcast half %product to i16
+        %product = fmul bfloat poison, undef
+        %bits = bitcast bfloat %product to i16
         ret i16 %bits
     }'''
-    with pytest.raises(LLVMError, match='expected binary32 or binary64'):
+    with pytest.raises(LLVMError, match='unsupported type bfloat for floating multiplication'):
         compile_ir(source)
 
 
