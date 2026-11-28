@@ -71,6 +71,71 @@ extern "C" int rethrow(int x) {
 }
 '''
 
+INHERITANCE_PROGRAM = r'''
+struct Root { int root; };
+struct Prefix { int prefix; };
+struct Plain : Root { int child; };
+struct Multiple : Prefix, Plain { int child; };
+struct Private : private Root { explicit Private(int x) { root=x; } };
+struct Repeat : Plain, Private { explicit Repeat(int x) : Plain{{x},1}, Private(x+1) {} };
+struct Tracked : Prefix, Root {
+    int *destroyed;
+    ~Tracked() { *destroyed=prefix+root; }
+};
+
+noinline static void throw_base(int which,int x) {
+    if (which==0) throw Plain{{x},1};
+    if (which==1) throw Multiple{{101},{{x},2},3};
+    if (which==2) throw Private(x);
+    throw Repeat(x);
+}
+
+extern "C" int catch_base(int which,int x) {
+    try { throw_base(which,x); }
+    catch (const Root& value) { return value.root; }
+    catch (...) { return -101; }
+    return 0;
+}
+
+extern "C" int rethrow_base(int unused,int x) {
+    int caught=0, destroyed=0;
+    try {
+        try { throw Tracked{{13},{x},&destroyed}; }
+        catch (Root& root) { root.root+=3; throw; }
+    } catch (const Prefix& prefix) { caught=prefix.prefix; }
+    return caught+2*destroyed;
+}
+
+struct CopyBase {
+    int value;
+    explicit CopyBase(int x) : value(x) {}
+    noinline CopyBase(const CopyBase& other) noexcept : value(other.value+1) {}
+};
+struct CopyDerived : Prefix, CopyBase {
+    explicit CopyDerived(int x) : Prefix{97}, CopyBase(x) {}
+};
+
+extern "C" int copy_base(int unused,int x) {
+    try { throw CopyDerived(x); }
+    catch (CopyBase base) { return base.value; }
+}
+
+struct VirtualLeft : private virtual Root { int left; };
+struct VirtualRight : virtual Root { int right; };
+struct Diamond : VirtualLeft, VirtualRight { int own; };
+
+extern "C" int catch_virtual_base(int unused,int x) {
+    Diamond value;
+    static_cast<VirtualRight&>(value).root=x;
+    value.left=1;
+    value.right=2;
+    value.own=3;
+    try { throw value; }
+    catch (const Root& root) { return root.root; }
+    catch (...) { return -102; }
+}
+'''
+
 
 @pytest.fixture(scope='module', params=[(0, False, 'opaque'), (1, True, 'virtual')])
 def clang_exceptions(request, tmp_path_factory):
@@ -79,7 +144,7 @@ def clang_exceptions(request, tmp_path_factory):
     level,binary,pointer_model = request.param
     directory = tmp_path_factory.mktemp('itanium-exceptions')
     source = directory/'exceptions.cc'
-    source.write_text(PROGRAM)
+    source.write_text(PROGRAM+INHERITANCE_PROGRAM)
     options = [f'-O{level}', '-fexceptions', str(source)]
     ir = subprocess.run([compiler,*options,'-S','-emit-llvm','-o','-'],text=True,capture_output=True,check=True).stdout
     library = directory/'reference.so'
@@ -101,6 +166,32 @@ def test_clang_exceptions_match_native(clang_exceptions, name, tmp_path):
         assert machine.manifest['optimization_skipped']['reason'] == 'exception-handling'
         for value in (-22,-1,0,1,2,57):
             assert machine.invoke(value&0xffffffff) == native(value)
+
+
+@pytest.mark.parametrize('name', ['catch_base','rethrow_base','copy_base','catch_virtual_base'])
+def test_clang_inherited_exception_catches_match_native(clang_exceptions, name, tmp_path):
+    ir,pointer_model,library = clang_exceptions
+    if name=='catch_virtual_base': pointer_model = 'virtual'
+    native = getattr(library,name)
+    native.argtypes = [ctypes.c_int32,ctypes.c_int32]
+    native.restype = ctypes.c_uint32
+    with font(tmp_path,ir,function=name,pointer_model=pointer_model,
+              limits=Limits(max_steps=64,max_call_depth=8,max_memory_bytes=1024,
+                            max_heap_alloc_bytes=128,max_gates=32000)) as machine:
+        for which,value in ((0,-22),(1,11),(2,73),(3,-19),(0,57)):
+            assert machine.invoke(which,value&0xffffffff) == native(which,value), (name,which,value)
+
+
+def test_darwin_arm64_inherited_catch_calls_this_returning_destructor(tmp_path):
+    compiler = shutil.which('clang')
+    if not compiler: pytest.skip('Clang unavailable')
+    ir = subprocess.run(
+        [compiler,'-target','arm64-apple-macosx11.0','-O1','-S','-emit-llvm','-x','c++','-','-o','-'],
+        input=PROGRAM+INHERITANCE_PROGRAM,text=True,capture_output=True,check=True,
+    ).stdout
+    limits = Limits(max_steps=64,max_call_depth=8,max_memory_bytes=1024,max_heap_alloc_bytes=128)
+    with font(tmp_path,ir,function='rethrow_base',pointer_model='virtual',limits=limits) as machine:
+        assert machine.invoke(0,23) == 91
 
 
 def test_uncaught_exception_skips_cleanup_without_a_handler(tmp_path):

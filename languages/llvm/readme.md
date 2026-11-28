@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, rethrow, and exception-object destruction |
+| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed and base-class catches, catch-all, rethrow, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
@@ -3231,18 +3231,24 @@ The Itanium C++ profile accepts direct and indirect `invoke` with
 `__gxx_personality_v0`, `{ ptr, i32 }` landing pads, and `resume`. A closed
 call can propagate an exception through ordinary `call` instructions.
 Landing pads supply an opaque unwind handle. `__cxa_begin_catch` and
-`__cxa_get_exception_ptr` return the separate exception-object pointer.
+`__cxa_get_exception_ptr` return the exception object or the selected base
+subobject. Rethrow and exception-object destruction use the complete object.
 Cleanup landing pads run during propagation when the enclosing calls supply
-a matching handler. Typed catches use `llvm.eh.typeid.for` with exact RTTI
-identity for fundamental types, enums, and classes without bases. Catch-all,
+a matching handler. Typed catches use `llvm.eh.typeid.for` with RTTI for
+fundamental types, enums, and classes. Class handlers also match an
+unambiguous public base through single, multiple, or virtual inheritance.
+Virtual-base offsets come from classic Itanium vtables. Clang's
+pointer-encoded vtable offsets use `--pointer-model virtual`. Catch-all,
 nested handlers, bare rethrow, and defined `void(ptr)` exception-object
-destructors use the bounded exception runtime. An exception that escapes the
+destructors use the bounded exception runtime. Apple arm64 exception
+destructors can return `this` as `ptr(ptr)`. An exception that escapes the
 module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
-reports `undefined_behavior`. EH filters, inheritance and pointer-type
-matching, foreign personalities, funclets, and exception-pointer ownership
+reports `undefined_behavior`. EH filters, pointer-type matching, foreign
+personalities, funclets, relative vtables, and exception-pointer ownership
 APIs remain outside this profile. Manifests record `itanium-cxx` under
 `exception_handling`, and optional LLVM optimization skips exception modules.
 [Itanium exception ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html)
+[Itanium RTTI and vtable layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
 [LLVM exception instructions](https://releases.llvm.org/20.1.0/docs/LangRef.html#invoke-instruction)
 
 Regenerate library callback examples:
