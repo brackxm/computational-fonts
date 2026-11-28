@@ -2129,7 +2129,7 @@ class Lowering:
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         if operation=='frem':
             self.check_floating_remainder(operands[1])
-        elif operation in ('fadd','fsub','fmul','sqrt'):
+        elif operation in FLOAT_FUSED or operation in ('fadd','fsub','fmul','sqrt'):
             self.check_static_float_rounding(inst,operands[-3],f'constrained {operation}')
         elif str(operands[-3])!='!"round.tonearest"':
             raise LLVMError('constrained arithmetic requires round.tonearest')
@@ -2657,9 +2657,9 @@ class Lowering:
                 base = self.floating_multiply(base,base,modes)
         return self.floating_divide(one,result,modes) if exponent<0 else result
 
-    def floating_fma(self, left, right, addend, modes):
+    def floating_fma(self, left, right, addend, modes, *, rounding='tonearest'):
         if isinstance(left,tuple):
-            return tuple(self.floating_fma(a,b,z,modes) for a,b,z in zip(left,right,addend))
+            return tuple(self.floating_fma(a,b,z,modes,rounding=rounding) for a,b,z in zip(left,right,addend))
         c = self.c
         output_mode,input_mode = modes
         left,right,addend = (self.flush_float_subnormal(value,input_mode) for value in (left,right,addend))
@@ -2702,7 +2702,10 @@ class Lowering:
         total = c.add_subtract(large,aligned,subtract)
         significand,distance = self.normalize_unsigned(total,fan_in=4)
         nonzero = significand.bits[-1]
-        sign = c.AND(sign,c.OR(c.NOT(subtract),nonzero))
+        if rounding=='downward':
+            sign = c.OR(sign,c.AND(subtract,c.NOT(nonzero)))
+        else:
+            sign = c.AND(sign,c.OR(c.NOT(subtract),nonzero))
         # The top of total is one bit above the aligned hidden bits.
         exponent = c.add(exponent,c.const(1,exponent_bits))
         exponent = c.add(exponent,self.resize(distance,exponent_bits),True)
@@ -2713,14 +2716,16 @@ class Lowering:
         lower = significand.width-fraction_width-2  # Keep the hidden bit, fraction and guard.
         retained = Value((c.nonzero(Value(significand.bits[:lower]),fan_in=4),)+significand.bits[lower:])
         significand = self.shift_right_jam(retained,extra_shift,fan_in=4)
-        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal)
+        away = self.floating_round_away(rounding,sign)
+        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal,rounding=rounding,away=away)
 
         infinite_exponent = (1<<exponent_width)-1
         infinity = c.const(infinite_exponent<<fraction_width,width-1)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
         a_inf,b_inf,z_inf = (c.eq(magnitude,infinity) for magnitude in (a_mag,b_mag,z_mag))
         product_inf = c.OR(a_inf,b_inf)
-        magnitude = c.mux(overflow,infinity,rounded)
+        overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away)
+        magnitude = c.mux(overflow,overflow_magnitude,rounded)
         magnitude = c.mux(nonzero,magnitude,c.const(0,width-1))
         magnitude = c.mux(c.OR(product_inf,z_inf),infinity,magnitude)
         sign = c.MUX(product_inf,product_sign,c.MUX(z_inf,addend_sign,sign))
@@ -5509,7 +5514,8 @@ class Lowering:
                         result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],
                                                     rounding=self.float_rounding_modes[inst])
                     elif operation in FLOAT_FUSED:
-                        result = self.floating_fma(*args,self.float_arithmetic_modes[inst])
+                        result = self.floating_fma(*args,self.float_arithmetic_modes[inst],
+                                                   rounding=self.float_rounding_modes[inst])
                     elif operation=='frem':
                         result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
                     else:
