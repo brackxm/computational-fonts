@@ -19,6 +19,7 @@ from test_floating_integer import float_bits
     'constrained_scaling_rounding', 'floating_powi',
     'fp16_roundtrip', 'constrained_directed_math', 'floating_remainder_power_of_two',
     'constrained_directed_arithmetic', 'floating_contracts', 'clang_half_ir',
+    'constrained_directed_division', 'constrained_directed_fused', 'constrained_directed_integer_to_float',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
@@ -110,3 +111,29 @@ def test_half_cast_directed_arithmetic_and_return_contract_compose(tmp_path):
         assert machine.invoke(0x3c00, 0x33800000) == 0x3f800001
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(0x7c00, 0)
+
+
+def test_directed_integer_conversion_division_and_fma_compose(tmp_path):
+    source = '''
+    declare float @llvm.experimental.constrained.sitofp.f32.i32(i32, metadata, metadata)
+    declare float @llvm.experimental.constrained.fdiv.f32(float, float, metadata, metadata)
+    declare float @llvm.experimental.constrained.fma.f32(float, float, float, metadata, metadata)
+    define <3 x i32> @compute(i32 %input) strictfp {
+      %wide = call float @llvm.experimental.constrained.sitofp.f32.i32(i32 %input,
+          metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+      %quotient = call float @llvm.experimental.constrained.fdiv.f32(float %wide, float 5.0,
+          metadata !"round.downward", metadata !"fpexcept.ignore") strictfp
+      %sum = call float @llvm.experimental.constrained.fma.f32(float %quotient, float 1.0, float 0.125,
+          metadata !"round.tonearestaway", metadata !"fpexcept.ignore") strictfp
+      %wide_bits = bitcast float %wide to i32
+      %quotient_bits = bitcast float %quotient to i32
+      %sum_bits = bitcast float %sum to i32
+      %r0 = insertelement <3 x i32> poison, i32 %wide_bits, i32 0
+      %r1 = insertelement <3 x i32> %r0, i32 %quotient_bits, i32 1
+      %r2 = insertelement <3 x i32> %r1, i32 %sum_bits, i32 2
+      ret <3 x i32> %r2
+    }
+    '''
+    with font(tmp_path, source, function='compute') as machine:
+        expected = tuple(float_bits(value, 32) for value in (16777218, 3355443.5, 3355443.75))
+        assert machine.invoke(16777217) == expected

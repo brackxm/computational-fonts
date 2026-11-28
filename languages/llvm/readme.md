@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-388 executable fonts, paired manifests and benchmark results.
+391 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -833,13 +833,15 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-Constrained `fadd`, `fsub`, and `fmul` accept all five static rounding modes
-for scalar and fixed-vector binary32 and binary64. Downward rounding gives
+Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept all five static rounding
+modes for scalar and fixed-vector binary32 and binary64. Downward rounding gives
 negative zero for exact cancellation of opposite signs. Directed overflow
 returns signed infinity or the largest finite value according to the sign and
 direction. The `constrained-directed-arithmetic.ll` demo compares a midpoint
 sum, exact cancellation, and multiplication at the normal range boundaries.
-Constrained `fdiv` requires `round.tonearest` with ties to even.
+Division uses a nonzero remainder to account for discarded quotient bits.
+The `constrained-directed-division.ll` demo compares three rounding modes for
+inexact normal and subnormal quotients, overflow, and division by zero.
 Constrained `fcmp` and `fcmps` accept the
 fourteen ordered and unordered comparison predicates, and constrained
 `fpext` widens binary32 to binary64. These operations accept `strictfp`
@@ -850,16 +852,22 @@ The `constrained-floating.ll` demo widens, adds, and compares in a single
 
 Constrained `fptrunc` supports the same five static modes as `llvm.fptrunc.round`.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
-out-of-range results. Constrained `sitofp` and `uitofp` require `round.tonearest`.
+out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
+rounding modes. At the upper binary32 boundary, unsigned i128 values can round
+to the largest finite value or positive infinity, depending on the mode.
 These casts support scalars and fixed vectors, with binary32 or binary64 and
 integer widths from i1 through i128 for the integer conversions. The
 `constrained-casts.ll` demo rounds upward before converting to integers and
 interprets the same i32 input as signed and unsigned. [LLVM constrained casts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fptrunc-intrinsic)
+The `constrained-directed-integer-to-float.ll` demo compares signed and unsigned
+interpretations of the same i64 payload, including the binary32 midpoint at
+2²⁴ + 1.
 
-Constrained `sqrt`, `fma`, and `fmuladd` support scalar and fixed-vector
-binary32 and binary64. The fused operations require `round.tonearest`, and
-`fmuladd` uses the fused result. Constrained `frem` produces an exact
-remainder independent of the rounding mode metadata.
+Constrained `fma` and `fmuladd` support all five static rounding modes for
+scalar and fixed-vector binary32 and binary64. Both round once after the
+multiply-add. The `constrained-directed-fused.ll` demo covers single rounding,
+exact cancellation, and overflow. Constrained `frem` produces an exact
+remainder independent of the rounding mode metadata. [LLVM constrained fused multiply-add](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fma-intrinsic)
 
 Constrained `sqrt` and `ldexp` accept all five static rounding modes.
 In IEEE denormal mode, directed scaling can return a finite value at overflow
@@ -3395,7 +3403,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 388 fonts and manifests, writes
+The example builder validates outputs, rebuilds 391 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3509,7 +3517,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 388 bundled fonts also execute in the independent browser HarfBuzz build
+The 391 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

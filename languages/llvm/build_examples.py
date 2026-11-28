@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('constrained_directed_division','constrained-directed-division.ll','constrained_directed_division',
+     (1065353216,1077936128),(1051372202,1051372203,1051372203)),
+    ('constrained_directed_fused','constrained-directed-fused.ll','constrained_directed_fused',
+     (1065353216,1065353216,864026624),(1065353216,1065353217,1065353217)),
+    ('constrained_directed_integer_to_float','constrained-directed-integer-to-float.ll','constrained_directed_integer_to_float',
+     (16777217,),(1266679808,1266679809,1266679808,1266679808,1266679809)),
     ('constrained_directed_arithmetic','constrained-directed-arithmetic.ll','constrained_directed_arithmetic',
      (1065353216,864026624),(1065353217,1065353215,864026624,864026624)),
     ('floating_contracts','floating-contracts.ll','floating_contracts',(1073741824,1077936128),1086324736),
