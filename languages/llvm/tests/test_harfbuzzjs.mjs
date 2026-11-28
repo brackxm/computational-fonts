@@ -10,6 +10,19 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  clang_string_spans: [
+    [['25185'],'131330'],[['25176'],'65536'],[['24929'],'514'],[['24832'],'0'],
+    [['65377'],'513'],[['98'],'65537'],
+  ],
+  float_compare_cast_flags: [
+    [['4608308318706860032','1073741824'],['1','1067450368','4611686018427387904']],
+    [['9223372036854775808','0'],['0','2147483648','0']],
+  ],
+  half_sign_class_compare: [
+    [['48640','16384'],['15872','15872','15872','1','0']],
+    [['64513','32768'],['31745','31745','64513','0','1']],
+    [['0','32768'],['0','32768','32768','0','0']],
+  ],
   floating_entry: [
     [['1069547520','4612811918334230528','9223372036854775808','14336','7'],
      ['1073741824','4616189618054758400','9223372036854775808','14336','7']],
@@ -725,6 +738,12 @@ for (const [name, inputs] of Object.entries(cases)) {
       assert.deepEqual(typed.slice(0, 4).map(result => result.value), [2,4,-0,0.5]);
       assert.equal(typed[2].hex, '0x8000000000000000');
       assert.equal(typed[4].unsigned, '7');
+    }
+    if (name==='float_compare_cast_flags') {
+      for (const inputs of [['9218868437227405311','1065353216'],['9221120237041090560','1065353216'],
+                            ['4607182418800017408','2139095040']]) {
+        assert.throws(() => font.invoke(inputs), {name:'WasmTrap',message:'poison_result'});
+      }
     }
     if (name==='histogram_pointer_bytes') {
       assert.throws(() => font.invoke(['42','19','1','1']), {name:'WasmTrap',message:'invalid_memory'});

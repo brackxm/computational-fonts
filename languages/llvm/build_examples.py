@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_string_spans','clang-string-spans.ll','string_spans',(25185,),131330),
+    ('float_compare_cast_flags','float-compare-cast-flags.ll','float_compare_cast_flags',
+     (4608308318706860032,1073741824),(1,1067450368,4611686018427387904)),
+    ('half_sign_class_compare','half-sign-class-compare.ll','half_sign_class_compare',
+     (48640,16384),(15872,15872,15872,1,0)),
     ('floating_entry','floating-entry.ll','floating_entry',
      (1069547520,4612811918334230528,9223372036854775808,14336,7),
      (1073741824,4616189618054758400,9223372036854775808,14336,7)),
@@ -462,7 +467,8 @@ def demo_limits(source):
 def demo_options(source):
     options = {'limits':demo_limits(source),
                'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll') else 'opaque'}
-    if source=='floating-entry.ll': options['float_entry'] = True
+    if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll'):
+        options['float_entry'] = True
     return options
 
 

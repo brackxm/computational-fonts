@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-394 executable fonts, paired manifests and benchmark results.
+397 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -228,15 +228,15 @@ tests and further backend work.
 | Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with a literal divisor or with both operands directly widened from binary32, including VP and constrained forms |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
-| LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, and `fpext`/`fptrunc` between `half` and `float` or `double` |
+| LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
 | Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above |
-| Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`/`ninf` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem` |
+| Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
-| Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary32/binary64 values |
+| Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
@@ -300,7 +300,7 @@ tests and further backend work.
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
-| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
+| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strspn/strcspn/strpbrk`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local alloca bases, including bounded variable counts and non-entry allocations; whole-object sizes |
 | Immutable regions | `llvm.invariant.start/end.p0`; constant sizes or `-1`, opaque direct-use descriptors and matching end validation |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
@@ -638,7 +638,8 @@ register ABI and represents every payload, including signaling NaNs, exactly.
 Float constants are decoded using an LLVM constant-folded integer bitcast,
 without converting through a host-language float.
 
-For scalar values and fixed vectors, `llvm.fabs` clears the sign bit,
+For scalar and fixed-vector binary16, binary32, and binary64 values,
+`llvm.fabs` clears the sign bit,
 `llvm.copysign` copies it from the corresponding lane of the second operand,
 and `fneg` toggles it. These operations preserve NaN payloads and signaling/quiet
 bits. `llvm.is.fpclass` accepts a constant i32 mask from 0 through 1023 and
@@ -659,13 +660,17 @@ Sign operations retain only the magnitude operand's authority; classification
 results and copysign's sign operand cannot donate authority. Opaque pointer
 storage still cannot be reinterpreted as numeric floating bits.
 
-`fcmp` implements all sixteen predicates for scalar values and fixed vectors.
+`fcmp` implements all sixteen predicates for scalar and fixed-vector binary16,
+binary32, and binary64 values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
 unordered, and each vector lane has its own result and poison. The constant
-predicates `true` and `false` return their corresponding bits for all operands.
+predicates `true` and `false` return their corresponding bits and also honor any
+attached binary32 or binary64 `nnan` and `ninf` contracts.
 Comparisons respect the function's static input denormal mode. IEEE mode retains
 subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
 `denormal-fp-math-f32` overrides the general mode for binary32 operands.
+The `half-sign-class-compare.ll` demo exercises the three sign operations,
+comparison and classification through a typed binary16 entry.
 See the [LLVM comparison specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fcmp-instruction).
 
 `llvm.minimum` and `llvm.maximum` return NaN if either operand is NaN.
@@ -956,8 +961,13 @@ call-site and callee masks on an internal call both apply, and violating a mask
 produces poison in the affected lane. A `noundef` contract on that value reports
 undefined behavior when the boundary executes. `nnan` and `ninf` likewise
 poison lanes for forbidden operands or results of plain `fneg`, `fadd`, `fsub`,
-`fmul`, `fdiv`, and `frem`. The `floating-contracts.ll` demo exercises
-parameter, return, and arithmetic contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
+`fmul`, `fdiv`, and `frem`. On binary32 and binary64 `fcmp`, the flags
+check both operands. For precision casts between binary32 and binary64, they
+check the input and converted result, including a finite double that narrows
+to infinity under `ninf`. These instructions also accept `nsz` and preserve
+the computed zero signs. The `floating-contracts.ll` and
+`float-compare-cast-flags.ll` demos exercise arithmetic, comparison, cast,
+parameter, and return contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
 
 Floating arithmetic uses binary32 or binary64. The opt-in floating entry ABI
 exposes typed entry values through the existing integer register carriers.
@@ -1507,6 +1517,14 @@ complete requested spans, even if the first pair differs.
 respectively, or null on a miss. Both include the terminating NUL in the search,
 convert the character argument to its low byte, and validate the string through
 its terminator. They never search bytes after that terminator.
+
+`strspn` counts the initial bytes in the accepted set, and `strcspn` counts
+the initial bytes outside the rejected set. `strpbrk` returns a pointer into
+the source at the first set member, or null on a miss. These functions validate
+the bounded, NUL-terminated set string and scan the source through the first
+deciding byte or its terminator. Their membership checks use the existing
+instruction and memory budgets. The `clang-string-spans.ll` demo retains all
+three calls from Clang `-O1`.
 
 `strcpy` and `stpcpy` copy through the first NUL. `strncpy` and `stpncpy`
 write exactly the supplied byte count, padding with zeros after a short source;
@@ -3442,7 +3460,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 394 fonts and manifests, writes
+The example builder validates outputs, rebuilds 397 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3556,7 +3574,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 394 bundled fonts also execute in the independent browser HarfBuzz build
+The 397 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

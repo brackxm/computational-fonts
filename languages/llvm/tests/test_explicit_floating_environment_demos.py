@@ -23,6 +23,7 @@ from test_floating_integer import float_bits
     'constrained_directed_division', 'constrained_directed_fused', 'constrained_directed_integer_to_float',
     'floating_powi_runtime', 'floating_remainder_three',
     'floating_entry',
+    'float_compare_cast_flags', 'half_sign_class_compare',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
