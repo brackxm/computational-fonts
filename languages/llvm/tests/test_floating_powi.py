@@ -12,7 +12,7 @@ from test_vectors import native_vector
 
 
 def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_attributes='',
-            base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore'):
+            base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore', extension=None):
     element = FLOATS[width][0]
     floating, integer, overload = element, f'i{width}', f'f{width}'
     if lanes:
@@ -25,11 +25,18 @@ def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_
         controls = f', metadata !"{rounding}", metadata !"{exceptions}"'
         attributes = f'strictfp {attributes}'
         call_attributes = f'strictfp {call_attributes}'
-    parameters = f'{integer} %bits' + (', i32 %exponent' if exponent == '%exponent' else '')
+    parameters = f'{integer} %bits'
+    setup = ''
+    if extension:
+        opcode, source_width = extension
+        parameters += f', i{source_width} %power'
+        setup = f'  %exponent = {opcode} i{source_width} %power to i32\n'
+    elif exponent == '%exponent':
+        parameters += ', i32 %exponent'
     return f'''declare {floating} @{name}({floating}, i32{metadata})
 define {integer} @compute({parameters}) {attributes} {{
   %base = bitcast {integer} %bits to {floating}
-  %result = call {floating} @{name}({floating} {base}, i32 {exponent}{controls}) {call_attributes}
+{setup}  %result = call {floating} @{name}({floating} {base}, i32 {exponent}{controls}) {call_attributes}
   %result_bits = bitcast {floating} %result to {integer}
   ret {integer} %result_bits
 }}'''
@@ -141,3 +148,59 @@ def test_powi_rejects_unsupported_profiles(exponent, options, message):
 def test_large_dynamic_base_power_obeys_the_gate_budget():
     with pytest.raises(ResourceLimit, match='max_gates=2000'):
         compile_ir(powi_ir(32, -(1 << 31)), limits=Limits(max_gates=2000))
+
+
+@pytest.mark.parametrize('width,lanes,source_width', [(32, 0, 2), (32, 2, 2), (64, 0, 2), (64, 2, 1)])
+@pytest.mark.parametrize('opcode', ['zext', 'sext'])
+@pytest.mark.parametrize('constrained', [False, True])
+def test_runtime_exponent_matches_literal_order(width, lanes, source_width, opcode, constrained):
+    options = dict(lanes=lanes, constrained=constrained)
+    if width == 32 and lanes:
+        options['attributes'] = '"denormal-fp-math"="positive-zero,ieee"'
+    source = powi_ir(width, '%exponent', extension=(opcode, source_width), **options)
+    program = compile_ir(bitcode(source) if constrained else source, optimize=True)
+    cases = [float_bits(value, width) for value in (0.0, -0.0, -7.0, 1.5, 2.0, float('inf'), float('nan'))]
+    cases += [(1 << (width - 1)) | 1, float_bits(2.0**(64 if width == 32 else 512), width)]
+    for power in range(1 << source_width):
+        exponent = power
+        if opcode == 'sext' and power & (1 << (source_width - 1)):
+            exponent -= 1 << source_width
+        literal = compile_ir(powi_ir(width, exponent, **options))
+        for index, value in enumerate(cases):
+            inputs = (value, cases[(index + 1) % len(cases)]) if lanes else (value,)
+            assert evaluate(program, (*inputs, power)) == evaluate(literal, inputs)
+
+
+@pytest.mark.parametrize('opcode,expected', [
+    ('zext', (1.0, -2.0, 4.0, -8.0)),
+    ('sext', (1.0, -2.0, 0.25, -0.5)),
+])
+def test_runtime_two_bit_exponent_executes_in_harfbuzz(opcode, expected, tmp_path):
+    source = powi_ir(32, '%exponent', extension=(opcode, 2), constrained=opcode == 'sext')
+    with font(tmp_path, bitcode(source)) as machine:
+        for power, result in enumerate(expected):
+            assert machine.invoke(float_bits(-2.0, 32), power) == float_bits(result, 32)
+
+
+def test_runtime_exponent_poison_and_zero_power_refinement():
+    source = powi_ir(32, '%exponent', extension=('sext', 2), base='poison')
+    program = compile_ir(source)
+    assert evaluate(program, (0, 0)) == ((0x3f800000,), set())
+    for power in (1, 2, 3):
+        assert evaluate(program, (0, power))[1] == {'trap.poison_result'}
+    source = powi_ir(32, '%exponent', extension=('zext', 2)).replace('zext i2 %power', 'zext nneg i2 %power')
+    program = compile_ir(source)
+    assert evaluate(program, (0x40000000, 0)) == ((0x3f800000,), set())
+    assert evaluate(program, (0x40000000, 2))[1] == {'trap.poison_result'}
+
+
+def test_runtime_exponent_requires_a_narrow_extension():
+    source = powi_ir(32, '%exponent', extension=('zext', 3))
+    with pytest.raises(LLVMError, match='requires a constant i32 exponent or an i1/i2 extension'):
+        compile_ir(source)
+
+
+def test_runtime_exponent_obeys_the_existing_gate_budget():
+    source = powi_ir(32, '%exponent', extension=('sext', 2))
+    with pytest.raises(ResourceLimit, match='max_gates=2000'):
+        compile_ir(source, limits=Limits(max_gates=2000))

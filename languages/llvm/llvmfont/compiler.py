@@ -631,6 +631,7 @@ class Lowering:
         self.fptrunc_round_modes = {}
         self.float_rounding_modes = {}
         self.float_arithmetic_modes = {}
+        self.powi_runtime_exponents = {}
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
         self.invariant_ends = set()
@@ -1691,7 +1692,8 @@ class Lowering:
                             self.check_constrained_minmax_ldexp(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_powi','constrained_powi'):
-                            self.check_powi(inst,definition,operands,parameters,function,kind=='constrained_powi')
+                            self.check_powi(inst,definition,operands,parameters,function,kind=='constrained_powi',
+                                            instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
@@ -2091,7 +2093,7 @@ class Lowering:
                 if magnitude>>52 or fraction & (fraction-1):
                     raise LLVMError(error)
 
-    def check_powi(self, inst, definition, operands, parameters, function, constrained):
+    def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
         overload = definition.name.split('.')[-1 if constrained else -2]
         element = 'float' if overload.endswith('f32') else 'double'
         floating = f'<{overload[1:-3]} x {element}>' if overload.startswith('v') else element
@@ -2101,8 +2103,15 @@ class Lowering:
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('powi requires its standard floating type and scalar i32 exponent signature')
-        if operands[1].value_kind.name not in ('constant_int','undef_value','poison_value'):
-            raise LLVMError('powi requires a constant i32 exponent')
+        power = operands[1]
+        if power.value_kind.name not in ('constant_int','undef_value','poison_value'):
+            extension = instruction_map.get(power)
+            if extension is None or extension.opcode not in ('zext','sext'):
+                raise LLVMError('powi requires a constant i32 exponent or an i1/i2 extension')
+            source = next(extension.operands)
+            if str(source.type) not in ('i1','i2'):
+                raise LLVMError('powi requires a constant i32 exponent or an i1/i2 extension')
+            self.powi_runtime_exponents[inst] = integer_width(source.type),extension.opcode=='sext'
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on powi')
@@ -2654,6 +2663,30 @@ class Lowering:
             if power:
                 base = self.floating_multiply(base,base,modes)
         return self.floating_divide(one,result,modes) if exponent<0 else result
+
+    def floating_runtime_powi(self, base, power, modes, exponent_width, signed):
+        if isinstance(base,tuple):
+            return tuple(self.floating_runtime_powi(lane,power,modes,exponent_width,signed) for lane in base)
+        c = self.c
+        width = base.value.width
+        one = Scalar(c.const(0x3f800000 if width==32 else 0x3ff0000000000000,width))
+        exponent = Value(power.value.bits[:exponent_width])
+        negative = exponent.bits[-1] if signed else 0
+        magnitude = c.add_subtract(c.const(0,exponent_width),exponent,negative) if signed else exponent
+        result = one
+        # Select each multiply in the same low-bit order as the literal path.
+        # An unset bit also suppresses the unused factor's poison.
+        for index,bit in enumerate(magnitude.bits):
+            if bit!=0:
+                # Only the most negative signed exponent needs the high bit
+                # of the magnitude. Its lower bits cannot contribute a product.
+                accumulator = one if signed and index+1==exponent_width else result
+                result = self.mux(bit,self.floating_multiply(accumulator,base,modes),result)
+            if index+1<exponent_width:
+                base = self.floating_multiply(base,base,modes)
+        if negative!=0:
+            result = self.mux(negative,self.floating_divide(one,result,modes),result)
+        return result
 
     def floating_fma(self, left, right, addend, modes, *, rounding='tonearest'):
         if isinstance(left,tuple):
@@ -5493,10 +5526,14 @@ class Lowering:
                 elif kind=='float_fma':
                     result = self.floating_fma(*args,self.float_fma_modes[inst])
                 elif kind in ('float_powi','constrained_powi'):
-                    power = operands[1]
-                    exponent = power.get_constant_value() if power.value_kind.name=='constant_int' else 0
-                    if exponent & (1<<31): exponent -= 1<<32
-                    result = self.floating_powi(args[0],exponent,self.float_arithmetic_modes[inst])
+                    modes = self.float_arithmetic_modes[inst]
+                    if inst in self.powi_runtime_exponents:
+                        result = self.floating_runtime_powi(args[0],args[1],modes,*self.powi_runtime_exponents[inst])
+                    else:
+                        power = operands[1]
+                        exponent = power.get_constant_value() if power.value_kind.name=='constant_int' else 0
+                        if exponent & (1<<31): exponent -= 1<<32
+                        result = self.floating_powi(args[0],exponent,modes)
                     result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
                     rounding = self.float_rounding_modes.get(inst,'tonearest')
