@@ -15,7 +15,8 @@ FAMILIES = ('contiguous', 'indexed', 'packed')
 
 
 def memory_intrinsics(family, width, alignment):
-    vector = '<2 x float>' if width == 32 else '<2 x double>'
+    lane = {16: 'half', 32: 'float', 64: 'double'}[width]
+    vector = f'<2 x {lane}>'
     mask = '<2 x i1>'
     indexed = family == 'indexed'
     packed = family == 'packed'
@@ -64,14 +65,15 @@ define {result} @compute({bits} %input, {bits} %fallback, <2 x i1> %mask) {{
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-@pytest.mark.parametrize('width', [32, 64])
-def test_floating_masked_memory_roundtrip_matches_native(family, width, tmp_path):
+@pytest.mark.parametrize('width,binary', [(16, False), (16, True), (32, False), (64, True)])
+def test_floating_masked_memory_roundtrip_matches_native(family, width, binary, tmp_path):
     source = roundtrip_ir(family, width)
-    binary = width == 64
     values = payloads(width)
     with native_vector(tmp_path, source) as native, font(
         tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
+        if binary:
+            assert machine.manifest['optimization_skipped']['reason'] == 'floating-bit-operations'
         for mask in product(range(2), repeat=2):
             for index, item in enumerate(values):
                 data = (item, values[(index + 3) % len(values)])
@@ -93,24 +95,27 @@ def test_floating_masked_memory_roundtrip_matches_native(family, width, tmp_path
                 assert machine.invoke(*args) == (*loaded, *stored) == native(*args)
 
 
-def test_floating_masked_load_guards_misalignment_and_poison_mask(tmp_path):
-    source = '''declare <2 x float> @llvm.masked.load.v2f32.p0(ptr, i32, <2 x i1>, <2 x float>)
-define i32 @compute(i1 %enabled, i1 %misalign, i1 %poison_mask) {
-  %bank = alloca [3 x i32], align 8
-  store i32 2139095041, ptr %bank, align 8
-  %offset = select i1 %misalign, i64 4, i64 0
+@pytest.mark.parametrize('width,signaling_nan', [(16, 0xfc01), (32, 0x7f800001)])
+def test_floating_masked_load_guards_misalignment_and_poison_mask(width, signaling_nan, tmp_path):
+    lane = {16: 'half', 32: 'float'}[width]
+    vector, load, _, declaration, _, alignment = memory_intrinsics('contiguous', width, 8)
+    source = f'''{declaration}
+define i{width} @compute(i1 %enabled, i1 %misalign, i1 %poison_mask) {{
+  %bank = alloca [3 x i{width}], align 8
+  store i{width} {signaling_nan}, ptr %bank, align 8
+  %offset = select i1 %misalign, i64 {width // 8}, i64 0
   %p = getelementptr i8, ptr %bank, i64 %offset
   %control = select i1 %poison_mask, i1 poison, i1 %enabled
   %mask = insertelement <2 x i1> zeroinitializer, i1 %control, i32 0
-  %loaded = call <2 x float> @llvm.masked.load.v2f32.p0(ptr %p, i32 8, <2 x i1> %mask,
-                                                     <2 x float> <float -0.0, float poison>)
-  %bits = bitcast <2 x float> %loaded to <2 x i32>
-  %result = extractelement <2 x i32> %bits, i32 0
-  ret i32 %result
-}'''
+  %loaded = call {vector} {load}(ptr %p{alignment}, <2 x i1> %mask,
+                                  {vector} <{lane} -0.0, {lane} poison>)
+  %bits = bitcast {vector} %loaded to <2 x i{width}>
+  %result = extractelement <2 x i{width}> %bits, i32 0
+  ret i{width} %result
+}}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(1, 0, 0) == 0x7f800001
-        assert machine.invoke(0, 1, 0) == 0x80000000
+        assert machine.invoke(1, 0, 0) == signaling_nan
+        assert machine.invoke(0, 1, 0) == 1 << (width - 1)
         with pytest.raises(WasmTrap, match='invalid_memory'):
             machine.invoke(1, 1, 0)
         with pytest.raises(WasmTrap, match='unsupported_poison_mask'):
@@ -118,26 +123,61 @@ define i32 @compute(i1 %enabled, i1 %misalign, i1 %poison_mask) {
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-def test_floating_masked_memory_preserves_virtual_origins(family, tmp_path):
-    vector, load, store, declaration, pointer, alignment = memory_intrinsics(family, 64, 1)
+def test_half_masked_memory_ignores_inactive_invalid_addresses(family, tmp_path):
+    vector, load, store, declaration, pointer, alignment = memory_intrinsics(family, 16, 1)
+    pointers = '%p = insertelement <2 x ptr> poison, ptr %base, i32 0' if family == 'indexed' else ''
+    address = '%p' if family == 'indexed' else '%base'
+    source = f'''{declaration}
+define i16 @compute(i1 %first, i1 %second, i1 %invalid_base) {{
+  %bank = alloca i16, align 2
+  store i16 64513, ptr %bank, align 2
+  %base = select i1 %invalid_base, ptr poison, ptr %bank
+  {pointers}
+  %partial = insertelement <2 x i1> poison, i1 %first, i32 0
+  %mask = insertelement <2 x i1> %partial, i1 %second, i32 1
+  %loaded = call {vector} {load}({pointer} {address}{alignment}, <2 x i1> %mask,
+                                 {vector} <half -0.0, half poison>)
+  call void {store}({vector} %loaded, {pointer} {address}{alignment}, <2 x i1> %mask)
+  %first_value = extractelement {vector} %loaded, i32 0
+  %result = bitcast half %first_value to i16
+  ret i16 %result
+}}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(1, 0, 0) == 0xfc01
+        assert machine.invoke(0, 0, 1) == 0x8000
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(1, 1, 0)
+
+
+@pytest.mark.parametrize('family', FAMILIES)
+@pytest.mark.parametrize('width', [16, 64])
+def test_floating_masked_memory_preserves_virtual_origins(family, width, tmp_path):
+    lane = {16: 'half', 64: 'double'}[width]
+    vector, load, store, declaration, pointer, alignment = memory_intrinsics(family, width, 1)
     pointers = ('%p = insertelement <2 x ptr> poison, ptr %bank, i32 0' if family == 'indexed' else
                 '%p = getelementptr i8, ptr %bank, i64 0')
     mask = '<2 x i1> <i1 true, i1 false>'
+    forged = 4 if width == 16 else 4294967300
+    restored = ('''%relative = zext i16 %bits to i64
+  %address_with_base = add i64 %relative, 4294967296''' if width == 16 else '')
+    out = '%address_with_base' if width == 16 else '%bits'
     source = f'''{declaration}
 define i32 @compute(i32 %value, i1 %forged) {{
-  %object = alloca i32
-  %bank = alloca i64
-  store i32 %value, ptr %object
-  %address = ptrtoint ptr %object to i64
-  %input = select i1 %forged, i64 4294967296, i64 %address
-  %scalar = bitcast i64 %input to double
-  %payload = insertelement {vector} poison, double %scalar, i32 0
+  %object = alloca [2 x i32]
+  %target = getelementptr i32, ptr %object, i64 1
+  %bank = alloca i{width}
+  store i32 %value, ptr %target
+  %address = ptrtoint ptr %target to i{width}
+  %input = select i1 %forged, i{width} {forged}, i{width} %address
+  %scalar = bitcast i{width} %input to {lane}
+  %payload = insertelement {vector} poison, {lane} %scalar, i32 0
   {pointers}
   call void {store}({vector} %payload, {pointer} %p{alignment}, {mask})
   %loaded = call {vector} {load}({pointer} %p{alignment}, {mask}, {vector} poison)
   %read = extractelement {vector} %loaded, i32 0
-  %bits = bitcast double %read to i64
-  %out = inttoptr i64 %bits to ptr
+  %bits = bitcast {lane} %read to i{width}
+  {restored}
+  %out = inttoptr i64 {out} to ptr
   %result = load i32, ptr %out
   ret i32 %result
 }}'''
@@ -148,8 +188,9 @@ define i32 @compute(i32 %value, i1 %forged) {{
 
 
 @pytest.mark.parametrize('family', ['contiguous', 'packed'])
-def test_floating_masked_memory_rejects_padded_scalar_layout(family):
-    source = 'target datalayout = "e-p:64:64-i32:32-f32:64"\n' + roundtrip_ir(family, 32)
+@pytest.mark.parametrize('width', [16, 32])
+def test_floating_masked_memory_rejects_padded_scalar_layout(family, width):
+    source = f'target datalayout = "e-p:64:64-i32:32-f{width}:64"\n' + roundtrip_ir(family, width)
     with pytest.raises(LLVMError, match='without scalar allocation padding'):
         compile_ir(source, optimize=True)
 
@@ -169,28 +210,34 @@ define i32 @compute() {{
         compile_ir(source, optimize=True)
 
 
-def test_floating_indexed_memory_uses_scalar_store_span_on_padded_layout(tmp_path):
-    vector, load, store, declaration, _, alignment = memory_intrinsics('indexed', 64, 16)
+@pytest.mark.parametrize('width,signaling_nan', [(16, 0xfc01), (64, 0x7ff0000000000001)])
+def test_floating_indexed_memory_uses_scalar_store_span_on_padded_layout(width, signaling_nan, tmp_path):
+    lane = {16: 'half', 64: 'double'}[width]
+    padded_alignment = width // 4
+    vector, load, store, declaration, _, alignment = memory_intrinsics('indexed', width, padded_alignment)
     mask = '<2 x i1> <i1 true, i1 false>'
-    source = f'''target datalayout = "e-p:64:64-i64:64-f64:128"
+    integer = f'i{width}'
+    array = f'[3 x {integer}]'
+    result = f'{{{integer}, {integer}}}'
+    source = f'''target datalayout = "e-p:64:64-i{width}:{width}-f{width}:{2 * width}"
 {declaration}
-define {{i64, i64}} @compute(i64 %initial, i64 %replacement) {{
-  %bank = alloca [3 x i64], align 16
-  %last = getelementptr [3 x i64], ptr %bank, i64 0, i64 2
-  store i64 %initial, ptr %last, align 16
-  %address = getelementptr double, ptr %bank, i64 1
+define {result} @compute({integer} %initial, {integer} %replacement) {{
+  %bank = alloca {array}, align {padded_alignment}
+  %last = getelementptr {array}, ptr %bank, i64 0, i64 2
+  store {integer} %initial, ptr %last, align {padded_alignment}
+  %address = getelementptr {lane}, ptr %bank, i64 1
   %pointers = insertelement <2 x ptr> poison, ptr %address, i32 0
   %loaded = call {vector} {load}(<2 x ptr> %pointers{alignment}, {mask}, {vector} poison)
   %lane = extractelement {vector} %loaded, i32 0
-  %read = bitcast double %lane to i64
-  %f = bitcast i64 %replacement to double
-  %payload = insertelement {vector} poison, double %f, i32 0
+  %read = bitcast {lane} %lane to {integer}
+  %f = bitcast {integer} %replacement to {lane}
+  %payload = insertelement {vector} poison, {lane} %f, i32 0
   call void {store}({vector} %payload, <2 x ptr> %pointers{alignment}, {mask})
-  %written = load i64, ptr %last, align 16
-  %first = insertvalue {{i64, i64}} poison, i64 %read, 0
-  %result = insertvalue {{i64, i64}} %first, i64 %written, 1
-  ret {{i64, i64}} %result
+  %written = load {integer}, ptr %last, align {padded_alignment}
+  %first = insertvalue {result} poison, {integer} %read, 0
+  %result = insertvalue {result} %first, {integer} %written, 1
+  ret {result} %result
 }}'''
     with font(tmp_path, source) as machine:
-        args = (0x7ff0000000000001, 0x8000000000000000)
+        args = (signaling_nan, 1 << (width - 1))
         assert machine.invoke(*args) == args

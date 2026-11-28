@@ -4431,9 +4431,9 @@ class Lowering:
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = vector_elements(typ)[0]
         width = 64 if element.is_pointer else bit_width(element)
-        if str(element) in ('float','double'): self.floating_bits_used = True
+        if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
-            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
