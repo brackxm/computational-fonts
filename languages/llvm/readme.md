@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64, Linux AArch64, Linux RV64, and Apple arm64 |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64 and ARM64, Linux AArch64, Linux RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1359,9 +1359,10 @@ zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
 external variadic calls and platform `va_list` layouts outside Linux x86-64
-System V, Windows x64, Linux AArch64, Linux RV64 LP64/LP64F/LP64D, and Apple arm64, calling conventions
+System V, Windows x64 and ARM64, Linux AArch64, Linux RV64 LP64/LP64F/LP64D, and Apple arm64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
-as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
+as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
+outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
@@ -1979,6 +1980,24 @@ aggregates to integers or pointers before the call. `llvm.va_copy` copies the
 cursor, so each list advances independently.
 The slot area and vector copies count toward `max_memory_bytes` and remain
 live through the variadic call. [Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#varargs)
+
+Windows ARM64 uses a pointer cursor through the remaining integer register
+save slots and the incoming stack. Named and unnamed floating-point scalars
+occupy integer slots with their original bit patterns. Clang lowers small
+aggregates to integers or integer arrays and passes larger aggregates by
+pointer. Raw LLVM `byval` arguments occupy inline stack storage. The C result
+pointer uses x8. Microsoft C++ can mark the first or second parameter
+`inreg sret` to use x0 or x1 instead, which consumes an integer argument slot.
+The caller and callee must agree on that attribute.
+
+This follows LLVM's Windows ARM64 placement of scalar and integer-array
+arguments. Wide integer scalars use aligned pairs and a two-slot integer
+carrier spills as a unit when only one register remains. In these cases Clang
+can emit linear cursor accesses that miss the skipped slot. Raw `va_arg`
+aligns wide integers, and explicit IR loads can account for a skipped slot.
+The profile covers scalar arguments and integer-array carriers. ARM64EC has
+a separate convention. [Windows ARM64 ABI](https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions)
+[LLVM ARM64 calling conventions](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Target/AArch64/AArch64CallingConvention.td#L26-L190)
 
 Little-endian Linux AArch64 modules use the AAPCS64 five-field `va_list`
 record. The compiler lays out the general and FP/SIMD save areas and the

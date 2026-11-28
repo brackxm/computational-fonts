@@ -281,6 +281,7 @@ SYSV_GP_LIMIT = 48
 SYSV_SSE_LIMIT = 176
 SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
+WINDOWS_ARM64_VA_REGISTER_BYTES = 64
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
 AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
 AARCH64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
@@ -509,13 +510,15 @@ def is_atomic(inst):
 
 
 def abi_attribute(parameter):
-    """Canonical pointee spelling is part of byval/sret call compatibility."""
+    """Read the pointee type, byval alignment, and sret register choice."""
     syntax = mask_strings(parameter)
     match = re.search(r'\b(byval|sret)\(([^()]*)\)',syntax)
     if not match: return None
     align = re.search(r'\balign (\d+)\b',syntax)
     pointee = parameter[match.start(2):match.end(2)]
-    return match[1],pointee,int(align[1]) if align and match[1]=='byval' else None
+    byval_alignment = int(align[1]) if align and match[1]=='byval' else None
+    inreg = match[1]=='sret' and re.search(r'\binreg\b',syntax_text(parameter)) is not None
+    return match[1],pointee,byval_alignment,inreg
 
 
 def parse(source):
@@ -618,6 +621,8 @@ class Lowering:
                 self.va_list_abi = 'win64'
         elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'aapcs64'
+        elif triple[0] in ('arm64','aarch64') and 'windows' in triple:
+            self.va_list_abi = 'windows_arm64'
         elif triple[0] in ('arm64','aarch64','arm64e') and any(
                 re.fullmatch(r'(?:darwin|macosx?|ios|tvos|watchos|xros)[\d.]*',part) for part in triple[1:]):
             self.va_list_abi = 'darwin_arm64'
@@ -735,6 +740,7 @@ class Lowering:
         default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi=='riscv64'
                           else 'e-p:64:64-i64:64-n8:16:32:64')
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
+        if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
         layout = module.data_layout or default_layout
         if not layout.startswith('e') or re.search(r'(?:^|-)p(?:0)?:(?!64:)', layout):
             raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
@@ -1552,11 +1558,16 @@ class Lowering:
         if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
-        if self.va_list_abi in ('aapcs64','darwin_arm64'):
+        if self.va_list_abi in ('aapcs64','darwin_arm64','windows_arm64'):
             parameter_alignments = sum(len(AARCH64_STACK_ALIGNMENT.findall(
                 ' '.join(attribute.decode() for attribute in arg.attributes))) for arg in function.arguments)
             if parameter_alignments==len(AARCH64_STACK_ALIGNMENT.findall(header)):
                 header = AARCH64_STACK_ALIGNMENT.sub('',header)
+        if self.va_list_abi=='windows_arm64' and re.search(r'\binreg\b',header):
+            _,_,_,_,parameters = self.function_signature(function)
+            sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
+            if sret_inreg==len(re.findall(r'\binreg\b',header)):
+                header = re.sub(r'\binreg\b','',header)
         # Frontends can leave a personality after all EH paths are removed.
         # The closed supported graph cannot unwind: EH instructions and calls
         # to unknown runtimes are still rejected below and during closure.
@@ -1702,6 +1713,7 @@ class Lowering:
                     elif self.va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
                     elif self.va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
                     elif self.va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
+                    elif self.va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -1730,11 +1742,16 @@ class Lowering:
                     if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
-                    prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror)\b'
-                    if re.search(prohibited,syntax_text(prefix+' '+ ' '.join(parameters))):
+                    call_attributes = syntax_text(prefix+' '+' '.join(parameters))
+                    prohibited = r'\b(?:byref|inalloca|preallocated|nest|swiftself|swifterror)\b'
+                    if re.search(prohibited,call_attributes):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
                     convention = signature[2]
+                    if inreg := re.findall(r'\binreg\b',call_attributes):
+                        sret_inreg = sum(bool(abi and abi[3]) for abi in signature[4][:2])
+                        if self.va_list_abi!='windows_arm64' or len(inreg)!=sret_inreg:
+                            raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     if signature[3] and callee_name!='llvm.fake.use':
                         if direct and self.functions[callee_name].is_declaration:
                             raise LLVMError('external variadic call sites are unsupported')
@@ -1742,7 +1759,7 @@ class Lowering:
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
-                            if abi and (self.va_list_abi not in ('sysv','riscv64') or abi[0]!='byval'):
+                            if abi and (self.va_list_abi not in ('sysv','riscv64','windows_arm64') or abi[0]!='byval'):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -6184,9 +6201,70 @@ class Lowering:
         self.memory_access(pointer,pointer_type,active,advanced,alignment=8)
         return result
 
+    def windows_arm64_argument_layout(self, typ):
+        spelling = str(typ)
+        if spelling in ('ptr','[1 x i64]','[2 x i64]') or spelling in FLOAT_BIT_WIDTHS:
+            return (self.store_size(typ)+7)&-8,8
+        if re.fullmatch(r'i[0-9]+',spelling):
+            size = 16 if integer_width(typ)>64 else 8
+            return size,size
+        raise LLVMError(f'unsupported Windows ARM64 variadic ABI argument type: {typ}')
+
+    def windows_arm64_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        """Model the remaining integer register slots immediately below the incoming stack."""
+        c = self.c
+        _,fixed_types,convention,_,fixed_abi = self.function_signature(function)
+        if convention!='ccc':
+            raise LLVMError('Windows ARM64 variadic calls require the C calling convention')
+        count = len(fixed_types)
+        abi = fixed_abi+tuple(map(abi_attribute,parameters[count:]))
+        register_end = WINDOWS_ARM64_VA_REGISTER_BYTES
+        register_offset,stack_offset = 0,register_end
+        initial = None
+        stores = []
+        for index,(typ,value,attributes,parameter) in enumerate(zip(fixed_types+variadic_types,args,abi,parameters)):
+            if index==count:
+                initial = register_offset if register_offset<register_end else (stack_offset+7)&-8
+            if attributes and attributes[0]=='sret' and not attributes[3]:
+                continue  # The ordinary C result address uses x8.
+            byval = attributes and attributes[0]=='byval'
+            if byval:
+                typ = self.abi_type(attributes)
+                size = max(8,self.layout.get_abi_size(typ))
+                alignment = max(8,attributes[2] or self.layout.get_abi_alignment(typ))
+            else:
+                size,alignment = self.windows_arm64_argument_layout(typ)
+            offset = (register_offset+alignment-1)&-alignment
+            if not byval and offset+size<=register_end:
+                register_offset = offset+size
+            else:
+                if not byval:
+                    register_offset = register_end
+                    alignments = map(int,AARCH64_STACK_ALIGNMENT.findall(syntax_text(parameter)))
+                    alignment = min(16,max(alignment,max(alignments,default=0)))
+                offset = (stack_offset+alignment-1)&-alignment
+                stack_offset = offset+size
+            if index>=count: stores.append((offset,size,typ,value,byval))
+
+        if initial is None:
+            initial = register_offset if register_offset<register_end else (stack_offset+7)&-8
+        base = initial&-16
+        end = max((offset+size for offset,size,_,_,_ in stores),default=initial)
+        area = self.allocate_bytes(max(1,end-base),active)
+        owned.append(c.known(area.object))
+        for offset,_,typ,value,byval in stores:
+            slot = Pointer(area.object,c.const(offset-base,64))
+            if byval:
+                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[slot,value,size,Scalar(c.const(0,1))],active)
+            else:
+                self.memory_access(slot,typ,active,value)
+        return Pointer(area.object,c.const(initial-base,64))
+
     def va_list_intrinsic(self, name, args, active):
         if self.va_list_abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
-        if self.va_list_abi in ('win64','riscv64','darwin_arm64'): return self.pointer_va_list_intrinsic(name,args,active)
+        if self.va_list_abi in ('win64','riscv64','darwin_arm64','windows_arm64'):
+            return self.pointer_va_list_intrinsic(name,args,active)
         if self.va_list_abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
@@ -6216,6 +6294,8 @@ class Lowering:
         if self.va_list_abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
         if self.va_list_abi=='riscv64': return self.stack_va_arg(pointer,typ,active,*self.riscv64_argument_layout(typ))
         if self.va_list_abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
+        if self.va_list_abi=='windows_arm64':
+            return self.stack_va_arg(pointer,typ,active,*self.windows_arm64_argument_layout(typ))
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6594,6 +6674,9 @@ class Lowering:
                 elif self.va_list_abi=='darwin_arm64':
                     self.variadic_frames[variadic_frame] = self.darwin_arm64_argument_area(
                         function,args,variadic_types,active,owned)
+                elif self.va_list_abi=='windows_arm64':
+                    self.variadic_frames[variadic_frame] = self.windows_arm64_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
                 else:
                     self.variadic_frames[variadic_frame] = self.win64_argument_area(
                         args[fixed_count:],variadic_types,active,owned)
