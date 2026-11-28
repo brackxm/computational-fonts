@@ -155,7 +155,7 @@ define i32 @compute(i32 %value) {
     with font(tmp_path, source, function='compute') as machine:
         assert machine.invoke(43) == 43
     with pytest.raises(LLVMError, match='target-specific va_list'):
-        compile_ir('target triple = "x86_64-unknown-linux-gnu"\n' + source, function='compute')
+        compile_ir('target triple = "aarch64-unknown-linux-gnu"\n' + source, function='compute')
     with pytest.raises(LLVMError, match='variadic entry'):
         compile_ir(source, function='take')
 

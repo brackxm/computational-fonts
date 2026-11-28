@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; target-neutral `va_start`, `va_arg`, `va_copy`, and `va_end` |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR and Linux x86-64 System V |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1352,7 +1352,8 @@ fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque 
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
-external variadic calls and target-specific `va_list` layouts, calling conventions
+external variadic calls and platform `va_list` layouts outside Linux x86-64
+System V, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
@@ -1949,10 +1950,22 @@ cursor. A copy advances independently. An internal helper can consume or copy
 a caller's list while that variadic frame is live. Reading past the list,
 reading after `va_end` or frame return, and requesting a mismatched type
 report `undefined_behavior`. Argument poison and pointer provenance follow
-the ordinary value rules. The compiler lowers variadic modules directly from
-verified IR and records `variadic-calls` when it skips optional optimization.
-Platform ABI representations used by native frontends require separate
-lowering. [LLVM variable argument handling](https://releases.llvm.org/20.1.0/docs/LangRef.html#variable-argument-handling-intrinsics)
+the ordinary value rules. [LLVM variable argument handling](https://releases.llvm.org/20.1.0/docs/LangRef.html#variable-argument-handling-intrinsics)
+
+Modules with a Linux x86-64 System V triple use the ABI's four-field
+`va_list`. The compiler materializes the general-purpose and SSE register save
+slots and the overflow stack area. It accounts for named arguments in both
+banks and aligns spilled arguments before laying them out. Supported
+arguments include the compiler's scalar types, 8- and 16-byte vectors, and
+ABI-lowered aggregates passed as register pieces or with `byval`. Clang's
+ordinary loads and stores can read and advance this list, and
+`llvm.va_copy` copies its cursors and backing pointers. The backing areas
+count toward `max_memory_bytes`. Clang IR using `llvm.ptrmask` to align a
+wide stack argument requires `--pointer-model virtual`.
+[System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex)
+
+The compiler lowers variadic modules directly from verified IR and records
+`variadic-calls` when it skips optional optimization.
 
 `blockaddress(@function, %label)` and `indirectbr` support GNU C computed goto.
 Each non-entry label has a private identity scoped to its defining function;

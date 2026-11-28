@@ -275,6 +275,9 @@ INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.toneares
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
+SYSV_GP_LIMIT = 48
+SYSV_SSE_LIMIT = 176
+SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 
 
 def vp_memory_parts(name):
@@ -596,6 +599,10 @@ class Lowering:
         self.variadic_frames = {}
         self.variadic_frame_stack = []
         self.next_variadic_frame = 1
+        triple = module.triple.split('-')
+        self.sysv_va_list = (triple[0]=='x86_64' and 'linux' in triple
+                             and not any('x32' in part for part in triple))
+        self.sysv_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
         self.block_ids = {}
@@ -1044,7 +1051,7 @@ class Lowering:
     def check_va_list(self, pointer):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if self.module.triple not in ('','unknown-unknown-unknown'):
+        if not self.sysv_va_list and self.module.triple not in ('','unknown-unknown-unknown'):
             raise LLVMError('target-specific va_list layouts are unsupported')
         self.variadic_ir_used = True
 
@@ -1652,6 +1659,7 @@ class Lowering:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg':
                     self.check_va_list(operands[0])
+                    if self.sysv_va_list: self.sysv_argument_class(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -1691,7 +1699,8 @@ class Lowering:
                         count = len(signature[1])
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
-                            if abi_attribute(parameter):
+                            abi = abi_attribute(parameter)
+                            if abi and (not self.sysv_va_list or abi[0]!='byval'):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -1726,8 +1735,10 @@ class Lowering:
                             if any(abi_attribute(parameter) for parameter in parameters):
                                 raise LLVMError('unsupported ABI attribute on va_list intrinsic')
                             for pointer in operands[:-1]: self.check_va_list(pointer)
-                            if callee.name=='llvm.va_start.p0' and not function.global_value_type.is_function_vararg:
-                                raise LLVMError('va_start requires a variadic function')
+                            if callee.name=='llvm.va_start.p0':
+                                if not function.global_value_type.is_function_vararg:
+                                    raise LLVMError('va_start requires a variadic function')
+                                if self.sysv_va_list: self.sysv_va_start_functions.add(key)
                         if kind=='terminate':
                             self.terminators_used.add(callee_name)
                             if callee_name=='llvm.ubsantrap':
@@ -5747,7 +5758,103 @@ class Lowering:
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth,call_contracts=call_contracts,variadic_types=variadic_types)
 
+    def sysv_argument_class(self, typ):
+        spelling = str(typ)
+        if spelling=='ptr': return 'gp',8,8
+        if re.fullmatch(r'i[0-9]+',spelling):
+            slot = 16 if integer_width(typ)>64 else 8
+            return 'gp',slot,slot
+        if spelling in FLOAT_BIT_WIDTHS: return 'sse',16,8
+        if typ.is_vector:
+            self.validate_memory_type(typ)
+            if typ.element_count==1:
+                return self.sysv_argument_class(vector_elements(typ)[0])
+            size = self.store_size(typ)
+            if size in (8,16): return 'sse',16,size
+        raise LLVMError(f'unsupported Linux x86-64 variadic ABI argument type: {typ}')
+
+    def sysv_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        """Lay out the unnamed arguments in the two SysV va_list backing areas."""
+        c = self.c
+        _,fixed_types,_,_,fixed_abi = self.function_signature(function)
+        abi = fixed_abi+tuple(map(abi_attribute,parameters[len(fixed_types):]))
+        offsets = {'gp':0,'sse':SYSV_GP_LIMIT}
+        limits = {'gp':SYSV_GP_LIMIT,'sse':SYSV_SSE_LIMIT}
+        stack_size = register_size = 0
+        initial = None
+        stores = []
+        for index,(typ,value,attribute) in enumerate(zip(fixed_types+variadic_types,args,abi)):
+            unnamed = index>=len(fixed_types)
+            if index==len(fixed_types):
+                initial = offsets['gp'],offsets['sse'],stack_size
+            byval = attribute and attribute[0]=='byval'
+            if byval:
+                typ = self.abi_type(attribute)
+                alignment = max(8,attribute[2] or self.layout.get_abi_alignment(typ))
+                on_stack = True
+            else:
+                bank,slot,alignment = self.sysv_argument_class(typ)
+                on_stack = offsets[bank]+slot>limits[bank]
+            if on_stack:
+                offset = (stack_size+alignment-1)&-alignment
+                size = self.layout.get_abi_size(typ)
+                stack_size = offset+((size+7)&-8)
+            else:
+                offset = offsets[bank]
+                offsets[bank] += slot
+                if unnamed: register_size = max(register_size,offset+slot)
+            if unnamed: stores.append((on_stack,offset,typ,value,byval))
+
+        gp,sse,overflow_offset = initial if initial is not None else (offsets['gp'],offsets['sse'],stack_size)
+        registers = self.allocate_bytes(max(1,register_size),active)
+        overflow = self.allocate_bytes(max(1,stack_size),active)
+        owned.extend(c.known(area.object) for area in (registers,overflow))
+        for on_stack,offset,typ,value,byval in stores:
+            area = overflow if on_stack else registers
+            destination = Pointer(area.object,c.const(offset,64))
+            if byval:
+                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[destination,value,size,Scalar(c.const(0,1))],active)
+            else:
+                self.memory_access(destination,typ,active,value)
+        return (Scalar(c.const(gp,32)),Scalar(c.const(sse,32)),
+                Pointer(overflow.object,c.const(overflow_offset,64)),registers)
+
+    def sysv_va_list_intrinsic(self, name, args, active):
+        c = self.c
+        storage_type = self.typed_source(SYSV_VA_LIST_TYPE)
+        if name=='llvm.va_start.p0':
+            fields = self.variadic_frames[self.variadic_frame_stack[-1]]
+            return self.memory_access(args[0],storage_type,active,fields,alignment=8)
+        if name=='llvm.va_copy.p0':
+            size = Scalar(c.const(self.store_size(storage_type),64))
+            return self.memory_intrinsic('llvm.memmove.p0.p0.i64',[*args,size,Scalar(c.const(0,1))],active)
+        return ()  # SysV va_end needs no machine operation.
+
+    def sysv_va_arg(self, pointer, typ, active):
+        c = self.c
+        storage_type = self.typed_source(SYSV_VA_LIST_TYPE)
+        gp,sse,overflow,registers = self.memory_access(pointer,storage_type,active,alignment=8)
+        bank,slot,alignment = self.sysv_argument_class(typ)
+        cursor,limit = (gp,SYSV_GP_LIMIT) if bank=='gp' else (sse,SYSV_SSE_LIMIT)
+        self.flag('trap.undefined_behavior',cursor.poison,active)
+        in_registers = c.NOT(c.lt(c.const(limit-slot,32),cursor.value))
+        reg_offset = c.add(registers.offset,self.resize(cursor.value,64))
+        stack_offset = c.add(overflow.offset,c.const(alignment-1,64))
+        stack_offset = c.bitwise('and',stack_offset,c.const(-alignment,64))
+        register_arg = Pointer(registers.object,reg_offset,registers.poison,registers.origins)
+        stack_arg = Pointer(overflow.object,stack_offset,overflow.poison,overflow.origins)
+        result = self.memory_access(self.mux(in_registers,register_arg,stack_arg),typ,active)
+        advanced = Scalar(c.add_if(cursor.value,c.const(slot,32),in_registers),cursor.poison)
+        size = (self.layout.get_abi_size(typ)+7)&-8
+        next_offset = c.add(stack_offset,c.const(size,64))
+        overflow = self.mux(in_registers,overflow,Pointer(overflow.object,next_offset,overflow.poison,overflow.origins))
+        fields = (advanced,sse,overflow,registers) if bank=='gp' else (gp,advanced,overflow,registers)
+        self.memory_access(pointer,storage_type,active,fields,alignment=8)
+        return result
+
     def va_list_intrinsic(self, name, args, active):
+        if self.sysv_va_list: return self.sysv_va_list_intrinsic(name,args,active)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
         c = self.c
@@ -5771,6 +5878,7 @@ class Lowering:
         return self.memory_access(destination,storage_type,active,cursor,alignment=8)
 
     def va_arg(self, pointer, typ, active):
+        if self.sysv_va_list: return self.sysv_va_arg(pointer,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6133,7 +6241,12 @@ class Lowering:
             variadic_frame = self.next_variadic_frame
             self.next_variadic_frame += 1
             fixed_count = len(self.function_signature(function)[1])
-            self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
+            if self.sysv_va_list:
+                if self.symbol_key(function) in self.sysv_va_start_functions:
+                    self.variadic_frames[variadic_frame] = self.sysv_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
+            else:
+                self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
         self.variadic_frame_stack.append(variadic_frame)
         allocations = {}
         for inst in instructions[blocks[0]]:
@@ -6220,7 +6333,7 @@ class Lowering:
             self.stack_live.pop(identity,None)
         self.frames.pop()
         self.variadic_frame_stack.pop()
-        if variadic_frame: del self.variadic_frames[variadic_frame]
+        if variadic_frame: self.variadic_frames.pop(variadic_frame,None)
         return result
 
 
