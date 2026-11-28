@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('half_integral_rounding','half-integral-rounding.ll','half_integral_rounding',
+     (16640,),(16384,16896,16384,16896,16384,16384,16384)),
+    ('half_saturating_casts','half-saturating-casts.ll','half_saturating_casts',
+     (23730,),(127,255,300,300)),
+    ('half_canonicalize','half-canonicalize.ll','half_canonicalize',
+     (32769,),(32769,32768,0)),
     ('half_integer_casts','half-integer-casts.ll','half_integer_casts',(2049,17280),(26624,26624,3,3)),
     ('half_extrema','half-extrema.ll','half_extrema',(32768,0),(32768,0,32768,0,32768,0)),
     ('clang_substring_search','clang-substring-search.ll','substring_search',(0x62616261,0x6162,97),0x02010103),
@@ -479,7 +485,8 @@ def demo_options(source):
     options = {'limits':demo_limits(source),
                'pointer_model':'virtual' if source in virtual else 'opaque'}
     if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll',
-                  'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll'):
+                  'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll',
+                  'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll'):
         options['float_entry'] = True
     return options
 
