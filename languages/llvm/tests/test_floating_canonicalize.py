@@ -12,7 +12,7 @@ import pytest
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
-from test_floating_bits import payloads
+from test_floating_bits import IEEE_FIELDS, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_vectors import native_vector
 
@@ -32,13 +32,13 @@ def canonicalize_ir(width, *, lanes=0, attributes='', call=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary', [False, True])
 def test_canonicalize_matches_native_ieee_values(width, binary, tmp_path):
     source = canonicalize_ir(width)
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
-    quiet_bit = 1 << (22 if width == 32 else 51)
+    quiet_bit = 1 << (IEEE_FIELDS[width][0] - 1)
     rng = random.Random(258 + width)
     values = payloads(width) + [rng.getrandbits(width) for _ in range(32)]
     with native_vector(tmp_path, source) as native, font(
@@ -56,7 +56,7 @@ def test_canonicalize_matches_native_ieee_values(width, binary, tmp_path):
                 assert result == expected, hex(bits)
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('mode,negative', [
     ('ieee', 'subnormal'),
     ('ieee,preserve-sign', 'negative zero'),
@@ -76,17 +76,20 @@ def test_canonicalize_obeys_both_denormal_modes(width, mode, negative):
     assert evaluate(program, (normal,)) == ((normal,), set())
 
 
-def test_canonicalize_f32_denormal_override():
+@pytest.mark.parametrize('width', [16, 32, 64])
+def test_canonicalize_f32_denormal_override(width):
     attrs = '"denormal-fp-math"="positive-zero" "denormal-fp-math-f32"="ieee"'
-    program = compile_ir(canonicalize_ir(32, attributes=attrs))
-    assert evaluate(program, (0x80000001,)) == ((0x80000001,), set())
+    program = compile_ir(canonicalize_ir(width, attributes=attrs))
+    negative_subnormal = (1 << (width - 1)) | 1
+    expected = negative_subnormal if width == 32 else 0
+    assert evaluate(program, (negative_subnormal,)) == ((expected,), set())
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_vector_canonicalize_preserves_each_lane(width, tmp_path):
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
-    quiet_bit = 1 << (22 if width == 32 else 51)
+    quiet_bit = 1 << (IEEE_FIELDS[width][0] - 1)
     args = (sign | infinity | 5, sign | 1, sign)
     expected = (sign | infinity | quiet_bit | 5, sign, sign)
     source = canonicalize_ir(width, lanes=3, attributes='"denormal-fp-math"="preserve-sign"')
@@ -94,16 +97,19 @@ def test_vector_canonicalize_preserves_each_lane(width, tmp_path):
         assert machine.invoke(*args) == expected
 
 
-def test_vector_canonicalize_propagates_lane_poison(tmp_path):
-    source = '''declare <2 x float> @llvm.canonicalize.v2f32(<2 x float>)
-    define i32 @compute(i1 %index) {
-        %values = call <2 x float> @llvm.canonicalize.v2f32(<2 x float> <float -0.0, float poison>)
-        %lane = extractelement <2 x float> %values, i1 %index
-        %result = bitcast float %lane to i32
-        ret i32 %result
-    }'''
+@pytest.mark.parametrize('width', [16, 32])
+def test_vector_canonicalize_propagates_lane_poison(tmp_path, width):
+    floating = FLOATS[width][0]
+    vector = f'<2 x {floating}>'
+    source = f'''declare {vector} @llvm.canonicalize.v2f{width}({vector})
+    define i{width} @compute(i1 %index) {{
+        %values = call {vector} @llvm.canonicalize.v2f{width}({vector} <{floating} -0.0, {floating} poison>)
+        %lane = extractelement {vector} %values, i1 %index
+        %result = bitcast {floating} %lane to i{width}
+        ret i{width} %result
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == 0x80000000
+        assert machine.invoke(0) == 1 << (width - 1)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
@@ -125,15 +131,42 @@ def test_canonicalize_retains_virtual_pointer_origin_in_ieee_mode(tmp_path):
         assert machine.invoke(19) == 19
 
 
+@pytest.mark.parametrize('mode', ['ieee', 'positive-zero'])
+def test_half_canonicalize_virtual_pointer_origin_depends_on_flushing(tmp_path, mode):
+    source = f'''declare half @llvm.canonicalize.f16(half)
+    define i32 @compute(i32 %input) "denormal-fp-math"="{mode}" {{
+        %base = alloca [2 x i32]
+        store i32 42, ptr %base
+        %p = getelementptr [2 x i32], ptr %base, i32 0, i32 1
+        store i32 %input, ptr %p
+        %offset = ptrtoint ptr %p to i16
+        %value = bitcast i16 %offset to half
+        %canonical = call half @llvm.canonicalize.f16(half %value)
+        %bits = bitcast half %canonical to i16
+        %relative = zext i16 %bits to i64
+        %address = add i64 %relative, 4294967296
+        %q = inttoptr i64 %address to ptr
+        %result = load i32, ptr %q
+        ret i32 %result
+    }}'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        if mode == 'ieee':
+            assert machine.invoke(19) == 19
+        else:
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(19)
+
+
+@pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('options,message', [
     ({'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ({'attributes': '"denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
     ({'attributes': 'strictfp'}, 'strictfp'),
     ({'call': 'strictfp'}, 'strictfp'),
 ])
-def test_canonicalize_rejects_unmodeled_environments(options, message):
+def test_canonicalize_rejects_unmodeled_environments(options, message, width):
     with pytest.raises(LLVMError, match=message):
-        compile_ir(canonicalize_ir(64, **options), optimize=True)
+        compile_ir(canonicalize_ir(width, **options), optimize=True)
 
 
 def test_actual_clang_canonicalize_bits(tmp_path):

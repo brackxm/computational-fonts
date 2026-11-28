@@ -313,7 +313,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
-    if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_canonicalize'
+    if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
@@ -1774,7 +1774,7 @@ class Lowering:
                                     raise LLVMError(f'strictfp {operation} is unsupported')
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 modes = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=kind=='float_minmax')
+                                    function,inst.type,operation,allow_half=kind in ('float_minmax','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -3033,7 +3033,7 @@ class Lowering:
     def quiet_float_nan(self, data):
         """Set the quiet bit of a NaN without changing its sign or payload."""
         bits = data.value.bits
-        quiet_bit = 22 if data.value.width==32 else 51
+        quiet_bit = FLOAT_FRACTION_WIDTHS[data.value.width]-1
         nan = self.floating_is_nan(Value(bits[:-1]))
         quieted = Value(bits[:quiet_bit]+(self.c.OR(bits[quiet_bit],nan),)+bits[quiet_bit+1:])
         return Scalar(quieted,data.poison,origins=data.origins)
