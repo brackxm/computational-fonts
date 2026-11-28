@@ -2111,10 +2111,8 @@ class Lowering:
         if power.value_kind.name not in ('constant_int','undef_value','poison_value'):
             extension = instruction_map.get(power)
             if extension is None or extension.opcode not in ('zext','sext'):
-                raise LLVMError('powi requires a constant i32 exponent or an i1/i2 extension')
+                raise LLVMError('powi requires a constant i32 exponent or a direct zext/sext to i32')
             source = next(extension.operands)
-            if str(source.type) not in ('i1','i2'):
-                raise LLVMError('powi requires a constant i32 exponent or an i1/i2 extension')
             self.powi_runtime_exponents[inst] = integer_width(source.type),extension.opcode=='sext'
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -2677,16 +2675,21 @@ class Lowering:
         exponent = Value(power.value.bits[:exponent_width])
         negative = exponent.bits[-1] if signed else 0
         magnitude = c.add_subtract(c.const(0,exponent_width),exponent,negative) if signed else exponent
+        # Nested extensions can leave the upper magnitude bits known zero.
+        bits = magnitude.bits
+        used = len(bits)
+        while used and bits[used-1]==0:
+            used -= 1
         result = one
         # Select each multiply in the same low-bit order as the literal path.
         # An unset bit also suppresses the unused factor's poison.
-        for index,bit in enumerate(magnitude.bits):
+        for index,bit in enumerate(bits[:used]):
             if bit!=0:
                 # Only the most negative signed exponent needs the high bit
                 # of the magnitude. Its lower bits cannot contribute a product.
                 accumulator = one if signed and index+1==exponent_width else result
                 result = self.mux(bit,self.floating_multiply(accumulator,base,modes),result)
-            if index+1<exponent_width:
+            if index+1<used:
                 base = self.floating_multiply(base,base,modes)
         if negative!=0:
             result = self.mux(negative,self.floating_divide(one,result,modes),result)

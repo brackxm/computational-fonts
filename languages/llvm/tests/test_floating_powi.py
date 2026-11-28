@@ -194,13 +194,29 @@ def test_runtime_exponent_poison_and_zero_power_refinement():
     assert evaluate(program, (0x40000000, 2))[1] == {'trap.poison_result'}
 
 
-def test_runtime_exponent_requires_a_narrow_extension():
-    source = powi_ir(32, '%exponent', extension=('zext', 3))
-    with pytest.raises(LLVMError, match='requires a constant i32 exponent or an i1/i2 extension'):
-        compile_ir(source)
+@pytest.mark.parametrize('source_width', [3, 4])
+@pytest.mark.parametrize('opcode', ['zext', 'sext'])
+def test_runtime_four_bit_or_smaller_exponents_fit_binary32(source_width, opcode):
+    source = powi_ir(32, '%exponent', extension=(opcode, source_width), constrained=opcode == 'sext')
+    program = compile_ir(bitcode(source))
+    for power in range(1 << source_width):
+        exponent = power
+        if opcode == 'sext' and power & (1 << (source_width - 1)):
+            exponent -= 1 << source_width
+        assert evaluate(program, (0xc0000000, power)) == ((float_bits((-2.0)**exponent, 32),), set())
+
+
+def test_nested_extensions_omit_known_zero_power_bits():
+    source = powi_ir(32, '%exponent', extension=('zext', 2))
+    program = compile_ir(source)
+    nested = source.replace('zext i2 %power to i32', 'zext i16 %narrow to i32').replace(
+        '  %exponent =', '  %narrow = zext i2 %power to i16\n  %exponent =')
+    widened = compile_ir(nested)
+    assert widened.circuit.gate_count == program.circuit.gate_count
+    assert evaluate(widened, (0xc0000000, 3)) == ((float_bits(-8.0, 32),), set())
 
 
 def test_runtime_exponent_obeys_the_existing_gate_budget():
-    source = powi_ir(32, '%exponent', extension=('sext', 2))
-    with pytest.raises(ResourceLimit, match='max_gates=2000'):
-        compile_ir(source, limits=Limits(max_gates=2000))
+    source = powi_ir(64, '%exponent', extension=('sext', 3))
+    with pytest.raises(ResourceLimit, match='max_gates=24000'):
+        compile_ir(source)
