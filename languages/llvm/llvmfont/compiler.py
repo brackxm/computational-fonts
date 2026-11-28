@@ -331,7 +331,7 @@ def intrinsic_kind(name):
         return 'constrained_integer_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'float_saturating'
-    if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_minmax'
     if re.fullmatch(r'llvm\.vector\.reduce\.f(?:min|max|minimum|maximum|add|mul)\.v[1-9][0-9]*f(?:32|64)',name):
         return 'float_reduce'
@@ -1773,7 +1773,8 @@ class Lowering:
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                                     raise LLVMError(f'strictfp {operation} is unsupported')
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
-                                modes = self.floating_denormal_modes(function,inst.type,operation)
+                                modes = self.floating_denormal_modes(
+                                    function,inst.type,operation,allow_half=kind=='float_minmax')
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -3360,6 +3361,7 @@ class Lowering:
             left = self.flush_float_subnormal(left,input_mode)
             right = self.flush_float_subnormal(right,input_mode)
             a,b = left.value,right.value
+            fraction_width = FLOAT_FRACTION_WIDTHS[a.width]
             a_mag,b_mag = Value(a.bits[:-1]),Value(b.bits[:-1])
             a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
             take_left = self.floating_order(a.bits[-1],b.bits[-1],a_mag,b_mag)
@@ -3371,11 +3373,11 @@ class Lowering:
                 result_nan = c.AND(a_nan,b_nan)
                 if propagate_snan:
                     # Constrained minNum and maxNum follow IEEE-754-2008 for signaling NaNs.
-                    quiet_bit = 22 if a.width==32 else 51
+                    quiet_bit = fraction_width-1
                     signaling_nan = c.OR(c.AND(a_nan,c.NOT(a.bits[quiet_bit])),c.AND(b_nan,c.NOT(b.bits[quiet_bit])))
                     result_nan = c.OR(result_nan,signaling_nan)
                 take_left = c.OR(b_nan,c.AND(c.NOT(a_nan),take_left))
-            preferred_nan = 0x7fc00000 if a.width==32 else 0x7ff8000000000000
+            preferred_nan = ((1<<(a.width-fraction_width))-1)<<(fraction_width-1)
             numeric = self.mux(take_left,left,right)
             result = self.mux(result_nan,Scalar(c.const(preferred_nan,a.width)),numeric)
             result = self.flush_float_subnormal(result,output_mode)

@@ -19,10 +19,12 @@ from test_vectors import native_vector
 
 NATIVE_OPERATIONS = ('minimum', 'maximum', 'minnum', 'maxnum')
 OPERATIONS = NATIVE_OPERATIONS + ('minimumnum', 'maximumnum')
+FORMATS = {16: ('half', 'e', 0x7e00), 32: ('float', 'f', 0x7fc00000),
+           64: ('double', 'd', 0x7ff8000000000000)}
 
 
 def number(bits, width):
-    return struct.unpack('>f' if width == 32 else '>d', bits.to_bytes(width // 8, 'big'))[0]
+    return struct.unpack('>' + FORMATS[width][1], bits.to_bytes(width // 8, 'big'))[0]
 
 
 def reference(operation, a, b, width):
@@ -30,7 +32,7 @@ def reference(operation, a, b, width):
     a_nan, b_nan = math.isnan(x), math.isnan(y)
     if a_nan or b_nan:
         if operation in ('minimum', 'maximum') or (a_nan and b_nan):
-            return 0x7fc00000 if width == 32 else 0x7ff8000000000000
+            return FORMATS[width][2]
         return b if a_nan else a
     if x == y == 0.0:
         return a | b if operation.startswith('min') else a & b
@@ -40,7 +42,7 @@ def reference(operation, a, b, width):
 
 
 def minmax_ir(width, operations):
-    typ = 'float' if width == 32 else 'double'
+    typ = FORMATS[width][0]
     source = [f'declare {typ} @llvm.{op}.f{width}({typ}, {typ})' for op in operations]
     vector = f'<{len(operations)} x i{width}>'
     source += [
@@ -59,7 +61,7 @@ def minmax_ir(width, operations):
     return '\n'.join(source + [f'ret {vector} {previous}', '}'])
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary', [False, True])
 def test_scalar_minmax_against_reference(width, binary, tmp_path):
     source = minmax_ir(width, OPERATIONS)
@@ -72,6 +74,7 @@ def test_scalar_minmax_against_reference(width, binary, tmp_path):
     with native_vector(tmp_path, native_source) as native, font(
         tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == sorted(f'llvm.{op}.f{width}' for op in OPERATIONS)
         for a, b in pairs:
             expected = tuple(reference(op, a, b, width) for op in OPERATIONS)
             assert machine.invoke(a, b) == expected, (hex(a), hex(b))
@@ -81,45 +84,52 @@ def test_scalar_minmax_against_reference(width, binary, tmp_path):
                 assert native(a, b) == expected[:len(NATIVE_OPERATIONS)], (hex(a), hex(b))
 
 
-@pytest.mark.parametrize('width,typ', [(32, 'float'), (64, 'double')])
-def test_fixed_vector_minimum_number(width, typ, tmp_path):
+@pytest.mark.parametrize('width,operation', [(16, op) for op in OPERATIONS] + [
+    (32, 'minimumnum'), (64, 'minimumnum'),
+])
+def test_fixed_vector_minmax(width, operation, tmp_path):
+    typ = FORMATS[width][0]
     ints, floats = f'<3 x i{width}>', f'<3 x {typ}>'
-    operation = f'llvm.minimumnum.v3f{width}'
-    source = f'''declare {floats} @{operation}({floats}, {floats})
+    name = f'llvm.{operation}.v3f{width}'
+    source = f'''declare {floats} @{name}({floats}, {floats})
     define {ints} @compute({ints} %a, {ints} %b) {{
         %left = bitcast {ints} %a to {floats}
         %right = bitcast {ints} %b to {floats}
-        %value = call {floats} @{operation}({floats} %left, {floats} %right)
+        %value = call {floats} @{name}({floats} %left, {floats} %right)
         %r = bitcast {floats} %value to {ints}
         ret {ints} %r
     }}'''
     snan, qnan = payloads(width)[7:9]
     negative_zero = 1 << (width - 1)
+    left, right = (snan, 0, qnan), (1, negative_zero, snan)
     with font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(snan, 0, qnan, 1, negative_zero, snan) == (
-            1, negative_zero, qnan
-        )
+        assert machine.manifest['floating_bit_intrinsics'] == [name]
+        assert machine.invoke(*left, *right) == tuple(reference(operation, a, b, width)
+                                                       for a, b in zip(left, right))
 
 
-@pytest.mark.parametrize('mode,negative_subnormal_result', [
-    ('ieee', 0x8000000000000001),
-    ('preserve-sign', 0x8000000000000000),
-    ('ieee,positive-zero', 0),
-    ('positive-zero,ieee', 0),
-    ('preserve-sign,ieee', 0x8000000000000000),
+@pytest.mark.parametrize('width,one', [(16, 0x3c00), (64, 0x3ff0000000000000)])
+@pytest.mark.parametrize('mode,result_low_bit,sign', [
+    ('ieee', 1, True),
+    ('preserve-sign', 0, True),
+    ('ieee,positive-zero', 0, False),
+    ('positive-zero,ieee', 0, False),
+    ('preserve-sign,ieee', 0, True),
 ])
-def test_minimum_flushes_only_subnormals(mode, negative_subnormal_result, tmp_path):
-    source = f'''declare double @llvm.minimum.f64(double, double)
-    define i64 @compute(i64 %a, i64 %b) "denormal-fp-math"="{mode}" {{
-        %left = bitcast i64 %a to double
-        %right = bitcast i64 %b to double
-        %value = call double @llvm.minimum.f64(double %left, double %right)
-        %r = bitcast double %value to i64
-        ret i64 %r
+def test_minimum_flushes_only_subnormals(width, one, mode, result_low_bit, sign, tmp_path):
+    typ = FORMATS[width][0]
+    source = f'''declare {typ} @llvm.minimum.f{width}({typ}, {typ})
+    define i{width} @compute(i{width} %a, i{width} %b)
+      "denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic" {{
+        %left = bitcast i{width} %a to {typ}
+        %right = bitcast i{width} %b to {typ}
+        %value = call {typ} @llvm.minimum.f{width}({typ} %left, {typ} %right)
+        %r = bitcast {typ} %value to i{width}
+        ret i{width} %r
     }}'''
-    one, negative_zero = 0x3ff0000000000000, 0x8000000000000000
+    negative_zero = 1 << (width - 1)
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0x8000000000000001, one) == negative_subnormal_result
+        assert machine.invoke(negative_zero | 1, one) == (negative_zero if sign else 0) | result_low_bit
         assert machine.invoke(negative_zero, one) == negative_zero
 
 
@@ -135,17 +145,20 @@ def test_float_denormal_override_applies_to_vector_lanes(tmp_path):
         assert machine.invoke(0x8000000100000001) == 1
 
 
-def test_minmax_poison_propagates_even_from_unselected_lane_operand(tmp_path):
-    source = '''declare <2 x float> @llvm.maxnum.v2f32(<2 x float>, <2 x float>)
-    define i32 @compute(i1 %lane) {
-        %v = call <2 x float> @llvm.maxnum.v2f32(<2 x float> <float 1.0, float 1.0>,
-                                                <2 x float> <float 0.0, float poison>)
-        %x = extractelement <2 x float> %v, i1 %lane
-        %r = bitcast float %x to i32
-        ret i32 %r
-    }'''
+@pytest.mark.parametrize('width,one', [(16, 0x3c00), (32, 0x3f800000)])
+def test_minmax_poison_propagates_even_from_unselected_lane_operand(width, one, tmp_path):
+    typ = FORMATS[width][0]
+    vector = f'<2 x {typ}>'
+    source = f'''declare {vector} @llvm.maxnum.v2f{width}({vector}, {vector})
+    define i{width} @compute(i1 %lane) {{
+        %v = call {vector} @llvm.maxnum.v2f{width}({vector} <{typ} 1.0, {typ} 1.0>,
+                                                {vector} <{typ} 0.0, {typ} poison>)
+        %x = extractelement {vector} %v, i1 %lane
+        %r = bitcast {typ} %x to i{width}
+        ret i{width} %r
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == 0x3f800000
+        assert machine.invoke(0) == one
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
@@ -172,6 +185,33 @@ def test_minmax_preserves_only_selected_pointer_origins(tmp_path):
             machine.invoke(1 << 32)
 
 
+def test_half_maximum_number_preserves_only_selected_pointer_origin(tmp_path):
+    source = '''declare half @llvm.maximumnum.f16(half, half)
+    define i32 @compute(i16 %raw) {
+        %base = alloca [3 x i32]
+        %authorized = getelementptr [3 x i32], ptr %base, i32 0, i32 1
+        %other = getelementptr [3 x i32], ptr %base, i32 0, i32 2
+        store i32 42, ptr %authorized
+        store i32 19, ptr %other
+        %offset = ptrtoint ptr %authorized to i16
+        %left = bitcast i16 %offset to half
+        %right = bitcast i16 %raw to half
+        %maximum = call half @llvm.maximumnum.f16(half %left, half %right)
+        %bits = bitcast half %maximum to i16
+        %relative = zext i16 %bits to i64
+        %address = add i64 %relative, 4294967296
+        %ptr = inttoptr i64 %address to ptr
+        %r = load i32, ptr %ptr
+        ret i32 %r
+    }'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(0) == 42
+        assert machine.invoke(0xfc01) == 42
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(8)
+
+
+@pytest.mark.parametrize('width', [16, 32])
 @pytest.mark.parametrize('attributes,flags,call_attributes,error', [
     ('"denormal-fp-math"="ieee,dynamic"', '', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', '', 'dynamic output denormal mode'),
@@ -179,13 +219,14 @@ def test_minmax_preserves_only_selected_pointer_origins(tmp_path):
     ('', '', 'strictfp', 'strictfp'),
     ('', 'nnan ', '', 'fast-math'),
 ])
-def test_minmax_rejects_unsupported_modes(attributes, flags, call_attributes, error):
-    source = f'''declare float @llvm.minnum.f32(float, float)
-    define i32 @compute(i32 %a) {attributes} {{
-        %left = bitcast i32 %a to float
-        %value = call {flags}float @llvm.minnum.f32(float %left, float 0.0) {call_attributes}
-        %r = bitcast float %value to i32
-        ret i32 %r
+def test_minmax_rejects_unsupported_modes(width, attributes, flags, call_attributes, error):
+    typ = FORMATS[width][0]
+    source = f'''declare {typ} @llvm.minnum.f{width}({typ}, {typ})
+    define i{width} @compute(i{width} %a) {attributes} {{
+        %left = bitcast i{width} %a to {typ}
+        %value = call {flags}{typ} @llvm.minnum.f{width}({typ} %left, {typ} 0.0) {call_attributes}
+        %r = bitcast {typ} %value to i{width}
+        ret i{width} %r
     }}'''
     with pytest.raises(LLVMError, match=error):
         compile_ir(source, optimize=True)
