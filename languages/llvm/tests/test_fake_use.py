@@ -110,14 +110,14 @@ done:ret i32 7}'''
         assert machine.invoke(0)==7
 
 
-@pytest.mark.parametrize('invalid',['zero','two','fixed','half','wide','lanes','address_space','external','bundle','varargs','indirect'])
+@pytest.mark.parametrize('invalid',['zero','two','fixed','bfloat','wide','lanes','address_space','external','bundle','varargs','indirect'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_invalid_fake_use_profiles(invalid,optimize):
     if invalid in ('zero','two'):
         operand='' if invalid=='zero' else 'i32 %x,i32 %x'
         text='declare void @llvm.fake.use(...)\ndefine i32 @compute(i32 %x){call void (...) @llvm.fake.use('+operand+')\nret i32 %x}'
     elif invalid=='fixed':text='declare void @llvm.fake.use(i32)\ndefine i32 @compute(i32 %x){call void @llvm.fake.use(i32 %x)\nret i32 %x}'
-    elif invalid=='half':text=source('half','1.0')
+    elif invalid=='bfloat':text=source('bfloat','1.0')
     elif invalid=='wide':text=source('i129','0')
     elif invalid=='lanes':text=source('<17 x i8>','zeroinitializer')
     elif invalid=='address_space':text=source('ptr addrspace(1)','null')

@@ -163,11 +163,11 @@ def test_conversion_rejects_unsupported_modes(op, attributes, flags, message):
 
 def test_conversion_rejects_other_formats():
     source = '''define i32 @compute() {
-        %value = fpext half poison to float
+        %value = fpext bfloat poison to float
         %r = bitcast float %value to i32
         ret i32 %r
     }'''
-    with pytest.raises(LLVMError, match='expected binary32 or binary64'):
+    with pytest.raises(LLVMError, match='expected binary16, binary32 or binary64'):
         compile_ir(source)
 
 

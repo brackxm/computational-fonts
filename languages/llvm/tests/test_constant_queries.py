@@ -153,10 +153,10 @@ def test_sideeffect_finite_and_infinite_loops_keep_execution_bounds(optimize,tmp
         assert machine.invoke(0)==7
 
 
-@pytest.mark.parametrize('invalid',['half','wide','lanes','external','address_space'])
+@pytest.mark.parametrize('invalid',['bfloat','wide','lanes','external','address_space'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_constant_query_operands_keep_existing_profile_validation(invalid,optimize):
-    if invalid=='half':text=query_source('half','1.0')
+    if invalid=='bfloat':text=query_source('bfloat','1.0')
     elif invalid=='wide':text=query_source('i129','0')
     elif invalid=='lanes':text=query_source('<17 x i8>','zeroinitializer')
     elif invalid=='external':text=query_source('ptr','@g',definitions='@g=external global i32')

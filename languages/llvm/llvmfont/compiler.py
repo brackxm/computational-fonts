@@ -103,9 +103,12 @@ def integer_width(typ):
     return int(match[1])
 
 
+FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
+
+
 def bit_width(typ):
     """Scalar storage width; floating values are exact IEEE bit payloads."""
-    return {'float':32,'double':64}.get(str(typ)) or integer_width(typ)
+    return FLOAT_BIT_WIDTHS.get(str(typ)) or integer_width(typ)
 
 
 def named_symbol_key(name):
@@ -800,7 +803,7 @@ class Lowering:
             if typ.is_struct and typ.is_opaque_struct: raise LLVMError('opaque structure')
             elements = aggregate_elements(typ)
             return tuple(self.zero(t, poison, _budget, _depth+1) for t in elements)
-        if str(typ) in ('float','double'): self.floating_bits_used = True
+        if str(typ) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         return Scalar(self.c.const(0,bit_width(typ)), poison)
 
     def operand(self, operand, env):
@@ -887,7 +890,7 @@ class Lowering:
             fields = split_top(body) if body else []
             if len(fields)!=len(elements): raise LLVMError('aggregate initializer has wrong element count')
             return tuple(self.constant(t,self.untyped(t,part)) for t,part in zip(elements,fields))
-        if str(typ) in ('float','double'):
+        if str(typ) in FLOAT_BIT_WIDTHS:
             key = str(typ),text
             if key not in self.floating_constants:
                 # Let LLVM fold the bitcast without passing through a host
@@ -1537,8 +1540,10 @@ class Lowering:
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'floating comparisons')[1]
+                if inst.opcode=='fneg':
+                    self.floating_type(inst.type,'floating sign negation')
                 if inst.opcode in FLOAT_PRECISION_CASTS:
-                    self.check_float_precision_cast(inst,operands[0].type,function)
+                    self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
                     if inst.opcode=='frem':
                         self.check_floating_remainder(operands[1])
@@ -1999,12 +2004,13 @@ class Lowering:
             self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
         return self.alloca_sizes[inst]
 
-    def floating_type(self, typ, operation):
-        element = vector_elements(typ)[0] if typ.is_vector else typ
-        if str(element) not in ('float','double'):
-            raise LLVMError(f'unsupported type {element} for {operation}, expected binary32 or binary64')
+    def floating_type(self, typ, operation, *, allow_half=False):
+        element = str(vector_elements(typ)[0] if typ.is_vector else typ)
+        if element not in FLOAT_BIT_WIDTHS or (element=='half' and not allow_half):
+            formats = 'binary16, binary32 or binary64' if allow_half else 'binary32 or binary64'
+            raise LLVMError(f'unsupported type {element} for {operation}, expected {formats}')
         self.floating_bits_used = True
-        return str(element)
+        return element
 
     def floating_environment(self, function, operation, *, allow_strictfp=False):
         attributes = self.function_attributes.get(function,'')
@@ -2013,13 +2019,13 @@ class Lowering:
         return attributes
 
     def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
-                                half_payload=False):
+                                allow_half=False, half_payload=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
         def modes_for_type(typ):
             mode = strings.get('denormal-fp-math','ieee')
-            if (not half_payload or str(typ)!='i16') and self.floating_type(typ,operation)=='float':
+            if not (half_payload and str(typ)=='i16') and self.floating_type(typ,operation,allow_half=allow_half)=='float':
                 mode = strings.get('denormal-fp-math-f32',mode)
             # LLVM lets a missing input mode inherit the output mode.
             output,_,input_ = mode.partition(',')
@@ -2143,9 +2149,10 @@ class Lowering:
             raise LLVMError(f'{operation} requires a static IEEE rounding mode')
         self.float_rounding_modes[inst] = rounding[1]
 
-    def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False, half_payload=False):
+    def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False, allow_half=False,
+                                   half_payload=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
-                                             allow_strictfp=allow_strictfp,half_payload=half_payload)
+                                             allow_strictfp=allow_strictfp,allow_half=allow_half,half_payload=half_payload)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
@@ -5504,7 +5511,8 @@ class Lowering:
             predicate = rhs_text(inst).split()[1]
             return self.floating_compare(predicate,*args,self.fcmp_modes[inst])
         if op in FLOAT_PRECISION_CASTS:
-            return self.floating_convert(args[0],self.float_conversion_modes[inst])
+            element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+            return self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
         if op=='frem':
             return self.floating_remainder(*args,self.float_arithmetic_modes[inst])
         if op in FLOAT_BINARY:
