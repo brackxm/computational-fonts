@@ -17,6 +17,10 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('half_division_remainder','half-division-remainder.ll','half_division_remainder',
+     (50944,16384),(49920,48128)),
+    ('half_square_root','half-square-root.ll','half_square_root',(16384,),15784),
+    ('half_fused','half-fused.ll','half_fused',(15361,15358,48128),(32784,32784)),
     ('clang_half_add','clang-half-arithmetic.ll','half_add',(15360,4096),15360),
     ('clang_half_subtract','clang-half-arithmetic.ll','half_subtract',(1024,1023),1),
     ('clang_half_multiply','clang-half-arithmetic.ll','half_multiply',(32769,14336),32768),
@@ -497,7 +501,7 @@ def demo_options(source):
                   'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll',
                   'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll',
                   'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll',
-                  'clang-half-arithmetic.ll'):
+                  'clang-half-arithmetic.ll','half-division-remainder.ll','half-square-root.ll','half-fused.ll'):
         options['float_entry'] = True
     return options
 

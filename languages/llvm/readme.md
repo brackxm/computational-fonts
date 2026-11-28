@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-411 executable fonts, paired manifests and benchmark results.
+414 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -221,16 +221,16 @@ tests and further backend work.
 | Ordered floating reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
-| Floating arithmetic | Scalar and fixed-vector binary16/binary32/binary64 `fadd`, `fsub`, and `fmul`, plus binary32/binary64 `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
+| Floating arithmetic | Scalar and fixed-vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar signed i32 literal or an exponent directly extended from a narrower integer |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with a literal divisor or with both operands directly widened from binary32, including VP and constrained forms |
+| Floating remainder | Exact scalar and fixed-vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. The binary32 and binary64 profiles also apply to VP and constrained forms. |
 | Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
-| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above and precision casts to and from binary16 |
+| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`. Remainder uses the binary32 and binary64 profiles above. Precision casts also support binary16. |
 | Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
@@ -740,15 +740,18 @@ Division applies the same denormal, poison and pointer-origin rules as
 multiplication.
 See the [LLVM division rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fdiv-instruction).
 
-`frem` computes the exact scalar or fixed-vector binary32 remainder, with the
-dividend's sign even for a zero result. It aligns the significands as integers and
-reduces the dividend while keeping only one divisor-width remainder.
+`frem` computes the exact scalar or fixed-vector binary16 or binary32
+remainder, with the dividend's sign even for a zero result. It aligns the
+significands as integers and reduces the dividend while keeping only one
+divisor-width remainder. Binary16 finite operands require an effective
+exponent gap of at most 29. The `half-division-remainder.ll` demo returns
+both the rounded quotient and the exact remainder of the same inputs.
 A finite dividend stays the same if its magnitude is smaller than the
 divisor's or the divisor is infinite. Infinite dividends, zero divisors,
 and NaN operands produce the preferred quiet NaN. Static input and output
 denormal modes apply, and poison propagates from either operand.
 See the [LLVM remainder rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#frem-instruction).
-The fully dynamic Clang example fits the default limits with 14,273 live
+The fully dynamic binary32 Clang example fits the default limits with 14,273 live
 gates, 42,951 glyphs, and a 3,442,224-byte font.
 
 Binary64 remainder supports literal divisors subject to the usual circuit
@@ -764,13 +767,14 @@ representable in binary32, so the compiler computes it in that format and
 widens the result. The same profiles apply to constrained and
 vector-predicated binary64 remainder.
 
-`llvm.sqrt` computes scalar and fixed-vector square roots in binary32 and
-binary64. It uses an integer square root to compute the guard bit and tests
-the remaining radicand for ties-to-even rounding. It preserves signed zero
-and positive infinity. Negative nonzero inputs and NaNs produce the preferred
-quiet NaN. Static input denormal modes apply before the operation. Every
+`llvm.sqrt` computes scalar and fixed-vector square roots in binary16,
+binary32, and binary64. It uses an integer square root to compute the guard
+bit and tests the remaining radicand for ties-to-even rounding. It preserves
+signed zero and positive infinity. Negative nonzero inputs and NaNs produce
+the preferred quiet NaN. Static input denormal modes apply before the operation. Every
 positive finite result is normal, including roots of subnormal inputs.
 Poison propagates per lane, and numeric results retain virtual pointer origins.
+The `half-square-root.ll` demo exposes the operation through a typed binary16 entry.
 See the [LLVM square root rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-sqrt-intrinsic).
 
 `llvm.fma` keeps the exact product through addition and rounds the sum
@@ -785,6 +789,8 @@ See the [LLVM fused multiply-add rules](https://releases.llvm.org/20.1.0/docs/La
 Clang can emit `llvm.fmuladd` for a multiply-add expression with contraction
 enabled. The font compiler chooses the fused result LLVM permits, using the
 same single rounding and denormal policy as `llvm.fma`.
+The `half-fused.ll` demo returns both binary16 results for a product whose
+low bits survive cancellation with the addend.
 See the [LLVM contraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fmuladd-intrinsic).
 
 The fixed-vector `llvm.vector.reduce.fmin` and `fmax` intrinsics select a
@@ -3501,7 +3507,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 411 fonts and manifests, writes
+The example builder validates outputs, rebuilds 414 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3615,7 +3621,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 411 bundled fonts also execute in the independent browser HarfBuzz build
+The 414 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -3632,6 +3638,16 @@ historical; current individual sizes are in the paired manifests and repository
 font-size audit.
 
 ## Further coverage investigations
+
+Fully dynamic binary16 fonts with one 16-lane operation each build under
+the default limits. These measurements use the typed floating entry ABI.
+
+| Operation | Gates | Glyphs |
+| --- | ---: | ---: |
+| `fdiv` | 12,994 | 40,010 |
+| `frem` | 18,802 | 57,434 |
+| `llvm.sqrt` | 6,466 | 19,914 |
+| `llvm.fma` | 20,834 | 64,042 |
 
 The fully dynamic scalar binary32 remainder example uses 14,273 live gates
 and 42,951 glyphs. Two binary64 experiments exceeded the 32,000-gate

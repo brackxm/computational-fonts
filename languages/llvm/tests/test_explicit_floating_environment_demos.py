@@ -29,6 +29,7 @@ from test_floating_integer import float_bits
     'half_integral_rounding', 'half_saturating_casts', 'half_canonicalize',
     'vp_half_predicates_selection', 'half_masked_memory', 'vp_half_memory',
     'clang_half_add', 'clang_half_subtract', 'clang_half_multiply',
+    'half_division_remainder', 'half_square_root', 'half_fused',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
