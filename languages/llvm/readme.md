@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches including class bases, pointers, and member pointers, catch-all, rethrow, and exception-object destruction |
+| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
@@ -3270,10 +3270,23 @@ nested handlers, bare rethrow, and defined `void(ptr)` exception-object
 destructors use the bounded exception runtime. Apple arm64 exception
 destructors can return `this` as `ptr(ptr)`. An exception that escapes the
 module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
-reports `undefined_behavior`. EH filters, foreign personalities, funclets, relative vtables, and
-exception-pointer ownership APIs remain outside this profile. Manifests record
-`itanium-cxx` under `exception_handling`, and optional LLVM optimization skips
-exception modules.
+reports `undefined_behavior`.
+
+The 64-bit libstdc++ and libc++ `std::exception_ptr` call paths retain the
+primary exception until its last owner and its last active unwind release it.
+`std::current_exception` captures the primary from a primary or dependent
+handler. Each `std::rethrow_exception` uses its own unwind handle, so nested
+rethrows can keep separate adjusted catch pointers while sharing the stored
+object. The runtime also supports `std::make_exception_ptr` initialization,
+cleanup after construction fails, and `std::uncaught_exceptions` during
+cleanup. The primary and dependent runtime headers are opaque. The matching
+libc++abi C entry points can be used directly.
+[libstdc++ exception-pointer implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/libsupc%2B%2B/eh_ptr.cc)
+[libc++abi exception runtime](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libcxxabi/src/cxa_exception.cpp)
+
+EH filters, foreign personalities, funclets, and relative vtables remain
+outside this profile. Manifests record `itanium-cxx` under
+`exception_handling`, and optional LLVM optimization skips exception modules.
 [Itanium exception ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html)
 [Itanium RTTI and vtable layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
 [LLVM exception instructions](https://releases.llvm.org/20.1.0/docs/LangRef.html#invoke-instruction)
