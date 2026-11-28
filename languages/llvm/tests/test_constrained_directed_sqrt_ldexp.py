@@ -129,10 +129,10 @@ def test_binary16_sqrt_rejects_unsupported_controls(options, error):
 def ldexp_cases(width, mode):
     sign = 1 << (width - 1)
     infinity = float_bits(math.inf, width)
-    fraction = 23 if width == 32 else 52
+    fraction, bias = {16: (10, 15), 32: (23, 127), 64: (52, 1023)}[width]
     smallest_normal = 1 << fraction
     one = float_bits(1.0, width)
-    midpoint_scale = -((127 if width == 32 else 1023) + fraction)
+    midpoint_scale = -(bias + fraction)
     quiet_bit = 1 << (fraction - 1)
     for sign_bit, away in ((0, mode == 'upward'), (sign, mode == 'downward')):
         half_up = int(away or mode == 'tonearestaway')
@@ -152,7 +152,7 @@ def ldexp_cases(width, mode):
 
 
 @pytest.mark.parametrize('mode', MODES)
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('lanes', [0, 2])
 def test_ldexp_static_rounding(width, lanes, mode):
     source, _ = scale_ir('ldexp', width, lanes, rounding=mode)

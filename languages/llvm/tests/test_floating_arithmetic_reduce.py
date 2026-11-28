@@ -31,7 +31,7 @@ def arithmetic_reduce_ir(width, lanes, operation, *, attributes='', flags=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('operation', ['fadd', 'fmul'])
 def test_ordered_reduction_matches_native(width, operation, tmp_path):
     source = arithmetic_reduce_ir(width, 2, operation)
@@ -39,7 +39,7 @@ def test_ordered_reduction_matches_native(width, operation, tmp_path):
     program = compile_ir(input_data, optimize=width == 64)
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
-    preferred_nan = 0x7fc00000 if width == 32 else 0x7ff8000000000000
+    preferred_nan = float_bits(float('nan'), width)
     inputs = payloads(width)
     rng = random.Random(444 + width)
     cases = [(value, inputs[-index - 1], inputs[index // 2]) for index, value in enumerate(inputs)]
@@ -56,7 +56,7 @@ def test_ordered_reduction_matches_native(width, operation, tmp_path):
             if index % 8 == 0:
                 assert machine.invoke(*args) == expected, tuple(map(hex, args))
         if operation == 'fadd':
-            significance = float_bits(2.0**(24 if width == 32 else 53), width)
+            significance = float_bits(2.0**{16: 11, 32: 24, 64: 53}[width], width)
             one = float_bits(1.0, width)
             assert machine.invoke(significance, one, significance | sign) == 0
             assert machine.invoke(significance, significance | sign, one) == one

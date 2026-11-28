@@ -270,12 +270,13 @@ FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 FLOAT_MATH_FLAG_OPS = FLOAT_MATH_OPS | FLOAT_PRECISION_CASTS | {'fcmp'}
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52}
+FLOAT_ONE_BITS = {16:0x3c00,32:0x3f800000,64:0x3ff0000000000000}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
 INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.tonearestaway"':'round',
                               '!"round.downward"':'floor','!"round.upward"':'ceil','!"round.towardzero"':'trunc'}
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
-VP_FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
+FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
 
 
 def vp_memory_parts(name):
@@ -307,23 +308,23 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_fma'
-    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)\.i32',name): return 'float_powi'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)\.i32',name): return 'float_powi'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_powi'
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(16|32|64)',name)
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
-    if constrained and constrained[2]!='16' and constrained[1] in VP_FLOAT_MINMAX:
+    if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_round'
-    if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:16|32|64)',name):
         return 'float_integer_round'
     if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_round'
@@ -333,9 +334,8 @@ def intrinsic_kind(name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_minmax'
-    reduction = re.fullmatch(r'llvm\.vector\.reduce\.(f[a-z]+)\.v[1-9][0-9]*f(16|32|64)',name)
-    if reduction and (reduction[1] in FLOAT_EXTREMA_REDUCTIONS or
-                      (reduction[2]!='16' and reduction[1] in ('fadd','fmul'))):
+    reduction = re.fullmatch(r'llvm\.vector\.reduce\.(f[a-z]+)\.v[1-9][0-9]*f(?:16|32|64)',name)
+    if reduction and reduction[1] in FLOAT_REDUCTIONS:
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
@@ -367,7 +367,7 @@ def intrinsic_kind(name):
         op = vp_float[1]
         if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or
                 op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
-                op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS):
+                op.startswith('reduce.') and op[7:] in FLOAT_REDUCTIONS):
             return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)',name)
@@ -1787,7 +1787,7 @@ class Lowering:
                                 mode_table[inst] = modes
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
-                                self.floating_type(operands[0].type,operation,allow_half=kind=='float_saturating')
+                                self.floating_type(operands[0].type,operation,allow_half=True)
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
@@ -2128,8 +2128,7 @@ class Lowering:
 
     def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
         overload = definition.name.split('.')[-1 if constrained else -2]
-        element = 'float' if overload.endswith('f32') else 'double'
-        floating = f'<{overload[1:-3]} x {element}>' if overload.startswith('v') else element
+        floating = overloaded_type(overload)
         expected = (floating,'i32')+('metadata','metadata')*constrained
         signature = definition.global_value_type
         if (str(inst.type)!=floating or str(signature.get_function_return())!=floating or signature.is_function_vararg or
@@ -2153,7 +2152,7 @@ class Lowering:
                 raise LLVMError('constrained powi requires fpexcept.ignore')
         elif any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
             raise LLVMError('strictfp powi is unsupported')
-        self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained)
+        self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained,allow_half=True)
 
     def check_constrained_arithmetic(self, inst, definition, operands, function, parameters, instruction_map):
         operation,overload = definition.name.split('.')[3:]
@@ -2184,10 +2183,8 @@ class Lowering:
     def check_constrained_minmax_ldexp(self, inst, definition, operands, function, parameters, kind):
         scaling = kind=='constrained_ldexp'
         overload = definition.name.rsplit('.',2)[-2 if scaling else -1]
-        element = 'float' if overload.endswith('f32') else 'double'
-        lanes = overload[1:-3]
-        floating = f'<{lanes} x {element}>' if lanes else element
-        exponent = f'<{lanes} x i32>' if lanes else 'i32'
+        floating = overloaded_type(overload)
+        exponent = overloaded_type(overload[:-3]+'i32')
         expected = (floating,exponent,'metadata','metadata') if scaling else (floating,floating,'metadata')
         operation = 'constrained ldexp' if scaling else 'constrained min/max'
         signature = definition.global_value_type
@@ -2202,7 +2199,7 @@ class Lowering:
             raise LLVMError(f'{operation} requires fpexcept.ignore')
         if scaling:
             self.check_static_float_rounding(inst,operands[-3],operation)
-        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True)
+        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         mode_table = self.float_arithmetic_modes if scaling else self.float_minmax_modes
@@ -2684,7 +2681,7 @@ class Lowering:
         if isinstance(base,tuple):
             return tuple(self.floating_powi(value,exponent,modes) for value in base)
         width = base.value.width
-        one = Scalar(self.c.const(0x3f800000 if width==32 else 0x3ff0000000000000,width))
+        one = Scalar(self.c.const(FLOAT_ONE_BITS[width],width))
         result,power = one,abs(exponent)
         # Use the compiler-rt order, including a final reciprocal for negative powers.
         while power:
@@ -2700,7 +2697,7 @@ class Lowering:
             return tuple(self.floating_runtime_powi(lane,power,modes,exponent_width,signed) for lane in base)
         c = self.c
         width = base.value.width
-        one = Scalar(c.const(0x3f800000 if width==32 else 0x3ff0000000000000,width))
+        one = Scalar(c.const(FLOAT_ONE_BITS[width],width))
         exponent = Value(power.value.bits[:exponent_width])
         negative = exponent.bits[-1] if signed else 0
         magnitude = c.add_subtract(c.const(0,exponent_width),exponent,negative) if signed else exponent
@@ -4145,7 +4142,7 @@ class Lowering:
         if op.startswith('reduce.'):
             result,values = args[:2]
             operation = op[7:]
-            if operation in VP_FLOAT_REDUCTIONS:
+            if operation in FLOAT_REDUCTIONS:
                 return self.vp_floating_reduce(operation,result,values,enabled,modes)
             for on,lane in zip(enabled,values):
                 if on!=0: result = self.mux(on,calculate(operation,[result,lane],c.AND(active,on)),result)

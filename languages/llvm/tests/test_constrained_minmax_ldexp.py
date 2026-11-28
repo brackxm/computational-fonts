@@ -44,7 +44,7 @@ define {integer} @compute({integer} %a, {right_argument} %b) strictfp {attribute
 
 
 @pytest.mark.parametrize('operation', NATIVE_OPERATIONS)
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('lanes', [0, 3])
 def test_constrained_minmax(operation, width, lanes, tmp_path):
     source, name = constrained_ir(operation, width, lanes)
@@ -107,14 +107,14 @@ def test_constrained_ldexp_matches_native(width, fraction, bias, tmp_path):
                 assert native_result == expected
 
 
-@pytest.mark.parametrize('width', [32, 64])
-def test_constrained_vector_ldexp_uses_independent_exponents(width, tmp_path):
+@pytest.mark.parametrize('width,fraction', [(16, 10), (32, 23), (64, 52)])
+def test_constrained_vector_ldexp_uses_independent_exponents(width, fraction, tmp_path):
     source, _ = constrained_ir('ldexp', width, lanes=3)
     value = float_bits(-1.5, width)
     infinity = float_bits(float('inf'), width)
     sign = 1 << (width - 1)
     signaling_nan = infinity | 0x35
-    quiet_nan = signaling_nan | (1 << (22 if width == 32 else 51))
+    quiet_nan = signaling_nan | (1 << (fraction - 1))
     with font(tmp_path, bitcode(source)) as machine:
         assert machine.invoke(value, value, signaling_nan, 2, 0x80000000, 4) == (
             float_bits(-6.0, width), sign, quiet_nan,
@@ -130,6 +130,18 @@ def test_constrained_vector_ldexp_uses_independent_exponents(width, tmp_path):
 def test_constrained_operations_apply_f32_denormal_override(operation, mode, value, other, expected):
     attributes = f'"denormal-fp-math"="ieee" "denormal-fp-math-f32"="{mode}"'
     source, _ = constrained_ir(operation, 32, attributes=attributes)
+    assert evaluate(compile_ir(source), (value, other)) == ((expected,), set())
+
+
+@pytest.mark.parametrize('operation,mode,value,other,expected', [
+    ('minimum', 'ieee,preserve-sign', 0x8001, 0x3c00, 0x8000),
+    ('minimum', 'positive-zero,ieee', 0x8001, 0x3c00, 0),
+    ('ldexp', 'ieee,preserve-sign', 0x8001, 10, 0x8000),
+    ('ldexp', 'positive-zero,ieee', 0x8400, 0xffffffff, 0),
+])
+def test_constrained_half_extrema_and_scaling_use_generic_denormal_modes(operation, mode, value, other, expected):
+    attributes = f'"denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic"'
+    source, _ = constrained_ir(operation, 16, attributes=attributes)
     assert evaluate(compile_ir(source), (value, other)) == ((expected,), set())
 
 

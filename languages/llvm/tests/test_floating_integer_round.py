@@ -81,6 +81,7 @@ def test_scalar_integer_round_matches_native(operation, width, tmp_path):
 
 
 @pytest.mark.parametrize('operation,width,result_width', [
+    ('lround', 16, 7), ('llround', 16, 11), ('lrint', 16, 7), ('llrint', 16, 11),
     ('lround', 32, 1), ('llround', 64, 7), ('lrint', 32, 33), ('llrint', 64, 128),
 ])
 def test_vector_integer_round_uses_requested_signed_width(operation, width, result_width, tmp_path):

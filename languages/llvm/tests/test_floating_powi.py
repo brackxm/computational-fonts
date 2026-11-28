@@ -66,7 +66,7 @@ def test_scalar_powi_matches_native(constrained, width, exponent, tmp_path):
 
 
 @pytest.mark.parametrize('constrained', [False, True])
-@pytest.mark.parametrize('width,lanes', [(32, 3), (64, 2)])
+@pytest.mark.parametrize('width,lanes', [(16, 3), (32, 3), (64, 2)])
 def test_fixed_vectors_use_a_shared_scalar_exponent(constrained, width, lanes):
     program = compile_ir(bitcode(powi_ir(width, 2, constrained=constrained, lanes=lanes)))
     inputs = tuple(float_bits(value, width) for value in (-3.0, -0.0, 2.0)[:lanes])
@@ -75,12 +75,13 @@ def test_fixed_vectors_use_a_shared_scalar_exponent(constrained, width, lanes):
 
 
 @pytest.mark.parametrize('constrained', [False, True])
-def test_powi_executes_in_harfbuzz(constrained, tmp_path):
-    source = powi_ir(32, -1, constrained=constrained)
+@pytest.mark.parametrize('width', [16, 32])
+def test_powi_executes_in_harfbuzz(constrained, width, tmp_path):
+    source = powi_ir(width, -1, constrained=constrained)
     with font(tmp_path, bitcode(source) if constrained else source) as machine:
-        assert machine.invoke(0xc0400000) == float_bits(-1/3, 32)
-        assert machine.invoke(0x80000000) == 0xff800000
-        assert machine.invoke(0xff800000) == 0x80000000
+        assert machine.invoke(float_bits(-3.0, width)) == float_bits(-1/3, width)
+        assert machine.invoke(1 << (width - 1)) == float_bits(float('-inf'), width)
+        assert machine.invoke(float_bits(float('-inf'), width)) == 1 << (width - 1)
 
 
 @pytest.mark.parametrize('constrained', [False, True])
@@ -150,7 +151,7 @@ def test_large_dynamic_base_power_obeys_the_gate_budget():
         compile_ir(powi_ir(32, -(1 << 31)), limits=Limits(max_gates=2000))
 
 
-@pytest.mark.parametrize('width,lanes,source_width', [(32, 0, 2), (32, 2, 2), (64, 0, 2), (64, 2, 1)])
+@pytest.mark.parametrize('width,lanes,source_width', [(16, 2, 2), (32, 0, 2), (32, 2, 2), (64, 0, 2), (64, 2, 1)])
 @pytest.mark.parametrize('opcode', ['zext', 'sext'])
 @pytest.mark.parametrize('constrained', [False, True])
 def test_runtime_exponent_matches_literal_order(width, lanes, source_width, opcode, constrained):
@@ -160,7 +161,7 @@ def test_runtime_exponent_matches_literal_order(width, lanes, source_width, opco
     source = powi_ir(width, '%exponent', extension=(opcode, source_width), **options)
     program = compile_ir(bitcode(source) if constrained else source, optimize=True)
     cases = [float_bits(value, width) for value in (0.0, -0.0, -7.0, 1.5, 2.0, float('inf'), float('nan'))]
-    cases += [(1 << (width - 1)) | 1, float_bits(2.0**(64 if width == 32 else 512), width)]
+    cases += [(1 << (width - 1)) | 1, float_bits(2.0**{16: 8, 32: 64, 64: 512}[width], width)]
     for power in range(1 << source_width):
         exponent = power
         if opcode == 'sext' and power & (1 << (source_width - 1)):
@@ -175,11 +176,12 @@ def test_runtime_exponent_matches_literal_order(width, lanes, source_width, opco
     ('zext', (1.0, -2.0, 4.0, -8.0)),
     ('sext', (1.0, -2.0, 0.25, -0.5)),
 ])
-def test_runtime_two_bit_exponent_executes_in_harfbuzz(opcode, expected, tmp_path):
-    source = powi_ir(32, '%exponent', extension=(opcode, 2), constrained=opcode == 'sext')
+@pytest.mark.parametrize('width', [16, 32])
+def test_runtime_two_bit_exponent_executes_in_harfbuzz(opcode, expected, width, tmp_path):
+    source = powi_ir(width, '%exponent', extension=(opcode, 2), constrained=opcode == 'sext')
     with font(tmp_path, bitcode(source)) as machine:
         for power, result in enumerate(expected):
-            assert machine.invoke(float_bits(-2.0, 32), power) == float_bits(result, 32)
+            assert machine.invoke(float_bits(-2.0, width), power) == float_bits(result, width)
 
 
 def test_runtime_exponent_poison_and_zero_power_refinement():
