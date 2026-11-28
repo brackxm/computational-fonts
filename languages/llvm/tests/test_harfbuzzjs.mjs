@@ -10,6 +10,23 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  constrained_directed_arithmetic: [
+    [['1065353216','864026624'],['1065353217','1065353215','864026624','864026624']],
+    [['1065353216','1065353216'],['1073741824','2147483648','1065353216','1065353216']],
+    [['2139095039','1073741824'],['2139095040','2139095038','2139095039','2139095040']],
+    [['1','1056964608'],['1056964609','3204448256','0','1']],
+  ],
+  floating_contracts: [
+    [['1073741824','1077936128'],'1086324736'],
+    [['3221225472','1056964608'],'3212836864'],
+  ],
+  clang_half_ir: [
+    [['4607184617957490688','0','0'],'4607186816846528512'],
+    [['4607184617823272960','0','0'],'4607182418800017408'],
+    [['1','32769','1'],'13722468064597901312'],
+    [['1','31744','1'],'9218868437227405312'],
+    [['13717964464970530816','0','0'],'9223372036854775808'],
+  ],
   fp16_roundtrip: [
     [['4607184617957490688'],['15361','1065361408','4607186816846528512']],
     [['4607184617823272960'],['15360','1065353216','4607182418800017408']],
@@ -654,6 +671,12 @@ for (const [name, inputs] of Object.entries(cases)) {
         assert.throws(() => font.invoke([lane]), {name:'WasmTrap',message:'poison_result'});
       }
       assert.equal(font.invoke(['3']).results[0].unsigned,'4');
+    }
+    if (name==='floating_contracts') {
+      for (const inputs of [['0','1065353216'],['8388608','1056964608'],
+                            ['2139095039','1073741824'],['1065353216','2143289344']]) {
+        assert.throws(() => font.invoke(inputs), {name:'WasmTrap',message:'poison_result'});
+      }
     }
     if (name==='histogram_pointer_bytes') {
       assert.throws(() => font.invoke(['42','19','1','1']), {name:'WasmTrap',message:'invalid_memory'});

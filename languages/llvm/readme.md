@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-385 executable fonts, paired manifests and benchmark results.
+388 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -200,7 +200,9 @@ tests and further backend work.
 | Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with literal power-of-two or special divisors, including VP and constrained forms |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
+| LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, and `fpext`/`fptrunc` between `half` and `float` or `double` |
 | Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above |
+| Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`/`ninf` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -831,8 +833,14 @@ mode, representable truncated values retain the input origin. Replacement
 bounds and NaN zeros carry no origin.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
-The constrained `fadd`, `fsub`, `fmul`, and `fdiv` intrinsics require
-`round.tonearest` with ties to even. Constrained `fcmp` and `fcmps` accept the
+Constrained `fadd`, `fsub`, and `fmul` accept all five static rounding modes
+for scalar and fixed-vector binary32 and binary64. Downward rounding gives
+negative zero for exact cancellation of opposite signs. Directed overflow
+returns signed infinity or the largest finite value according to the sign and
+direction. The `constrained-directed-arithmetic.ll` demo compares a midpoint
+sum, exact cancellation, and multiplication at the normal range boundaries.
+Constrained `fdiv` requires `round.tonearest` with ties to even.
+Constrained `fcmp` and `fcmps` accept the
 fourteen ordered and unordered comparison predicates, and constrained
 `fpext` widens binary32 to binary64. These operations accept `strictfp`
 with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
@@ -889,9 +897,24 @@ The ordinary forms of comparisons, min/max, rounding, numeric casts and
 arithmetic reject `strictfp`. Comparisons and floating-result rounding require
 a static input denormal mode. Min/max, format casts and arithmetic require
 static input and output modes.
-Floating SSA values use binary32 or binary64. The half conversion intrinsics
-represent binary16 as an i16 payload. Other floating arithmetic instructions,
-extended formats, fast-math flags and `nofpclass` promises remain outside this profile.
+LLVM `half` values support scalar and fixed-vector constants, storage, and
+bitcasts. Ordinary `fpext` widens to binary32 or binary64. `fptrunc` narrows
+directly from either format with nearest-even, including binary64 values near
+a binary16 midpoint. These casts share the denormal and poison rules of the
+binary16 payload conversions. `half-ir.c` uses Clang `_Float16` to narrow a
+double, store and select half values, and widen the selected value. The bundled
+`clang-half-ir.ll` is Clang `-O0` output. Its bitcode is serialized by LLVM 20.
+
+`nofpclass` checks raw binary32/binary64 classes before denormal flushing. The
+call-site and callee masks on an internal call both apply, and violating a mask
+produces poison in the affected lane. A `noundef` contract on that value reports
+undefined behavior when the boundary executes. `nnan` and `ninf` likewise
+poison lanes for forbidden operands or results of plain `fneg`, `fadd`, `fsub`,
+`fmul`, `fdiv`, and `frem`. The `floating-contracts.ll` demo exercises
+parameter, return, and arithmetic contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
+
+Floating arithmetic uses binary32 or binary64. Entry parameters and results
+expose floating bit patterns through integer wrappers.
 Modules containing floating values lower directly from
 verified IR, with `floating-bit-operations` recorded when optional
 normalization is bypassed.
@@ -1226,10 +1249,10 @@ as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
-byte-aligned integer lanes, pointers or binary32/binary64 payloads; sub-byte/odd-bit-width vector loads and stores,
+byte-aligned integer lanes, pointers or supported floating payloads; sub-byte/odd-bit-width vector loads and stores,
 unlisted intrinsics and target-specific SIMD intrinsics remain
 unsupported. Unlisted floating arithmetic, other
-floating formats, fast-math flags and floating entry values remain unsupported.
+floating formats, other fast-math flags and floating entry values remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Other operand bundles remain rejected, including `separate_storage`, `cold`,
 and bundles attached to calls other than `llvm.assume`. Bundle sizes, alignments
@@ -3372,7 +3395,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 385 fonts and manifests, writes
+The example builder validates outputs, rebuilds 388 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3486,7 +3509,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 385 bundled fonts also execute in the independent browser HarfBuzz build
+The 388 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

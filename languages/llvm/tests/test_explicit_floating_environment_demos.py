@@ -1,12 +1,15 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
 """Replay the explicit-rounding and constrained floating-point examples."""
+import ctypes
 import json
+import shutil
+import subprocess
 
 import pytest
 from llvmlite import binding as llvm
 
-from test_llvm import HERE, compile_ir, evaluate, font
+from test_llvm import HERE, WasmTrap, compile_ir, evaluate, font
 from build_examples import DEMOS, demo_options
 from test_floating_integer import float_bits
 
@@ -15,6 +18,7 @@ from test_floating_integer import float_bits
     'directed_fptrunc', 'constrained_floating', 'constrained_casts', 'constrained_math_rounding',
     'constrained_scaling_rounding', 'floating_powi',
     'fp16_roundtrip', 'constrained_directed_math', 'floating_remainder_power_of_two',
+    'constrained_directed_arithmetic', 'floating_contracts', 'clang_half_ir',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
@@ -52,3 +56,57 @@ def test_constrained_extrema_scaling_and_rounding_share_denormal_modes(mode, exp
     source = source.replace(') strictfp {', f') {attributes} {{')
     program = compile_ir(source, function='constrained_scaling_rounding')
     assert evaluate(program, (0x7fc00000, 0x80000001, 0)) == (expected, set())
+
+
+@pytest.mark.parametrize('optimization', ['-O0', '-O1'])
+def test_clang_half_storage_matches_native(optimization, tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    source = HERE / 'examples/half-ir.c'
+    assembly = tmp_path / 'half.ll'
+    library = tmp_path / 'half.dylib'
+    command = [clang, optimization, str(source)]
+    subprocess.run(command + ['-S', '-emit-llvm', '-o', str(assembly)], check=True, capture_output=True)
+    subprocess.run(command + ['-shared', '-fPIC', '-o', str(library)], check=True, capture_output=True)
+    with llvm.create_context() as context, llvm.parse_assembly(assembly.read_text(), context=context) as module:
+        module.verify()
+        binary = module.as_bitcode()
+    native = ctypes.CDLL(str(library)).half_ir_roundtrip
+    native.argtypes = [ctypes.c_uint64, ctypes.c_uint16, ctypes.c_bool]
+    native.restype = ctypes.c_uint64
+    cases = [
+        (float_bits(1+2**-11+2**-25, 64), 0, 0), (float_bits(1+2**-11, 64), 0, 0),
+        (float_bits(-2**-25, 64), 0, 0), (1, 0x8001, 1), (1, 0x7c00, 1),
+    ]
+    for module in (assembly, binary):
+        with font(tmp_path, module, function='half_ir_roundtrip') as machine:
+            for args in cases:
+                assert machine.invoke(*args) == native(*args)
+
+
+def test_half_cast_directed_arithmetic_and_return_contract_compose(tmp_path):
+    source = '''
+    declare float @llvm.experimental.constrained.fadd.f32(float, float, metadata, metadata)
+    define internal float @widen(i16 %bits) {
+      %half_value = bitcast i16 %bits to half
+      %wide = fpext half %half_value to float
+      ret float %wide
+    }
+    define internal nofpclass(inf) float @add_up(float %left, float %right) strictfp {
+      %sum = call float @llvm.experimental.constrained.fadd.f32(float %left, float %right,
+          metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+      ret float %sum
+    }
+    define i32 @compute(i16 %half_bits, i32 %single_bits) {
+      %a = call float @widen(i16 %half_bits)
+      %b = bitcast i32 %single_bits to float
+      %sum = call float @add_up(float %a, float %b)
+      %bits = bitcast float %sum to i32
+      ret i32 %bits
+    }
+    '''
+    with font(tmp_path, source, function='compute') as machine:
+        assert machine.invoke(0x3c00, 0x33800000) == 0x3f800001
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x7c00, 0)
