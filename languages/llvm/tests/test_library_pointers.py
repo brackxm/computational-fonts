@@ -304,7 +304,8 @@ define i32 @compute() personality ptr @personality {%r=invoke i32 @callee() to l
 ok: ret i32 %r
 fail: %e=landingpad {ptr,i32} cleanup
 resume {ptr,i32} %e}'''
-    with pytest.raises(LLVMError,match='unsupported instruction'): compile_ir(bitcode(exceptional) if binary else exceptional,function='compute',optimize=optimize)
+    with pytest.raises(LLVMError,match='unsupported exception personality'):
+        compile_ir(bitcode(exceptional) if binary else exceptional,function='compute',optimize=optimize)
 
 
 @pytest.mark.parametrize('language,level',[('clang',0),('clang',1),('rust',1)])

@@ -205,6 +205,11 @@ def call_parts(inst):
     raise LLVMError('unsupported call syntax')
 
 
+def call_operands(inst):
+    operands = list(inst.operands)
+    return operands[:-3]+operands[-1:] if inst.opcode=='invoke' else operands
+
+
 def syntax_text(text):
     """Identifiers may legally be named %volatile, %noundef, @range, etc."""
     text = re.sub(r'[%@](?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)','',text)
@@ -302,6 +307,7 @@ def overloaded_type(overload):
 
 
 def intrinsic_kind(name):
+    if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_compare'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
@@ -486,6 +492,15 @@ CXX_HEAP = {
 }
 CXX_PLACEMENT = {'_ZnwmPv':('ptr',('i64','ptr')), '_ZnamPv':('ptr',('i64','ptr')),
                  '_ZdlPvS_':('void',('ptr','ptr')), '_ZdaPvS_':('void',('ptr','ptr'))}
+CXX_EXCEPTIONS = {
+    '__cxa_allocate_exception':('ptr',('i64',)), '__cxa_free_exception':('void',('ptr',)),
+    '__cxa_throw':('void',('ptr','ptr','ptr')), '__cxa_get_exception_ptr':('ptr',('ptr',)),
+    '__cxa_begin_catch':('ptr',('ptr',)), '__cxa_end_catch':('void',()),
+    '__cxa_rethrow':('void',()), '_ZSt9terminatev':('void',()),
+}
+EH_RESULT_TYPE = '{ ptr, i32 }'
+EH_CATCH_ALL = 0x7fffffff
+EH_HANDLE_BASE = 0x50000000
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
@@ -494,6 +509,7 @@ LIBRARY_SIGNATURES = {
     **DESTRUCTOR_LIBRARY,
     **HEAP_LIBRARY,
     **CXX_PLACEMENT,
+    **CXX_EXCEPTIONS,
     **{name:('ptr' if allocate else 'void',
              (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned+('ptr',)*nothrow)
        for name,(allocate,array,sized,aligned,nothrow) in CXX_HEAP.items()},
@@ -679,6 +695,16 @@ class Lowering:
         self.cxx_guards_used = False
         self.fixed_point_used = False
         self.halted = 0  # Predicated, shape-local termination shared across frames.
+        self.unwinding = 0
+        self.thrown_exception = Pointer(self.c.const(0,32),self.c.const(0,64))
+        self.exception_objects = {}
+        self.exception_handlers = []
+        self.exception_continuations = []
+        self.exception_types = {}
+        self.exception_type_uses = {}
+        self.exception_destructors = set()
+        self.landing_pads = {}
+        self.exceptions_used = False
         self.terminators_used = set()
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
@@ -757,6 +783,15 @@ class Lowering:
 
     def live(self, active):
         return self.c.AND(active,self.c.NOT(self.halted))
+
+    def normal(self, active):
+        return self.c.AND(self.live(active),self.c.NOT(self.unwinding))
+
+    def stop_unwinding(self, active, diagnostic):
+        hit = self.c.AND(self.live(active),self.unwinding)
+        if hit!=0:
+            self.flag('trap.'+diagnostic,hit)
+            self.halted = self.c.OR(self.halted,hit)
 
     def terminate(self, name, active):
         active = self.live(active)
@@ -1076,7 +1111,7 @@ class Lowering:
         return self.function_signatures[key]
 
     def call_signature(self, inst, parts=None):
-        operands = list(inst.operands)
+        operands = call_operands(inst)
         prefix,parameters,_ = call_parts(inst) if parts is None else parts
         variadic = re.search(r'\(([^()]*)\.\.\.\)\s*$',mask_strings(prefix))
         count = len(parameters)
@@ -1550,6 +1585,35 @@ class Lowering:
             return typ
         except RuntimeError as error: raise LLVMError(f'unsupported memory type {text}: {error}') from None
 
+    def check_exception_personality(self, declaration):
+        personality = self.functions.get('__gxx_personality_v0')
+        if (not re.search(r'\bpersonality ptr @__gxx_personality_v0\b',declaration) or
+                personality is None or not personality.is_declaration or
+                str(personality.global_value_type)!='i32 (...)'):
+            raise LLVMError('unsupported exception personality: expected Itanium __gxx_personality_v0')
+
+    def exception_type(self, operand):
+        if str(operand.type)!='ptr':
+            raise LLVMError('Itanium exception filters and non-default pointers are unsupported')
+        if operand.value_kind.name=='constant_pointer_null': return EH_CATCH_ALL
+        if operand.value_kind.name!='global_variable':
+            raise LLVMError('Itanium exception type must be a constant RTTI global')
+        name = self.symbol_key(operand)
+        if name not in self.exception_types:
+            fundamental = name[4:] in ('b','c','a','h','w','s','t','i','j','l','m','x','y','n','o','f','d','e','Ds','Di','Du','Dn','DF16_')
+            info = str(self.globals[name])
+            if not name.startswith('_ZTI') or not (fundamental or
+                    re.search(r'@_ZTVN10__cxxabiv1(?:17__class_type_info|16__enum_type_info)E\b',info)):
+                raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
+            self.exception_types[name] = len(self.exception_types)+1
+        return self.exception_types[name]
+
+    def check_landing_pad(self, inst):
+        if str(inst.type)!=EH_RESULT_TYPE:
+            raise LLVMError('Itanium landingpad requires a payload { ptr, i32 }')
+        cleanup = re.search(r'\bcleanup\b',syntax_text(str(inst))) is not None
+        self.landing_pads[inst] = cleanup,tuple(self.exception_type(operand) for operand in inst.operands)
+
     def check_function(self, function):
         key = self.symbol_key(function)
         if key in self.validated: return
@@ -1569,10 +1633,6 @@ class Lowering:
             sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
             if sret_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
-        # Frontends can leave a personality after all EH paths are removed.
-        # The closed supported graph cannot unwind: EH instructions and calls
-        # to unknown runtimes are still rejected below and during closure.
-        if re.search(r'\bpersonality\b',header): self.inert_personality_functions.add(key)
         if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         calling_convention(header)
@@ -1587,6 +1647,12 @@ class Lowering:
         self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
+        has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
+        if has_eh:
+            self.check_exception_personality(declaration)
+            self.exceptions_used = True
+        elif re.search(r'\bpersonality\b',header):
+            self.inert_personality_functions.add(key)
         invariant_starts = {inst:tuple(inst.operands)[:-1] for inst in instruction_map if inst.opcode=='call' and
                             list(inst.operands)[-1].value_kind.name=='function' and
                             list(inst.operands)[-1].name=='llvm.invariant.start.p0'}
@@ -1595,7 +1661,7 @@ class Lowering:
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
-                   'call','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
+                   'call','invoke','landingpad','resume','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
                    'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','frem','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
@@ -1606,11 +1672,21 @@ class Lowering:
                 if inst.opcode not in allowed:
                     hint = " (use --pointer-model virtual)" if inst.opcode in ('ptrtoint','inttoptr') else ''
                     raise LLVMError(f'unsupported instruction{hint}: {text.strip()}')
-                operands = list(inst.operands)
-                callee_name = (self.symbol_key(operands[-1]) if inst.opcode=='call' and
+                if inst.opcode=='landingpad':
+                    self.check_landing_pad(inst)
+                    continue
+                is_call = inst.opcode in ('call','invoke')
+                operands = call_operands(inst) if is_call else list(inst.operands)
+                if inst.opcode=='resume' and str(operands[0].type)!=EH_RESULT_TYPE:
+                    raise LLVMError('Itanium resume requires a landingpad payload { ptr, i32 }')
+                callee_name = (self.symbol_key(operands[-1]) if is_call and
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
+                    if (kind=='eh_typeid' and index==0) or (callee_name=='__cxa_throw' and index==1 and
+                            self.functions[callee_name].is_declaration):
+                        self.exception_type_uses[inst] = self.exception_type(operand)
+                        continue
                     if operand in invariant_starts and not (kind=='invariant' and
                             operands[-1].name=='llvm.invariant.end.p0' and index==0):
                         raise LLVMError('invariant descriptors may only be used directly by invariant.end')
@@ -1639,7 +1715,7 @@ class Lowering:
                                 not 0<=operand.get_constant_value()<=1):
                             raise LLVMError('expect probability must be a constant double between zero and one')
                         continue  # Compile-time branch hint, never a floating-point runtime value.
-                    if operand.value_kind.name=='function' and not (inst.opcode=='call' and index==len(operands)-1):
+                    if operand.value_kind.name=='function' and not (is_call and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
                     if operand.value_kind.name=='constant_fp':
                         self.operand(operand,{})
@@ -1685,12 +1761,12 @@ class Lowering:
                         if not self.virtual_pointers and re.search(r'\bicmp\s+(eq|ne)\b',syntax) is None:
                             raise LLVMError('ordered pointer comparison is unsupported')
                 tags = metadata_tags(inst)
-                if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call')) or (
+                if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call','invoke')) or (
                         tags & {'!dereferenceable','!dereferenceable_or_null'} and inst.opcode not in ('load','inttoptr')) or (
                         '!align' in tags and inst.opcode!='load') or (
-                        tags & {'!noundef','!nonnull'} and inst.opcode!='load') or ('!callees' in tags and inst.opcode!='call'):
+                        tags & {'!noundef','!nonnull'} and inst.opcode!='load') or ('!callees' in tags and not is_call):
                     raise LLVMError(f'unsupported semantic metadata: {text.strip()}')
-                if inst.opcode in ('load','call','inttoptr'): self.metadata_contracts(inst)
+                if inst.opcode in ('load','call','invoke','inttoptr'): self.metadata_contracts(inst)
                 if inst.opcode == 'alloca':
                     integer_width(operands[0].type)
                     self.zero(self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0]))
@@ -1735,7 +1811,7 @@ class Lowering:
                     if blocks[0] in targets: raise LLVMError('branches to entry are unsupported')
                     for target in targets: self.block_pointer(key,self.block_key(target))
                     self.indirect_branches[inst] = targets
-                if inst.opcode == 'call':
+                if is_call:
                     callee = operands[-1]
                     callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
                     parts = call_parts(inst)
@@ -1791,6 +1867,7 @@ class Lowering:
                             raise LLVMError('nofpclass on intrinsics is unsupported')
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
+                        if kind=='eh_typeid': self.exceptions_used = True
                         if kind=='ptrmask' and not self.virtual_pointers:
                             raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
                         if kind=='va_list':
@@ -4676,6 +4753,24 @@ class Lowering:
             self.check_library_signature(function,inst,'placement calls require the Itanium size_t64 ccc signature')
             self.check_builtin_control(inst,function,'C++ placement')
             self.cxx_placement_used = True
+        elif name in CXX_EXCEPTIONS:
+            self.check_library_signature(function,inst,'Itanium exception calls require the standard ccc signature')
+            self.check_builtin_control(inst,function,'Itanium exception runtime')
+            operands = call_operands(inst)
+            if operands[-1].value_kind.name!='function':
+                raise LLVMError('Itanium exception runtime requires direct calls')
+            if name=='__cxa_throw':
+                if self.exception_type_uses[inst]==EH_CATCH_ALL:
+                    raise LLVMError('__cxa_throw requires a nonnull RTTI global')
+                callback = operands[2]
+                if callback.value_kind.name=='function':
+                    target = self.functions[self.symbol_key(callback)]
+                    if target.is_declaration or not self.destructor_signature(target,1):
+                        raise LLVMError('exception destructor requires a defined void(ptr) callback')
+                    self.exception_destructors.add(self.symbol_key(target))
+                elif callback.value_kind.name!='constant_pointer_null':
+                    raise LLVMError('exception destructor must be a direct function or null')
+            self.exceptions_used = True
         elif name in DESTRUCTOR_LIBRARY:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
             self.check_builtin_control(inst,function,'destructor runtime')
@@ -5254,6 +5349,132 @@ class Lowering:
         if LIBRARY_SIGNATURES[self.symbol_key(function)][0]=='void': return ()
         header = self.function_header(function)
         return self.call_argument(args[1],header[:callee_span(header)[0]],active)
+
+    def exception_hits(self, pointer):
+        c = self.c
+        base = c.NOT(c.OR(pointer.poison,c.nonzero(pointer.offset)))
+        for identity in tuple(self.exception_objects):
+            hit = c.AND(base,c.eq(pointer.object,c.const(identity,32)))
+            hit = c.AND(hit,self.alive[identity])
+            if hit!=0: yield identity,hit
+
+    def raise_exception(self, pointer, active):
+        self.thrown_exception = self.mux(active,pointer,self.thrown_exception)
+        self.unwinding = self.c.OR(self.unwinding,active)
+
+    def exception_payload(self, handle):
+        c = self.c
+        return Pointer(c.add(handle.object,c.const(-EH_HANDLE_BASE,32)),handle.offset,handle.poison)
+
+    def route_exception(self, pad, active):
+        c = self.c
+        cleanup,clauses = self.landing_pads[pad]
+        pointer = self.thrown_exception
+        type_id = c.const(0,32)
+        for identity,hit in self.exception_hits(pointer):
+            type_id = c.mux(hit,self.exception_objects[identity].type_id,type_id)
+        selector = c.const(0,32)
+        for clause in reversed(clauses):
+            matches = 1 if clause==EH_CATCH_ALL else c.eq(type_id,c.const(clause,32))
+            selector = c.mux(matches,c.const(clause,32),selector)
+        handled = c.nonzero(selector)
+        if cleanup:
+            # Itanium unwinds through cleanups after finding a handler.
+            for enabled,outer in self.exception_continuations[:-1]:
+                for clause in self.landing_pads[outer][1]:
+                    matches = 1 if clause==EH_CATCH_ALL else c.eq(type_id,c.const(clause,32))
+                    handled = c.OR(handled,c.AND(enabled,matches))
+        routed = c.AND(active,self.unwinding)
+        routed = c.AND(routed,handled)
+        self.unwinding = c.AND(self.unwinding,c.NOT(routed))
+        handle = Pointer(c.add(pointer.object,c.const(EH_HANDLE_BASE,32)),pointer.offset,pointer.poison)
+        return routed,(handle,Scalar(selector))
+
+    def current_exception_handler(self, active, *, pop=False):
+        c = self.c
+        remaining = active
+        pointer = Pointer(c.const(0,32),c.const(0,64),1)
+        # Each compiled push is conditional. Select the newest live entry
+        # independently for each execution and pop only those paths.
+        for index in reversed(range(len(self.exception_handlers))):
+            enabled,object_pointer = self.exception_handlers[index]
+            hit = c.AND(enabled,remaining)
+            if hit==0: continue
+            pointer = self.mux(hit,object_pointer,pointer)
+            remaining = c.AND(remaining,c.NOT(hit))
+            if pop: self.exception_handlers[index] = (c.AND(enabled,c.NOT(hit)),object_pointer)
+            if remaining==0: break
+        if remaining!=0:
+            self.flag('trap.undefined_behavior' if pop else 'trap.uncaught_exception',remaining)
+            if not pop: self.halted = c.OR(self.halted,remaining)
+        return pointer,c.AND(active,c.NOT(remaining))
+
+    def cxx_exception(self, function, args, active, depth, type_id=None):
+        c = self.c
+        name = self.symbol_key(function)
+        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                for value,parameter in zip(args,function.arguments)]
+        if name=='_ZSt9terminatev':
+            self.flag('trap.uncaught_exception',active)
+            self.halted = c.OR(self.halted,active)
+            return ()
+        if name=='__cxa_allocate_exception':
+            size = args[0].value
+            self.flag('trap.undefined_behavior',args[0].poison,active)
+            too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+            self.flag('limit.heap_alloc_bytes',too_large,active)
+            upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
+            capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+            invalid = c.OR(too_large,args[0].poison)
+            self.halted = c.OR(self.halted,c.AND(active,invalid))
+            alive = c.AND(active,c.NOT(invalid))
+            if alive==0: return Pointer(c.const(0,32),c.const(0,64),1)
+            pointer = self.allocate_bytes(capacity,alive)
+            identity = c.known(pointer.object)
+            self.object_sizes[identity] = size
+            self.exception_objects[identity] = ExceptionAllocation(c.const(0,32),Pointer(c.const(0,32),c.const(0,64)))
+            return pointer
+
+        if name in ('__cxa_rethrow','__cxa_end_catch'):
+            pointer,active = self.current_exception_handler(active,pop=name=='__cxa_end_catch')
+        else:
+            pointer = args[0]
+            if name in ('__cxa_begin_catch','__cxa_get_exception_ptr'):
+                pointer = self.exception_payload(pointer)
+        valid = 0
+        for identity,hit in self.exception_hits(pointer):
+            record = self.exception_objects[identity]
+            typed = c.nonzero(record.type_id)
+            hit = c.AND(hit,c.NOT(typed) if name in ('__cxa_throw','__cxa_free_exception') else typed)
+            hit = c.AND(active,hit)
+            if hit==0: continue
+            valid = c.OR(valid,hit)
+            if name=='__cxa_throw':
+                record.type_id = c.mux(hit,c.const(type_id,32),record.type_id)
+                record.destructor = self.mux(hit,args[2],record.destructor)
+            if name in ('__cxa_throw','__cxa_rethrow'):
+                record.propagating = c.OR(record.propagating,hit)
+            elif name=='__cxa_begin_catch':
+                record.propagating = c.AND(record.propagating,c.NOT(hit))
+            elif name in ('__cxa_end_catch','__cxa_free_exception'):
+                destroy = hit
+                if name=='__cxa_end_catch':
+                    for enabled,caught in self.exception_handlers:
+                        if enabled!=0:
+                            same = c.eq(caught.object,c.const(identity,32))
+                            destroy = c.AND(destroy,c.NOT(c.AND(enabled,same)))
+                    destroy = c.AND(destroy,c.NOT(record.propagating))
+                    for callback in sorted(self.exception_destructors):
+                        matches = c.eq(record.destructor.object,c.const(self.function_ids[callback],32))
+                        enabled = c.AND(destroy,matches)
+                        if enabled!=0:
+                            self.invoke(self.functions[callback],[pointer],enabled,depth+1)
+                            self.stop_unwinding(enabled,'uncaught_exception')
+                self.alive[identity] = c.AND(self.alive[identity],c.NOT(destroy))
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        if name in ('__cxa_throw','__cxa_rethrow'): self.raise_exception(pointer,valid)
+        if name=='__cxa_begin_catch': self.exception_handlers.append((valid,pointer))
+        return pointer if name in ('__cxa_begin_catch','__cxa_get_exception_ptr') else ()
 
     def allocate_bytes(self, size, alive=1):
         self.reserve_memory(size)
@@ -6326,23 +6547,27 @@ class Lowering:
 
     def instruction(self, inst, env, active, depth, allocations):
         c, op = self.c, inst.opcode
-        operands = list(inst.operands)
+        operands = call_operands(inst) if op in ('call','invoke') else list(inst.operands)
         if op == 'alloca':
             if inst in allocations: return allocations[inst]
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op=='va_arg':
             return self.va_arg(self.operand(operands[0],env),inst.type,active)
-        if op == 'call':
+        if op in ('call','invoke'):
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
             kind = intrinsic_kind(operands[-1].name) if name else None
             prefix,parameters,bundles = call_parts(inst)
+            if kind=='eh_typeid':
+                return Scalar(c.const(self.exception_type_uses[inst],32))
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
             elif kind in FLOAT_METADATA_CONTROLS:
                 runtime_operands = [value for value in runtime_operands if str(value.type)!='metadata']
-            args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
-                    for i,x in enumerate(runtime_operands)]
+            type_id = self.exception_type_uses.get(inst)
+            args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else
+                    Pointer(c.const(0x30000000+type_id,32),c.const(0,64)) if type_id is not None and i==1 else
+                    self.operand(x,env) for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
             variadic_types = self.variadic_argument_types.get(inst,())
             if bundles: self.apply_assumptions(inst,env,active)
@@ -6430,6 +6655,8 @@ class Lowering:
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 elif kind=='va_list':
                     result = self.va_list_intrinsic(definition.name,args,active)
+                elif name in CXX_EXCEPTIONS and definition.is_declaration:
+                    result = self.cxx_exception(definition,args,active,depth,type_id)
                 else:
                     result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters),
                                                 variadic_types=variadic_types)
@@ -6454,8 +6681,13 @@ class Lowering:
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
-            # A terminated callee has no returned value or return contracts.
-            active = self.live(active)
+            if self.unwinding!=0:
+                attributes = list(inst.attributes)
+                if name: attributes.extend(self.functions[name].attributes)
+                if any(re.search(r'\bnounwind\b',mask_strings(attr.decode())) for attr in attributes):
+                    self.stop_unwinding(active,'undefined_behavior')
+            # Return contracts apply only on the normal return edge.
+            active = self.normal(active)
             return self.call_argument(self.result_metadata(inst,result,active),prefix,active)
         args = [self.operand(x,env) for x in operands]
         if is_atomic(inst): return self.atomic_instruction(inst,args,active)
@@ -6635,7 +6867,7 @@ class Lowering:
         return copied
 
     def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ()), variadic_types=()):
-        active = self.live(active)
+        active = self.normal(active)
         c = self.c
         result_type = function.global_value_type.get_function_return()
         result = self.zero(result_type)
@@ -6697,16 +6929,18 @@ class Lowering:
                 allocations[inst] = self.allocate(inst)
                 owned.append(c.known(allocations[inst].object))
         edges = {(None,blocks[0]):active}
+        landing_values = {}
         for tick in range(self.limits.max_steps):
             if not any(v != 0 for v in edges.values()): break
             previous = env
             env = dict(previous)
             next_edges = {}
+            next_landing_values = {}
             for block in blocks:
                 incoming = [(src,v) for (src,dst),v in edges.items() if dst==block]
                 enabled = 0
                 for _,v in incoming: enabled = c.OR(enabled,v)
-                enabled = self.live(enabled)
+                enabled = self.normal(enabled)
                 if enabled == 0: continue
                 local = dict(previous)
                 phis = {}
@@ -6719,7 +6953,7 @@ class Lowering:
                     phis[inst] = value
                 local.update(phis)
                 for inst in instructions[block]:
-                    enabled = self.live(enabled)
+                    enabled = self.normal(enabled)
                     if enabled==0: break
                     self.lowered += 1
                     if self.lowered > self.limits.max_lowered_instructions:
@@ -6730,6 +6964,35 @@ class Lowering:
                         key = (block,dst)
                         next_edges[key] = c.OR(next_edges.get(key,0),c.AND(enabled,predicate))
                     if op == 'phi': pass
+                    elif op=='invoke':
+                        normal,unwind = operands[-3:-1]
+                        pad = next(candidate for candidate in instructions[unwind] if candidate.opcode!='phi')
+                        self.exception_continuations.append((enabled,pad))
+                        local[inst] = self.instruction(inst,local,enabled,depth,allocations)
+                        normal_edge = self.normal(enabled)
+                        if self.unwinding!=0:
+                            routed,payload = self.route_exception(pad,self.live(enabled))
+                            if routed!=0:
+                                next_edges[block,unwind] = routed
+                                next_landing_values[block,unwind] = payload
+                        self.exception_continuations.pop()
+                        enabled = normal_edge
+                        edge(normal,1)
+                    elif op=='landingpad':
+                        value = self.zero(inst.type,1)
+                        for source,predicate in incoming:
+                            if (source,block) in landing_values:
+                                value = self.mux(predicate,landing_values[source,block],value)
+                        local[inst] = value
+                    elif op=='resume':
+                        handle,selector = self.operand(operands[0],local)
+                        pointer = self.exception_payload(handle)
+                        valid = 0
+                        for identity,hit in self.exception_hits(pointer):
+                            valid = c.OR(valid,c.AND(hit,self.exception_objects[identity].propagating))
+                        valid = c.AND(valid,c.NOT(selector.poison))
+                        self.flag('trap.undefined_behavior',c.NOT(valid),enabled)
+                        self.raise_exception(pointer,c.AND(enabled,valid))
                     elif op == 'br':
                         if len(operands)==1: edge(operands[0],1)
                         else:
@@ -6767,6 +7030,7 @@ class Lowering:
                     else: local[inst] = self.instruction(inst,local,enabled,depth,allocations)
                     if str(inst.type)!='void': env[inst] = self.mux(enabled,local[inst],previous[inst])
             edges = next_edges
+            landing_values = next_landing_values
         remaining = 0
         for v in edges.values(): remaining = c.OR(remaining,v)
         self.flag('limit.block_steps',self.live(remaining))
@@ -6777,7 +7041,16 @@ class Lowering:
         self.frames.pop()
         self.variadic_frame_stack.pop()
         if variadic_frame: self.variadic_frames.pop(variadic_frame,None)
+        if self.unwinding!=0 and re.search(r'\bnounwind\b',mask_strings(self.function_attributes.get(function,''))):
+            self.stop_unwinding(active,'undefined_behavior')
         return result
+
+
+@dataclass
+class ExceptionAllocation:
+    type_id: Value
+    destructor: Pointer
+    propagating: int = 0
 
 
 @dataclass
@@ -6842,7 +7115,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'variadic-calls'}
-                            if lowering.variadic_ir_used else {'reason':'floating-bit-operations'}
+                            if lowering.variadic_ir_used else {'reason':'exception-handling'}
+                            if lowering.exceptions_used else {'reason':'floating-bit-operations'}
                             if lowering.floating_bits_used else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
@@ -6866,11 +7140,14 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     args,parameter_types,parameter_names,result_buffer,adapter = lowering.entry_arguments(entry,float_entry=float_entry)
     for item in lowering.initializers:
         lowering.invoke(lowering.functions[item['function']],[])
+        lowering.stop_unwinding(1,'uncaught_exception')
     result = lowering.invoke(entry,args,copy_byval=False)
+    lowering.stop_unwinding(1,'uncaught_exception')
     if result_buffer:
         pointer,typ = result_buffer
         result = lowering.memory_access(pointer,typ,lowering.live(1))
     lowering.finish_module()
+    lowering.stop_unwinding(1,'uncaught_exception')
     lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
     entry_width = bit_width if float_entry else integer_width
@@ -6963,6 +7240,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'inrange_gep':'assumption-only'} if lowering.inrange_gep_used else {}),
                     **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
                        if lowering.inert_personality_functions else {}),
+                    **({'exception_handling':'itanium-cxx'} if lowering.exceptions_used else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
                     **({'vector_length_policy':'min-count-vf','vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}

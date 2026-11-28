@@ -244,6 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
+| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, rethrow, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
@@ -1357,7 +1358,7 @@ expressions outside GEP, block addresses and the virtual-pointer expressions bel
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
-volatile memory, exceptions, inline assembly,
+volatile memory, exception handling outside the Itanium C++ profile below, inline assembly,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions
@@ -3222,13 +3223,27 @@ exclude such a candidate from an indirect site. Taking an unused address does
 not execute the implementation. Defined functions with library names keep
 their actual bodies and the existing LLVM-optimization protection.
 
-Inert function personality annotations are accepted in the closed supported
-call graph. Rust can leave these after optimizing away exception paths, even
-with `-C panic=abort`. The declared personality routine is not executed by
-ordinary control flow. Actual `invoke`, landing pads, funclets, resumption and
-unknown exception-runtime calls remain rejected before optional optimization;
-exception handling has not been implemented. Manifests list retained
-annotations in `inert_personality_functions`.
+Inert function personality annotations are accepted in the closed call graph.
+Rust can leave these after optimizing away exception paths with
+`-C panic=abort`. Manifests list them in `inert_personality_functions`.
+
+The Itanium C++ profile accepts direct and indirect `invoke` with
+`__gxx_personality_v0`, `{ ptr, i32 }` landing pads, and `resume`. A closed
+call can propagate an exception through ordinary `call` instructions.
+Landing pads supply an opaque unwind handle. `__cxa_begin_catch` and
+`__cxa_get_exception_ptr` return the separate exception-object pointer.
+Cleanup landing pads run during propagation when the enclosing calls supply
+a matching handler. Typed catches use `llvm.eh.typeid.for` with exact RTTI
+identity for fundamental types, enums, and classes without bases. Catch-all,
+nested handlers, bare rethrow, and defined `void(ptr)` exception-object
+destructors use the bounded exception runtime. An exception that escapes the
+module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
+reports `undefined_behavior`. EH filters, inheritance and pointer-type
+matching, foreign personalities, funclets, and exception-pointer ownership
+APIs remain outside this profile. Manifests record `itanium-cxx` under
+`exception_handling`, and optional LLVM optimization skips exception modules.
+[Itanium exception ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html)
+[LLVM exception instructions](https://releases.llvm.org/20.1.0/docs/LangRef.html#invoke-instruction)
 
 Regenerate library callback examples:
 
