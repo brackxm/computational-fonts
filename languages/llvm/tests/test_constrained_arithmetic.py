@@ -100,7 +100,7 @@ define i32 @compute(i1 %lane) strictfp {{
 
 @pytest.mark.parametrize('operation,options,error', [
     ('fadd', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
-    ('fdiv', {'rounding': 'round.upward'}, 'requires round.tonearest'),
+    ('fdiv', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
     ('fadd', {'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
     ('fadd', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
     ('fadd', {'attributes': 'strictfp "denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),

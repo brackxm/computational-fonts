@@ -2129,10 +2129,8 @@ class Lowering:
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         if operation=='frem':
             self.check_floating_remainder(operands[1])
-        elif operation in FLOAT_FUSED or operation in ('fadd','fsub','fmul','sqrt'):
+        else:
             self.check_static_float_rounding(inst,operands[-3],f'constrained {operation}')
-        elif str(operands[-3])!='!"round.tonearest"':
-            raise LLVMError('constrained arithmetic requires round.tonearest')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained arithmetic requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
@@ -2505,7 +2503,7 @@ class Lowering:
         if op=='fmul':
             return self.floating_multiply(left,right,modes,rounding=rounding)
         if op=='fdiv':
-            return self.floating_divide(left,right,modes)
+            return self.floating_divide(left,right,modes,rounding=rounding)
         return self.floating_add(left,right,modes,subtract=op=='fsub',rounding=rounding)
 
     def floating_add(self, left, right, modes, *, subtract, rounding='tonearest'):
@@ -2742,7 +2740,7 @@ class Lowering:
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 
-    def floating_divide(self, left, right, modes):
+    def floating_divide(self, left, right, modes, *, rounding='tonearest'):
         c = self.c
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
@@ -2777,15 +2775,18 @@ class Lowering:
         subnormal = c.lt(exponent,one,signed=True)
         extra_shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
         significand = self.shift_right_jam(retained,extra_shift)
-        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal)
+        away = self.floating_round_away(rounding,sign)
+        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal,rounding=rounding,away=away)
 
         infinite_exponent = (1<<exponent_width)-1
         infinity = c.const(infinite_exponent<<fraction_width,width-1)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
         a_zero,b_zero = c.NOT(c.nonzero(a_mag)),c.NOT(c.nonzero(b_mag))
         a_inf,b_inf = c.eq(a_mag,infinity),c.eq(b_mag,infinity)
-        magnitude = c.mux(overflow,infinity,rounded)
+        overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away)
+        magnitude = c.mux(overflow,overflow_magnitude,rounded)
         magnitude = c.mux(c.OR(a_zero,b_inf),c.const(0,width-1),magnitude)
+        # Infinite dividends and zero divisors use infinity in every rounding mode.
         magnitude = c.mux(c.OR(a_inf,b_zero),infinity,magnitude)
         poison = c.OR(left.poison,right.poison)
         value = Scalar(Value(magnitude.bits+(sign,)),poison,

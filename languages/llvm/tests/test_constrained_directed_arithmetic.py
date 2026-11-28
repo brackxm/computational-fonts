@@ -31,6 +31,13 @@ def reference(operation, a, b, width, mode):
     product_sign = (a ^ b) & sign_bit
     if max(a_mag, b_mag) > infinity:
         return quiet_nan
+    if operation == 'fdiv':
+        if a_mag == b_mag and a_mag in (0, infinity):
+            return quiet_nan
+        if a_mag == infinity or b_mag == 0:
+            return product_sign | infinity
+        if a_mag == 0 or b_mag == infinity:
+            return product_sign
     if either_infinite:
         if operation == 'fmul':
             return product_sign | infinity if a_mag and b_mag else quiet_nan
@@ -42,7 +49,12 @@ def reference(operation, a, b, width, mode):
         return Fraction(struct.unpack(FLOATS[width][1], bits.to_bytes(width // 8, 'big'))[0])
 
     left, right = rational(a), rational(b)
-    exact = left * right if operation == 'fmul' else left + right
+    if operation == 'fdiv':
+        exact = left / right
+    elif operation == 'fmul':
+        exact = left * right
+    else:
+        exact = left + right
     if exact == 0:
         if operation == 'fmul':
             return product_sign
@@ -74,7 +86,7 @@ def reference(operation, a, b, width, mode):
     return sign | (((exponent + bias) << fraction) + significand - (1 << fraction))
 
 
-def cases(width):
+def cases(width, operation):
     fraction, bias = FRACTION_AND_BIAS[width]
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
@@ -99,6 +111,14 @@ def cases(width):
         (smallest_normal, half), (1, half), (1, half + 1), (3, half), (1, 1), (1, one + 1),
         (infinity, 0), (infinity, one), (infinity, infinity), (infinity | 1, one),
     ]
+    if operation == 'fdiv':
+        three = float_bits(3.0, width)
+        positive.extend([
+            (one, three), (one, one + 1), (one, infinity), (one, infinity | 1),
+            (0, three), (0, infinity), (1, two - 1), (1, two), (1, two + 1),
+            (3, two), (5, two), (2 * smallest_normal - 1, two), (1, largest_finite),
+            (largest_finite, half), (largest_finite, one - 1), (smallest_normal, 1),
+        ])
     for (a, b), (left_sign, right_sign) in product(positive, product((0, sign), repeat=2)):
         yield a | left_sign, b | right_sign
     rng = random.Random(617)
@@ -108,12 +128,12 @@ def cases(width):
 
 @pytest.mark.parametrize('rounding', MODES)
 @pytest.mark.parametrize('width', [32, 64])
-@pytest.mark.parametrize('operation', ['fadd', 'fsub', 'fmul'])
+@pytest.mark.parametrize('operation', ['fadd', 'fsub', 'fmul', 'fdiv'])
 @pytest.mark.parametrize('lanes', [1, 2])
 def test_constrained_arithmetic_rounding(operation, width, lanes, rounding):
     source = constrained_ir(operation, width, lanes if lanes > 1 else None, rounding='round.' + rounding)
     program = compile_ir(bitcode(source) if lanes > 1 else source, optimize=True)
-    inputs = list(cases(width))
+    inputs = list(cases(width, operation))
     for index in range(0, len(inputs), lanes):
         pairs = inputs[index:index + lanes]
         left, right = zip(*pairs)
@@ -132,6 +152,43 @@ def test_directed_multiply_honors_denormal_modes(mode, expected):
     source = constrained_ir('fmul', 32, rounding='round.downward',
                             attributes=f'strictfp "denormal-fp-math-f32"="{mode}"')
     assert evaluate(compile_ir(source), (0x80000001, 0x3f000000)) == ((expected,), set())
+
+
+@pytest.mark.parametrize('mode,quotient,tiny', [
+    ('ieee', 0xcb000000, 0x80000001),
+    ('preserve-sign,ieee', 0xcb000000, 0x80000000),
+    ('positive-zero,ieee', 0xcb000000, 0),
+    ('ieee,preserve-sign', 0xff800000, 0x80000000),
+    ('ieee,positive-zero', 0x7f800000, 0),
+])
+def test_directed_division_honors_denormal_modes(mode, quotient, tiny):
+    source = constrained_ir('fdiv', 32, rounding='round.downward',
+                            attributes=f'strictfp "denormal-fp-math-f32"="{mode}"')
+    program = compile_ir(source)
+    assert evaluate(program, (0x00800000, 0x80000001)) == ((quotient,), set())
+    assert evaluate(program, (0x80000001, 0x40000000)) == ((tiny,), set())
+
+
+def test_directed_division_runs_in_harfbuzz_and_keeps_poison_local(tmp_path):
+    name = '@llvm.experimental.constrained.fdiv.v2f32'
+    source = f'''declare <2 x float> {name}(<2 x float>, <2 x float>, metadata, metadata)
+define i32 @compute(i32 %bits, i32 %divisor_bits, i1 %lane) strictfp {{
+  %input = bitcast i32 %bits to float
+  %divisor = bitcast i32 %divisor_bits to float
+  %left = insertelement <2 x float> poison, float %input, i32 0
+  %right = insertelement <2 x float> zeroinitializer, float %divisor, i32 0
+  %quotient = call <2 x float> {name}(<2 x float> %left, <2 x float> %right,
+      metadata !"round.towardzero", metadata !"fpexcept.ignore") strictfp
+  %chosen = extractelement <2 x float> %quotient, i1 %lane
+  %result = bitcast float %chosen to i32
+  ret i32 %result
+}}'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x3f800000, 0x40400000, 0) == 0x3eaaaaaa
+        assert machine.invoke(0x7f7fffff, 0x3f000000, 0) == 0x7f7fffff
+        assert machine.invoke(0x7f7fffff, 0, 0) == 0x7f800000
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3f800000, 0x40400000, 1)
 
 
 def test_directed_subtraction_runs_in_harfbuzz_and_keeps_poison_local(tmp_path):
