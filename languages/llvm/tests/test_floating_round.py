@@ -12,7 +12,7 @@ import pytest
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
-from test_floating_bits import payloads
+from test_floating_bits import IEEE_FIELDS, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_vectors import native_vector
 
@@ -41,7 +41,7 @@ def rounding_ir(width, operations=OPERATIONS, *, attributes=''):
 
 def reference(op, raw, value, width):
     if math.isnan(value):
-        return 0x7fc00000 if width == 32 else 0x7ff8000000000000
+        return {16: 0x7e00, 32: 0x7fc00000, 64: 0x7ff8000000000000}[width]
     if math.isinf(value) or value.is_integer():
         return raw
     if op == 'floor':
@@ -58,10 +58,11 @@ def reference(op, raw, value, width):
     return float_bits(math.copysign(abs(rounded), value), width)
 
 
-@pytest.mark.parametrize('width', [32, 64])
-def test_rounding_policies_against_reference_and_native(width, tmp_path):
+@pytest.mark.parametrize('width,binary', [(16, False), (16, True), (32, False), (64, True)])
+def test_rounding_policies_against_reference_and_native(width, binary, tmp_path):
     source = rounding_ir(width)
-    fraction, bias = (23, 127) if width == 32 else (52, 1023)
+    fraction, exponent_width = IEEE_FIELDS[width]
+    bias = (1 << (exponent_width - 1)) - 1
     inputs = set(payloads(width))
     for value in (0.5, 1.0, 1.5, 2.0, 2.5, 3.5, 17.5, 2.0**fraction - 0.5, 2.0**fraction):
         for signed_value in (value, -value):
@@ -71,7 +72,7 @@ def test_rounding_policies_against_reference_and_native(width, tmp_path):
     inputs.update((exponent << fraction) | rng.getrandbits(fraction) | (rng.getrandbits(1) << (width - 1))
                   for exponent in range(bias - 2, bias + fraction + 2))
     with native_vector(tmp_path, source, link_flags=('-lm',)) as native, font(
-        tmp_path, bitcode(source) if width == 64 else source, optimize=width == 64
+        tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
         for raw in sorted(inputs):
             value = struct.unpack(FLOATS[width][1], raw.to_bytes(width // 8, 'big'))[0]
@@ -81,21 +82,31 @@ def test_rounding_policies_against_reference_and_native(width, tmp_path):
                 assert native(raw) == expected, hex(raw)
 
 
-def test_vector_rounding_preserves_signed_zero_and_ties(tmp_path):
-    source = '''declare <3 x float> @llvm.roundeven.v3f32(<3 x float>)
-    define <3 x i32> @compute(<3 x i32> %bits) {
-        %value = bitcast <3 x i32> %bits to <3 x float>
-        %rounded = call <3 x float> @llvm.roundeven.v3f32(<3 x float> %value)
-        %r = bitcast <3 x float> %rounded to <3 x i32>
-        ret <3 x i32> %r
-    }'''
-    args = tuple(float_bits(x, 32) for x in (-0.5, 1.5, 2.5))
-    expected = (0x80000000, 0x40000000, 0x40000000)
+@pytest.mark.parametrize('width,op', [(32, 'roundeven')] + [(16, op) for op in OPERATIONS])
+def test_vector_rounding_preserves_signed_zero_and_ties(width, op, tmp_path):
+    typ = FLOATS[width][0]
+    integer_vector = f'<3 x i{width}>'
+    floating_vector = f'<3 x {typ}>'
+    name = f'llvm.{op}.v3f{width}'
+    source = f'''declare {floating_vector} @{name}({floating_vector})
+    define {integer_vector} @compute({integer_vector} %bits) {{
+        %value = bitcast {integer_vector} %bits to {floating_vector}
+        %rounded = call {floating_vector} @{name}({floating_vector} %value)
+        %r = bitcast {floating_vector} %rounded to {integer_vector}
+        ret {integer_vector} %r
+    }}'''
+    values = (-0.5, 1.5, 2.5)
+    args = tuple(float_bits(value, width) for value in values)
+    expected = tuple(reference(op, raw, value, width) for raw, value in zip(args, values))
     with native_vector(tmp_path, source, link_flags=('-lm',)) as native, font(tmp_path, bitcode(source)) as machine:
         assert machine.invoke(*args) == native(*args) == expected
 
 
 @pytest.mark.parametrize('width,attributes,negative,positive', [
+    (16, '"denormal-fp-math"="ieee"', (-1.0, -0.0), (0.0, 1.0)),
+    (16, '"denormal-fp-math"="preserve-sign" "denormal-fp-math-f32"="ieee"', (-0.0, -0.0), (0.0, 0.0)),
+    (16, '"denormal-fp-math"="ieee,positive-zero"', (0.0, 0.0), (0.0, 0.0)),
+    (16, '"denormal-fp-math"="dynamic,ieee"', (-1.0, -0.0), (0.0, 1.0)),
     (64, '"denormal-fp-math"="ieee"', (-1.0, -0.0), (0.0, 1.0)),
     (64, '"denormal-fp-math"="preserve-sign"', (-0.0, -0.0), (0.0, 0.0)),
     (64, '"denormal-fp-math"="ieee,positive-zero"', (0.0, 0.0), (0.0, 0.0)),
@@ -111,14 +122,18 @@ def test_rounding_uses_input_denormal_mode(width, attributes, negative, positive
         assert machine.invoke(sign) == (sign, sign)
 
 
-def test_rounding_propagates_poison_per_lane(tmp_path):
-    source = '''declare <2 x double> @llvm.floor.v2f64(<2 x double>)
-    define i64 @compute(i1 %index) {
-        %v = call <2 x double> @llvm.floor.v2f64(<2 x double> <double 0.5, double poison>)
-        %value = extractelement <2 x double> %v, i1 %index
-        %r = bitcast double %value to i64
-        ret i64 %r
-    }'''
+@pytest.mark.parametrize('width', [16, 64])
+def test_rounding_propagates_poison_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    vector = f'<2 x {typ}>'
+    name = f'llvm.floor.v2f{width}'
+    source = f'''declare {vector} @{name}({vector})
+    define i{width} @compute(i1 %index) {{
+        %v = call {vector} @{name}({vector} <{typ} 0.5, {typ} poison>)
+        %value = extractelement {vector} %v, i1 %index
+        %r = bitcast {typ} %value to i{width}
+        ret i{width} %r
+    }}'''
     with font(tmp_path, source) as machine:
         assert machine.invoke(0) == 0
         with pytest.raises(WasmTrap, match='poison_result'):

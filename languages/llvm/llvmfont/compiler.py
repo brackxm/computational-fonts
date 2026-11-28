@@ -321,7 +321,7 @@ def intrinsic_kind(name):
         return 'constrained_minmax'
     if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name):
         return 'constrained_ldexp'
-    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_round'
     if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
         return 'float_integer_round'
@@ -1789,7 +1789,8 @@ class Lowering:
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
-                                input_mode = self.floating_denormal_modes(function,inst.type,operation)[1]
+                                input_mode = self.floating_denormal_modes(
+                                    function,inst.type,operation,allow_half=True)[1]
                                 self.float_rounding[inst] = definition.name.split('.')[1],input_mode
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
@@ -3116,7 +3117,7 @@ class Lowering:
         data = self.flush_float_subnormal(data,input_mode)
         bits = data.value.bits
         width = data.value.width
-        fraction_width = 23 if width==32 else 52
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
         fraction,exponent = Value(bits[:fraction_width]),Value(bits[fraction_width:-1])
         magnitude,sign = Value(bits[:-1]),bits[-1]
         bias = (1<<(exponent.width-1))-1
@@ -3156,7 +3157,7 @@ class Lowering:
         small = c.mux(small_one,c.const(bias<<fraction_width,magnitude.width),c.const(0,magnitude.width))
         result = c.mux(integral,magnitude,c.mux(below_one,small,rounded))
         value = Scalar(Value(result.bits+(sign,)),data.poison,origins=data.origins)
-        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        preferred_nan = ((1<<(exponent.width+1))-1)<<(fraction_width-1)
         return self.mux(self.floating_is_nan(magnitude),Scalar(c.const(preferred_nan,width),data.poison),value)
 
     def widen_float(self, data, result_width):
