@@ -5,22 +5,25 @@ from itertools import product
 import json
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
 from build_examples import DEMOS, demo_options
-from test_bits_hints import bitcode
 
 
 @pytest.mark.parametrize('demo', [
     'vp_floating_memory_structure', 'vp_floating_remainder', 'floating_masked_lanes',
     'vp_half_arithmetic', 'vp_half_square_root', 'vp_half_fused',
     'vp_half_minmax', 'vp_half_conversions', 'vp_half_reductions',
+    'half_vector_structure', 'half_vector_search',
 ])
 def test_vp_floating_example_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     ir = HERE / 'examples' / source
     binary = ir.with_suffix('.bc').read_bytes()
-    assert bitcode(ir.read_text()) == binary
+    with llvm.create_context() as context, llvm.parse_assembly(ir.read_text(), context=context) as module:
+        module.verify()
+        assert module.as_bitcode() == binary
     bundled = HERE / 'fonts' / f'{name}.ttf'
     with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
         assert machine.path.read_bytes() == bundled.read_bytes()

@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-429 executable fonts, paired manifests and benchmark results.
+432 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -272,10 +272,10 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
-| Vector structure | Fixed integer, default-space pointer, and binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
-| Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary32/binary64 `llvm.experimental.vector.extract.last.active` |
-| Matrices | Fixed integer and binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
+| Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
+| Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -295,8 +295,8 @@ tests and further backend work.
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128, default-space pointers, or binary16/binary32/binary64; guarded scalar accesses, including odd integer widths and padded scalar stride |
 | Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
 | Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer, default-space pointer, and binary16/binary32/binary64 vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
-| Vector compaction | `llvm.experimental.vector.compress` for fixed integer, pointer, and binary32/binary64 vectors; lane-ordered packing with passthrough suffixes |
-| Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed integer, default-space pointer, and binary32/binary64 vectors |
+| Vector compaction | `llvm.experimental.vector.compress` for fixed integer, pointer, and binary16/binary32/binary64 vectors; lane-ordered packing with passthrough suffixes |
+| Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed integer, default-space pointer, and binary16/binary32/binary64 vectors |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
@@ -347,7 +347,7 @@ python languages/llvm/run.py languages/llvm/fonts/histogram_pointer_bytes.ttf 42
 # 19
 ~~~
 
-Matrices use i1–i128 or binary32/binary64 elements in fixed vectors.
+Matrices use i1–i128 or binary16/binary32/binary64 elements in fixed vectors.
 `llvm.matrix.transpose` permutes an R×C input into C×R order;
 `llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
 All three vectors must fit the 16-lane limit. Dimensions must be positive
@@ -368,10 +368,10 @@ factors that contribute to each output. Reinterpreting pointer bytes still
 requires virtual-pointer mode.
 
 `llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
-byte-aligned integer or binary32/binary64 elements, nonvolatile accesses, and
-the default pointer address space. Floating memory preserves the stored payload
-bits. These intrinsics read/write packed vectors of R rows, with each column
-starting `stride` scalar allocation units from the preceding column. This
+byte-aligned integers or binary16, binary32, and binary64 with nonvolatile
+accesses in the default pointer address space. Floating memory preserves the
+stored payload bits. These intrinsics read/write packed vectors of R rows, with
+each column starting `stride` scalar allocation units from the preceding column. This
 distinction matters for padded integer types: i24 columns advance in four-byte
 units, while rows inside a column occupy three bytes each. Stores preserve
 the gaps between columns. Alignment defaults to the scalar element's ABI
@@ -402,6 +402,9 @@ and Clang's [matrix type extension](https://clang.llvm.org/docs/MatrixTypes.html
 `floating-matrix.ll` stores and reloads a binary32 matrix with a runtime column
 stride, transposes it, and multiplies the transpose by a fixed column vector.
 It returns both the transpose and the product as integer bit patterns.
+The `half-matrix.ll` demo also returns the backing storage, so the untouched
+padding between columns is visible. Its multiplication shows a halfway sum
+rounding to even and an intermediate product overflowing to infinity in binary16.
 
 `matrices.c` exercises actual Clang matrix multiplication and transpose at
 `-fenable-matrix`; frontend fixtures retain the intrinsics using
@@ -1307,7 +1310,7 @@ lane, or its scalar passthrough when no lane is enabled. Only the chosen data
 or passthrough value contributes poison and pointer authority. Integer and
 default-space pointer lanes work with callbacks, block labels, typed memory
 and virtual integer pointer representations. Floating lanes and passthrough
-values preserve their binary32 or binary64 payload bits.
+values preserve their binary16, binary32, or binary64 payload bits.
 
 The masked searches follow the existing masked-memory profile: an executed
 call with poison mask controls reports `unsupported_poison_mask`; an inactive
@@ -2687,6 +2690,9 @@ demonstration and pure vector compression.
 extraction, compress-store, and expand-load. A predicated splat supplies
 the passthrough values. The demo returns both the compacted and expanded
 vectors and the last active value, all as integer bit patterns.
+The `half-vector-search.ll` demo combines binary16 compaction and last-active
+extraction with the same mask. Enabled lanes pack in input order, and unfilled
+slots come from the corresponding passthrough lanes.
 
 ~~~sh
 /tmp/llvmfont-env/bin/python languages/llvm/run.py \
@@ -3134,10 +3140,10 @@ fonts and manifests remain unchanged.
 
 Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
 operations. `reverse`, `splice`, `insert`, `extract`, `interleave2` and
-`deinterleave2` support i1–i128, default-space pointer, and binary32/binary64
-lanes. Floating data move as raw bits, including signaling NaNs and signed
-zeros. Every source, subvector and result must fit the lane limit, including
-doubled interleave results. These operations retain each selected lane's
+`deinterleave2` support i1–i128, default-space pointer, and binary16, binary32,
+and binary64 lanes. Floating data move as raw bits, including signaling NaNs
+and signed zeros. Every source, subvector and result must fit the lane limit,
+including doubled interleave results. These operations retain each selected lane's
 poison and pointer provenance; unused poisoned lanes do not taint the result.
 There is no input/output enumeration or runtime host-library call.
 
@@ -3229,6 +3235,9 @@ Both lengths must be in `[0,N]`, and the offset must be in
 `[-first_length,first_length)` for an executed splice. Masked-off output
 lanes inside the output length are poison. Splat and reverse tails are
 poison. The backend refines the undefined splice tail to zero or null.
+The `half-vector-structure.ll` demo combines the fixed-vector permutations
+with VP splat, reverse, and splice. It freezes disabled lanes to zero so the
+mask and explicit lengths can be inspected in the returned vectors.
 [LLVM 20 experimental VP lane operations](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vp-splice-intrinsic) define these lane mappings.
 
 Ordinary VP arithmetic, casts, comparisons and class tests produce poison on disabled
@@ -3536,7 +3545,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 429 fonts and manifests, writes
+The example builder validates outputs, rebuilds 432 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3650,7 +3659,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 429 bundled fonts also execute in the independent browser HarfBuzz build
+The 432 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

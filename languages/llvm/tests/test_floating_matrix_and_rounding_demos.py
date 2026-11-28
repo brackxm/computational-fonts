@@ -10,7 +10,7 @@ from test_llvm import HERE, NativeFont, WasmTrap, font
 from build_examples import DEMOS, demo_options
 
 
-@pytest.mark.parametrize('demo', ['floating_matrix', 'floating_integer_rounding'])
+@pytest.mark.parametrize('demo', ['floating_matrix', 'floating_integer_rounding', 'half_matrix'])
 def test_floating_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     ir = HERE / 'examples' / source

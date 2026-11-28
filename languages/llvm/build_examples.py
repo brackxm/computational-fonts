@@ -17,6 +17,14 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('half_vector_structure','half-vector-structure.ll','half_vector_structure',
+     (64513,32768,1,31744,32298,13,2,3),
+     (1,64513,32768,64513,32298,0,32298,0,32768,0,1,0,64513,0,1,0)),
+    ('half_vector_search','half-vector-search.ll','half_vector_search',
+     (64513,32768,1,31744,32769,0,32298,15360,48128,5),(1,64513,1,32298,15360)),
+    ('half_matrix','half-matrix.ll','half_matrix',
+     (14336,4096,31743,64511,3),
+     (14336,31743,4096,64511,15360,31744,14336,4096,32298,31743,64511,32298,32298,32298)),
     ('vp_half_minmax','vp-half-minmax.ll','vp_half_minmax',
      (32768,64513,0,16384,1,1,2),(32768,32256,0,32256,32768,16384,0,16384)),
     ('vp_half_conversions','vp-half-conversions.ll','vp_half_conversions',
@@ -534,7 +542,8 @@ def demo_options(source):
                   'constrained-half-arithmetic.ll','constrained-half-square-root.ll','constrained-half-fused.ll',
                   'half-nofpclass.ll','half-arithmetic-flags.ll','half-compare-cast-flags.ll',
                   'vp-half-arithmetic.ll','vp-half-square-root.ll','vp-half-fused.ll',
-                  'vp-half-minmax.ll','vp-half-conversions.ll','vp-half-reductions.ll'):
+                  'vp-half-minmax.ll','vp-half-conversions.ll','vp-half-reductions.ll',
+                  'half-vector-structure.ll','half-vector-search.ll','half-matrix.ll'):
         options['float_entry'] = True
     return options
 
