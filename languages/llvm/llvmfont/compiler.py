@@ -369,8 +369,8 @@ def intrinsic_kind(name):
                 op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
                 op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS):
             return 'vp_float'
-    vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
-                          r'\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)',name)
+    vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)'
+                          r'\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
@@ -3258,13 +3258,12 @@ class Lowering:
         magnitude = c.mux(overflow,huge,magnitude)
         return Value(magnitude.bits+(sign,))
 
-    def floating_convert(self, data, modes, *, result_width=None, rounding='tonearest'):
+    def floating_convert(self, data, modes, *, result_width, rounding='tonearest'):
         if isinstance(data,tuple):
             return tuple(self.floating_convert(lane,modes,result_width=result_width,rounding=rounding) for lane in data)
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
-        result_width = result_width or (64 if width==32 else 32)
         value = (self.widen_float(data.value,result_width) if width<result_width else
                  self.narrow_float(data.value,result_width,rounding=rounding))
         result = Scalar(value,data.poison,origins=data.origins)
@@ -4104,12 +4103,10 @@ class Lowering:
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True)
             elif op in FLOAT_PRECISION_CASTS:
-                expected_widths = ('f32','f64') if op=='fpext' else ('f64','f32')
-                if (element,target)!=expected_widths:
-                    raise LLVMError(f'{operation} requires conversion between binary32 and binary64')
-                self.check_float_precision_cast(inst,operands[0].type,function)
+                # LLVM verification already checks the cast direction.
+                self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
             elif op in INT_FLOAT_CASTS:
-                self.check_integer_float_cast(op,operands[0].type,inst.type,function)
+                self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_half=True)
             else:
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16')
         else:
@@ -4173,7 +4170,7 @@ class Lowering:
             if op in ('trunc','zext','sext'):
                 value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
             elif op in FLOAT_PRECISION_CASTS:
-                value = self.floating_convert(values[0],modes)
+                value = self.floating_convert(values[0],modes,result_width=width)
             elif op in ('sitofp','uitofp'):
                 value = self.integer_to_float(values[0],width,signed=op=='sitofp',nneg=False)
             elif op in ('fptosi','fptoui'):

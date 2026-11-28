@@ -17,7 +17,7 @@ from test_vectors import native_vector
 
 
 EXAMPLE = HERE / 'examples/vp-floating-conversions.ll'
-FLOAT_NAMES = {'f32': 'float', 'f64': 'double'}
+FLOAT_NAMES = {'f16': 'half', 'f32': 'float', 'f64': 'double'}
 
 
 def vector_type(code):
