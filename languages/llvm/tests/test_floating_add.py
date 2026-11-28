@@ -70,6 +70,72 @@ def test_float_add_sub_against_native_and_boundary_values(width, tmp_path):
         assert machine.invoke(infinity - 1, half_overflow_ulp)[0] == infinity
 
 
+def half_add_ir(lanes=1, attributes=''):
+    bits = 'i16' if lanes == 1 else f'<{lanes} x i16>'
+    floating = 'half' if lanes == 1 else f'<{lanes} x half>'
+    return f'''define {bits} @compute({bits} %x, {bits} %y) {attributes} {{
+        %a = bitcast {bits} %x to {floating}
+        %b = bitcast {bits} %y to {floating}
+        %sum = fadd {floating} %a, %b
+        %result = bitcast {floating} %sum to {bits}
+        ret {bits} %result
+    }}'''
+
+
+@pytest.mark.parametrize('lanes,binary', [(1, False), (3, True)])
+def test_half_addition_against_native_and_boundary_values(lanes, binary, tmp_path):
+    source = half_add_ir(lanes)
+    rng = random.Random(519)
+    pairs = list(product(payloads(16), repeat=2))
+    pairs += [(rng.getrandbits(16), rng.getrandbits(16)) for _ in range(128)]
+    boundary = {
+        (0x3c00, 0x1000): 0x3c00,
+        (0x3c00, 0x1001): 0x3c01,
+        (0x3c01, 0x1000): 0x3c02,
+        (0x7bff, 0x4bff): 0x7bff,
+        (0x7bff, 0x4c00): 0x7c00,
+        (0x0400, 0x83ff): 1,
+        (0x03ff, 1): 0x0400,
+        (0, 0x8000): 0,
+        (0x8000, 0x8000): 0x8000,
+        (0x3c00, 0xbc00): 0,
+        (0x7c00, 0xfc00): 0x7e00,
+    }
+    pairs += list(boundary)
+    pairs += pairs[:(-len(pairs) % lanes)]
+
+    with native_vector(tmp_path, source) as native, font(
+        tmp_path, bitcode(source) if binary else source, optimize=binary
+    ) as machine:
+        if binary:
+            assert machine.manifest['optimization_skipped']['reason'] == 'floating-bit-operations'
+        for start in range(0, len(pairs), lanes):
+            left, right = zip(*pairs[start:start+lanes])
+            args = (*left, *right)
+            native_result = native(*args)
+            values = (native_result,) if lanes == 1 else native_result
+            expected = tuple(0x7e00 if (value & 0x7fff) > 0x7c00 else value for value in values)
+            assert all(expected[i] == boundary[pair] for i, pair in enumerate(zip(left, right))
+                       if pair in boundary)
+            assert machine.invoke(*args) == (expected[0] if lanes == 1 else expected), args
+
+
+@pytest.mark.parametrize('attributes,subnormals,cancellation', [
+    ('"denormal-fp-math"="ieee" "denormal-fp-math-f32"="positive-zero"', 0x8002, 0x8001),
+    ('"denormal-fp-math"="ieee,preserve-sign"', 0x8000, 0x8400),
+    ('"denormal-fp-math"="ieee,positive-zero"', 0, 0x8400),
+    ('"denormal-fp-math"="preserve-sign,ieee"', 0x8000, 0x8000),
+    ('"denormal-fp-math"="positive-zero,ieee"', 0, 0),
+])
+def test_half_addition_applies_generic_input_and_output_denormal_modes(
+    attributes, subnormals, cancellation, tmp_path
+):
+    with font(tmp_path, half_add_ir(attributes=attributes)) as machine:
+        assert machine.invoke(0x8001, 0x8001) == subnormals
+        assert machine.invoke(0x8400, 0x03ff) == cancellation
+        assert machine.invoke(0x8000, 0x8000) == 0x8000
+
+
 @pytest.mark.parametrize('width,attributes,subnormals,cancellation', [
     (64, '', 'negative_subnormal', 'negative_subnormal'),
     (64, '"denormal-fp-math"="ieee,positive-zero"', 'positive_zero', 'negative_normal'),
@@ -107,15 +173,17 @@ def test_vector_subtraction_keeps_cancellation_and_signed_zero_lane_local(tmp_pa
         assert machine.invoke(*args) == native(*args) == expected
 
 
-def test_addition_poison_propagates_per_lane(tmp_path):
-    source = '''define i64 @compute(i1 %index) {
-        %sum = fadd <2 x double> <double 1.0, double poison>, <double 2.0, double 0.0>
-        %value = extractelement <2 x double> %sum, i1 %index
-        %bits = bitcast double %value to i64
-        ret i64 %bits
-    }'''
+@pytest.mark.parametrize('width', [16, 64])
+def test_addition_poison_propagates_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''define i{width} @compute(i1 %index) {{
+        %sum = fadd <2 x {typ}> <{typ} 1.0, {typ} poison>, <{typ} 2.0, {typ} 0.0>
+        %value = extractelement <2 x {typ}> %sum, i1 %index
+        %bits = bitcast {typ} %value to i{width}
+        ret i{width} %bits
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == float_bits(3.0, 64)
+        assert machine.invoke(0) == float_bits(3.0, width)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
@@ -160,11 +228,11 @@ def test_addition_rejects_unsupported_environment(attributes, flags, error):
 
 def test_addition_rejects_other_float_formats():
     source = '''define i16 @compute() {
-        %sum = fadd half poison, undef
-        %bits = bitcast half %sum to i16
+        %sum = fadd bfloat poison, undef
+        %bits = bitcast bfloat %sum to i16
         ret i16 %bits
     }'''
-    with pytest.raises(LLVMError, match='expected binary32 or binary64'):
+    with pytest.raises(LLVMError, match='unsupported type bfloat'):
         compile_ir(source)
 
 
