@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-423 executable fonts, paired manifests and benchmark results.
+426 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -276,7 +276,7 @@ tests and further backend work.
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary32/binary64 arithmetic, fused multiply-add, square root, min/max, casts and reductions; binary16/binary32/binary64 signs, comparison and classification; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison and classification; binary32/binary64 min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -3208,8 +3208,8 @@ on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
-| Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, and `sqrt`; binary16/binary32/binary64 `fneg`, `fabs`, and `copysign` |
-| Floating-point remainder | Binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
+| Floating-point arithmetic and signs | Binary16/binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
+| Floating-point remainder | Binary16/binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary16/binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` between binary32 and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
@@ -3259,10 +3259,14 @@ remaining payload bits, including those of NaNs and subnormals. Circuit and font
 capacity limits apply to the complete vector operation. The `vp-floating-add.ll`
 demo adds two binary32 vectors and selects zero for lanes disabled by the mask
 or explicit length before returning the integer bit patterns.
+The `vp-half-arithmetic.ll` demo selects addition, subtraction, multiplication,
+division, or remainder for two binary16 lanes and freezes disabled lanes to zero.
 
 `vp.fma` computes the product and sum with a single rounding step, and
 `vp.fmuladd` takes the fused result permitted by LLVM's contraction rules.
-Both apply static input and output denormal modes. `vp.copysign` copies the
+Both apply static input and output denormal modes. The `vp-half-fused.ll` demo
+shows how fusion preserves a subnormal residual that separate multiplication
+and addition would round to zero. `vp.copysign` copies the
 sign bit from the second operand and preserves the remaining bits of the first.
 The `vp-half-sign.ll` demo uses all three sign operations with binary16
 vectors. It freezes disabled result lanes to zero and preserves signaling
@@ -3272,13 +3276,13 @@ signaling NaNs and signed zeros. The `vp-floating-fused-selection.ll` demo shows
 all five operations and the difference between a zeroed `vp.select` tail and
 a `vp.merge` tail drawn from the fallback vector.
 
-`vp.frem` applies the exact binary32 remainder circuit to each enabled lane,
-including static denormal modes and dividend sign on a zero remainder. The
-circuit and font limits determine how many dynamic lanes can fit. One fully
-dynamic lane fits the default limits. Two lanes with independent dynamic
-dividends and divisors exceed the OpenType glyph limit even with the
-construction budget raised. Binary64 lanes use the same literal-divisor or
-direct-widening profile as ordinary `frem`. The
+`vp.frem` applies the exact binary16 or binary32 remainder circuit to each
+enabled lane, including static denormal modes and the dividend sign on a zero
+remainder. The circuit and font limits determine how many dynamic lanes fit.
+One fully dynamic binary32 lane fits the default limits. Two binary32 lanes
+with independent dynamic dividends and divisors exceed the OpenType glyph
+limit even with the construction budget raised. Binary64 lanes use the same
+literal-divisor or direct-widening profile as ordinary `frem`. The
 `vp-floating-remainder.ll` demo fits two lanes using constant divisors.
 
 `vp.minimum` and `vp.maximum` propagate NaNs. `vp.minnum` and `vp.maxnum`
@@ -3286,9 +3290,12 @@ return the numeric operand when exactly one operand is NaN. Minimum operations
 choose negative zero and maximum operations choose positive zero when the two
 operands are opposite signed zeros. All four apply static input and output
 denormal modes. `vp.sqrt` rounds to nearest with ties to even, preserves signed
-zero and applies the static input denormal mode. The `vp-floating-extrema-sqrt.ll`
-demo uses a mode argument to select among the five operations, then returns zero
-for disabled lanes.
+zero and applies the static input denormal mode. Binary16 VP arithmetic, fused
+multiply-add and square root use the generic denormal mode.
+The `vp-floating-extrema-sqrt.ll` demo selects among the four extrema operations
+and square root, then returns zero for disabled lanes.
+The `vp-half-square-root.ll` demo can return the raw result to expose poison
+from disabled lanes or freeze those lanes to zero.
 
 `vp.reduce.fadd` and `vp.reduce.fmul` accumulate enabled lanes in vector
 order. Each step rounds to nearest with ties to even and applies the static
@@ -3522,7 +3529,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 423 fonts and manifests, writes
+The example builder validates outputs, rebuilds 426 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3636,7 +3643,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 423 bundled fonts also execute in the independent browser HarfBuzz build
+The 426 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
