@@ -136,6 +136,84 @@ extern "C" int catch_virtual_base(int unused,int x) {
 }
 '''
 
+POINTER_PROGRAM = r'''
+noinline static void throw_pointer(int which, Multiple *multiple, Private *hidden, Repeat *repeat) {
+    if (which==0) throw multiple;
+    if (which==1) throw static_cast<Multiple*>(nullptr);
+    if (which==2) throw hidden;
+    throw repeat;
+}
+
+extern "C" int catch_base_pointer(int which,int x) {
+    Multiple values[2] = {{{10},{{11},12},13}, {{101},{{x},2},3}};
+    Private hidden(x);
+    Repeat repeat(x);
+    try { throw_pointer(which,&values[1],&hidden,&repeat); }
+    catch (const Root* root) { return root ? root->root : -1; }
+    catch (...) { return -2; }
+    return 0;
+}
+
+extern "C" int catch_virtual_pointer(int which,int x) {
+    Diamond value;
+    static_cast<VirtualRight&>(value).root=x;
+    try { throw (which ? nullptr : &value); }
+    catch (const Root* root) { return root ? root->root : -3; }
+    catch (...) { return -4; }
+}
+
+extern "C" int rethrow_pointer_reference(int which,int x) {
+    int first=x, second=x+17;
+    try {
+        try { throw &first; }
+        catch (int*& pointer) { pointer = which ? nullptr : &second; throw; }
+    } catch (const int* pointer) { return pointer ? *pointer : -5; }
+}
+
+extern "C" int rethrow_converted_pointer(int which,int x) {
+    Multiple value{{103},{{x},2},3};
+    try {
+        try { throw &value; }
+        catch (Root* root) { root->root += which; throw; }
+    } catch (Multiple* pointer) { return pointer->prefix + pointer->root; }
+}
+
+extern "C" int catch_qualified_pointer(int which,int x) {
+    int *pointer=&x;
+    try {
+        if (which==0) throw &pointer;
+        if (which==1) throw static_cast<const volatile int*>(pointer);
+        if (which==2) throw static_cast<const int*>(pointer);
+        throw pointer;
+    } catch (const int**) { return -6; }
+      catch (const int* const* pointer) { return **pointer; }
+      catch (void* pointer) { return *static_cast<int*>(pointer)+1; }
+      catch (const void* pointer) { return *static_cast<const int*>(pointer)+2; }
+      catch (const volatile int*) { return 29; }
+}
+
+static int callback() noexcept { return 53; }
+extern "C" int catch_function_or_null_pointer(int which,int x) {
+    using Function = int(*)();
+    using Noexcept = int(*)() noexcept;
+    int array[1] = {x};
+    try {
+        if (which==0) throw static_cast<Noexcept>(callback);
+        if (which==1) throw nullptr;
+        if (which==2) throw static_cast<Function>(callback);
+        throw &array;
+    } catch (int (*pointer)[1]) { return pointer ? (*pointer)[0]+3 : -7; }
+      catch (void*) { return -8; }
+      catch (Noexcept pointer) { return pointer ? pointer()+1 : -9; }
+      catch (Function pointer) { return pointer ? pointer()+2 : -10; }
+}
+
+extern "C" int catch_null_function_pointer(int which,int unused) {
+    try { throw nullptr; }
+    catch (int(*function)()) { return function ? function() : which+1; }
+}
+'''
+
 
 @pytest.fixture(scope='module', params=[(0, False, 'opaque'), (1, True, 'virtual')])
 def clang_exceptions(request, tmp_path_factory):
@@ -144,8 +222,8 @@ def clang_exceptions(request, tmp_path_factory):
     level,binary,pointer_model = request.param
     directory = tmp_path_factory.mktemp('itanium-exceptions')
     source = directory/'exceptions.cc'
-    source.write_text(PROGRAM+INHERITANCE_PROGRAM)
-    options = [f'-O{level}', '-fexceptions', str(source)]
+    source.write_text(PROGRAM+INHERITANCE_PROGRAM+POINTER_PROGRAM)
+    options = [f'-O{level}', '-std=c++17', '-fexceptions', str(source)]
     ir = subprocess.run([compiler,*options,'-S','-emit-llvm','-o','-'],text=True,capture_output=True,check=True).stdout
     library = directory/'reference.so'
     linker = shutil.which('clang++')
@@ -194,6 +272,117 @@ def test_darwin_arm64_inherited_catch_calls_this_returning_destructor(tmp_path):
         assert machine.invoke(0,23) == 91
 
 
+@pytest.mark.parametrize('name', [
+    'catch_base_pointer','catch_virtual_pointer','rethrow_pointer_reference','rethrow_converted_pointer',
+    'catch_qualified_pointer','catch_function_or_null_pointer','catch_null_function_pointer',
+])
+def test_clang_pointer_exception_catches_match_native(clang_exceptions, name, tmp_path):
+    ir,pointer_model,library = clang_exceptions
+    if name=='catch_virtual_pointer': pointer_model = 'virtual'
+    native = getattr(library,name)
+    native.argtypes = [ctypes.c_int32,ctypes.c_int32]
+    native.restype = ctypes.c_uint32
+    with font(tmp_path,ir,function=name,pointer_model=pointer_model,
+              limits=Limits(max_steps=64,max_call_depth=8,max_memory_bytes=1024,
+                            max_heap_alloc_bytes=128,max_gates=32000)) as machine:
+        for which,value in ((0,-22),(1,11),(2,73),(3,-19),(0,57)):
+            assert machine.invoke(which,value&0xffffffff) == native(which,value), (name,which,value)
+
+
+def test_virtual_pointer_catch_adjusts_before_unwind_cleanup(tmp_path):
+    # The two vtable address points put the virtual base at different offsets.
+    # A cleanup changes the vptr after the handler has been selected.
+    source = '''
+    @before = private constant i64 8
+    @after = private constant i64 12
+    @_ZTVN10__cxxabiv117__class_type_infoE = external global [0 x ptr]
+    @_ZTVN10__cxxabiv121__vmi_class_type_infoE = external global [0 x ptr]
+    @_ZTVN10__cxxabiv119__pointer_type_infoE = external global [0 x ptr]
+    @_ZTI4Root = constant { ptr, ptr } {
+      ptr getelementptr (ptr, ptr @_ZTVN10__cxxabiv117__class_type_infoE, i64 2), ptr null }
+    @_ZTI7Derived = constant { ptr, ptr, i32, i32, ptr, i64 } {
+      ptr getelementptr (ptr, ptr @_ZTVN10__cxxabiv121__vmi_class_type_infoE, i64 2),
+      ptr null, i32 0, i32 1, ptr @_ZTI4Root, i64 -2045 }
+    @_ZTIP4Root = constant { ptr, ptr, i32, ptr } {
+      ptr getelementptr (ptr, ptr @_ZTVN10__cxxabiv119__pointer_type_infoE, i64 2),
+      ptr null, i32 0, ptr @_ZTI4Root }
+    @_ZTIP7Derived = constant { ptr, ptr, i32, ptr } {
+      ptr getelementptr (ptr, ptr @_ZTVN10__cxxabiv119__pointer_type_infoE, i64 2),
+      ptr null, i32 0, ptr @_ZTI7Derived }
+    declare i32 @__gxx_personality_v0(...)
+    declare ptr @__cxa_allocate_exception(i64)
+    declare void @__cxa_throw(ptr, ptr, ptr)
+    declare ptr @__cxa_begin_catch(ptr)
+    declare ptr @__cxa_get_exception_ptr(ptr)
+    declare void @__cxa_end_catch()
+
+    define internal void @raise(ptr %value) {
+      %exception = call ptr @__cxa_allocate_exception(i64 8)
+      store ptr %value, ptr %exception, align 8
+      call void @__cxa_throw(ptr %exception, ptr @_ZTIP7Derived, ptr null)
+      unreachable
+    }
+
+    define internal void @unwind(ptr %value) personality ptr @__gxx_personality_v0 {
+      invoke void @raise(ptr %value) to label %return unwind label %clean
+    return:
+      ret void
+    clean:
+      %exception = landingpad { ptr, i32 } cleanup
+      store ptr getelementptr (i64, ptr @after, i64 1), ptr %value, align 8
+      resume { ptr, i32 } %exception
+    }
+
+    define i32 @compute(i32 %input) personality ptr @__gxx_personality_v0 {
+      %value = alloca { ptr, i32, i32 }, align 8
+      %root = getelementptr { ptr, i32, i32 }, ptr %value, i32 0, i32 1
+      %other = getelementptr { ptr, i32, i32 }, ptr %value, i32 0, i32 2
+      store ptr getelementptr (i64, ptr @before, i64 1), ptr %value, align 8
+      store i32 %input, ptr %root, align 4
+      store i32 12, ptr %other, align 4
+      invoke void @unwind(ptr %value) to label %return unwind label %catch
+    return:
+      ret i32 0
+    catch:
+      %exception = landingpad { ptr, i32 } catch ptr @_ZTIP4Root
+      %handle = extractvalue { ptr, i32 } %exception, 0
+      %adjusted = call ptr @__cxa_get_exception_ptr(ptr %handle)
+      %caught = call ptr @__cxa_begin_catch(ptr %handle)
+      %same = icmp eq ptr %caught, %adjusted
+      %vptr = load ptr, ptr %value, align 8
+      %cleaned = icmp eq ptr %vptr, getelementptr (i64, ptr @after, i64 1)
+      %valid = and i1 %same, %cleaned
+      %result = load i32, ptr %caught, align 4
+      call void @__cxa_end_catch()
+      %checked = select i1 %valid, i32 %result, i32 0
+      ret i32 %checked
+    }
+    '''
+    with font(tmp_path,source,function='compute',limits=Limits(max_memory_bytes=128)) as machine:
+        assert machine.invoke(37) == 37
+
+
+def test_dynamic_throw_rejects_a_pointer_outside_the_rtti_set(tmp_path):
+    source = '''
+    @_ZTIi = external constant ptr
+    @unrelated = global i8 0
+    declare ptr @__cxa_allocate_exception(i64)
+    declare void @__cxa_throw(ptr, ptr, ptr)
+    define i32 @compute(i1 %valid) {
+      %type = select i1 %valid, ptr @_ZTIi, ptr @unrelated
+      %value = call ptr @__cxa_allocate_exception(i64 4)
+      store i32 3, ptr %value, align 4
+      call void @__cxa_throw(ptr %value, ptr %type, ptr null)
+      unreachable
+    }
+    '''
+    with font(tmp_path,source) as machine:
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(0)
+        with pytest.raises(WasmTrap,match='uncaught_exception'):
+            machine.invoke(1)
+
+
 def test_uncaught_exception_skips_cleanup_without_a_handler(tmp_path):
     source = '''@_ZTIi = external constant ptr
 declare i32 @__gxx_personality_v0(...)
@@ -219,7 +408,7 @@ cleanup:
   call void @llvm.trap()
   resume { ptr, i32 } %exception
 }'''
-    with font(tmp_path,source,function='compute') as machine:
+    with font(tmp_path,source,function='compute',limits=Limits(max_memory_bytes=4)) as machine:
         assert machine.invoke(0) == 11
         with pytest.raises(WasmTrap,match='uncaught_exception'):
             machine.invoke(1)

@@ -500,15 +500,20 @@ CXX_EXCEPTIONS = {
 }
 EH_RESULT_TYPE = '{ ptr, i32 }'
 EH_CATCH_ALL = 0x7fffffff
-EH_HANDLE_BASE = 0x50000000
-EH_CLASS_VTABLES = {
+EH_UNWIND_HEADER_BYTES = 32
+EH_RTTI_VTABLES = {
     '_ZTVN10__cxxabiv117__class_type_infoE':'leaf',
     '_ZTVN10__cxxabiv120__si_class_type_infoE':'single',
     '_ZTVN10__cxxabiv121__vmi_class_type_infoE':'multiple',
     '_ZTVN10__cxxabiv116__enum_type_infoE':'leaf',
+    '_ZTVN10__cxxabiv117__array_type_infoE':'leaf',
+    '_ZTVN10__cxxabiv120__function_type_infoE':'function',
+    '_ZTVN10__cxxabiv119__pointer_type_infoE':'pointer',
 }
-EH_FUNDAMENTAL_TYPES = frozenset(('b','c','a','h','w','s','t','i','j','l','m','x','y','n','o',
+EH_FUNDAMENTAL_TYPES = frozenset(('v','b','c','a','h','w','s','t','i','j','l','m','x','y','n','o',
                                   'f','d','e','Ds','Di','Du','Dn','DF16_'))
+EH_POINTER_CV = 0x07
+EH_POINTER_FUNCTION = 0x60
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
@@ -526,6 +531,10 @@ LIBRARY_SIGNATURES = {
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
 ATOMIC_RMW = {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
               'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
+
+
+def external_exception_pointer_type(suffix):
+    return suffix.startswith('P') and suffix[1:].removeprefix('K') in EH_FUNDAMENTAL_TYPES
 
 
 def is_atomic(inst):
@@ -709,9 +718,13 @@ class Lowering:
         self.exception_handlers = []
         self.exception_continuations = []
         self.exception_types = {}
+        self.exception_pointer_types = {}
+        self.exception_function_types = set()
         self.exception_bases = {}
         self.exception_base_paths = {}
         self.exception_throw_types = set()
+        self.dynamic_exception_rtti = False
+        self.exception_rtti_pointers = {}
         self.exception_type_uses = {}
         self.exception_destructors = set()
         self.landing_pads = {}
@@ -1499,6 +1512,17 @@ class Lowering:
                 self.destructor_targets[arity] = candidates
                 for candidate in candidates: self.check_function(candidate)
             if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds)): break
+        if self.dynamic_exception_rtti:
+            for name,pointer in self.global_pointers.items():
+                if not name.startswith('_ZTI'): continue
+                try:
+                    identity = self.exception_type_id(name)
+                except LLVMError:
+                    continue  # RTTI for unrelated or unsupported types may also be address-taken.
+                self.exception_rtti_pointers[identity] = pointer
+            if not self.exception_rtti_pointers:
+                raise LLVMError('__cxa_throw has no reachable supported RTTI globals')
+            self.exception_throw_types.update(self.exception_rtti_pointers)
 
     def global_pointer(self, name):
         if name in ('llvm.global_ctors','llvm.global_dtors','llvm.used','llvm.compiler.used'):
@@ -1529,7 +1553,7 @@ class Lowering:
             pointer = Pointer(self.c.const(0x20000000,32),self.c.const(0,64))
             self.global_pointers[name] = pointer
             return pointer
-        if name in EH_CLASS_VTABLES and global_value.is_declaration:
+        if name in EH_RTTI_VTABLES and global_value.is_declaration:
             if (str(global_value.global_value_type) not in ('ptr','[0 x ptr]') or
                     global_value.linkage.name!='external' or name in self.thread_local_models):
                 raise LLVMError('unsupported Itanium RTTI vtable declaration')
@@ -1539,6 +1563,18 @@ class Lowering:
             identity = self.c.known(pointer.object)
             self.memory[identity] = [Scalar(self.c.const(0,8),1)]*16
             self.readonly.add(identity)
+            self.global_pointers[name] = pointer
+            return pointer
+        if (global_value.is_declaration and name.startswith('_ZTI') and
+                (name[4:] in EH_FUNDAMENTAL_TYPES or external_exception_pointer_type(name[4:]))):
+            if (global_value.linkage.name!='external' or name in self.thread_local_models or
+                    not re.search(r'\bconstant\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('unsupported Itanium external RTTI declaration')
+            # The runtime owns these RTTI records. Only their identity is used
+            # by the closed exception runtime, so no record bytes are exposed.
+            identity = self.exception_type_id(name)
+            pointer = Pointer(self.c.const(0x30000000+identity,32),self.c.const(0,64))
             self.global_pointers[name] = pointer
             return pointer
         text = re.sub(r'^@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(global_value))
@@ -1627,19 +1663,34 @@ class Lowering:
         if name in parents: raise LLVMError('cyclic Itanium exception RTTI')
         if name in self.exception_types: return self.exception_types[name]
         if len(parents)>=64: raise ResourceLimit('Itanium exception RTTI graph exceeds depth 64')
-        if not name.startswith('_ZTI') or name not in self.globals:
+        if not name.startswith('_ZTI'):
             raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
-        info = self.globals[name]
-        if name[4:] in EH_FUNDAMENTAL_TYPES:
-            bases = ()
-        else:
+        info = self.globals.get(name)
+        suffix = name[4:]
+        bases = ()
+        kind = 'leaf'
+        pointer = None
+        if suffix not in EH_FUNDAMENTAL_TYPES:
+            if info is None: raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
             initializer = re.search(r'\bconstant (.*)',str(info)) if not info.is_declaration else None
             body = split_top(self.untyped(info.global_value_type,initializer[1]))[0] if initializer else ''
             fields = split_top(body[1:-1]) if body.startswith('{') and body.endswith('}') else []
             table = re.search(r'@(_ZTVN10__cxxabiv1\w+)\b',fields[0]) if fields else None
-            kind = EH_CLASS_VTABLES.get(table[1]) if table else None
-            if kind=='leaf' and len(fields)==2:
-                bases = ()
+            kind = EH_RTTI_VTABLES.get(table[1]) if table else None
+            if info.is_declaration and external_exception_pointer_type(suffix):
+                # The ABI supplies RTTI for pointers to fundamental types and
+                # their const-qualified variants without a local initializer.
+                const = suffix.startswith('PK')
+                pointee = self.exception_type_id('_ZTI'+suffix[2 if const else 1:],parents+(name,))
+                pointer = ExceptionPointerType(pointee,int(const))
+            elif kind=='pointer' and len(fields)==4 and fields[3].startswith('ptr @'):
+                flags = re.fullmatch(r'i32 ([0-9]+)',fields[2])
+                if not flags or int(flags[1])&~(EH_POINTER_CV|EH_POINTER_FUNCTION):
+                    raise LLVMError(f'unsupported Itanium exception pointer flags: {name}')
+                pointee = self.exception_type_id(self.global_name(fields[3][4:]),parents+(name,))
+                pointer = ExceptionPointerType(pointee,int(flags[1]))
+            elif kind in ('leaf','function') and len(fields)==2:
+                pass
             elif kind=='single' and len(fields)==3:
                 bases = ((fields[2],0,False,True),)
             elif kind=='multiple':
@@ -1655,6 +1706,8 @@ class Lowering:
         identity = len(self.exception_types)+1
         self.exception_types[name] = identity
         self.exception_bases[identity] = tuple(records)
+        if pointer is not None: self.exception_pointer_types[identity] = pointer
+        if kind=='function': self.exception_function_types.add(identity)
         return identity
 
     def exception_rtti_bases(self, fields, name):
@@ -1704,6 +1757,31 @@ class Lowering:
                     if path is not None: matches[typ] = path
             self.exception_base_paths[identity] = matches
         return self.exception_base_paths[identity]
+
+    def exception_conversion(self, thrown, caught):
+        if caught==EH_CATCH_ALL: return ()
+        source = self.exception_pointer_types.get(thrown)
+        target = self.exception_pointer_types.get(caught)
+        if target is None: return self.exception_paths(thrown).get(caught)
+        if thrown==self.exception_types.get('_ZTIDn'): return ()
+        outer = True
+        while source is not None and target is not None:
+            if (source.flags & ~target.flags & EH_POINTER_CV or
+                    target.flags & ~source.flags & EH_POINTER_FUNCTION):
+                return None
+            if source.pointee==target.pointee: return ()
+            if outer:
+                if target.pointee==self.exception_types.get('_ZTIv'):
+                    return () if source.pointee not in self.exception_function_types else None
+                path = self.exception_paths(source.pointee).get(target.pointee)
+                if path is not None: return path
+            # Different nested pointer types require const at all preceding
+            # pointer levels. Base and void conversions apply only at the top.
+            if not target.flags&1: return None
+            source = self.exception_pointer_types.get(source.pointee)
+            target = self.exception_pointer_types.get(target.pointee)
+            outer = False
+        return None
 
     def check_landing_pad(self, inst):
         if str(inst.type)!=EH_RESULT_TYPE:
@@ -1781,7 +1859,8 @@ class Lowering:
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
                     if (kind=='eh_typeid' and index==0) or (callee_name=='__cxa_throw' and index==1 and
-                            self.functions[callee_name].is_declaration):
+                            self.functions[callee_name].is_declaration and
+                            operand.value_kind.name in ('global_variable','constant_pointer_null')):
                         self.exception_type_uses[inst] = self.exception_type(operand)
                         continue
                     if operand in invariant_starts and not (kind=='invariant' and
@@ -4861,9 +4940,11 @@ class Lowering:
             if operands[-1].value_kind.name!='function':
                 raise LLVMError('Itanium exception runtime requires direct calls')
             if name=='__cxa_throw':
-                if self.exception_type_uses[inst]==EH_CATCH_ALL:
+                type_id = self.exception_type_uses.get(inst)
+                if type_id==EH_CATCH_ALL:
                     raise LLVMError('__cxa_throw requires a nonnull RTTI global')
-                self.exception_throw_types.add(self.exception_type_uses[inst])
+                if type_id is None: self.dynamic_exception_rtti = True
+                else: self.exception_throw_types.add(type_id)
                 callback = operands[2]
                 if callback.value_kind.name in ('function','global_alias'):
                     target = self.function_symbol(self.symbol_key(callback))
@@ -5456,28 +5537,38 @@ class Lowering:
 
     def exception_hits(self, pointer):
         c = self.c
-        base = c.NOT(c.OR(pointer.poison,c.nonzero(pointer.offset)))
+        base = c.AND(c.NOT(pointer.poison),c.eq(pointer.offset,c.const(EH_UNWIND_HEADER_BYTES,64)))
         for identity in tuple(self.exception_objects):
             hit = c.AND(base,c.eq(pointer.object,c.const(identity,32)))
             hit = c.AND(hit,self.alive[identity])
             if hit!=0: yield identity,hit
 
-    def raise_exception(self, pointer, active):
+    def raise_exception(self, pointer, active, *, resumed=False):
+        if not resumed: self.prepare_exception_catch(pointer,active)
         self.thrown_exception = self.mux(active,pointer,self.thrown_exception)
         self.unwinding = self.c.OR(self.unwinding,active)
 
     def exception_payload(self, handle):
         c = self.c
-        return Pointer(c.add(handle.object,c.const(-EH_HANDLE_BASE,32)),handle.offset,handle.poison)
+        return Pointer(handle.object,c.add(handle.offset,c.const(EH_UNWIND_HEADER_BYTES,64)),
+                       handle.poison,handle.origins)
 
     def exception_matches(self, thrown_type, clause):
         if clause==EH_CATCH_ALL: return 1
         c = self.c
         matches = 0
         for typ in sorted(self.exception_throw_types):
-            if clause in self.exception_paths(typ):
+            if self.exception_conversion(typ,clause) is not None:
                 matches = c.OR(matches,c.eq(thrown_type,c.const(typ,32)))
         return matches
+
+    def exception_selector(self, thrown_type, clauses):
+        c = self.c
+        selector = c.const(0,32)
+        for clause in reversed(clauses):
+            matches = self.exception_matches(thrown_type,clause)
+            selector = c.mux(matches,c.const(clause,32),selector)
+        return selector
 
     def exception_adjustment(self, pointer, path, active):
         c = self.c
@@ -5492,7 +5583,51 @@ class Lowering:
                 poison = c.OR(poison,delta.poison)
             else:
                 offset = c.add(offset,c.const(base.offset,64))
-        return Scalar(offset,poison)
+        return Pointer(pointer.object,offset,poison,pointer.origins)
+
+    def exception_catch_pointer(self, root, thrown, caught, path, active):
+        c = self.c
+        if thrown in self.exception_pointer_types:
+            value = self.memory_access(root,self.typed_source('ptr'),active,alignment=8)
+            if not path: return value
+            adjustable = c.NOT(c.OR(value.poison,self.pointer_is_null(value)))
+            adjust = c.AND(active,adjustable)
+            if adjust==0: return value
+            base = self.exception_adjustment(value,path,adjust)
+            return self.mux(adjustable,base,value)
+        if caught in self.exception_pointer_types:
+            return self.zero(self.typed_source('ptr'))  # A nullptr_t exception.
+        return self.exception_adjustment(root,path,active) if path else root
+
+    def prepare_exception_catch(self, pointer, active):
+        # The personality's search phase captures the adjusted pointer before
+        # unwind cleanups can change the pointed-to object's vtable or lifetime.
+        c = self.c
+        for identity,hit in self.exception_hits(pointer):
+            thrown_here = c.AND(active,hit)
+            if thrown_here==0: continue
+            record = self.exception_objects[identity]
+            root = Pointer(c.const(identity,32),c.const(EH_UNWIND_HEADER_BYTES,64))
+            adjusted,remaining = root,thrown_here
+            for enabled,pad in reversed(self.exception_continuations):
+                clauses = self.landing_pads[pad][1]
+                in_frame = c.AND(remaining,enabled)
+                if not clauses or in_frame==0: continue
+                selector = self.exception_selector(record.type_id,clauses)
+                for clause in dict.fromkeys(clauses):
+                    if clause==EH_CATCH_ALL: continue
+                    selected = c.AND(in_frame,c.eq(selector,c.const(clause,32)))
+                    if selected==0: continue
+                    for typ in sorted(self.exception_throw_types):
+                        path = self.exception_conversion(typ,clause)
+                        if path is None: continue
+                        typed = c.AND(selected,c.eq(record.type_id,c.const(typ,32)))
+                        if typed==0: continue
+                        payload = self.exception_catch_pointer(root,typ,clause,path,typed)
+                        adjusted = self.mux(typed,payload,adjusted)
+                remaining = c.AND(remaining,c.NOT(c.AND(enabled,c.nonzero(selector))))
+                if remaining==0: break
+            record.catch_pointer = self.mux(thrown_here,adjusted,record.catch_pointer)
 
     def route_exception(self, pad, active):
         c = self.c
@@ -5502,10 +5637,7 @@ class Lowering:
         type_id = c.const(0,32)
         for identity,hit in objects:
             type_id = c.mux(hit,self.exception_objects[identity].type_id,type_id)
-        selector = c.const(0,32)
-        for clause in reversed(clauses):
-            matches = self.exception_matches(type_id,clause)
-            selector = c.mux(matches,c.const(clause,32),selector)
+        selector = self.exception_selector(type_id,clauses)
         handled = c.nonzero(selector)
         if cleanup:
             # Itanium unwinds through cleanups after finding a handler.
@@ -5516,26 +5648,8 @@ class Lowering:
         routed = c.AND(active,self.unwinding)
         routed = c.AND(routed,handled)
         self.unwinding = c.AND(self.unwinding,c.NOT(routed))
-        if routed!=0:
-            selected_clauses = {clause:c.eq(selector,c.const(clause,32)) for clause in clauses if clause!=EH_CATCH_ALL}
-            for identity,hit in objects:
-                record = self.exception_objects[identity]
-                selected_object = c.AND(routed,hit)
-                if selected_object==0: continue
-                root = Pointer(c.const(identity,32),c.const(0,64))
-                adjustment = Scalar(c.const(0,64))
-                for typ in sorted(self.exception_throw_types):
-                    selected_type = c.AND(selected_object,c.eq(record.type_id,c.const(typ,32)))
-                    if selected_type==0: continue
-                    paths = self.exception_paths(typ)
-                    for clause,condition in selected_clauses.items():
-                        path = paths.get(clause)
-                        selected = c.AND(selected_type,condition)
-                        if path and selected!=0:
-                            offset = self.exception_adjustment(root,path,selected)
-                            adjustment = self.mux(selected,offset,adjustment)
-                record.adjustment = self.mux(selected_object,adjustment,record.adjustment)
-        handle = Pointer(c.add(pointer.object,c.const(EH_HANDLE_BASE,32)),pointer.offset,pointer.poison)
+        handle = Pointer(pointer.object,c.add(pointer.offset,c.const(-EH_UNWIND_HEADER_BYTES,64)),
+                         pointer.poison,pointer.origins)
         return routed,(handle,Scalar(selector))
 
     def current_exception_handler(self, active, *, pop=False):
@@ -5577,11 +5691,14 @@ class Lowering:
             self.halted = c.OR(self.halted,c.AND(active,invalid))
             alive = c.AND(active,c.NOT(invalid))
             if alive==0: return Pointer(c.const(0,32),c.const(0,64),1)
-            pointer = self.allocate_bytes(capacity,alive)
-            identity = c.known(pointer.object)
-            self.object_sizes[identity] = size
+            # Clang uses the address just past _Unwind_Exception to bind a
+            # reference to a thrown pointer. Both addresses share storage.
+            handle = self.allocate_bytes(capacity,alive)
+            identity = c.known(handle.object)
+            self.object_sizes[identity] = c.add(size,c.const(EH_UNWIND_HEADER_BYTES,64))
+            pointer = self.exception_payload(handle)
             self.exception_objects[identity] = ExceptionAllocation(
-                c.const(0,32),Pointer(c.const(0,32),c.const(0,64)),Scalar(c.const(0,64)))
+                c.const(0,32),self.zero(self.typed_source('ptr')),pointer)
             return pointer
 
         if name in ('__cxa_rethrow','__cxa_end_catch'):
@@ -5590,24 +5707,33 @@ class Lowering:
             pointer = args[0]
             if name in ('__cxa_begin_catch','__cxa_get_exception_ptr'):
                 pointer = self.exception_payload(pointer)
+        if name=='__cxa_throw':
+            thrown_type = c.const(type_id or 0,32)
+            if type_id is None:
+                rtti = args[1]
+                base = c.NOT(c.OR(rtti.poison,c.nonzero(rtti.offset)))
+                for typ,candidate in self.exception_rtti_pointers.items():
+                    match = c.AND(base,c.eq(rtti.object,candidate.object))
+                    thrown_type = c.mux(match,c.const(typ,32),thrown_type)
+            valid_type = c.nonzero(thrown_type)
         valid = 0
         payload = pointer
         for identity,hit in self.exception_hits(pointer):
             record = self.exception_objects[identity]
             typed = c.nonzero(record.type_id)
             hit = c.AND(hit,c.NOT(typed) if name in ('__cxa_throw','__cxa_free_exception') else typed)
+            if name=='__cxa_throw': hit = c.AND(hit,valid_type)
             hit = c.AND(active,hit)
             if hit==0: continue
             valid = c.OR(valid,hit)
             if name=='__cxa_throw':
-                record.type_id = c.mux(hit,c.const(type_id,32),record.type_id)
+                record.type_id = c.mux(hit,thrown_type,record.type_id)
                 record.destructor = self.mux(hit,args[2],record.destructor)
             if name in ('__cxa_throw','__cxa_rethrow'):
                 record.propagating = c.OR(record.propagating,hit)
             elif name in ('__cxa_begin_catch','__cxa_get_exception_ptr'):
                 if name=='__cxa_begin_catch': record.propagating = c.AND(record.propagating,c.NOT(hit))
-                adjusted = Pointer(pointer.object,record.adjustment.value,c.OR(pointer.poison,record.adjustment.poison))
-                payload = self.mux(hit,adjusted,payload)
+                payload = self.mux(hit,record.catch_pointer,payload)
             elif name in ('__cxa_end_catch','__cxa_free_exception'):
                 destroy = hit
                 if name=='__cxa_end_catch':
@@ -5976,11 +6102,15 @@ class Lowering:
         for identity, cells in self.memory.items():
             same = c.eq(pointer.object,c.const(identity,32))
             if same == 0: continue
+            # Exception objects store payload bytes only. Their ABI header
+            # occupies an address range without any modeled memory cells.
+            prefix = EH_UNWIND_HEADER_BYTES if identity in self.exception_objects else 0
             for start in range(0,len(cells)-size+1):
-                if start % alignment: continue
-                hit = c.AND(same,c.eq(pointer.offset,c.const(start,64)))
+                offset = prefix+start
+                if offset % alignment: continue
+                hit = c.AND(same,c.eq(pointer.offset,c.const(offset,64)))
                 hit = c.AND(hit,self.alive.get(identity,1))
-                hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(start+size,64))))
+                hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(offset+size,64))))
                 if hit != 0: yield identity,start,hit
 
     def write_memory_location(self, identity, start, hit, active, stored):
@@ -7147,7 +7277,7 @@ class Lowering:
                             valid = c.OR(valid,c.AND(hit,self.exception_objects[identity].propagating))
                         valid = c.AND(valid,c.NOT(selector.poison))
                         self.flag('trap.undefined_behavior',c.NOT(valid),enabled)
-                        self.raise_exception(pointer,c.AND(enabled,valid))
+                        self.raise_exception(pointer,c.AND(enabled,valid),resumed=True)
                     elif op == 'br':
                         if len(operands)==1: edge(operands[0],1)
                         else:
@@ -7209,11 +7339,17 @@ class ExceptionBase:
     public: bool
 
 
+@dataclass(frozen=True)
+class ExceptionPointerType:
+    pointee: int
+    flags: int
+
+
 @dataclass
 class ExceptionAllocation:
     type_id: Value
     destructor: Pointer
-    adjustment: Scalar
+    catch_pointer: Pointer
     propagating: int = 0
 
 
