@@ -362,13 +362,12 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(16|32|64)',name)
+    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:16|32|64)',name)
     if vp_float:
-        op,width = vp_float.groups()
+        op = vp_float[1]
         if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or
-                op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge')):
-            return 'vp_float'
-        if width!='16' and op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS:
+                op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
+                op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS):
             return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)',name)
