@@ -13,7 +13,7 @@ from test_floating_bits import payloads
 from test_floating_integer import FLOATS, float_bits
 from test_floating_integer_round import OPERATIONS as INTEGER_OPERATIONS, rounded_integer, rounding_cases
 from test_floating_round import OPERATIONS as FLOAT_OPERATIONS, reference
-from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, font
+from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_vectors import native_vector
 
 
@@ -192,6 +192,46 @@ def test_constrained_directed_integer_rounding_preserves_poison(width, tmp_path)
     with font(tmp_path, source) as machine:
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke()
+
+
+def test_constrained_half_rounding_checks_argument_and_return_classes_per_lane(tmp_path):
+    source = '''declare <2 x half> @llvm.experimental.constrained.ceil.v2f16(<2 x half>, metadata)
+    define i16 @compute(<2 x i16> %bits, i1 %index) strictfp "denormal-fp-math"="positive-zero" {
+        %value = bitcast <2 x i16> %bits to <2 x half>
+        %rounded = call nofpclass(nzero) <2 x half> @llvm.experimental.constrained.ceil.v2f16(
+            <2 x half> nofpclass(nsub) %value, metadata !"fpexcept.ignore") strictfp
+        %lane = extractelement <2 x half> %rounded, i1 %index
+        %result = bitcast half %lane to i16
+        ret i16 %result
+    }'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x3e00, 0x0001, 1) == 0
+        # The negative subnormal is checked before input flushing. The
+        # negative fraction is allowed as input and rounds to negative zero.
+        for raw in (0x8001, 0xb400):
+            assert machine.invoke(0x3e00, raw, 0) == 0x4000
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(0x3e00, raw, 1)
+
+
+@pytest.mark.parametrize('noundef', ['', 'noundef'])
+def test_constrained_half_integer_rounding_checks_argument_class(noundef):
+    source = f'''declare i32 @llvm.experimental.constrained.lrint.i32.f16(half, metadata, metadata)
+    define i32 @compute(i16 %bits, i1 %use) strictfp {{
+        %value = bitcast i16 %bits to half
+        %rounded = call i32 @llvm.experimental.constrained.lrint.i32.f16(
+            half {noundef} nofpclass(nan) %value,
+            metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %result = select i1 %use, i32 %rounded, i32 42
+        ret i32 %result
+    }}'''
+    program = compile_ir(source)
+    assert evaluate(program, (0x3e00, 1)) == ((2,), set())
+    if noundef:
+        assert evaluate(program, (0x7e00, 0))[1] == {'trap.undefined_behavior'}
+    else:
+        assert evaluate(program, (0x7e00, 0)) == ((42,), set())
+        assert evaluate(program, (0x7e00, 1))[1] == {'trap.poison_result'}
 
 
 @pytest.mark.parametrize('operation,kwargs,error', [

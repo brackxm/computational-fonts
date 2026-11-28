@@ -79,6 +79,32 @@ define i1 @compute({ints} %bits, i32 %lane) strictfp {attributes} {{
             machine.invoke(*args, 2)
 
 
+@pytest.mark.parametrize('op,binary', [('fcmp', False), ('fcmps', True)])
+@pytest.mark.parametrize('noundef', [False, True])
+def test_constrained_half_comparison_checks_class_before_flushing_subnormals(op, binary, noundef, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v2f16'
+    attrs = 'nofpclass(nan zero)' + (' noundef' if noundef else '')
+    source = f'''declare <2 x i1> {intrinsic}(<2 x half>, <2 x half>, metadata, metadata)
+define i1 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="ieee,positive-zero" {{
+  %a = bitcast <2 x i16> %bits to <2 x half>
+  %cmp = call <2 x i1> {intrinsic}(<2 x half> {attrs} %a, <2 x half> zeroinitializer,
+      metadata !"oeq", metadata !"fpexcept.ignore") strictfp
+  %result = extractelement <2 x i1> %cmp, i1 %lane
+  ret i1 %result
+}}'''
+    with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
+        for lane in (0, 1):
+            assert machine.invoke(0x0001, 0x8001, lane) == 1
+        for forbidden in (0x0000, 0x8000, 0x7C01, 0xFE01):
+            if noundef:
+                with pytest.raises(WasmTrap, match='undefined_behavior'):
+                    machine.invoke(0x0001, forbidden, 0)
+            else:
+                assert machine.invoke(0x0001, forbidden, 0) == 1
+                with pytest.raises(WasmTrap, match='poison_result'):
+                    machine.invoke(0x0001, forbidden, 1)
+
+
 def extension_ir(lanes=0, *, attributes='strictfp', behavior='fpexcept.ignore', flags=''):
     source, target, source_bits, target_bits = 'float', 'double', 'i32', 'i64'
     shape = f'v{lanes}' if lanes else ''

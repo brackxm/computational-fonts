@@ -238,6 +238,39 @@ def test_constrained_integer_conversion_poison_is_lane_local(width, tmp_path):
                 machine.invoke(lane)
 
 
+@pytest.mark.parametrize('noundef', ['', 'noundef '])
+def test_constrained_half_to_integer_call_site_nofpclass(noundef, tmp_path):
+    source = f'''declare <2 x i16> @llvm.experimental.constrained.fptosi.v2i16.v2f16(
+        <2 x half>, metadata)
+    define i16 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="positive-zero" {{
+        %x = bitcast <2 x i16> %bits to <2 x half>
+        %cast = call <2 x i16> @llvm.experimental.constrained.fptosi.v2i16.v2f16(
+            <2 x half> {noundef}nofpclass(psub) %x, metadata !"fpexcept.ignore") strictfp
+        %value = extractelement <2 x i16> %cast, i1 %lane
+        ret i16 %value
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x3e00, 0, 0) == 1
+        assert machine.invoke(0x3e00, 0, 1) == 0
+        if noundef:
+            with pytest.raises(WasmTrap, match='undefined_behavior'):
+                machine.invoke(0x3e00, 1, 0)
+        else:
+            assert machine.invoke(0x3e00, 1, 0) == 1
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(0x3e00, 1, 1)
+
+
+@pytest.mark.parametrize('noundef,trap', [('', 'poison_result'), ('noundef ', 'undefined_behavior')])
+def test_constrained_integer_to_half_call_site_nofpclass(noundef, trap, tmp_path):
+    source = cast_ir('uitofp', 32, 16)
+    source = source.replace('call half', f'call {noundef}nofpclass(pinf) half')
+    with font(tmp_path, source, optimize=True) as machine:
+        assert machine.invoke(65519) == 0x7bff
+        with pytest.raises(WasmTrap, match=trap):
+            machine.invoke(65520)
+
+
 @pytest.mark.parametrize('mode', MODES)
 def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(mode, tmp_path):
     source = '''declare double @llvm.experimental.constrained.uitofp.f64.i64(i64, metadata, metadata)

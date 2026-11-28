@@ -988,6 +988,12 @@ root with three ways to round to an integer. The
 `constrained-half-integral-rounding.ll` demo shows how the policies differ on
 halfway values, signed zero, and subnormals. [LLVM constrained math and rounding](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
+Constrained comparisons, integer casts, and integral rounding accept
+`nofpclass` on floating-point call arguments and floating-point results.
+Input classes are checked before denormal handling. A forbidden class poisons
+the affected scalar or vector lane. Together with `noundef`, it causes undefined
+behavior at the call boundary. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes)
+
 The ordinary forms of comparisons, min/max, rounding, numeric casts and
 arithmetic reject `strictfp`. Comparisons and floating-result rounding require
 a static input denormal mode. Min/max, format casts and arithmetic require

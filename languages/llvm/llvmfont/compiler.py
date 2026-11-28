@@ -261,6 +261,8 @@ FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmet
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
                                      'constrained_integer_round','constrained_minmax','constrained_ldexp',
                                      'constrained_powi'))
+NOFPCLASS_INTRINSICS = frozenset(('constrained_cast','constrained_compare','constrained_round',
+                                 'constrained_integer_round'))
 FLOAT_NARROW_OVERLOADS = r'(v[1-9][0-9]*|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
@@ -1743,7 +1745,9 @@ class Lowering:
                     declaration = declaration[:callee_span(declaration)[0]]
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
-                        attributes = prefix+' '+' '.join(parameters)+' '+self.function_header(definition)
+                        attributes = self.function_header(definition)
+                        if kind not in NOFPCLASS_INTRINSICS:
+                            attributes += ' '+prefix+' '+' '.join(parameters)
                         if 'nofpclass' in attributes and re.search(r'\bnofpclass\b',syntax_text(attributes)):
                             raise LLVMError('nofpclass on intrinsics is unsupported')
                         if kind is None:
@@ -2316,7 +2320,7 @@ class Lowering:
                 tuple(str(x.type) for x in operands[:-1])!=expected):
             raise LLVMError('constrained comparisons and extensions require their standard signatures')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
-        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained floating comparison or extension')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained floating comparisons and extensions require fpexcept.ignore')
@@ -2371,7 +2375,7 @@ class Lowering:
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
-        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         if integer_result:
             integer_width(inst.type)
@@ -2402,7 +2406,7 @@ class Lowering:
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError(f'constrained {op} requires its standard signature')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
-        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError(f'unsupported ABI attribute on constrained {op}')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError(f'constrained {op} requires fpexcept.ignore')
