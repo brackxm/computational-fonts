@@ -310,7 +310,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)\.i32',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'constrained_powi'
-    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
+    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
@@ -1776,8 +1776,7 @@ class Lowering:
                                     raise LLVMError(f'strictfp {operation} is unsupported')
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 modes = self.floating_denormal_modes(
-                                    function,inst.type,operation,
-                                    allow_half=kind in ('float_minmax','float_fma','float_reduce','float_canonicalize'))
+                                    function,inst.type,operation,allow_half=True)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -3008,7 +3007,8 @@ class Lowering:
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         magnitude = Value(data.value.bits[:-1])
         sign = data.value.bits[-1]
         significand,input_exponent = self.floating_significand(magnitude,fraction_width)

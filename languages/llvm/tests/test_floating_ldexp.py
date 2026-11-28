@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Exact power-of-two scaling for binary32 and binary64."""
+"""Power-of-two scaling for binary16, binary32, and binary64."""
 
 import json
 import random
@@ -12,7 +12,7 @@ import pytest
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
-from test_floating_bits import payloads
+from test_floating_bits import IEEE_FIELDS, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_vectors import native_vector
 
@@ -40,7 +40,7 @@ def ldexp_ir(width, *, lanes=0, attributes='', flags='', call_attributes=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary', [False, True])
 def test_ldexp_matches_native_ieee_scaling(width, binary, tmp_path):
     source = ldexp_ir(width)
@@ -49,7 +49,8 @@ def test_ldexp_matches_native_ieee_scaling(width, binary, tmp_path):
     steps = (I32_MIN, I32_MIN + 1, -(1 << 30), -2048, -1, 0, 1, 2048, 1 << 30, I32_MAX - 1, I32_MAX)
     cases = [(bits, step) for bits in payloads(width) for step in steps]
     rng = random.Random(273 + width)
-    cases += [(rng.getrandbits(width), rng.randrange(-2048, 2049)) for _ in range(128)]
+    radius = 40 if width == 16 else 2048
+    cases += [(rng.getrandbits(width), rng.randrange(-radius, radius + 1)) for _ in range(128)]
     # Libm may quiet signaling NaNs. Test raw NaNs separately.
     cases = [(bits, step) for bits, step in cases if (bits & (sign - 1)) <= infinity]
     encoded = bitcode(source) if binary else source
@@ -65,7 +66,7 @@ def test_ldexp_matches_native_ieee_scaling(width, binary, tmp_path):
                 assert machine.invoke(*args) == expected, (hex(bits), step)
 
 
-@pytest.mark.parametrize('width,fraction_width,bias', [(32, 23, 127), (64, 52, 1023)])
+@pytest.mark.parametrize('width,fraction_width,bias', [(16, 10, 15), (32, 23, 127), (64, 52, 1023)])
 def test_ldexp_rounds_subnormals_with_ties_to_even(width, fraction_width, bias, tmp_path):
     sign = 1 << (width - 1)
     one = float_bits(1.0, width)
@@ -89,11 +90,11 @@ def test_ldexp_rounds_subnormals_with_ties_to_even(width, fraction_width, bias, 
             assert machine.invoke(bits | sign, step & I32_MASK) == expected | sign
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_ldexp_preserves_raw_nan_payloads_infinities_and_zeros(width, tmp_path):
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
-    quiet_bit = 1 << (22 if width == 32 else 51)
+    quiet_bit = 1 << (IEEE_FIELDS[width][0] - 1)
     with font(tmp_path, ldexp_ir(width)) as machine:
         for magnitude in (0, infinity, infinity | 0x35, infinity | quiet_bit | 0x72):
             for bits in (magnitude, magnitude | sign):
@@ -101,7 +102,7 @@ def test_ldexp_preserves_raw_nan_payloads_infinities_and_zeros(width, tmp_path):
                     assert machine.invoke(bits, step & I32_MASK) == bits
 
 
-@pytest.mark.parametrize('width,fraction_width', [(32, 23), (64, 52)])
+@pytest.mark.parametrize('width,fraction_width', [(16, 10), (32, 23), (64, 52)])
 @pytest.mark.parametrize('mode,input_result,output_result', [
     ('ieee', 'normal', 'subnormal'),
     ('ieee,preserve-sign', 'negative zero', 'subnormal'),
@@ -133,7 +134,14 @@ def test_f32_denormal_mode_overrides_general_mode():
     assert evaluate(program, (0x80800000, I32_MASK)) == ((0x80000000,), set())
 
 
-@pytest.mark.parametrize('width', [32, 64])
+def test_half_ldexp_ignores_binary32_denormal_override(tmp_path):
+    attributes = '"denormal-fp-math"="preserve-sign,ieee" "denormal-fp-math-f32"="positive-zero"'
+    with font(tmp_path, ldexp_ir(16, attributes=attributes)) as machine:
+        assert machine.invoke(0x8001, 10) == 0x8400
+        assert machine.invoke(0x8400, I32_MASK) == 0x8000
+
+
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_fixed_vector_ldexp_uses_the_corresponding_exponent(width, tmp_path):
     source = ldexp_ir(width, lanes=3)
     sign = 1 << (width - 1)
@@ -145,23 +153,55 @@ def test_fixed_vector_ldexp_uses_the_corresponding_exponent(width, tmp_path):
         assert machine.invoke(*args) == native(*args) == expected
 
 
-def test_vector_ldexp_propagates_each_operand_poison_in_its_lane(tmp_path):
-    source = '''declare <4 x float> @llvm.ldexp.v4f32.v4i32(<4 x float>, <4 x i32>)
-    define i32 @compute(i32 %index) {
-        %scaled = call <4 x float> @llvm.ldexp.v4f32.v4i32(
-            <4 x float> <float -1.5, float poison, float 2.0, float -0.0>,
+@pytest.mark.parametrize('width', [16, 32])
+def test_vector_ldexp_propagates_each_operand_poison_in_its_lane(width, tmp_path):
+    value_type = FLOATS[width][0]
+    vector = f'<4 x {value_type}>'
+    intrinsic = f'@llvm.ldexp.v4f{width}.v4i32'
+    source = f'''declare {vector} {intrinsic}({vector}, <4 x i32>)
+    define i{width} @compute(i32 %index) {{
+        %scaled = call {vector} {intrinsic}(
+            {vector} <{value_type} -1.5, {value_type} poison, {value_type} 2.0, {value_type} -0.0>,
             <4 x i32> <i32 -1, i32 0, i32 poison, i32 poison>)
-        %selected = extractelement <4 x float> %scaled, i32 %index
-        %result = bitcast float %selected to i32
-        ret i32 %result
-    }'''
+        %selected = extractelement {vector} %scaled, i32 %index
+        %result = bitcast {value_type} %selected to i{width}
+        ret i{width} %result
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == float_bits(-0.75, 32)
+        assert machine.invoke(0) == float_bits(-0.75, width)
         for index in (1, 2, 3):
             with pytest.raises(WasmTrap, match='poison_result'):
                 machine.invoke(index)
 
 
+@pytest.mark.parametrize('mode', ['ieee', 'ieee,positive-zero', 'positive-zero,ieee'])
+def test_half_ldexp_pointer_origin_depends_on_denormal_flushing(mode, tmp_path):
+    source = f'''declare half @llvm.ldexp.f16.i32(half, i32)
+    define i32 @compute(i32 %input) "denormal-fp-math"="{mode}" {{
+        %base = alloca [3 x i32]
+        store i32 42, ptr %base
+        %pointer = getelementptr [3 x i32], ptr %base, i32 0, i32 1
+        %destination = getelementptr [3 x i32], ptr %base, i32 0, i32 2
+        store i32 %input, ptr %destination
+        %offset = ptrtoint ptr %pointer to i16
+        %value = bitcast i16 %offset to half
+        %scaled = call half @llvm.ldexp.f16.i32(half %value, i32 1)
+        %bits = bitcast half %scaled to i16
+        %relative = zext i16 %bits to i64
+        %address = add i64 %relative, 4294967296
+        %rebuilt = inttoptr i64 %address to ptr
+        %result = load i32, ptr %rebuilt
+        ret i32 %result
+    }}'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        if mode == 'ieee':
+            assert machine.invoke(19) == 19
+        else:
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(19)
+
+
+@pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('attributes,flags,call_attributes,message', [
     ('"denormal-fp-math"="ieee,dynamic"', '', '', 'dynamic input denormal mode'),
     ('"denormal-fp-math"="dynamic,ieee"', '', '', 'dynamic output denormal mode'),
@@ -169,8 +209,8 @@ def test_vector_ldexp_propagates_each_operand_poison_in_its_lane(tmp_path):
     ('', '', 'strictfp', 'strictfp'),
     ('', 'nnan ', '', 'fast-math'),
 ])
-def test_ldexp_rejects_unsupported_modes(attributes, flags, call_attributes, message):
-    source = ldexp_ir(64, attributes=attributes, flags=flags, call_attributes=call_attributes)
+def test_ldexp_rejects_unsupported_modes(width, attributes, flags, call_attributes, message):
+    source = ldexp_ir(width, attributes=attributes, flags=flags, call_attributes=call_attributes)
     with pytest.raises(LLVMError, match=message):
         compile_ir(source, optimize=True)
 
