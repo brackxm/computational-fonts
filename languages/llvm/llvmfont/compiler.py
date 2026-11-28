@@ -283,7 +283,7 @@ SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
 AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
-AAPCS64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
+AARCH64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
 RISCV64_VA_REGISTER_BYTES = 64
 RISCV64_ABI_FLOAT_WIDTHS = {'lp64':0,'lp64f':32,'lp64d':64}
 
@@ -618,6 +618,9 @@ class Lowering:
                 self.va_list_abi = 'win64'
         elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'aapcs64'
+        elif triple[0] in ('arm64','aarch64','arm64e') and any(
+                re.fullmatch(r'(?:darwin|macosx?|ios|tvos|watchos|xros)[\d.]*',part) for part in triple[1:]):
+            self.va_list_abi = 'darwin_arm64'
         self.riscv64_abi = None
         if triple[0]=='riscv64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'riscv64'
@@ -731,6 +734,7 @@ class Lowering:
         self.type_modules = []
         default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi=='riscv64'
                           else 'e-p:64:64-i64:64-n8:16:32:64')
+        if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
         layout = module.data_layout or default_layout
         if not layout.startswith('e') or re.search(r'(?:^|-)p(?:0)?:(?!64:)', layout):
             raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
@@ -1548,11 +1552,11 @@ class Lowering:
         if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
-        if self.va_list_abi=='aapcs64':
-            parameter_alignments = sum(len(AAPCS64_STACK_ALIGNMENT.findall(
+        if self.va_list_abi in ('aapcs64','darwin_arm64'):
+            parameter_alignments = sum(len(AARCH64_STACK_ALIGNMENT.findall(
                 ' '.join(attribute.decode() for attribute in arg.attributes))) for arg in function.arguments)
-            if parameter_alignments==len(AAPCS64_STACK_ALIGNMENT.findall(header)):
-                header = AAPCS64_STACK_ALIGNMENT.sub('',header)
+            if parameter_alignments==len(AARCH64_STACK_ALIGNMENT.findall(header)):
+                header = AARCH64_STACK_ALIGNMENT.sub('',header)
         # Frontends can leave a personality after all EH paths are removed.
         # The closed supported graph cannot unwind: EH instructions and calls
         # to unknown runtimes are still rejected below and during closure.
@@ -1697,6 +1701,7 @@ class Lowering:
                     elif self.va_list_abi=='win64': self.win64_argument_layout(inst.type)
                     elif self.va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
                     elif self.va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
+                    elif self.va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -5961,7 +5966,8 @@ class Lowering:
             return 'gr',size,max(align,size)
         if typ.is_array and str(member)=='i64' and count in (1,2):
             return 'gr',8*count,align
-        raise LLVMError(f'unsupported Linux AArch64 variadic ABI argument type: {typ}')
+        platform = 'Apple arm64' if self.va_list_abi=='darwin_arm64' else 'Linux AArch64'
+        raise LLVMError(f'unsupported {platform} variadic ABI argument type: {typ}')
 
     def aapcs64_argument_area(self, function, args, variadic_types, parameters, active, owned):
         """Materialize the incoming argument banks and initialize the AAPCS64 cursor."""
@@ -5979,7 +5985,7 @@ class Lowering:
                 if abi[0]=='sret': continue  # AAPCS64 passes the result address in x8.
                 raise LLVMError('Linux AArch64 variadic parameters require ABI-lowered argument types')
             spelling = parameters[index]+(' '+attributes[index] if fixed else '')
-            alignments = AAPCS64_STACK_ALIGNMENT.findall(syntax_text(spelling))
+            alignments = AARCH64_STACK_ALIGNMENT.findall(syntax_text(spelling))
             bank,extent,align = self.aapcs64_argument_layout(typ,max(map(int,alignments),default=0))
             register_align = 16 if bank=='gr' and align>=16 else 8
             offset = (cursors[bank]+register_align-1)&-register_align
@@ -6041,6 +6047,68 @@ class Lowering:
         fields = (stack,gr_top,vr_top,advanced,vr) if bank=='gr' else (stack,gr_top,vr_top,gr,advanced)
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result
+
+    def darwin_arm64_variadic_layout(self, typ):
+        self.aapcs64_argument_layout(typ)
+        size = (self.layout.get_abi_size(typ)+7)&-8
+        # LLVM assigns contiguous array carriers to eight-byte stack slots.
+        # Scalar i128 and 128-bit vectors use sixteen-byte alignment instead.
+        alignment = 8 if typ.is_array else max(8,self.layout.get_abi_alignment(typ))
+        return size,alignment
+
+    def darwin_arm64_argument_area(self, function, args, variadic_types, active, owned):
+        """Lay out unnamed arguments on the stack after any packed named spills."""
+        c = self.c
+        _,fixed_types,convention,_,fixed_abi = self.function_signature(function)
+        if convention!='ccc':
+            raise LLVMError('Apple arm64 variadic calls require the C calling convention')
+        registers = {'gr':0,'vr':0}
+        named_stack = 0
+        for typ,abi,parameter in zip(fixed_types,fixed_abi,function.arguments):
+            if abi and abi[0]=='sret': continue  # The result pointer uses x8.
+            if abi:
+                pointee = self.abi_type(abi)
+                size = max(8,self.layout.get_abi_size(pointee))
+                alignment = max(8,abi[2] or self.layout.get_abi_alignment(pointee))
+            else:
+                bank,extent,_ = self.aapcs64_argument_layout(typ)
+                limit = AAPCS64_REGISTER_LIMITS[bank]
+                if registers[bank]+extent<=limit:
+                    registers[bank] += extent
+                    continue
+                registers[bank] = limit
+                size = self.layout.get_abi_size(typ)
+                attributes = ' '.join(attribute.decode() for attribute in parameter.attributes)
+                alignments = map(int,AARCH64_STACK_ALIGNMENT.findall(attributes))
+                alignment = min(16,max(self.layout.get_abi_alignment(typ),max(alignments,default=0)))
+            named_stack = ((named_stack+alignment-1)&-alignment)+size
+
+        initial = (named_stack+7)&-8
+        # Reserve only the unnamed stack span while preserving its alignment
+        # relative to the incoming stack pointer.
+        base = initial&-16
+        cursor = initial-base
+        stores = []
+        for typ,value in zip(variadic_types,args[len(fixed_types):]):
+            size,alignment = self.darwin_arm64_variadic_layout(typ)
+            cursor = (cursor+alignment-1)&-alignment
+            if str(typ) in ('half','float'):
+                value = self.floating_convert(value,('ieee','ieee'),result_width=64)
+                typ = self.typed_source('double')
+            stores.append((cursor,typ,value))
+            cursor += size
+        area = self.allocate_bytes(max(1,cursor),active)
+        owned.append(c.known(area.object))
+        for offset,typ,value in stores:
+            self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+        return Pointer(area.object,c.const(initial-base,64))
+
+    def darwin_arm64_va_arg(self, pointer, typ, active):
+        size,alignment = self.darwin_arm64_variadic_layout(typ)
+        if str(typ) in ('half','float'):
+            wide = self.stack_va_arg(pointer,self.typed_source('double'),active,size,alignment)
+            return self.floating_convert(wide,('ieee','ieee'),result_width=bit_width(typ))
+        return self.stack_va_arg(pointer,typ,active,size,alignment)
 
     def riscv64_argument_layout(self, typ):
         spelling = str(typ)
@@ -6105,11 +6173,10 @@ class Lowering:
             self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
         return Pointer(area.object,c.const(initial-base,64))
 
-    def riscv64_va_arg(self, pointer, typ, active):
+    def stack_va_arg(self, pointer, typ, active, size, alignment):
         c = self.c
         pointer_type = self.typed_source('ptr')
         cursor = self.memory_access(pointer,pointer_type,active,alignment=8)
-        size,alignment = self.riscv64_argument_layout(typ)
         offset = c.bitwise('and',c.add(cursor.offset,c.const(alignment-1,64)),c.const(-alignment,64))
         argument = Pointer(cursor.object,offset,cursor.poison,cursor.origins)
         result = self.memory_access(argument,typ,active,alignment=alignment)
@@ -6119,7 +6186,7 @@ class Lowering:
 
     def va_list_intrinsic(self, name, args, active):
         if self.va_list_abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
-        if self.va_list_abi in ('win64','riscv64'): return self.pointer_va_list_intrinsic(name,args,active)
+        if self.va_list_abi in ('win64','riscv64','darwin_arm64'): return self.pointer_va_list_intrinsic(name,args,active)
         if self.va_list_abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
@@ -6147,7 +6214,8 @@ class Lowering:
         if self.va_list_abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
         if self.va_list_abi=='win64': return self.win64_va_arg(pointer,typ,active)
         if self.va_list_abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
-        if self.va_list_abi=='riscv64': return self.riscv64_va_arg(pointer,typ,active)
+        if self.va_list_abi=='riscv64': return self.stack_va_arg(pointer,typ,active,*self.riscv64_argument_layout(typ))
+        if self.va_list_abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6523,6 +6591,9 @@ class Lowering:
                 elif self.va_list_abi=='riscv64':
                     self.variadic_frames[variadic_frame] = self.riscv64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
+                elif self.va_list_abi=='darwin_arm64':
+                    self.variadic_frames[variadic_frame] = self.darwin_arm64_argument_area(
+                        function,args,variadic_types,active,owned)
                 else:
                     self.variadic_frames[variadic_frame] = self.win64_argument_area(
                         args[fixed_count:],variadic_types,active,owned)
