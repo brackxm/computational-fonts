@@ -166,6 +166,133 @@ def test_fma_rejects_unsupported_modes(intrinsic, attributes, call_flags, call_a
         compile_ir(source, optimize=True)
 
 
+def half_fma_reference(a, b, c):
+    """Round the exact sum of a product and an addend to binary16."""
+    sign_bit = 0x8000
+    infinity = 0x7c00
+    quiet_nan = 0x7e00
+    x, y, z = (bits & 0x7fff for bits in (a, b, c))
+    product_sign = (a ^ b) & sign_bit
+    if max(x, y, z) > infinity:
+        return quiet_nan
+    if infinity in (x, y):
+        if min(x, y) == 0 or (z == infinity and product_sign != (c & sign_bit)):
+            return quiet_nan
+        return product_sign | infinity
+    if z == infinity:
+        return c
+
+    def units(bits):
+        magnitude = bits & 0x7fff
+        exponent, fraction = divmod(magnitude, 1024)
+        # All finite binary16 values are multiples of 2**-24.
+        significand = (1024 + fraction) << (exponent - 1) if exponent else fraction
+        return -significand if bits & sign_bit else significand
+
+    exact = units(a) * units(b) + (units(c) << 24)
+    if exact == 0:
+        return product_sign & c
+    sign = sign_bit if exact < 0 else 0
+    # The exact result is in units of 2**-48. The minimum output spacing is 2**-24.
+    shift = max(24, abs(exact).bit_length() - 11)
+    quantum = 1 << shift
+    retained, discarded = divmod(abs(exact), quantum)
+    if 2 * discarded > quantum or (2 * discarded == quantum and retained & 1):
+        retained += 1
+    exponent = shift - 23
+    if retained == 2048:
+        retained = 1024
+        exponent += 1
+    if retained < 1024:
+        return sign | retained
+    if exponent >= 31:
+        return sign | infinity
+    return sign | (exponent << 10) | (retained - 1024)
+
+
+@pytest.mark.parametrize('intrinsic,binary', [('fma', False), ('fmuladd', True)])
+def test_half_fused_rounds_exact_product_sum_once(intrinsic, binary, tmp_path):
+    source = fma_ir(16).replace('@llvm.fma.', f'@llvm.{intrinsic}.')
+    boundary = (0, 0x8000, 0x7c00, 0xfc00, 0x7c01, 0x3c00, 0xbc00, 1)
+    rng = random.Random(627)
+    cases = list(product(boundary, repeat=3))
+    cases += [tuple(rng.getrandbits(16) for _ in range(3)) for _ in range(256)]
+    cases += [
+        (0x3c01, 0x3bfe, 0xbc00),  # Cancellation exposes the low product bits.
+        (0x7bff, 0x4000, 0xfbff),  # The exact product alone would overflow.
+        (0x3c01, 0x3e00, 1),      # A subnormal addend tips a halfway product.
+        (0x3c01, 0x3e00, 0x8001),
+        (1, 0x3800, 1),           # A subnormal halfway result rounds to even.
+        (0x8001, 0x3800, 0),      # A negative halfway result rounds to -0.
+        (0x7bff, 0x3c00, 0x4c00),  # The overflow midpoint rounds to infinity.
+    ]
+    with font(tmp_path, bitcode(source) if binary else source, optimize=binary) as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == [f'llvm.{intrinsic}.f16']
+        for args in cases:
+            assert machine.invoke(*args) == half_fma_reference(*args), tuple(map(hex, args))
+
+
+@pytest.mark.parametrize('intrinsic', ['fma', 'fmuladd'])
+def test_half_vector_fused_keeps_lane_poison_local(intrinsic, tmp_path):
+    source = f'''declare <3 x half> @llvm.{intrinsic}.v3f16(<3 x half>, <3 x half>, <3 x half>)
+    define i16 @compute(i16 %bits, i32 %lane) {{
+        %x = bitcast i16 %bits to half
+        %a = insertelement <3 x half> <half poison, half 0xH3C01, half 0xH3C01>, half %x, i32 0
+        %fused = call <3 x half> @llvm.{intrinsic}.v3f16(<3 x half> %a,
+            <3 x half> <half 0xH3BFE, half 0xH3E00, half 0xH3E00>,
+            <3 x half> <half 0xHBC00, half 0xH8001, half poison>)
+        %value = extractelement <3 x half> %fused, i32 %lane
+        %result = bitcast half %value to i16
+        ret i16 %result
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x3c01, 0) == 0x8010
+        assert machine.invoke(0x3c01, 1) == 0x3e01
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3c01, 2)
+
+
+@pytest.mark.parametrize('mode,added,negative', [
+    ('ieee', 2, 0x8200),
+    ('ieee,preserve-sign', 0, 0x8200),
+    ('preserve-sign,ieee', 0, 0x8000),
+    ('positive-zero,ieee', 0, 0),
+])
+def test_half_fused_uses_generic_denormal_modes(mode, added, negative, tmp_path):
+    attributes = f'"denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic,dynamic"'
+    with font(tmp_path, fma_ir(16, attributes)) as machine:
+        assert machine.invoke(1, 0x3800, 1) == added
+        assert machine.invoke(0x8400, 0x3800, 0) == negative
+
+
+def test_half_fused_preserves_numeric_origins_and_drops_nan_origins(tmp_path):
+    source = '''declare half @llvm.fma.f16(half, half, half)
+    define i32 @compute(i32 %value, i1 %invalid) {
+        %p = alloca i32
+        store i32 %value, ptr %p
+        %address = ptrtoint ptr %p to i64
+        %high = lshr i64 %address, 32
+        %id = trunc i64 %high to i16
+        %nan = or i16 %id, 31744
+        %bits = select i1 %invalid, i16 %nan, i16 %id
+        %input = bitcast i16 %bits to half
+        %fused = call half @llvm.fma.f16(half %input, half 0xH3C00, half 0xH0000)
+        %result = bitcast half %fused to i16
+        %low = and i16 %result, 511
+        %add_one = zext i1 %invalid to i16
+        %object = or i16 %low, %add_one
+        %wide = zext i16 %object to i64
+        %restored = shl i64 %wide, 32
+        %q = inttoptr i64 %restored to ptr
+        %r = load i32, ptr %q
+        ret i32 %r
+    }'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(42, 0) == 42
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(42, 1)
+
+
 def test_clang_fma_bitcode_reproduces_font(tmp_path):
     source = HERE / 'examples/clang-floating-fma.bc'
     bundled = HERE / 'fonts/clang_floating_fma.ttf'

@@ -306,7 +306,7 @@ def intrinsic_kind(name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
-    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_fma'
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_fma'
     if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)\.i32',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'constrained_powi'
@@ -1775,7 +1775,8 @@ class Lowering:
                                     raise LLVMError(f'strictfp {operation} is unsupported')
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 modes = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=kind in ('float_minmax','float_canonicalize'))
+                                    function,inst.type,operation,
+                                    allow_half=kind in ('float_minmax','float_fma','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -2730,7 +2731,8 @@ class Lowering:
         output_mode,input_mode = modes
         left,right,addend = (self.flush_float_subnormal(value,input_mode) for value in (left,right,addend))
         width = left.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         a_mag,b_mag,z_mag = (Value(value.value.bits[:-1]) for value in (left,right,addend))
         product_sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
         addend_sign = addend.value.bits[-1]
@@ -2804,7 +2806,7 @@ class Lowering:
         poison = c.OR(c.OR(left.poison,right.poison),addend.poison)
         origins = self.merge_origins(left.origins,right.origins,addend.origins)
         value = Scalar(Value(magnitude.bits+(sign,)),poison,origins=origins)
-        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 
