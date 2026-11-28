@@ -1596,7 +1596,8 @@ class Lowering:
                         self.check_floating_remainder(inst,operands,instruction_map)
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
-                    self.check_floating_arithmetic(inst,function,operation,allow_half=inst.opcode=='fadd')
+                    self.check_floating_arithmetic(
+                        inst,function,operation,allow_half=inst.opcode in ('fadd','fsub'))
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
@@ -2095,8 +2096,8 @@ class Lowering:
         return output_mode,input_mode
 
     def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False):
-        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=allow_strictfp,
-                                            allow_half=allow_half)
+        modes = self.floating_denormal_modes(
+            function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
