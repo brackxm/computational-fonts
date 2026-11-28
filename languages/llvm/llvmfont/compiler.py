@@ -2389,14 +2389,16 @@ class Lowering:
             if mask_bits & (1<<i): result = c.OR(result,test)
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
-    def check_float_class_type(self, typ, operation):
+    def check_float_class_type(self, typ, operation, *, allow_half=False):
         element = vector_elements(typ)[0] if typ.is_vector else typ
-        if str(element) not in ('float','double'):
-            raise LLVMError(f'{operation} requires scalar or fixed-vector binary32 or binary64')
+        formats = FLOAT_BIT_WIDTHS if allow_half else ('float','double')
+        if str(element) not in formats:
+            supported = 'binary16, binary32, or binary64' if allow_half else 'binary32 or binary64'
+            raise LLVMError(f'{operation} requires scalar or fixed-vector {supported}')
 
     def check_nofpclass_type(self, typ, attributes):
         if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
-            self.check_float_class_type(typ,'nofpclass')
+            self.check_float_class_type(typ,'nofpclass',allow_half=True)
 
     def poison_float_classes(self, data, mask):
         if not mask: return data
