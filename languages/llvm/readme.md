@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-432 executable fonts, paired manifests and benchmark results.
+435 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -230,7 +230,7 @@ tests and further backend work.
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
-| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, and precision casts with `fpexcept.ignore`. Binary32/binary64 also support comparisons, integer casts, extrema, exponent scaling, integer powers, and integral rounding. |
+| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, and integral rounding with `fpexcept.ignore`. Binary32/binary64 also support extrema, exponent scaling, and integer powers. |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and internal calls, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
@@ -908,14 +908,17 @@ The `constrained-directed-division.ll` demo compares three rounding modes for
 inexact normal and subnormal quotients, overflow, and division by zero.
 The `constrained-half-arithmetic.ll` demo returns all five binary16 results
 for the chosen operation, including exact remainder.
-Constrained `fcmp` and `fcmps` accept the
-fourteen ordered and unordered comparison predicates, and constrained
+Constrained `fcmp` and `fcmps` accept the fourteen ordered and unordered
+comparison predicates for scalar and fixed-vector binary16, binary32, and
+binary64 values. Binary16 uses the generic static input denormal mode. Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp`
 with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
 poison follow the supported arithmetic, comparison, and conversion rules.
 The `constrained-floating.ll` demo widens, adds, and compares in a single
-`strictfp` function. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
+`strictfp` function. The `constrained-half-comparisons.ll` demo compares a
+subnormal with zero under input flushing and tests a signaling NaN with an
+unordered predicate. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
 Constrained `fptrunc` supports the same format pairs and five static modes as
 `llvm.fptrunc.round`. The `half-directed-casts.ll` demo narrows a binary64
@@ -925,12 +928,14 @@ out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
 rounding modes. At the upper binary32 boundary, unsigned i128 values can round
 to the largest finite value or positive infinity, depending on the mode.
 These casts support scalars and fixed vectors. The integer conversions pair
-binary32 or binary64 with integer widths from i1 through i128. The
+binary16, binary32, or binary64 with integer widths from i1 through i128. The
 `constrained-casts.ll` demo rounds upward before converting to integers and
 interprets the same i32 input as signed and unsigned. [LLVM constrained casts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fptrunc-intrinsic)
 The `constrained-directed-integer-to-float.ll` demo compares signed and unsigned
 interpretations of the same i64 payload, including the binary32 midpoint at
 2²⁴ + 1.
+The `constrained-half-integer-casts.ll` demo shows all five rounding modes
+for signed and unsigned inputs at binary16 midpoints and overflow boundaries.
 
 Constrained `fma` and `fmuladd` support all five static rounding modes for
 scalar and fixed-vector binary16, binary32, and binary64. Both round once
@@ -966,16 +971,20 @@ each program. The constrained form requires `round.tonearest` and
 `floating-powi-runtime.ll` takes a runtime exponent. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
-`nearbyint` return scalar or fixed-vector binary32 and binary64 values.
-Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar binary32
-and binary64 inputs to signed i1–i128 results.
+`nearbyint` return scalar or fixed-vector binary16, binary32, and binary64
+values. Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar
+inputs in the same formats to signed i1–i128 results. The latter four return
+zero for invalid numeric conversions under `fpexcept.ignore` and propagate
+poison operands.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
 modes. In IEEE denormal mode, rounding toward positive or negative infinity
 can turn a subnormal input into `1` or `-1`. The
 `constrained-scaling-rounding.ll` demo selects a minimum, scales it by a
 power of two, and compares several rounding modes.
 The `constrained-math-rounding.ll` demo combines fused multiply-add and square
-root with three ways to round to an integer. [LLVM constrained math and rounding](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
+root with three ways to round to an integer. The
+`constrained-half-integral-rounding.ll` demo shows how the policies differ on
+halfway values, signed zero, and subnormals. [LLVM constrained math and rounding](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
 The ordinary forms of comparisons, min/max, rounding, numeric casts and
 arithmetic reject `strictfp`. Comparisons and floating-result rounding require
@@ -3545,7 +3554,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 432 fonts and manifests, writes
+The example builder validates outputs, rebuilds 435 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3659,7 +3668,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 432 bundled fonts also execute in the independent browser HarfBuzz build
+The 435 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

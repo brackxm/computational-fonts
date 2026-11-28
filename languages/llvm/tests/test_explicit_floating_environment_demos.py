@@ -33,6 +33,7 @@ from test_floating_integer import float_bits
     'half_frexp', 'half_ldexp', 'half_extrema_reductions',
     'constrained_half_arithmetic', 'constrained_half_square_root', 'constrained_half_fused',
     'half_nofpclass', 'half_arithmetic_flags', 'half_compare_cast_flags',
+    'constrained_half_comparisons', 'constrained_half_integer_casts', 'constrained_half_integral_rounding',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)

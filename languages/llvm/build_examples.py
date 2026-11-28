@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('constrained_half_comparisons','constrained-half-comparisons.ll','constrained_half_comparisons',
+     (32769,64513,0,15360),(1,0,0,1,0,0)),
+    ('constrained_half_integer_casts','constrained-half-integer-casts.ll','constrained_half_integer_casts',
+     (2049,50048,23550),(26624,26625,26625,26624,26624,26624,26625,26625,26624,26624,253,255)),
+    ('constrained_half_integral_rounding','constrained-half-integral-rounding.ll','constrained_half_integral_rounding',
+     (16640,),(16896,16384,16384,16896,16384,16384,16896,3,3,2,3)),
     ('half_vector_structure','half-vector-structure.ll','half_vector_structure',
      (64513,32768,1,31744,32298,13,2,3),
      (1,64513,32768,64513,32298,0,32298,0,32768,0,1,0,64513,0,1,0)),
@@ -543,7 +549,9 @@ def demo_options(source):
                   'half-nofpclass.ll','half-arithmetic-flags.ll','half-compare-cast-flags.ll',
                   'vp-half-arithmetic.ll','vp-half-square-root.ll','vp-half-fused.ll',
                   'vp-half-minmax.ll','vp-half-conversions.ll','vp-half-reductions.ll',
-                  'half-vector-structure.ll','half-vector-search.ll','half-matrix.ll'):
+                  'half-vector-structure.ll','half-vector-search.ll','half-matrix.ll',
+                  'constrained-half-comparisons.ll','constrained-half-integer-casts.ll',
+                  'constrained-half-integral-rounding.ll'):
         options['float_entry'] = True
     return options
 
