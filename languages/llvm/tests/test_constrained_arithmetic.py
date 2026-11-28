@@ -98,15 +98,15 @@ define i32 @compute(i1 %lane) strictfp {{
             machine.invoke(1)
 
 
-@pytest.mark.parametrize('options,error', [
-    ({'rounding': 'round.dynamic'}, 'requires round.tonearest'),
-    ({'rounding': 'round.upward'}, 'requires round.tonearest'),
-    ({'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
-    ({'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
-    ({'attributes': 'strictfp "denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
-    ({'attributes': 'strictfp "denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
-    ({'flags': 'fast '}, 'fast-math'),
+@pytest.mark.parametrize('operation,options,error', [
+    ('fadd', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
+    ('fdiv', {'rounding': 'round.upward'}, 'requires round.tonearest'),
+    ('fadd', {'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
+    ('fadd', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
+    ('fadd', {'attributes': 'strictfp "denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
+    ('fadd', {'attributes': 'strictfp "denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
+    ('fadd', {'flags': 'fast '}, 'fast-math'),
 ])
-def test_constrained_arithmetic_rejects_unsupported_semantics(options, error):
+def test_constrained_arithmetic_rejects_unsupported_semantics(operation, options, error):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(constrained_ir('fadd', 32, **options), optimize=True)
+        compile_ir(constrained_ir(operation, 32, **options), optimize=True)

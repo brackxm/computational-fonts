@@ -2095,8 +2095,9 @@ class Lowering:
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         if operation=='frem':
             self.check_floating_remainder(operands[1])
-        # LLVM verifies the rounding metadata. Remainder is exact in every mode.
-        if operation not in ('frem','sqrt') and str(operands[-3])!='!"round.tonearest"':
+        elif operation in ('fadd','fsub','fmul','sqrt'):
+            self.check_static_float_rounding(inst,operands[-3],f'constrained {operation}')
+        elif str(operands[-3])!='!"round.tonearest"':
             raise LLVMError('constrained arithmetic requires round.tonearest')
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained arithmetic requires fpexcept.ignore')
@@ -2104,7 +2105,6 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         if operation=='sqrt':
-            self.check_static_float_rounding(inst,operands[-3],'constrained sqrt')
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                 function,inst.type,'constrained square root',allow_strictfp=True)[1]
         else:
@@ -2442,16 +2442,23 @@ class Lowering:
         packed = Value(significand.bits[2:-1]+encoded_exponent.bits)
         return c.add_if(packed,c.const(1,packed.width),increment)
 
-    def floating_binary(self, op, left, right, modes):
+    def floating_overflow_magnitude(self, infinity, rounding, away, *, infinite_operand=0):
+        if rounding in ('tonearest','tonearestaway'):
+            return infinity
+        c = self.c
+        largest_finite = c.const(c.known(infinity)-1,infinity.width)
+        return c.mux(c.OR(away,infinite_operand),infinity,largest_finite)
+
+    def floating_binary(self, op, left, right, modes, *, rounding='tonearest'):
         if isinstance(left,tuple):
-            return tuple(self.floating_binary(op,a,b,modes) for a,b in zip(left,right))
+            return tuple(self.floating_binary(op,a,b,modes,rounding=rounding) for a,b in zip(left,right))
         if op=='fmul':
-            return self.floating_multiply(left,right,modes)
+            return self.floating_multiply(left,right,modes,rounding=rounding)
         if op=='fdiv':
             return self.floating_divide(left,right,modes)
-        return self.floating_add(left,right,modes,subtract=op=='fsub')
+        return self.floating_add(left,right,modes,subtract=op=='fsub',rounding=rounding)
 
-    def floating_add(self, left, right, modes, *, subtract):
+    def floating_add(self, left, right, modes, *, subtract, rounding='tonearest'):
         c = self.c
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
@@ -2481,7 +2488,11 @@ class Lowering:
         # alignment needs a sticky bit, cancellation can shift left at most once.
         aligned = self.shift_right_jam(small_sig,distance)
         total = c.add_subtract(large_sig,aligned,different_signs)
-        sign = c.AND(sign,c.OR(c.NOT(different_signs),c.nonzero(total)))
+        # Round-down changes the sign of exact cancellation, including mixed zeros.
+        if rounding=='downward':
+            sign = c.OR(sign,c.AND(different_signs,c.NOT(c.nonzero(total))))
+        else:
+            sign = c.AND(sign,c.OR(c.NOT(different_signs),c.nonzero(total)))
 
         carry = total.bits[-1]
         carried = Value((c.OR(total.bits[0],total.bits[1]),)+total.bits[2:])
@@ -2499,8 +2510,10 @@ class Lowering:
             significand = c.mux(shift,Value((0,)*step+bits[:-step]),significand)
             exponent = c.add_if(exponent,c.const(-step,exponent_width),shift)
 
-        sticky,round_bit,guard,odd = significand.bits[:4]
-        increment = c.AND(guard,c.OR(c.OR(round_bit,sticky),odd))
+        sticky,round_bit = significand.bits[:2]
+        retained = Value((c.OR(round_bit,sticky),)+significand.bits[2:])
+        away = self.floating_round_away(rounding,sign)
+        increment = self.floating_round_increment(retained,rounding,away)
         encoded_exponent = c.mux(significand.bits[-1],exponent,c.const(0,exponent_width))
         packed = Value(significand.bits[3:-1]+encoded_exponent.bits)
         rounded = c.add_if(packed,c.const(1,packed.width),increment)
@@ -2508,7 +2521,9 @@ class Lowering:
         infinity = Value((0,)*fraction_width+max_exponent.bits)
         a_inf,b_inf = c.eq(a_mag,infinity),c.eq(b_mag,infinity)
         overflow = c.eq(encoded_exponent,max_exponent)
-        magnitude = c.mux(c.OR(overflow,c.OR(a_inf,b_inf)),infinity,rounded)
+        infinite_operand = c.OR(a_inf,b_inf)
+        overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away,infinite_operand=infinite_operand)
+        magnitude = c.mux(c.OR(overflow,infinite_operand),overflow_magnitude,rounded)
         poison = c.OR(left.poison,right.poison)
         value = Scalar(Value(magnitude.bits+(sign,)),poison,
                        origins=self.merge_origins(left.origins,right.origins))
@@ -2534,7 +2549,7 @@ class Lowering:
         biased = c.add(combined,c.const(1-bias,exponent_bits))
         return normalized,c.add(biased,self.resize(distance,exponent_bits),True)
 
-    def floating_multiply(self, left, right, modes):
+    def floating_multiply(self, left, right, modes, *, rounding='tonearest'):
         c = self.c
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
@@ -2556,14 +2571,16 @@ class Lowering:
         lower = precision-1
         retained = Value((c.nonzero(Value(normalized.bits[:lower])),)+normalized.bits[lower:])
         significand = self.shift_right_jam(retained,extra_shift)
-        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal)
+        away = self.floating_round_away(rounding,sign)
+        rounded = self.round_float_significand(significand,exponent,exponent_width,subnormal,rounding=rounding,away=away)
 
         infinite_exponent = (1<<exponent_width)-1
         infinity = c.const(infinite_exponent<<fraction_width,width-1)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
         a_zero,b_zero = c.NOT(c.nonzero(a_mag)),c.NOT(c.nonzero(b_mag))
         a_inf,b_inf = c.eq(a_mag,infinity),c.eq(b_mag,infinity)
-        magnitude = c.mux(overflow,infinity,rounded)
+        overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away)
+        magnitude = c.mux(overflow,overflow_magnitude,rounded)
         magnitude = c.mux(c.OR(a_zero,b_zero),c.const(0,width-1),magnitude)
         magnitude = c.mux(c.OR(a_inf,b_inf),infinity,magnitude)
         poison = c.OR(left.poison,right.poison)
@@ -2827,11 +2844,8 @@ class Lowering:
             self.shift_right_jam(retained,shift),exponent,exponent_width,subnormal,rounding=rounding,away=away)
 
         infinite_exponent = (1<<exponent_width)-1
-        infinite_magnitude = infinite_exponent<<fraction_width
-        overflow_magnitude = c.const(infinite_magnitude,width-1)
-        if rounding in ('upward','downward','towardzero'):
-            largest_finite = c.const(infinite_magnitude-1,width-1)
-            overflow_magnitude = c.mux(away,overflow_magnitude,largest_finite)
+        infinity = c.const(infinite_exponent<<fraction_width,width-1)
+        overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
         result_magnitude = c.mux(overflow,overflow_magnitude,rounded)
         poison = c.OR(data.poison,scale.poison)
@@ -5441,7 +5455,8 @@ class Lowering:
                     elif operation=='frem':
                         result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
                     else:
-                        result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst])
+                        rounding = self.float_rounding_modes.get(inst,'tonearest')
+                        result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding)
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
                 elif kind=='constrained_fpext':
