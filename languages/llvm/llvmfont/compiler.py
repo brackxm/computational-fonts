@@ -352,6 +352,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign)\.v[1-9][0-9]*f16',name):
+        return 'vp_float'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
     if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
                      vp_float[1] in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
@@ -4022,7 +4024,7 @@ class Lowering:
     def check_vp_float(self, inst, definition, operands, function, parameters, instruction_map):
         op,*overloads = definition.name[8:].rsplit('.v',2)
         lanes,element = re.fullmatch(r'(\d+)([if]\d+)',overloads[-1]).groups()
-        floating = {'f32':'float','f64':'double'}
+        floating = {'f16':'half','f32':'float','f64':'double'}
         scalar_type = floating.get(element,element)
         data_type = f'<{lanes} x {scalar_type}>'
         mask_type = f'<{lanes} x i1>'
@@ -4074,7 +4076,7 @@ class Lowering:
             else:
                 self.check_floating_arithmetic(inst,function,operation)
         else:
-            self.floating_type(operands[1 if selection else 0].type,f'VP {op}')
+            self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16')
             if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
                                      operands[1].get_constant_value()>1023):
                 raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
