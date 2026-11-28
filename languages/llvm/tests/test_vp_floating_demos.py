@@ -14,6 +14,7 @@ from test_bits_hints import bitcode
 @pytest.mark.parametrize('demo', [
     'vp_floating_memory_structure', 'vp_floating_remainder', 'floating_masked_lanes',
     'vp_half_arithmetic', 'vp_half_square_root', 'vp_half_fused',
+    'vp_half_minmax', 'vp_half_conversions', 'vp_half_reductions',
 ])
 def test_vp_floating_example_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)

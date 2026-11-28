@@ -17,6 +17,14 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('vp_half_minmax','vp-half-minmax.ll','vp_half_minmax',
+     (32768,64513,0,16384,1,1,2),(32768,32256,0,32256,32768,16384,0,16384)),
+    ('vp_half_conversions','vp-half-conversions.ll','vp_half_conversions',
+     (4607184617823272961,9223372036854775808,1065357312,1199566848,17280,47616,2049,65535,1,1,2),
+     (15361,32768,15360,31744,1065361408,2147483648,4607182418800017408,9218868437227405312,
+      26624,48128,26624,31744,3,0,3,0)),
+    ('vp_half_reductions','vp-half-reductions.ll','vp_half_reductions',
+     (15360,4096,48128,1,1,2),(0,36864,48128,15360,48128,15360)),
     ('vp_half_arithmetic','vp-half-arithmetic.ll','vp_half_arithmetic',
      (18176,50688,16384,1,1,2,4),(15360,32768)),
     ('vp_half_square_root','vp-half-square-root.ll','vp_half_square_root',
@@ -525,7 +533,8 @@ def demo_options(source):
                   'half-frexp.ll','half-ldexp.ll','half-extrema-reductions.ll',
                   'constrained-half-arithmetic.ll','constrained-half-square-root.ll','constrained-half-fused.ll',
                   'half-nofpclass.ll','half-arithmetic-flags.ll','half-compare-cast-flags.ll',
-                  'vp-half-arithmetic.ll','vp-half-square-root.ll','vp-half-fused.ll'):
+                  'vp-half-arithmetic.ll','vp-half-square-root.ll','vp-half-fused.ll',
+                  'vp-half-minmax.ll','vp-half-conversions.ll','vp-half-reductions.ll'):
         options['float_entry'] = True
     return options
 

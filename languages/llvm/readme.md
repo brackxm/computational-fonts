@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-426 executable fonts, paired manifests and benchmark results.
+429 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -276,7 +276,7 @@ tests and further backend work.
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison and classification; binary32/binary64 min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -3210,11 +3210,11 @@ on the operation.
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
 | Floating-point arithmetic and signs | Binary16/binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
 | Floating-point remainder | Binary16/binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
-| Floating-point min/max | Binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
+| Floating-point min/max | Binary16/binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary16/binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
-| Floating-point casts | `fpext` and `fptrunc` between binary32 and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
+| Floating-point casts | `fpext` and `fptrunc` between binary16, binary32, and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
-| Floating-point reductions | Binary32/binary64 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
+| Floating-point reductions | Binary16/binary32/binary64 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
 | Selection | `select` and `merge` for integer, default-space pointer, and binary16/binary32/binary64 vectors |
 | Memory | `load`, `store`, `gather`, `scatter`, including typed pointer and binary16/binary32/binary64 payloads |
 
@@ -3289,7 +3289,10 @@ literal-divisor or direct-widening profile as ordinary `frem`. The
 return the numeric operand when exactly one operand is NaN. Minimum operations
 choose negative zero and maximum operations choose positive zero when the two
 operands are opposite signed zeros. All four apply static input and output
-denormal modes. `vp.sqrt` rounds to nearest with ties to even, preserves signed
+denormal modes. The `vp-half-minmax.ll` demo contrasts the results for opposite
+signed zeros and a numeric operand paired with a signaling NaN.
+
+`vp.sqrt` rounds to nearest with ties to even, preserves signed
 zero and applies the static input denormal mode. Binary16 VP arithmetic, fused
 multiply-add and square root use the generic denormal mode.
 The `vp-floating-extrema-sqrt.ll` demo selects among the four extrema operations
@@ -3304,8 +3307,10 @@ denormal modes. `vp.reduce.fmin` and `vp.reduce.fmax` prefer numbers over NaNs.
 zero below positive zero. All four extrema reductions apply input denormal
 handling before comparing and output denormal handling once at the end. If no
 lane contributes, all six return the original scalar start bit pattern.
-The `vp-floating-reductions.ll` demo returns all six results using the same
-starting value, mask, and explicit length.
+The `vp-floating-reductions.ll` and `vp-half-reductions.ll` demos return all six
+results using the same starting value, mask, and explicit length. The binary16
+demo shows how lane order affects rounding and how an empty reduction preserves
+a signaling NaN or subnormal start bit for bit.
 
 `llvm.vp.fcmp` supports the fourteen predicates accepted by LLVM 20.1 and uses
 the calling function's static input denormal mode. Binary16 uses the generic mode,
@@ -3319,11 +3324,13 @@ predicate results with ordinary LLVM comparisons and classification under the
 same mask and length.
 
 `vp.fpext` and `vp.fptrunc` use the source type's static input denormal mode
-and the destination type's static output mode. Integer-to-float casts round
-to nearest with ties to even. Float-to-integer casts truncate toward zero
-and produce lane-local poison for NaNs, infinities and values that cannot fit
-after truncation. The `vp-floating-conversions.ll` demo exercises all six casts
-and selects zero for disabled lanes before returning the result bit patterns.
+and the destination type's static output mode. Binary64 to binary16 narrowing
+rounds directly to binary16. Integer-to-float casts round to nearest with ties
+to even. Float-to-integer casts truncate toward zero and produce lane-local
+poison for NaNs, infinities and values that cannot fit after truncation.
+The `vp-floating-conversions.ll` and `vp-half-conversions.ll` demos exercise
+all six casts and return zero for disabled lanes. The binary16 demo includes
+narrowing from both wider formats near a binary16 midpoint.
 
 `llvm.vp.ptrtoint.vNiW.vNp0` and `llvm.vp.inttoptr.vNp0.vNiW` support integer
 widths i1–i128 with `--pointer-model virtual`. They use the same 64-bit truncation,
@@ -3529,7 +3536,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 426 fonts and manifests, writes
+The example builder validates outputs, rebuilds 429 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3643,7 +3650,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 426 bundled fonts also execute in the independent browser HarfBuzz build
+The 429 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
