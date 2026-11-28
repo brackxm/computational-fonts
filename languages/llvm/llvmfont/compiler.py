@@ -365,9 +365,10 @@ def intrinsic_kind(name):
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(16|32|64)',name)
     if vp_float:
         op,width = vp_float.groups()
-        if op in FLOAT_MATH_OPS or op in FLOAT_FUSED or op in ('fabs','fcmp','is.fpclass','sqrt','copysign','select','merge'):
+        if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or
+                op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge')):
             return 'vp_float'
-        if width!='16' and (op in VP_FLOAT_MINMAX or op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS):
+        if width!='16' and op.startswith('reduce.') and op[7:] in VP_FLOAT_REDUCTIONS:
             return 'vp_float'
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:32|64)|i[1-9][0-9]*)',name)

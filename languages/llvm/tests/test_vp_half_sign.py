@@ -117,17 +117,12 @@ define i32 @compute(i32 %data, i1 %forged, i1 %enable) {
             machine.invoke(109, 1, 1)
 
 
-@pytest.mark.parametrize(('op', 'flags', 'error'), [
-    ('minimum', '', 'unsupported intrinsic'),
-    ('copysign', 'nnan ', 'fast-math'),
-])
-def test_vp_half_binary_operation_rejections(op, flags, error):
-    intrinsic = f'llvm.vp.{op}.v2f16'
-    source = f'''declare <2 x half> @{intrinsic}(<2 x half>, <2 x half>, <2 x i1>, i32)
-define void @compute() {{
-  %result = call {flags}<2 x half> @{intrinsic}(<2 x half> zeroinitializer, <2 x half> zeroinitializer,
-      <2 x i1> zeroinitializer, i32 0)
+def test_vp_half_copysign_rejects_fast_math():
+    source = '''declare <2 x half> @llvm.vp.copysign.v2f16(<2 x half>, <2 x half>, <2 x i1>, i32)
+define void @compute() {
+  %result = call nnan <2 x half> @llvm.vp.copysign.v2f16(<2 x half> zeroinitializer,
+      <2 x half> zeroinitializer, <2 x i1> zeroinitializer, i32 0)
   ret void
-}}'''
-    with pytest.raises(LLVMError, match=error):
+}'''
+    with pytest.raises(LLVMError, match='fast-math'):
         compile_ir(source, optimize=True)
