@@ -260,9 +260,10 @@ FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|nin
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
-                                     'constrained_fpext','constrained_cast','constrained_round',
+                                     'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
                                      'constrained_integer_round','constrained_minmax','constrained_ldexp',
                                      'constrained_powi'))
+FLOAT_NARROW_OVERLOADS = r'(v[1-9][0-9]*|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -283,18 +284,25 @@ def vp_memory_parts(name):
     return parts[4 if strided else 2],parts[5 if strided else 3],strided
 
 
+def overloaded_type(overload):
+    lanes,element = re.fullmatch(r'(?:v([1-9][0-9]*))?([if][0-9]+)',overload).groups()
+    element = {'f16':'half','f32':'float','f64':'double'}.get(element,element)
+    return f'<{lanes} x {element}>' if lanes else element
+
+
 def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'constrained_compare'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)f64\.\1f32',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
         return 'constrained_fpext'
-    if (re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.(v[1-9][0-9]*|)f32\.\1f64',name) or
-            re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name) or
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
+        return 'constrained_fptrunc'
+    if (re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name) or
             re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_bits'
-    if re.fullmatch(r'llvm\.fptrunc\.round\.(v[1-9][0-9]*|)f32\.\1f64',name):
+    if re.fullmatch(r'llvm\.fptrunc\.round\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
@@ -1696,7 +1704,7 @@ class Lowering:
                         if kind in ('constrained_round','constrained_integer_round'):
                             self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
-                        if kind=='constrained_cast':
+                        if kind in ('constrained_cast','constrained_fptrunc'):
                             self.check_constrained_cast(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_minmax','constrained_ldexp'):
@@ -2221,12 +2229,9 @@ class Lowering:
 
     def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind):
         compare = kind=='constrained_compare'
-        overload = definition.name.rsplit('.',1)[1]
-        shape = overload[:-3]
-        source_element = 'float' if overload.endswith('f32') else 'double'
-        result_element = 'i1' if compare else 'double'
-        source = f'<{shape[1:]} x {source_element}>' if shape else source_element
-        target = f'<{shape[1:]} x {result_element}>' if shape else result_element
+        _,target_suffix,source_suffix = definition.name.rsplit('.',2)
+        if compare: target_suffix = source_suffix[:-3]+'i1'
+        source,target = overloaded_type(source_suffix),overloaded_type(target_suffix)
         expected = (source,source,'metadata','metadata') if compare else (source,'metadata')
         signature = definition.global_value_type
         if (str(inst.type)!=target or signature.is_function_vararg or
@@ -2246,18 +2251,17 @@ class Lowering:
             self.fcmp_modes[inst] = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True)[1]
         else:
-            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
+            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 
     def check_fptrunc_round(self, inst, definition, operands, parameters, function):
-        shape = definition.name.rsplit('.',2)[1][:-3]
-        source = f'<{shape[1:]} x double>' if shape else 'double'
-        target = f'<{shape[1:]} x float>' if shape else 'float'
+        _,target_suffix,source_suffix = definition.name.rsplit('.',2)
+        source,target = overloaded_type(source_suffix),overloaded_type(target_suffix)
         expected = source,'metadata'
         typ = definition.global_value_type
         if (str(inst.type)!=target or str(typ.get_function_return())!=target or
                 typ.is_function_vararg or tuple(map(str,typ.get_function_parameters()))!=expected or
                 tuple(str(x.type) for x in operands[:-1])!=expected):
-            raise LLVMError('fptrunc.round requires its standard binary64-to-binary32 signature')
+            raise LLVMError('fptrunc.round requires its standard precision conversion signature')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on fptrunc.round')
@@ -2266,7 +2270,7 @@ class Lowering:
         rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
         if not rounding:
             raise LLVMError('fptrunc.round requires a static IEEE rounding mode')
-        self.check_float_precision_cast(inst,operands[0].type,function)
+        self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
         self.fptrunc_round_modes[inst] = rounding[1]
 
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind):
@@ -2312,12 +2316,6 @@ class Lowering:
 
     def check_constrained_cast(self, inst, definition, operands, parameters, function):
         _,op,target,source = definition.name.rsplit('.',3)
-
-        def overloaded_type(overload):
-            lanes,element = re.fullmatch(r'(?:v([1-9][0-9]*))?([if][0-9]+)',overload).groups()
-            element = {'f32':'float','f64':'double'}.get(element,element)
-            return f'<{lanes} x {element}>' if lanes else element
-
         target,source = overloaded_type(target),overloaded_type(source)
         rounding_required = op in ('fptrunc','sitofp','uitofp')
         expected = (source,'metadata','metadata') if rounding_required else (source,'metadata')
@@ -2335,7 +2333,7 @@ class Lowering:
             rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
             if not rounding:
                 raise LLVMError('constrained fptrunc requires a static IEEE rounding mode')
-            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True)
+            self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
             self.fptrunc_round_modes[inst] = rounding[1]
         else:
             if rounding_required:
@@ -5640,12 +5638,11 @@ class Lowering:
                 elif kind in ('float_round','constrained_round'):
                     policy,input_mode = self.float_rounding[inst]
                     result = self.floating_round(policy,args[0],input_mode)
-                elif kind=='float_fptrunc_round':
+                elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
+                    element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
-                                                   rounding=self.fptrunc_round_modes[inst])
-                elif kind=='float_half_conversion':
-                    result = self.floating_convert(args[0],self.float_conversion_modes[inst],
-                                                   result_width=bit_width(inst.type))
+                                                   result_width=bit_width(element),
+                                                   rounding=self.fptrunc_round_modes.get(inst,'tonearest'))
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     policy,input_mode = self.float_rounding[inst]
@@ -5693,16 +5690,10 @@ class Lowering:
                         result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding)
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
-                elif kind=='constrained_fpext':
-                    result = self.floating_convert(args[0],self.float_conversion_modes[inst])
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
-                    if operation=='fptrunc':
-                        result = self.floating_convert(args[0],self.float_conversion_modes[inst],
-                                                       rounding=self.fptrunc_round_modes[inst])
-                    else:
-                        rounding = self.float_rounding_modes.get(inst,'tonearest')
-                        result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding)
+                    rounding = self.float_rounding_modes.get(inst,'tonearest')
+                    result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,
