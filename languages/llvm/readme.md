@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64, and Linux AArch64 |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64, Linux AArch64, and Linux RV64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1359,7 +1359,7 @@ zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
 external variadic calls and platform `va_list` layouts outside Linux x86-64
-System V, Windows x64, and Linux AArch64, calling conventions
+System V, Windows x64, Linux AArch64, and Linux RV64 LP64/LP64F/LP64D, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
@@ -1989,6 +1989,19 @@ alignment applies to stack placement. The hidden `sret` address uses x8 and
 leaves the argument registers available. The areas count toward
 `max_memory_bytes`. Clang IR that aligns a wide stack argument through
 `llvm.ptrmask` uses `--pointer-model virtual`. [Arm AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
+
+Little-endian Linux RV64 uses a pointer cursor through the remaining integer
+register save slots and the incoming stack. The compiler reads Clang's
+`target-abi` module flag for LP64, LP64F or LP64D. In its absence, the callee's
+`+f` and `+d` target features select the floating-point register width.
+The layout accounts for named floating-point parameters, hidden return
+pointers, aligned two-register arguments, and stack spills. Supported arguments
+include scalar values and Clang's `[2 x i64]` aggregate carrier. Larger
+aggregates can use pointers or caller-owned `byval` copies. The backing area
+and copies count toward `max_memory_bytes`. IR that uses `llvm.ptrmask` or
+pointer-to-integer casts to align or inspect the cursor requires
+`--pointer-model virtual`.
+[RISC-V ELF psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/)
 
 The compiler lowers variadic modules directly from verified IR and records
 `variadic-calls` when it skips optional optimization.

@@ -284,6 +284,8 @@ WIN64_VA_SLOT_SIZE = 8
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
 AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
 AAPCS64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
+RISCV64_VA_REGISTER_BYTES = 64
+RISCV64_ABI_FLOAT_WIDTHS = {'lp64':0,'lp64f':32,'lp64d':64}
 
 
 def vp_memory_parts(name):
@@ -616,6 +618,15 @@ class Lowering:
                 self.va_list_abi = 'win64'
         elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'aapcs64'
+        self.riscv64_abi = None
+        if triple[0]=='riscv64' and 'linux' in triple and not any('ilp32' in part for part in triple):
+            self.va_list_abi = 'riscv64'
+            flags = re.search(r'^!llvm\.module\.flags = !\{([^}]*)\}$',module_text,re.M)
+            for slot in re.findall(r'!(\d+)',flags[1] if flags else ''):
+                node = self.metadata_nodes.get(slot,())
+                if len(node)==3 and node[1]=='!"target-abi"':
+                    self.riscv64_abi = node[2].removeprefix('!"').removesuffix('"')
+                    break
         self.abi_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
@@ -718,7 +729,9 @@ class Lowering:
         self.lowered = 0
         self.validated = set()
         self.type_modules = []
-        layout = module.data_layout or 'e-p:64:64-i64:64-n8:16:32:64'
+        default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi=='riscv64'
+                          else 'e-p:64:64-i64:64-n8:16:32:64')
+        layout = module.data_layout or default_layout
         if not layout.startswith('e') or re.search(r'(?:^|-)p(?:0)?:(?!64:)', layout):
             raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
         if re.search(r'(?:^|-)(?:ni:|A[1-9]|G[1-9]|P[1-9])', layout):
@@ -1067,6 +1080,8 @@ class Lowering:
             raise LLVMError('va_list storage requires a default-space pointer')
         if self.va_list_abi is None:
             raise LLVMError('target-specific va_list layouts are unsupported')
+        if self.va_list_abi=='riscv64' and self.riscv64_abi is not None and self.riscv64_abi not in RISCV64_ABI_FLOAT_WIDTHS:
+            raise LLVMError(f'unsupported Linux RISC-V variadic ABI: {self.riscv64_abi}')
         self.variadic_ir_used = True
 
     def abi_type(self, attribute):
@@ -1681,6 +1696,7 @@ class Lowering:
                     if self.va_list_abi=='sysv': self.sysv_argument_class(inst.type)
                     elif self.va_list_abi=='win64': self.win64_argument_layout(inst.type)
                     elif self.va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
+                    elif self.va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -1721,7 +1737,7 @@ class Lowering:
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
-                            if abi and (self.va_list_abi!='sysv' or abi[0]!='byval'):
+                            if abi and (self.va_list_abi not in ('sysv','riscv64') or abi[0]!='byval'):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -5908,14 +5924,14 @@ class Lowering:
             offset += size
         return area
 
-    def win64_va_list_intrinsic(self, name, args, active):
+    def pointer_va_list_intrinsic(self, name, args, active):
         if name=='llvm.va_end.p0': return ()
         pointer_type = self.typed_source('ptr')
         if name=='llvm.va_start.p0':
             cursor = self.variadic_frames[self.variadic_frame_stack[-1]]
         else:
-            cursor = self.memory_access(args[1],pointer_type,active,alignment=WIN64_VA_SLOT_SIZE)
-        return self.memory_access(args[0],pointer_type,active,cursor,alignment=WIN64_VA_SLOT_SIZE)
+            cursor = self.memory_access(args[1],pointer_type,active,alignment=8)
+        return self.memory_access(args[0],pointer_type,active,cursor,alignment=8)
 
     def win64_va_arg(self, pointer, typ, active):
         c = self.c
@@ -6026,9 +6042,84 @@ class Lowering:
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result
 
+    def riscv64_argument_layout(self, typ):
+        spelling = str(typ)
+        if spelling not in ('ptr','[2 x i64]') and spelling not in FLOAT_BIT_WIDTHS and not re.fullmatch(r'i[0-9]+',spelling):
+            raise LLVMError(f'unsupported Linux RISC-V variadic ABI argument type: {typ}')
+        size = (self.store_size(typ)+7)&-8
+        alignment = min(16,max(8,self.layout.get_abi_alignment(typ)))
+        return size,alignment
+
+    def riscv64_return_slots(self, typ):
+        if str(typ)=='void': return 0
+        if typ.is_struct or typ.is_array:
+            return sum(self.riscv64_return_slots(element) for element in aggregate_elements(typ))
+        if typ.is_vector:
+            raise LLVMError('Linux RISC-V variadic calls require ABI-lowered vector results')
+        return (self.store_size(typ)+7)//8
+
+    def riscv64_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        """Lay out the integer register save slots immediately below the incoming stack."""
+        c = self.c
+        result,fixed_types,convention,_,_ = self.function_signature(function)
+        if convention!='ccc':
+            raise LLVMError('Linux RISC-V variadic calls require the C calling convention')
+        if self.riscv64_abi is not None:
+            flen = RISCV64_ABI_FLOAT_WIDTHS[self.riscv64_abi]
+        else:
+            features = re.search(r'"target-features"="([^"]*)"',self.function_attributes.get(function,''))
+            enabled = set(features[1].split(',')) if features else set()
+            flen = 64 if '+d' in enabled else 32 if '+f' in enabled else 0
+        fp_used = 0
+        # LLVM lowers raw non-vector results with more than two register
+        # pieces through an implicit result pointer in a0.
+        cursor = 8 if self.riscv64_return_slots(result)>2 else 0
+        for typ in fixed_types:
+            if fp_used<8 and 0<FLOAT_BIT_WIDTHS.get(str(typ),0)<=flen:
+                fp_used += 1
+                continue
+            size,alignment = self.riscv64_argument_layout(typ)
+            if cursor>=RISCV64_VA_REGISTER_BYTES:
+                cursor = (cursor+alignment-1)&-alignment
+            # Named two-slot arguments may straddle the last GPR and stack.
+            cursor += size
+
+        initial = cursor
+        # Keep the source stack's sixteen-byte alignment without reserving
+        # any slots occupied by named arguments before the list.
+        base = initial&-16
+        stores = []
+        count = len(fixed_types)
+        for typ,value,parameter in zip(variadic_types,args[count:],parameters[count:]):
+            size,alignment = self.riscv64_argument_layout(typ)
+            if abi := abi_attribute(parameter):
+                value = self.byval_copy(value,self.abi_type(abi),active,self.frames[-2])
+            # Even register pairs and aligned stack arguments use the same
+            # offsets because the register save area ends at a stack boundary.
+            cursor = (cursor+alignment-1)&-alignment
+            stores.append((cursor-base,typ,value))
+            cursor += size
+        area = self.allocate_bytes(max(1,cursor-base),active)
+        owned.append(c.known(area.object))
+        for offset,typ,value in stores:
+            self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+        return Pointer(area.object,c.const(initial-base,64))
+
+    def riscv64_va_arg(self, pointer, typ, active):
+        c = self.c
+        pointer_type = self.typed_source('ptr')
+        cursor = self.memory_access(pointer,pointer_type,active,alignment=8)
+        size,alignment = self.riscv64_argument_layout(typ)
+        offset = c.bitwise('and',c.add(cursor.offset,c.const(alignment-1,64)),c.const(-alignment,64))
+        argument = Pointer(cursor.object,offset,cursor.poison,cursor.origins)
+        result = self.memory_access(argument,typ,active,alignment=alignment)
+        advanced = Pointer(cursor.object,c.add(offset,c.const(size,64)),cursor.poison,cursor.origins)
+        self.memory_access(pointer,pointer_type,active,advanced,alignment=8)
+        return result
+
     def va_list_intrinsic(self, name, args, active):
         if self.va_list_abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
-        if self.va_list_abi=='win64': return self.win64_va_list_intrinsic(name,args,active)
+        if self.va_list_abi in ('win64','riscv64'): return self.pointer_va_list_intrinsic(name,args,active)
         if self.va_list_abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
@@ -6056,6 +6147,7 @@ class Lowering:
         if self.va_list_abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
         if self.va_list_abi=='win64': return self.win64_va_arg(pointer,typ,active)
         if self.va_list_abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
+        if self.va_list_abi=='riscv64': return self.riscv64_va_arg(pointer,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6377,6 +6469,15 @@ class Lowering:
         return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value),
                       origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
 
+    def byval_copy(self, pointer, typ, active, caller_frame):
+        size = self.layout.get_abi_size(typ)
+        copied = self.allocate_bytes(size)
+        # The hidden byval object belongs to the caller and outlives the callee.
+        caller_frame.append(self.c.known(copied.object))
+        self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[
+            copied,pointer,Scalar(self.c.const(size,64)),Scalar(self.c.const(0,1))],active)
+        return copied
+
     def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ()), variadic_types=()):
         active = self.live(active)
         c = self.c
@@ -6398,13 +6499,7 @@ class Lowering:
             if attribute:
                 typ = self.abi_type(attribute)
                 if attribute[0]=='byval' and copy_byval:
-                    copied = self.allocate_bytes(self.layout.get_abi_size(typ))
-                    # LLVM's hidden byval object belongs to the caller. Keep it
-                    # alive after this callee returns, until that caller exits.
-                    self.frames[-1].append(c.known(copied.object))
-                    self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[
-                        copied,arg,Scalar(c.const(self.layout.get_abi_size(typ),64)),Scalar(c.const(0,1))],active)
-                    arg = copied
+                    arg = self.byval_copy(arg,typ,active,self.frames[-1])
                 elif attribute[0]=='sret': self.sret_contract(arg,typ,attributes,active)
             caller = call_parameters[i] if i<len(call_parameters) else ''
             env[parameter] = self.call_argument(arg,attributes,active,float_attributes=caller)
@@ -6424,6 +6519,9 @@ class Lowering:
                         function,args,variadic_types,call_parameters,active,owned)
                 elif self.va_list_abi=='aapcs64':
                     self.variadic_frames[variadic_frame] = self.aapcs64_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
+                elif self.va_list_abi=='riscv64':
+                    self.variadic_frames[variadic_frame] = self.riscv64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
                 else:
                     self.variadic_frames[variadic_frame] = self.win64_argument_area(
