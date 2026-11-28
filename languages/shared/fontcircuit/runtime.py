@@ -8,7 +8,9 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import re
+import struct
 import time
 from pathlib import Path
 from fontTools.ttLib import TTFont
@@ -26,6 +28,12 @@ class Feature(ctypes.Structure):
 shape_full=hb.bind('hb_shape_full',hb.I,[hb.P,hb.P,hb.P,hb.U,hb.P])
 set_direction=hb.bind('hb_buffer_set_direction',None,[hb.P,hb.I])
 version_string=hb.bind('hb_version_string',ctypes.c_char_p,[])
+
+_FLOAT_FORMATS = {
+    'half': (struct.Struct('>e'), 11),
+    'float': (struct.Struct('>f'), 24),
+    'double': (struct.Struct('>d'), 53),
+}
 
 
 def register_layout(manifest):
@@ -69,6 +77,61 @@ def register_layout(manifest):
         if not isinstance(name,str) or not re.fullmatch(r'(trap|limit)\.[a-z_]+',name):invalid()
         if type(wire) is not int or wire not in wires:invalid()
     return names
+
+
+def _floating_registers(manifest, field, index_name, carriers):
+    def invalid():
+        raise ValueError(f'Invalid floating entry ABI annotations in {field}')
+
+    abi = manifest.get('entry_abi', {})
+    if not isinstance(abi, dict):
+        invalid()
+    entries = abi.get(field, [])
+    if not isinstance(entries, list):
+        invalid()
+
+    registers = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            invalid()
+        index, kind = entry.get(index_name), entry.get('type')
+        if (type(index) is not int or not 0 <= index < len(carriers) or index in registers or
+                not isinstance(kind, str) or kind not in _FLOAT_FORMATS):
+            invalid()
+        packer, _ = _FLOAT_FORMATS[kind]
+        if carriers[index] != f'i{packer.size*8}':
+            invalid()
+        if index_name == 'argument':
+            if not isinstance(entry.get('name'), str):
+                invalid()
+        else:
+            path = entry.get('path')
+            if not isinstance(path, list) or any(type(part) is not int or part < 0 for part in path):
+                invalid()
+        registers[index] = kind
+    return registers
+
+
+def _floating_bits(value, kind):
+    if type(value) not in (float, int):
+        raise TypeError('floating parameters require Python float or int values')
+    packer, precision = _FLOAT_FORMATS[kind]
+    if type(value) is int:
+        # Round exact integers before converting to binary64 to avoid a
+        # double-rounding error at a binary16 or binary32 midpoint.
+        magnitude = abs(value)
+        discarded = magnitude.bit_length() - precision
+        if discarded > 0:
+            rounded, remainder = divmod(magnitude, 1 << discarded)
+            halfway = 1 << (discarded - 1)
+            if remainder > halfway or (remainder == halfway and rounded & 1):
+                rounded += 1
+            value = (-rounded if value < 0 else rounded) << discarded
+    try:
+        packed = packer.pack(float(value))
+    except OverflowError:
+        packed = packer.pack(-math.inf if value < 0 else math.inf)
+    return int.from_bytes(packed, 'big')
 
 
 class TokenShaper:
@@ -159,6 +222,35 @@ class NativeFont:
     def invoke(self,*args):
         result=self.decode(self.shaper.shape(self.encode(args)))
         return result[0] if len(result)==1 else result
+
+    @property
+    def float_parameters(self):
+        """Map floating argument register indices to their LLVM types."""
+        return _floating_registers(self.manifest, 'float_parameters', 'argument', self.manifest['parameter_types'])
+
+    @property
+    def float_results(self):
+        """Map floating result register indices to their LLVM types."""
+        return _floating_registers(self.manifest, 'float_results', 'result', self.manifest['result_types'])
+
+    def invoke_typed(self, *args):
+        """Invoke with Python numbers for annotated floating registers."""
+        if len(args) != len(self.manifest['parameter_types']):
+            raise ValueError('wrong argument count')
+        parameters, results = self.float_parameters, self.float_results
+        raw = self.invoke(*(_floating_bits(value, parameters[i]) if i in parameters else value
+                            for i, value in enumerate(args)))
+
+        def typed(index, bits):
+            if index not in results:
+                return bits
+            packer, _ = _FLOAT_FORMATS[results[index]]
+            return packer.unpack(bits.to_bytes(packer.size, 'big'))[0]
+
+        if isinstance(raw, tuple):
+            return tuple(typed(index, bits) for index, bits in enumerate(raw))
+        return typed(0, raw)
+
     def close(self):self.shaper.close()
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
