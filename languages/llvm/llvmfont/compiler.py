@@ -615,10 +615,11 @@ class Lowering:
         if module.triple in ('','unknown-unknown-unknown'):
             self.va_list_abi = 'portable'
         elif triple[0]=='x86_64':
-            if 'linux' in triple and not any('x32' in part for part in triple):
-                self.va_list_abi = 'sysv'
-            elif 'windows' in triple:
+            if 'windows' in triple:
                 self.va_list_abi = 'win64'
+            elif not any('x32' in part for part in triple) and any(
+                    re.fullmatch(r'linux|(?:darwin|macosx?|freebsd)[\d.]*',part) for part in triple[1:]):
+                self.va_list_abi = 'sysv'
         elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'aapcs64'
         elif triple[0] in ('arm64','aarch64') and 'windows' in triple:
@@ -5832,7 +5833,10 @@ class Lowering:
                 return self.sysv_argument_class(vector_elements(typ)[0])
             size = self.store_size(typ)
             if size in (8,16): return 'sse',16,size
-        raise LLVMError(f'unsupported Linux x86-64 variadic ABI argument type: {typ}')
+            # LLVM 20 places legal 256- and 512-bit vectors on the stack of
+            # variadic functions, even when they are named parameters.
+            if size in (32,64): return 'stack',size,size
+        raise LLVMError(f'unsupported x86-64 System V variadic ABI argument type: {typ}')
 
     def sysv_argument_area(self, function, args, variadic_types, parameters, active, owned):
         """Lay out the unnamed arguments in the two SysV va_list backing areas."""
@@ -5855,7 +5859,7 @@ class Lowering:
                 on_stack = True
             else:
                 bank,slot,alignment = self.sysv_argument_class(typ)
-                on_stack = offsets[bank]+slot>limits[bank]
+                on_stack = bank=='stack' or offsets[bank]+slot>limits[bank]
             if on_stack:
                 offset = (stack_size+alignment-1)&-alignment
                 size = self.layout.get_abi_size(typ)
@@ -5897,19 +5901,23 @@ class Lowering:
         storage_type = self.typed_source(SYSV_VA_LIST_TYPE)
         gp,sse,overflow,registers = self.memory_access(pointer,storage_type,active,alignment=8)
         bank,slot,alignment = self.sysv_argument_class(typ)
+        stack_offset = c.bitwise('and',c.add(overflow.offset,c.const(alignment-1,64)),c.const(-alignment,64))
+        stack_arg = Pointer(overflow.object,stack_offset,overflow.poison,overflow.origins)
+        size = (self.layout.get_abi_size(typ)+7)&-8
+        next_offset = c.add(stack_offset,c.const(size,64))
+        next_stack = Pointer(overflow.object,next_offset,overflow.poison,overflow.origins)
+        if bank=='stack':
+            result = self.memory_access(stack_arg,typ,active,alignment=alignment)
+            self.memory_access(pointer,storage_type,active,(gp,sse,next_stack,registers),alignment=8)
+            return result
         cursor,limit = (gp,SYSV_GP_LIMIT) if bank=='gp' else (sse,SYSV_SSE_LIMIT)
         self.flag('trap.undefined_behavior',cursor.poison,active)
         in_registers = c.NOT(c.lt(c.const(limit-slot,32),cursor.value))
         reg_offset = c.add(registers.offset,self.resize(cursor.value,64))
-        stack_offset = c.add(overflow.offset,c.const(alignment-1,64))
-        stack_offset = c.bitwise('and',stack_offset,c.const(-alignment,64))
         register_arg = Pointer(registers.object,reg_offset,registers.poison,registers.origins)
-        stack_arg = Pointer(overflow.object,stack_offset,overflow.poison,overflow.origins)
         result = self.memory_access(self.mux(in_registers,register_arg,stack_arg),typ,active)
         advanced = Scalar(c.add_if(cursor.value,c.const(slot,32),in_registers),cursor.poison)
-        size = (self.layout.get_abi_size(typ)+7)&-8
-        next_offset = c.add(stack_offset,c.const(size,64))
-        overflow = self.mux(in_registers,overflow,Pointer(overflow.object,next_offset,overflow.poison,overflow.origins))
+        overflow = self.mux(in_registers,overflow,next_stack)
         fields = (advanced,sse,overflow,registers) if bank=='gp' else (gp,advanced,overflow,registers)
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result

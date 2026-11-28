@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64 and ARM64, Linux AArch64, Linux RV64, and Apple arm64 |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1358,8 +1358,9 @@ fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque 
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
-external variadic calls and platform `va_list` layouts outside Linux x86-64
-System V, Windows x64 and ARM64, Linux AArch64, Linux RV64 LP64/LP64F/LP64D, and Apple arm64, calling conventions
+external variadic calls and platform `va_list` layouts outside x86-64 System V
+on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
+LP64/LP64F/LP64D, and Apple arm64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
@@ -1959,17 +1960,22 @@ reading after `va_end` or frame return, and requesting a mismatched type
 report `undefined_behavior`. Argument poison and pointer provenance follow
 the ordinary value rules. [LLVM variable argument handling](https://releases.llvm.org/20.1.0/docs/LangRef.html#variable-argument-handling-intrinsics)
 
-Modules with a Linux x86-64 System V triple use the ABI's four-field
+Linux, macOS, and FreeBSD x86-64 System V modules use the ABI's four-field
 `va_list`. The compiler materializes the general-purpose and SSE register save
 slots and the overflow stack area. It accounts for named arguments in both
 banks and aligns spilled arguments before laying them out. Supported
 arguments include the compiler's scalar types, 8- and 16-byte vectors, and
-ABI-lowered aggregates passed as register pieces or with `byval`. Clang's
-ordinary loads and stores can read and advance this list, and
+ABI-lowered aggregates passed as register pieces or with `byval`. Direct
+256- and 512-bit vectors in AVX and AVX-512 IR use 32- and 64-byte stack
+alignment. LLVM 20 also places named direct wide vectors on the stack at calls
+to variadic functions. Clang's `byval` form uses the call's explicit alignment,
+which can be sixteen bytes on macOS without AVX. Clang's ordinary loads and
+stores can read and advance this list, and
 `llvm.va_copy` copies its cursors and backing pointers. The backing areas
 count toward `max_memory_bytes`. Clang IR using `llvm.ptrmask` to align a
 wide stack argument requires `--pointer-model virtual`.
 [System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex)
+[Apple x86-64 ABI](https://developer.apple.com/documentation/xcode/writing-64-bit-intel-code-for-apple-platforms)
 
 Windows x64 modules use a pointer cursor over consecutive eight-byte slots
 for the default C calling convention. Clang's lowered integer, floating,
