@@ -287,7 +287,7 @@ ret i64 %r}'''
     'define float @compute(){ret float 1.0}',
     'define i32 @compute(float %x){%r=bitcast float %x to i32\nret i32 %r}',
     'define {float} @compute(){ret {float} {float 1.0}}',
-    'define i64 @compute(){%f=frem double 1.0,3.0\n%r=bitcast double %f to i64\nret i64 %r}',
+    'define i64 @compute(i64 %bits){%x=bitcast i64 %bits to double\n%f=frem double 1.0,%x\n%r=bitcast double %f to i64\nret i64 %r}',
     'define i1 @compute(){%r=fcmp oeq half poison,undef\nret i1 %r}',
     'define i16 @compute(){%r=bitcast bfloat 1.0 to i16\nret i16 %r}',
     'declare <2 x half> @llvm.fabs.v2f16(<2 x half>)\ndefine i32 @compute(){%v=call <2 x half> @llvm.fabs.v2f16(<2 x half> zeroinitializer)\n%r=bitcast <2 x half> %v to i32\nret i32 %r}',

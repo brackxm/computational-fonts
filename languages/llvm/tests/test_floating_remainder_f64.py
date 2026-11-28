@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Exact binary64 remainder with power-of-two and special literal divisors."""
+"""Exact binary64 remainder with literal divisors or widened binary32 operands."""
 
 import math
 import random
@@ -9,7 +9,7 @@ import struct
 import pytest
 
 from test_bits_hints import bitcode
-from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
+from test_llvm import LLVMError, Limits, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 
 
 INFINITY = 0x7ff0000000000000
@@ -41,6 +41,8 @@ def scalar_ir(divisor, attributes=''):
 @pytest.mark.parametrize('divisor', [
     0, SIGN, 1, 8, 0x0008000000000000, 0x0010000000000000,
     0x3f60000000000000, 0x4000000000000000, 0xc000000000000000, 0x7fe0000000000000,
+    3, 0x000c000000000000, 0x3fe8000000000000, 0xc008000000000000, 0x40affa0000000000,
+    0x7fe8000000000000, 0x7feffffffffffffd,
     INFINITY, SIGN | INFINITY, INFINITY | 1, NAN,
 ])
 def test_binary64_remainder_across_exponents_and_ieee_classes(divisor):
@@ -74,7 +76,7 @@ def test_binary64_remainder_shapes_a_fixed_vector(constrained, tmp_path):
     typ = '<3 x double>'
     bits = '<3 x i64>'
     name = '@llvm.experimental.constrained.frem.v3f64'
-    rhs = '<double -2.0, double 0x0000000000000008, double 0x7FF0000000000000>'
+    rhs = '<double -3.0, double 0x0000000000000003, double 0x7FF0000000000000>'
     declaration = f'declare {typ} {name}({typ}, {typ}, metadata, metadata)' if constrained else ''
     operation = (f'call {typ} {name}({typ} %a, {typ} {rhs}, metadata !"round.dynamic", '
                  'metadata !"fpexcept.ignore") strictfp' if constrained else f'frem {typ} %a, {rhs}')
@@ -87,8 +89,9 @@ def test_binary64_remainder_shapes_a_fixed_vector(constrained, tmp_path):
         ret {bits} %result
     }}'''
     with font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(0xc01d000000000000, SIGN | 11, SIGN | 1) == (0xbff4000000000000, SIGN | 3, SIGN | 1)
-        assert machine.invoke(0xc010000000000000, 0x7fefffffffffffff, INFINITY) == (SIGN, 0, NAN)
+        divisors = (0xc008000000000000, 3, INFINITY)
+        for args in ((0xc01d000000000000, SIGN | 11, SIGN | 1), (0xc010000000000000, 0x7fefffffffffffff, INFINITY)):
+            assert machine.invoke(*args) == tuple(reference(value, divisor) for value, divisor in zip(args,divisors))
         if constrained:
             assert machine.manifest['floating_bit_intrinsics'] == [name[1:]]
 
@@ -132,10 +135,85 @@ def test_binary64_remainder_propagates_poison_in_a_selected_vector_lane(tmp_path
             machine.invoke(1)
 
 
-@pytest.mark.parametrize('divisor', ['%b', '3.0', '0x0000000000000003'])
-def test_binary64_remainder_rejects_unsupported_divisors(divisor):
-    with pytest.raises(LLVMError, match='binary64 remainder requires literal power-of-two or special divisors'):
-        compile_ir(scalar_ir(divisor))
+def widened_ir(variant, attributes='', flags=''):
+    single,wide = ('<1 x float>','<1 x double>') if variant=='vp' else ('float','double')
+    prefix = 'llvm.experimental.constrained'
+    declarations, controls = '', ''
+    if variant=='constrained':
+        declarations = f'''declare double @{prefix}.fpext.f64.f32(float, metadata)
+        declare double @{prefix}.frem.f64(double, double, metadata, metadata)'''
+        attributes = f'strictfp {attributes}'
+        convert = lambda x: f'call double @{prefix}.fpext.f64.f32(float %{x}, metadata !"fpexcept.ignore") strictfp'
+        operation = (f'call double @{prefix}.frem.f64(double %ax, double %bx, '
+                     'metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp')
+    else:
+        convert = lambda x: f'fpext {single} %{x} to {wide}'
+        if variant=='vp':
+            controls = ', i1 %enabled, i32 %evl'
+            declarations = f'declare {wide} @llvm.vp.frem.v1f64({wide}, {wide}, <1 x i1>, i32)'
+            operation = f'call {wide} @llvm.vp.frem.v1f64({wide} %ax, {wide} %bx, <1 x i1> %mask, i32 %evl)'
+        else:
+            operation = f'frem {flags}{wide} %ax, %bx'
+    mask = '%mask = bitcast i1 %enabled to <1 x i1>' if variant=='vp' else ''
+    return f'''{declarations}
+    define i64 @compute(i32 %x, i32 %y{controls}) {attributes} {{
+        %a = bitcast i32 %x to {single}
+        %b = bitcast i32 %y to {single}
+        %ax = {convert('a')}
+        %bx = {convert('b')}
+        {mask}
+        %out = {operation}
+        %bits = bitcast {wide} %out to i64
+        ret i64 %bits
+    }}'''
+
+
+def widened_bits(bits):
+    value = struct.unpack('>f',bits.to_bytes(4,'big'))[0]
+    return int.from_bytes(struct.pack('>d',value),'big')
+
+
+@pytest.mark.parametrize('variant',['ordinary','constrained','vp'])
+def test_runtime_binary64_remainder_with_widened_operands(variant):
+    attributes = '"denormal-fp-math"="positive-zero" "denormal-fp-math-f32"="ieee"'
+    source = widened_ir(variant,attributes)
+    program = compile_ir(bitcode(source) if variant!='ordinary' else source)
+    args = (1,1) if variant=='vp' else ()
+    rng = random.Random(432371)
+    cases = [(0,0),(0x80000007,3),(0x80000006,3),(0x7f800000,3),
+             (0x7fc00000,3),(0x80000000,0x7f800000),(0x7f7fffff,1)]
+    cases += [(rng.getrandbits(32),rng.getrandbits(32)) for _ in range(32)]
+    for a,b in cases:
+        assert evaluate(program,(a,b,*args)) == ((reference(widened_bits(a),widened_bits(b)),),set())
+    if variant=='vp':
+        assert evaluate(program,(0x40e80000,0x40400000,0,1))[1] == {'trap.poison_result'}
+        assert evaluate(program,(0x40e80000,0x40400000,1,0))[1] == {'trap.poison_result'}
+
+
+def test_widened_remainder_uses_extension_denormals_and_arithmetic_poison():
+    program = compile_ir(widened_ir('ordinary','"denormal-fp-math-f32"="preserve-sign"'))
+    assert evaluate(program,(0x80000007,3)) == ((NAN,),set())
+    flagged = compile_ir(widened_ir('ordinary',flags='nnan '))
+    assert evaluate(flagged,(0x7fc00000,3))[1] == {'trap.poison_result'}
+
+
+def test_binary64_remainder_requires_both_operands_widened_for_runtime_divisor():
+    source = '''define i64 @compute(i64 %x, i32 %y) {
+        %a = bitcast i64 %x to double
+        %b = bitcast i32 %y to float
+        %bx = fpext float %b to double
+        %out = frem double %a, %bx
+        %bits = bitcast double %out to i64
+        ret i64 %bits
+    }'''
+    for unsupported in (scalar_ir('%b'),source):
+        with pytest.raises(LLVMError, match='binary64 remainder requires literal divisors or two binary32 extensions'):
+            compile_ir(unsupported)
+
+
+def test_literal_binary64_remainder_is_subject_to_gate_budget():
+    with pytest.raises(ResourceLimit, match='max_gates=64'):
+        compile_ir(scalar_ir('3.0'),limits=Limits(max_gates=64))
 
 
 def test_ordinary_binary64_remainder_preserves_the_strictfp_guard():

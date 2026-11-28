@@ -133,5 +133,5 @@ def test_constrained_math_rejects_unsupported_semantics(operation, options, erro
 
 def test_constrained_remainder_rejects_dynamic_binary64_divisors():
     source, _ = constrained_ir('frem', 64)
-    with pytest.raises(LLVMError, match='binary64 remainder requires literal power-of-two or special divisors'):
+    with pytest.raises(LLVMError, match='binary64 remainder requires literal divisors or two binary32 extensions'):
         compile_ir(source)

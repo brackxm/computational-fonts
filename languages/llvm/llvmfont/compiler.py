@@ -632,6 +632,7 @@ class Lowering:
         self.float_rounding_modes = {}
         self.float_arithmetic_modes = {}
         self.powi_runtime_exponents = {}
+        self.remainders_from_binary32 = set()
         self.invariant_intrinsics = set()
         self.invariant_regions = set()
         self.invariant_ends = set()
@@ -1570,7 +1571,7 @@ class Lowering:
                     self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
                     if inst.opcode=='frem':
-                        self.check_floating_remainder(operands[1])
+                        self.check_floating_remainder(inst,operands,instruction_map)
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation)
@@ -1671,7 +1672,7 @@ class Lowering:
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
                         if kind=='constrained_arithmetic':
-                            self.check_constrained_arithmetic(inst,definition,operands,function,parameters)
+                            self.check_constrained_arithmetic(inst,definition,operands,function,parameters,instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_compare','constrained_fpext'):
                             self.check_constrained_compare_extend(inst,definition,operands,function,parameters,kind)
@@ -1895,7 +1896,7 @@ class Lowering:
                             self.check_vp(inst,callee_name,operands)
                             self.vp_intrinsics.add(callee_name)
                         if kind=='vp_float':
-                            self.check_vp_float(inst,definition,operands,function,parameters)
+                            self.check_vp_float(inst,definition,operands,function,parameters,instruction_map)
                             self.vp_intrinsics.add(callee_name)
                         if kind=='vp_structure':
                             self.check_vp_structure(inst,definition,operands,parameters)
@@ -2075,23 +2076,26 @@ class Lowering:
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
 
-    def check_floating_remainder(self, divisor):
+    def is_binary32_extension(self, inst):
+        if inst is None or inst.opcode not in ('fpext','call'): return False
+        operands = list(inst.operands)
+        if inst.opcode=='call' and (operands[-1].value_kind.name!='function' or
+                                   intrinsic_kind(operands[-1].name)!='constrained_fpext'):
+            return False
+        source = operands[0].type
+        element = vector_elements(source)[0] if source.is_vector else source
+        return str(element)=='float'
+
+    def check_floating_remainder(self, inst, operands, instruction_map):
+        divisor = operands[1]
         if self.floating_type(divisor.type,'floating remainder')=='float':
             return
-        error = 'binary64 remainder requires literal power-of-two or special divisors'
+        if all(self.is_binary32_extension(instruction_map.get(operand)) for operand in operands[:2]):
+            self.remainders_from_binary32.add(inst)
+            return
         if divisor.value_kind.name not in ('constant_fp','constant_vector','constant_data_vector',
                                            'constant_aggregate_zero','poison_value','undef_value'):
-            raise LLVMError(error)
-        data = self.operand(divisor,{})
-        lanes = data if isinstance(data,tuple) else (data,)
-        for lane in lanes:
-            magnitude = self.c.known(Value(lane.value.bits[:-1]))
-            if magnitude is None:
-                raise LLVMError(error)
-            fraction = magnitude & ((1<<52)-1)
-            if 0<magnitude<0x7ff0000000000000 and fraction:
-                if magnitude>>52 or fraction & (fraction-1):
-                    raise LLVMError(error)
+            raise LLVMError('binary64 remainder requires literal divisors or two binary32 extensions')
 
     def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
         overload = definition.name.split('.')[-1 if constrained else -2]
@@ -2124,7 +2128,7 @@ class Lowering:
             raise LLVMError('strictfp powi is unsupported')
         self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained)
 
-    def check_constrained_arithmetic(self, inst, definition, operands, function, parameters):
+    def check_constrained_arithmetic(self, inst, definition, operands, function, parameters, instruction_map):
         operation,overload = definition.name.split('.')[3:]
         arity = 3 if operation in FLOAT_FUSED else 1 if operation=='sqrt' else 2
         scalar_float = 'float' if overload.endswith('f32') else 'double'
@@ -2137,7 +2141,7 @@ class Lowering:
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         if operation=='frem':
-            self.check_floating_remainder(operands[1])
+            self.check_floating_remainder(inst,operands,instruction_map)
         else:
             self.check_static_float_rounding(inst,operands[-3],f'constrained {operation}')
         if str(operands[-2])!='!"fpexcept.ignore"':
@@ -2830,7 +2834,15 @@ class Lowering:
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 
-    def floating_remainder(self, left, right, modes):
+    def floating_remainder(self, left, right, modes, *, widened_binary32=False):
+        if widened_binary32:
+            # The exact remainder of two binary32 values also fits binary32.
+            # Binary32 subnormals are normal in the actual binary64 operation,
+            # so the internal conversions and remainder preserve them in IEEE mode.
+            ieee = ('ieee','ieee')
+            operands = [self.floating_convert(value,ieee,result_width=32) for value in (left,right)]
+            remainder = self.floating_remainder(*operands,ieee)
+            return self.floating_convert(remainder,ieee,result_width=64)
         if isinstance(left,tuple):
             return tuple(self.floating_remainder(a,b,modes) for a,b in zip(left,right))
         c = self.c
@@ -2891,17 +2903,59 @@ class Lowering:
         if divisor!=infinity:
             a_significand,a_exponent = self.floating_significand(a_mag,52)
             encoded_exponent = divisor>>52
-            # These are the divisor's exponent plus the bias and fraction
-            # width. Only significand bits strictly below this cutoff remain.
-            cutoff = encoded_exponent+52 if encoded_exponent else divisor.bit_length()
-            effective_exponent = self.resize(a_exponent,12)
-            retained = Value(tuple(c.AND(bit,c.lt(effective_exponent,c.const(max(0,cutoff-i),12)))
-                                   for i,bit in enumerate(a_significand.bits)))
+            divisor_significand = (divisor & ((1<<52)-1)) | (int(encoded_exponent!=0)<<52)
+            trailing_zeros = (divisor_significand & -divisor_significand).bit_length()-1
+            odd_divisor = divisor_significand>>trailing_zeros
+            unit = (encoded_exponent or 1)+trailing_zeros
+            if odd_divisor==1:
+                # Only dividend bits strictly below the divisor's unit remain.
+                effective_exponent = self.resize(a_exponent,12)
+                retained = Value(tuple(c.AND(bit,c.lt(effective_exponent,c.const(max(0,unit-i),12)))
+                                       for i,bit in enumerate(a_significand.bits)))
+            else:
+                retained,a_exponent = self.reduce_literal_float_divisor(a_significand,a_exponent,odd_divisor,unit)
             packed = self.pack_floating_remainder(retained,a_exponent,left.value.bits[-1])
             remainder = Scalar(packed,poison,origins=self.merge_origins(left.origins,right.origins))
             result = self.mux(c.lt(a_mag,b_mag),result,remainder)
         result = self.mux(c.lt(a_mag,c.const(infinity,63)),result,nan)
         return self.flush_float_subnormal(result,output_mode)
+
+    def reduce_literal_float_divisor(self, significand, exponent, odd_divisor, unit):
+        c = self.c
+        # The divisor is odd_divisor * 2**unit in the same biased units as
+        # the dividend significand. When the dividend unit is smaller, its
+        # low bits are already below the divisor and bypass the reduction.
+        exponent_wide = self.resize(exponent,12)
+        divisor_unit = c.const(unit,12)
+        smaller_unit = c.lt(exponent_wide,divisor_unit)
+        zero = c.const(0,12)
+        shift = c.mux(smaller_unit,c.add(divisor_unit,exponent_wide,True),zero)
+        modulus_width = odd_divisor.bit_length()
+        # A dividend smaller than the divisor bypasses this result. In all
+        # other finite cases shift is at most the divisor's trailing zeros.
+        shift_width = (significand.width-modulus_width).bit_length()
+        shift = self.resize(shift,shift_width)
+        high = self.shift('shr_u',significand,shift)
+        low = c.bitwise('xor',significand,self.shift('shl',high,shift))
+
+        modulus = c.const(odd_divisor,modulus_width)
+        residue = c.unsigned_remainder(high,modulus)
+        scale = c.mux(smaller_unit,zero,c.add(exponent_wide,divisor_unit,True))
+        # Multiply the bounded residue by 2**scale modulo the literal odd
+        # divisor. Each live exponent bit uses a precomputed constant factor.
+        max_finite_exponent = (1<<exponent.width)-2
+        scale_width = max(0,max_finite_exponent-unit).bit_length()
+        for i,bit in enumerate(scale.bits[:scale_width]):
+            factor = pow(2,1<<i,odd_divisor)
+            if factor==1 or bit==0: continue
+            product_width = 2*modulus_width
+            product = c.mul(self.resize(residue,product_width),c.const(factor,product_width))
+            residue = c.mux(bit,c.unsigned_remainder(product,modulus),residue)
+
+        reduced = self.shift('shl',self.resize(residue,significand.width),shift)
+        remainder = c.bitwise('or',low,reduced)
+        remainder_exponent = self.resize(c.mux(smaller_unit,exponent_wide,divisor_unit),exponent.width)
+        return remainder,remainder_exponent
 
     def floating_ldexp(self, data, scale, modes, *, quiet_nan=False, rounding='tonearest'):
         if isinstance(data,tuple):
@@ -3945,7 +3999,7 @@ class Lowering:
         if op=='bswap' and integer_width(vector_elements(inst.type)[0])%16:
             raise LLVMError('VP bswap requires element widths divisible by 16')
 
-    def check_vp_float(self, inst, definition, operands, function, parameters):
+    def check_vp_float(self, inst, definition, operands, function, parameters, instruction_map):
         op,*overloads = definition.name[8:].rsplit('.v',2)
         lanes,element = re.fullmatch(r'(\d+)([if]\d+)',overloads[-1]).groups()
         floating = {'f32':'float','f64':'double'}
@@ -3978,7 +4032,7 @@ class Lowering:
                 tuple(str(operand.type) for operand in operands[:-1])!=expected):
             raise LLVMError('VP floating intrinsics require matching data, mask and result shapes')
         if op=='frem':
-            self.check_floating_remainder(operands[1])
+            self.check_floating_remainder(inst,operands,instruction_map)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
@@ -4005,7 +4059,7 @@ class Lowering:
                                      operands[1].get_constant_value()>1023):
                 raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
 
-    def vector_predication(self, name, args, active, *, modes=('ieee','ieee')):
+    def vector_predication(self, name, args, active, *, modes=('ieee','ieee'), widened_binary32=False):
         """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
         c = self.c
         op,*shapes = name[8:].rsplit('.v',2)
@@ -4081,7 +4135,7 @@ class Lowering:
             elif op in VP_FLOAT_MINMAX:
                 value = self.floating_minmax(op,values,modes)
             elif op=='frem':
-                value = self.floating_remainder(*values,modes)
+                value = self.floating_remainder(*values,modes,widened_binary32=widened_binary32)
             elif op in FLOAT_BINARY:
                 value = self.floating_binary(op,*values,modes)
             elif op=='icmp':
@@ -5557,7 +5611,8 @@ class Lowering:
                         result = self.floating_fma(*args,self.float_arithmetic_modes[inst],
                                                    rounding=self.float_rounding_modes[inst])
                     elif operation=='frem':
-                        result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
+                        result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
+                                                         widened_binary32=inst in self.remainders_from_binary32)
                     else:
                         rounding = self.float_rounding_modes.get(inst,'tonearest')
                         result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding)
@@ -5575,7 +5630,8 @@ class Lowering:
                         result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
-                    result = self.vector_predication(definition.name,args,active,modes=modes)
+                    result = self.vector_predication(definition.name,args,active,modes=modes,
+                                                     widened_binary32=inst in self.remainders_from_binary32)
                 elif kind=='vp_structure':
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 else:
@@ -5619,7 +5675,8 @@ class Lowering:
                 result = (tuple(self.floating_sign(lane,negate=True) for lane in data) if isinstance(data,tuple)
                           else self.floating_sign(data,negate=True))
             elif op=='frem':
-                result = self.floating_remainder(*args,self.float_arithmetic_modes[inst])
+                result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
+                                                 widened_binary32=inst in self.remainders_from_binary32)
             else:
                 result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
             return self.poison_float_classes(result,mask)

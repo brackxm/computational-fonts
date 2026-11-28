@@ -112,7 +112,7 @@ def test_vp_remainder_applies_static_denormal_modes(attributes, expected):
 
 
 @pytest.mark.parametrize('options,error', [
-    ({'width': 64}, 'binary64 remainder requires literal power-of-two or special divisors'),
+    ({'width': 64}, 'binary64 remainder requires literal divisors or two binary32 extensions'),
     ({'attributes': 'strictfp'}, 'strictfp VP frem'),
     ({'call_attributes': 'strictfp'}, 'strictfp VP frem'),
     ({'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
