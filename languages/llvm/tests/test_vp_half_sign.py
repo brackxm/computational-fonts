@@ -118,7 +118,7 @@ define i32 @compute(i32 %data, i1 %forged, i1 %enable) {
 
 
 @pytest.mark.parametrize(('op', 'flags', 'error'), [
-    ('fadd', '', 'unsupported intrinsic'),
+    ('minimum', '', 'unsupported intrinsic'),
     ('copysign', 'nnan ', 'fast-math'),
 ])
 def test_vp_half_binary_operation_rejections(op, flags, error):

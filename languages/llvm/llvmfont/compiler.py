@@ -362,7 +362,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign|fcmp|is\.fpclass|select|merge|sqrt)\.v[1-9][0-9]*f16',name):
+    if re.fullmatch(r'llvm\.vp\.(?:fneg|fabs|copysign|fcmp|is\.fpclass|select|merge|sqrt|fadd|fsub|fmul|fdiv|frem)'
+                    r'\.v[1-9][0-9]*f16',name):
         return 'vp_float'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:32|64)',name)
     if vp_float and (vp_float[1] in VP_FLOAT_BINARY or vp_float[1] in FLOAT_FUSED or
@@ -4090,7 +4091,7 @@ class Lowering:
                 tuple(str(operand.type) for operand in operands[:-1])!=expected):
             raise LLVMError('VP floating intrinsics require matching data, mask and result shapes')
         if op=='frem':
-            self.check_floating_remainder(inst,operands,instruction_map)
+            self.check_floating_remainder(inst,operands,instruction_map,allow_half=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
@@ -4111,7 +4112,7 @@ class Lowering:
             elif op in INT_FLOAT_CASTS:
                 self.check_integer_float_cast(op,operands[0].type,inst.type,function)
             else:
-                self.check_floating_arithmetic(inst,function,operation)
+                self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16')
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16')
             if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
