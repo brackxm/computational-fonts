@@ -20,6 +20,7 @@ from test_floating_integer import float_bits
     'fp16_roundtrip', 'constrained_directed_math', 'floating_remainder_power_of_two',
     'constrained_directed_arithmetic', 'floating_contracts', 'clang_half_ir',
     'constrained_directed_division', 'constrained_directed_fused', 'constrained_directed_integer_to_float',
+    'floating_powi_runtime', 'floating_remainder_three',
 ])
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)

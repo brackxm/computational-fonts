@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('floating_powi_runtime','floating-powi-runtime.ll','floating_powi_runtime',(1069547520,3),1079508992),
+    ('floating_remainder_three','floating-remainder-three.ll','floating_remainder_three',
+     (4623930179914301440,),4610560118520545280),
     ('constrained_directed_division','constrained-directed-division.ll','constrained_directed_division',
      (1065353216,1077936128),(1051372202,1051372203,1051372203)),
     ('constrained_directed_fused','constrained-directed-fused.ll','constrained_directed_fused',

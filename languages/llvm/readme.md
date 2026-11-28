@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-391 executable fonts, paired manifests and benchmark results.
+393 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -194,10 +194,10 @@ tests and further backend work.
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary32/binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
 | Floating arithmetic | Scalar and fixed-vector binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma` and `llvm.fmuladd` with ties-to-even rounding |
-| Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar compile-time signed i32 exponent |
+| Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar signed i32 literal or an exponent directly extended from a narrower integer |
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with literal power-of-two or special divisors, including VP and constrained forms |
+| Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with a literal divisor or with both operands directly widened from binary32, including VP and constrained forms |
 | Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, and `fpext`/`fptrunc` between `half` and `float` or `double` |
@@ -714,11 +714,17 @@ See the [LLVM remainder rules](https://releases.llvm.org/20.1.0/docs/LangRef.htm
 The fully dynamic Clang example fits the default limits with 14,273 live
 gates, 42,951 glyphs, and a 3,442,224-byte font.
 
-Binary64 remainder supports literal power-of-two divisors of either sign,
-including subnormal powers, plus zeros, infinities, NaNs, and poison. It masks
-the significand bits that contribute to an exact multiple of the divisor. The
-`floating-remainder-power-of-two.ll` demo returns the remainder after division
-by negative one-half. The same divisor profile applies to constrained and
+Binary64 remainder supports literal divisors subject to the usual circuit
+and font limits. For a power-of-two divisor it masks the significand bits
+that contribute to an exact multiple of the divisor. For another finite
+divisor it factors out its power of two and reduces modulo the remaining
+odd integer. `floating-remainder-power-of-two.ll` uses negative one-half,
+and `floating-remainder-three.ll` uses negative three.
+
+Binary64 remainder also accepts runtime divisors when both operands come
+directly from binary32-to-binary64 `fpext`. Such a remainder is exactly
+representable in binary32, so the compiler computes it in that format and
+widens the result. The same profiles apply to constrained and
 vector-predicated binary64 remainder.
 
 `llvm.sqrt` computes scalar and fixed-vector square roots in binary32 and
@@ -882,12 +888,15 @@ a signaling-NaN operand, including when the other operand is numeric.
 Constrained `ldexp` quiets signaling NaNs while
 preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
 
-`llvm.powi` and `llvm.experimental.constrained.powi` raise a scalar or fixed
-vector of binary32 or binary64 values to a single compile-time signed i32
-exponent. The circuit uses exponentiation by squaring and takes the reciprocal
-after multiplication for negative exponents. The constrained form requires
-`round.tonearest` and `fpexcept.ignore`. The `floating-powi.ll` demo cubes a
-binary32 input. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
+`llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or fixed-vector
+binary32 or binary64 values to a shared scalar i32 exponent. The exponent can
+be a literal or the result of a direct `zext` or `sext` from a narrower integer.
+For example, `zext i2` covers 0 through 3 and `sext i2` covers −2 through 1.
+The circuit uses exponentiation by squaring and takes the reciprocal after
+multiplication for negative exponents. The gate and glyph budgets apply to
+each program. The constrained form requires `round.tonearest` and
+`fpexcept.ignore`. `floating-powi.ll` cubes a binary32 input and
+`floating-powi-runtime.ll` takes a runtime exponent. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 `nearbyint` return scalar or fixed-vector binary32 and binary64 values.
@@ -3098,7 +3107,7 @@ on the operation.
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
 | Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
-| Floating-point remainder | Binary32 `frem` and binary64 `frem` with literal power-of-two or special divisors |
+| Floating-point remainder | Binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` between binary32 and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
@@ -3163,8 +3172,8 @@ including static denormal modes and dividend sign on a zero remainder. The
 circuit and font limits determine how many dynamic lanes can fit. One fully
 dynamic lane fits the default limits. Two lanes with independent dynamic
 dividends and divisors exceed the OpenType glyph limit even with the
-construction budget raised. Binary64 lanes with supported literal divisors
-use the smaller significand masking circuit. The
+construction budget raised. Binary64 lanes use the same literal-divisor or
+direct-widening profile as ordinary `frem`. The
 `vp-floating-remainder.ll` demo fits two lanes using constant divisors.
 
 `vp.minimum` and `vp.maximum` propagate NaNs. `vp.minnum` and `vp.maxnum`
@@ -3403,7 +3412,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 391 fonts and manifests, writes
+The example builder validates outputs, rebuilds 393 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3517,7 +3526,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 391 bundled fonts also execute in the independent browser HarfBuzz build
+The 393 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
@@ -3541,6 +3550,18 @@ construction ceiling before floating-point packing. The wide shifted divider
 reached 226 of 2,045 remainder steps after its initial prefix. The modular
 squaring approach reached 22,836 gates after processing the first of six
 high exponent bits and exceeded the ceiling on the next squaring step.
+A radix-4 binary64 prototype reached 41 of 1,023 remainder steps at the
+same ceiling, even with the maximum exponent gap known and before floating-point
+packing. Literal divisors with long odd significands can also exhaust the
+construction budget. The `1.1` case reached that limit.
+
+The capacity extensions fit these scalar examples at the default limits.
+
+| Example | Construction gates | Emitted glyphs |
+| --- | ---: | ---: |
+| Binary64 remainder by `−3.0` | 2,277 | 6,621 |
+| Binary64 remainder of two runtime values widened from binary32 | 17,141 | 50,487 |
+| Binary32 `powi` with a runtime exponent from 0 through 3 | 5,073 | 15,366 |
 
 Indirect calls now use closed target sets and predicated dispatch; dynamically linked
 targets, non-ODR weak aliases and richer ABI variants remain outside the supported subset.
