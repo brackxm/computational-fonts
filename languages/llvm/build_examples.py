@@ -17,6 +17,12 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('constrained_half_arithmetic','constrained-half-arithmetic.ll','constrained_half_arithmetic',
+     (15360,4096,0),(15360,15361,15361,15360,15360)),
+    ('constrained_half_square_root','constrained-half-square-root.ll','constrained_half_square_root',
+     (16384,),(15784,15784,15785,15784,15784)),
+    ('constrained_half_fused','constrained-half-fused.ll','constrained_half_fused',
+     (15360,15360,4096,0),(15360,15361,15361,15360,15360)),
     ('half_frexp','half-frexp.ll','half_frexp',(50816,),(47744,3)),
     ('half_ldexp','half-ldexp.ll','half_ldexp',(1024,4294967295),512),
     ('half_extrema_reductions','half-extrema-reductions.ll','half_extrema_reductions',
@@ -506,7 +512,8 @@ def demo_options(source):
                   'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll',
                   'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll',
                   'clang-half-arithmetic.ll','half-division-remainder.ll','half-square-root.ll','half-fused.ll',
-                  'half-frexp.ll','half-ldexp.ll','half-extrema-reductions.ll'):
+                  'half-frexp.ll','half-ldexp.ll','half-extrema-reductions.ll',
+                  'constrained-half-arithmetic.ll','constrained-half-square-root.ll','constrained-half-fused.ll'):
         options['float_entry'] = True
     return options
 
