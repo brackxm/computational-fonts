@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Constrained floating-point rounding through integer entry registers."""
 
+from contextlib import nullcontext
 import math
 import struct
 
 import pytest
 
 from test_bits_hints import bitcode
+from test_floating_bits import payloads
 from test_floating_integer import FLOATS, float_bits
 from test_floating_integer_round import OPERATIONS as INTEGER_OPERATIONS, rounded_integer, rounding_cases
 from test_floating_round import OPERATIONS as FLOAT_OPERATIONS, reference
-from test_llvm import LLVMError, WasmTrap, compile_ir, font
+from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, font
 from test_vectors import native_vector
 
 
@@ -52,11 +54,11 @@ def rounding_ir(operation, width, *, lanes=0, integer_width=None, attributes='st
 
 
 @pytest.mark.parametrize('operation', FLOAT_OPERATIONS)
-@pytest.mark.parametrize('width,lanes', [(32, 0), (64, 3)])
+@pytest.mark.parametrize('width,lanes', [(16, 0), (16, 3), (32, 0), (64, 3)])
 def test_constrained_floating_rounding(operation, width, lanes, tmp_path):
     source = rounding_ir(operation, width, lanes=lanes)
     inputs = [float_bits(value, width) for value in (-0.25, -0.5, -0.75, -0.0, 0.0, 0.5, 1.5, 2.5, math.inf)]
-    inputs.extend([1 << (width - 1) | 1, float_bits(math.nan, width)])
+    inputs.extend(payloads(width))
     with font(tmp_path, bitcode(source) if lanes else source, optimize=True) as machine:
         assert machine.manifest['optimization_skipped']['reason'] == 'floating-bit-operations'
         shape = f'v{lanes}' if lanes else ''
@@ -71,7 +73,9 @@ def test_constrained_floating_rounding(operation, width, lanes, tmp_path):
 
 
 @pytest.mark.parametrize('mode,policy', STATIC_MODES)
-@pytest.mark.parametrize('operation,width,lanes', [('rint', 32, 0), ('nearbyint', 64, 3)])
+@pytest.mark.parametrize('operation,width,lanes', [
+    ('rint', 16, 0), ('nearbyint', 16, 3), ('rint', 32, 0), ('nearbyint', 64, 3),
+])
 def test_constrained_static_floating_rounding_modes(mode, policy, operation, width, lanes, tmp_path):
     source = rounding_ir(operation, width, lanes=lanes, rounding=f'round.{mode}')
     inputs = [float_bits(value, width) for value in (-2.5, -0.5, -0.0, 0.0, 0.5, 2.5, -math.inf, math.inf, math.nan)]
@@ -85,22 +89,25 @@ def test_constrained_static_floating_rounding_modes(mode, policy, operation, wid
 
 
 @pytest.mark.parametrize('operation', INTEGER_OPERATIONS)
-@pytest.mark.parametrize('width', [32, 64])
-def test_constrained_integer_rounding_matches_native(operation, width, tmp_path):
-    result_width = 64 if operation.startswith('ll') else 32
+@pytest.mark.parametrize('width', [16, 32, 64])
+def test_constrained_integer_rounding_matches_reference(operation, width, tmp_path):
+    # Both sides of the signed i11 limit are representable in binary16.
+    result_width = 11 if width == 16 else 64 if operation.startswith('ll') else 32
     source = rounding_ir(operation, width, integer_width=result_width)
-    with native_vector(tmp_path, source, link_flags=('-lm',)) as native, font(
+    # The LLVM 20 native backend cannot select the binary16 constrained rounders.
+    oracle = nullcontext() if width == 16 else native_vector(tmp_path, source, link_flags=('-lm',))
+    with oracle as native, font(
         tmp_path, bitcode(source), optimize=True
     ) as machine:
         for raw in rounding_cases(width, result_width):
             expected = rounded_integer(operation, raw, width, result_width)
-            if expected is not None:
+            if native is not None and expected is not None:
                 assert native(raw) == expected
             assert machine.invoke(raw) == (expected or 0)
 
 
 @pytest.mark.parametrize('mode,policy', STATIC_MODES)
-@pytest.mark.parametrize('operation,width', [('lrint', 32), ('llrint', 64)])
+@pytest.mark.parametrize('operation,width', [('lrint', 16), ('llrint', 16), ('lrint', 32), ('llrint', 64)])
 def test_constrained_static_integer_rounding_modes(mode, policy, operation, width, tmp_path):
     source = rounding_ir(operation, width, integer_width=7, rounding=f'round.{mode}')
     values = (-65.0, -64.5, -64.0, -63.5, -2.5, -0.5, -0.0, 0.5, 2.5, 62.5, 63.5, 64.0, math.inf, math.nan)
@@ -114,28 +121,37 @@ def test_constrained_static_integer_rounding_modes(mode, policy, operation, widt
 
 
 @pytest.mark.parametrize('operation', ['floor', 'rint'])
-def test_constrained_rounding_uses_static_input_denormal_mode(operation, tmp_path):
-    attributes = 'strictfp "denormal-fp-math"="dynamic,dynamic" "denormal-fp-math-f32"="dynamic,positive-zero"'
-    source = rounding_ir(operation, 32, attributes=attributes, rounding='round.downward')
+@pytest.mark.parametrize('width,generic,single', [
+    (16, 'dynamic,positive-zero', 'dynamic,dynamic'),
+    (32, 'dynamic,dynamic', 'dynamic,positive-zero'),
+])
+def test_constrained_rounding_uses_static_input_denormal_mode(operation, width, generic, single, tmp_path):
+    attributes = f'strictfp "denormal-fp-math"="{generic}" "denormal-fp-math-f32"="{single}"'
+    source = rounding_ir(operation, width, attributes=attributes, rounding='round.downward')
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0x80000001) == 0
-        assert machine.invoke(0x80000000) == 0x80000000
+        sign = 1 << (width - 1)
+        assert machine.invoke(sign | 1) == 0
+        assert machine.invoke(sign) == sign
 
 
 @pytest.mark.parametrize('mode,tie', [('tonearest', 126), ('tonearestaway', 126), ('towardzero', 127)])
-def test_constrained_integer_rounding_ignores_irrelevant_denormal_mode(mode, tie, tmp_path):
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_integer_rounding_ignores_irrelevant_denormal_mode(mode, tie, width, tmp_path):
     attributes = 'strictfp "denormal-fp-math"="dynamic"'
-    source = rounding_ir('lrint', 32, integer_width=7, attributes=attributes, rounding=f'round.{mode}')
+    source = rounding_ir('lrint', width, integer_width=7, attributes=attributes, rounding=f'round.{mode}')
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0x80000001) == 0
-        assert machine.invoke(float_bits(-1.5, 32)) == tie
+        assert machine.invoke(1 << (width - 1) | 1) == 0
+        assert machine.invoke(float_bits(-1.5, width)) == tie
 
 
-@pytest.mark.parametrize('mode,raw,expected', [('upward', 1, 1), ('downward', 0x80000001, 127)])
-def test_constrained_directed_integer_rounding_uses_input_denormal_mode(mode, raw, expected, tmp_path):
-    base = 'strictfp "denormal-fp-math"="dynamic" "denormal-fp-math-f32"="dynamic,{}"'
+@pytest.mark.parametrize('mode,expected', [('upward', 1), ('downward', 127)])
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_directed_integer_rounding_uses_input_denormal_mode(mode, expected, width, tmp_path):
+    attribute = 'denormal-fp-math' if width == 16 else 'denormal-fp-math-f32'
+    raw = 1 if mode == 'upward' else 1 << (width - 1) | 1
     for input_mode in ('ieee', 'preserve-sign', 'positive-zero'):
-        source = rounding_ir('lrint', 32, integer_width=7, attributes=base.format(input_mode), rounding=f'round.{mode}')
+        attributes = f'strictfp "{attribute}"="dynamic,{input_mode}"'
+        source = rounding_ir('lrint', width, integer_width=7, attributes=attributes, rounding=f'round.{mode}')
         with font(tmp_path, source) as machine:
             assert machine.invoke(raw) == (expected if input_mode == 'ieee' else 0)
 
@@ -144,28 +160,35 @@ def test_constrained_directed_integer_rounding_uses_input_denormal_mode(mode, ra
     ('floor', '', ''),
     ('rint', ', metadata', ', metadata !"round.downward"'),
 ])
-def test_constrained_rounding_propagates_poison_per_lane(name, mode_type, mode_argument, tmp_path):
-    source = f'''declare <2 x float> @llvm.experimental.constrained.{name}.v2f32(<2 x float>, metadata{mode_type})
-    define i32 @compute(i32 %index) strictfp {{
-        %r = call <2 x float> @llvm.experimental.constrained.{name}.v2f32(
-            <2 x float> <float -0.5, float poison>{mode_argument}, metadata !"fpexcept.ignore") strictfp
-        %lane = extractelement <2 x float> %r, i32 %index
-        %encoded = bitcast float %lane to i32
-        ret i32 %encoded
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_rounding_propagates_poison_per_lane(name, mode_type, mode_argument, width, tmp_path):
+    typ = FLOATS[width][0]
+    vector = f'<2 x {typ}>'
+    intrinsic = f'llvm.experimental.constrained.{name}.v2f{width}'
+    source = f'''declare {vector} @{intrinsic}({vector}, metadata{mode_type})
+    define i{width} @compute(i32 %index) strictfp {{
+        %r = call {vector} @{intrinsic}(
+            {vector} <{typ} -0.5, {typ} poison>{mode_argument}, metadata !"fpexcept.ignore") strictfp
+        %lane = extractelement {vector} %r, i32 %index
+        %encoded = bitcast {typ} %lane to i{width}
+        ret i{width} %encoded
     }}'''
-    with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == float_bits(-1.0, 32)
+    with font(tmp_path, bitcode(source) if width == 16 else source) as machine:
+        assert machine.invoke(0) == float_bits(-1.0, width)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
 
-def test_constrained_directed_integer_rounding_preserves_poison(tmp_path):
-    source = '''declare i32 @llvm.experimental.constrained.lrint.i32.f32(float, metadata, metadata)
-    define i32 @compute() strictfp {
-        %r = call i32 @llvm.experimental.constrained.lrint.i32.f32(
-            float poison, metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_directed_integer_rounding_preserves_poison(width, tmp_path):
+    typ = FLOATS[width][0]
+    intrinsic = f'llvm.experimental.constrained.lrint.i32.f{width}'
+    source = f'''declare i32 @{intrinsic}({typ}, metadata, metadata)
+    define i32 @compute() strictfp {{
+        %r = call i32 @{intrinsic}(
+            {typ} poison, metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
         ret i32 %r
-    }'''
+    }}'''
     with font(tmp_path, source) as machine:
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke()
@@ -180,12 +203,26 @@ def test_constrained_directed_integer_rounding_preserves_poison(tmp_path):
      'dynamic input denormal mode'),
     ('round', dict(attributes='strictfp "denormal-fp-math"="ieee,dynamic"'), 'dynamic input denormal mode'),
 ])
-def test_constrained_rounding_rejects_unsupported_environment(operation, kwargs, error):
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_rounding_rejects_unsupported_environment(operation, kwargs, error, width):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(rounding_ir(operation, 32, **kwargs))
+        compile_ir(rounding_ir(operation, width, **kwargs))
 
 
 @pytest.mark.parametrize('operation', INTEGER_OPERATIONS)
-def test_constrained_integer_rounding_is_scalar_in_llvm_20(operation):
+@pytest.mark.parametrize('width', [16, 32])
+def test_constrained_integer_rounding_is_scalar_in_llvm_20(operation, width):
     with pytest.raises(LLVMError, match='Intrinsic does not support vectors'):
-        compile_ir(rounding_ir(operation, 32, lanes=2, integer_width=32))
+        compile_ir(rounding_ir(operation, width, lanes=2, integer_width=32))
+
+
+@pytest.mark.parametrize('width,value,expected', [(1, -0.5, 1), (1, 0.5, 0), (128, -1.5, (2**64 - 2, 2**64 - 1))])
+def test_constrained_half_rounding_at_integer_width_limits(width, value, expected, tmp_path):
+    source = rounding_ir('lrint', 16, integer_width=width, rounding='round.tonearestaway')
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(float_bits(value, 16)) == expected
+
+
+def test_constrained_half_rounding_rejects_oversized_vectors():
+    with pytest.raises(ResourceLimit, match='vector exceeds 16 lanes'):
+        compile_ir(rounding_ir('round', 16, lanes=17))

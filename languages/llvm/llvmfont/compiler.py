@@ -325,9 +325,9 @@ def intrinsic_kind(name):
         return 'float_round'
     if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name):
         return 'float_integer_round'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_round'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.f(?:16|32|64)',name):
         return 'constrained_integer_round'
     if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_saturating'
@@ -2286,8 +2286,7 @@ class Lowering:
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind):
         parts = definition.name.split('.')
         operation, overload = parts[3],parts[-1]
-        element = 'float' if overload.endswith('f32') else 'double'
-        source = f'<{overload[1:-3]} x {element}>' if overload.startswith('v') else element
+        source = overloaded_type(overload)
         integer_result = kind=='constrained_integer_round'
         result = parts[-2] if integer_result else source
         has_rounding_mode = operation in ('rint','nearbyint','lrint','llrint')
@@ -2311,10 +2310,11 @@ class Lowering:
             integer_width(inst.type)
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
         if not integer_result or policy in ('floor','ceil'):
-            input_mode = self.floating_denormal_modes(function,operands[0].type,operation,allow_strictfp=True)[1]
+            input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
+                                                     allow_strictfp=True,allow_half=True)[1]
         else:
             # Nearest and toward-zero integer rounding map every subnormal to zero.
-            self.floating_type(operands[0].type,operation)
+            self.floating_type(operands[0].type,operation,allow_half=True)
             input_mode = 'ieee'
         self.float_rounding[inst] = policy,input_mode
 
