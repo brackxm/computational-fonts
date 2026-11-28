@@ -329,7 +329,7 @@ def intrinsic_kind(name):
         return 'constrained_round'
     if re.fullmatch(r'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.f(?:32|64)',name):
         return 'constrained_integer_round'
-    if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_minmax'
@@ -1785,7 +1785,7 @@ class Lowering:
                                 mode_table[inst] = modes
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
-                                self.floating_type(operands[0].type,operation)
+                                self.floating_type(operands[0].type,operation,allow_half=kind=='float_saturating')
                                 target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':

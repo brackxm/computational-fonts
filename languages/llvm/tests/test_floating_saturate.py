@@ -51,8 +51,9 @@ def reference(bits, fp_width, width, *, signed):
     return int(value) & ((1 << width) - 1)
 
 
-@pytest.mark.parametrize('width', [1, 8, 33, 64, 65, 128])
-@pytest.mark.parametrize('fp_width', [32, 64])
+@pytest.mark.parametrize('width,fp_width', [
+    (width, fp_width) for width in (1, 8, 33, 64, 65, 128) for fp_width in (16, 32, 64)
+] + [(15, 16), (16, 16), (17, 16)])
 def test_saturation_matches_numeric_reference_and_native(width, fp_width, tmp_path):
     source = saturating_ir(width, fp_width)
     values = set(payloads(fp_width))
@@ -75,44 +76,52 @@ def test_saturation_matches_numeric_reference_and_native(width, fp_width, tmp_pa
             assert native(raw) == expected, (width, hex(raw))
 
 
-def test_fixed_vector_saturation_against_native(tmp_path):
-    source = saturating_ir(19, 64, lanes=3)
-    args = (float_bits(-1000000.0, 64), float_bits(23.75, 64), 0x7ff0000000000001)
-    expected = (1 << 18, 23, 0, 0, 23, 0)
+@pytest.mark.parametrize('fp_width,width,negative', [(16, 11, -65504.0), (64, 19, -1000000.0)])
+def test_fixed_vector_saturation_against_native(fp_width, width, negative, tmp_path):
+    source = saturating_ir(width, fp_width, lanes=3)
+    args = (float_bits(negative, fp_width), float_bits(23.75, fp_width), payloads(fp_width)[7])
+    expected = (1 << (width - 1), 23, 0, 0, 23, 0)
     with native_vector(tmp_path, source) as native, font(tmp_path, bitcode(source)) as machine:
         assert machine.invoke(*args) == native(*args) == expected
 
 
-def test_saturation_preserves_operand_poison_per_lane(tmp_path):
-    source = '''declare <2 x i8> @llvm.fptoui.sat.v2i8.v2f64(<2 x double>)
-    define i8 @compute(i1 %index) {
-        %v = call <2 x i8> @llvm.fptoui.sat.v2i8.v2f64(<2 x double> <double 0x7FF0000000000000, double poison>)
+@pytest.mark.parametrize('fp_width,infinity', [(16, '0xH7C00'), (64, '0x7FF0000000000000')])
+def test_saturation_preserves_operand_poison_per_lane(fp_width, infinity, tmp_path):
+    typ = FLOATS[fp_width][0]
+    name = f'llvm.fptoui.sat.v2i8.v2f{fp_width}'
+    source = f'''declare <2 x i8> @{name}(<2 x {typ}>)
+    define i8 @compute(i1 %index) {{
+        %v = call <2 x i8> @{name}(<2 x {typ}> <{typ} {infinity}, {typ} poison>)
         %r = extractelement <2 x i8> %v, i1 %index
         ret i8 %r
-    }'''
+    }}'''
     with font(tmp_path, source) as machine:
         assert machine.invoke(0) == 255
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
 
-def test_saturation_respects_call_site_noundef(tmp_path):
-    source = '''declare i8 @llvm.fptosi.sat.i8.f64(double)
-    define i8 @compute() {
-        %r = call i8 @llvm.fptosi.sat.i8.f64(double noundef poison)
+@pytest.mark.parametrize('fp_width', [16, 64])
+def test_saturation_respects_call_site_noundef(fp_width, tmp_path):
+    typ = FLOATS[fp_width][0]
+    name = f'llvm.fptosi.sat.i8.f{fp_width}'
+    source = f'''declare i8 @{name}({typ})
+    define i8 @compute() {{
+        %r = call i8 @{name}({typ} noundef poison)
         ret i8 %r
-    }'''
+    }}'''
     with font(tmp_path, source) as machine:
         with pytest.raises(WasmTrap, match='undefined_behavior'):
             machine.invoke()
 
 
-def test_saturation_is_independent_of_denormal_modes(tmp_path):
-    source = saturating_ir(8, 32, attributes='"denormal-fp-math"="dynamic"')
+@pytest.mark.parametrize('fp_width', [16, 32])
+def test_saturation_is_independent_of_denormal_modes(fp_width, tmp_path):
+    source = saturating_ir(8, fp_width, attributes='"denormal-fp-math"="dynamic"')
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0x80000001) == (0, 0)
-        assert machine.invoke(0x00000001) == (0, 0)
-        assert machine.invoke(float_bits(-19.75, 32)) == (237, 0)
+        assert machine.invoke((1 << (fp_width - 1)) | 1) == (0, 0)
+        assert machine.invoke(1) == (0, 0)
+        assert machine.invoke(float_bits(-19.75, fp_width)) == (237, 0)
 
 
 def test_clamped_and_nan_results_cannot_supply_pointer_origin(tmp_path):
@@ -145,6 +154,32 @@ def test_clamped_and_nan_results_cannot_supply_pointer_origin(tmp_path):
                 machine.invoke(42, mode)
 
 
+def test_half_saturation_tracks_pointer_origins_only_for_valid_results(tmp_path):
+    source = '''declare i64 @llvm.fptoui.sat.i64.f16(half)
+    define i32 @compute(i32 %value, i2 %mode) {
+        %p = alloca i32
+        store i32 %value, ptr %p
+        %offset = ptrtoint ptr %p to i16
+        %is_infinity = icmp eq i2 %mode, 1
+        %is_nan = icmp eq i2 %mode, 2
+        %special = select i1 %is_nan, i16 31745, i16 0
+        %payload = select i1 %is_infinity, i16 31744, i16 %special
+        %raw = or i16 %payload, %offset
+        %input = bitcast i16 %raw to half
+        %converted = call i64 @llvm.fptoui.sat.i64.f16(half %input)
+        %base = select i1 %is_infinity, i64 4294967297, i64 4294967296
+        %address = add i64 %converted, %base
+        %recovered = inttoptr i64 %address to ptr
+        %loaded = load i32, ptr %recovered
+        ret i32 %loaded
+    }'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(42, 0) == 42
+        for mode in (1, 2):
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(42, mode)
+
+
 @pytest.mark.parametrize('source,message', [
     (saturating_ir(8, 64, attributes='strictfp'), 'strictfp saturating float-to-integer casts'),
     ('''declare i8 @llvm.fptoui.sat.i8.f64(double)
@@ -153,9 +188,11 @@ def test_clamped_and_nan_results_cannot_supply_pointer_origin(tmp_path):
             ret i8 %r
         }''', 'strictfp'),
     (saturating_ir(129, 64), 'unsupported integer type'),
-    ('''declare i8 @llvm.fptoui.sat.i8.f16(half)
+    (saturating_ir(129, 16), 'unsupported integer type'),
+    (saturating_ir(8, 16, attributes='strictfp'), 'strictfp saturating float-to-integer casts'),
+    ('''declare i8 @llvm.fptoui.sat.i8.bf16(bfloat)
         define i8 @compute() {
-            %r = call i8 @llvm.fptoui.sat.i8.f16(half poison)
+            %r = call i8 @llvm.fptoui.sat.i8.bf16(bfloat poison)
             ret i8 %r
         }''', 'unsupported intrinsic'),
 ])
