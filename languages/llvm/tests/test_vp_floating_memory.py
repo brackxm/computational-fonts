@@ -12,10 +12,11 @@ from test_vp_strided import scalar_reference
 
 
 FAMILIES = ('contiguous', 'indexed', 'strided')
+FLOAT_TYPES = {16: 'half', 32: 'float', 64: 'double'}
 
 
 def memory_intrinsics(family, width, *, integer=False, alignment='', stride='%other'):
-    lane = f'i{width}' if integer else {32: 'float', 64: 'double'}[width]
+    lane = f'i{width}' if integer else FLOAT_TYPES[width]
     shape = f'v2{"i" if integer else "f"}{width}'
     vector = f'<2 x {lane}>'
     if family == 'indexed':
@@ -78,8 +79,8 @@ define {signature} @compute({bits} %values, <2 x i1> %write, <2 x i1> %read,
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-@pytest.mark.parametrize('width', [32, 64])
-def test_vp_floating_memory_matches_native_bytes(family, width, tmp_path):
+@pytest.mark.parametrize('width,binary', [(16, False), (16, True), (32, False), (64, True)])
+def test_vp_floating_memory_matches_native_bytes(family, width, binary, tmp_path):
     size = width // 8
     samples = payloads(width)
     initial = samples[9], 1 << (width - 1), 1
@@ -99,7 +100,6 @@ def test_vp_floating_memory_matches_native_bytes(family, width, tmp_path):
         ((1, 1), (1, 1), 0, 0), ((0, 0), (0, 0), 2, 2),
         ((0, 1), (0, 1), 2, 2),
     ]
-    binary = width == 64
     with native_vector(tmp_path, native_source, optimize=True) as native, font(
         tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
@@ -128,40 +128,44 @@ def test_vp_floating_memory_matches_native_bytes(family, width, tmp_path):
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-def test_vp_floating_memory_uses_typed_abi_alignment(family):
-    source, _, _ = roundtrip_ir(family, 64, (1, 2, 3), alignment='')
+@pytest.mark.parametrize('width', [16, 64])
+def test_vp_floating_memory_uses_typed_abi_alignment(family, width):
+    source, _, _ = roundtrip_ir(family, width, (1, 2, 3), alignment='')
+    size = width // 8
     if family != 'contiguous':
-        # Give double stricter ABI alignment than i64 while retaining the
-        # eight-byte scalar store span for indexed and strided accesses.
-        source = 'target datalayout = "e-p:64:64-i64:64-f64:128"\n' + source
+        # Give the floating lane stricter ABI alignment than the integer of
+        # the same width while retaining its scalar store span.
+        source = f'target datalayout = "e-p:64:64-i{width}:{width}-f{width}:{2 * width}"\n' + source
     program = compile_ir(source)
     common = (11, 12, 0, 0, 1, 0, 0)
-    for offset, read_len, valid in ((0, 1, True), (8, 1, False), (8, 0, True), (16, 1, True)):
-        result, flags = evaluate(program, (*common, read_len, offset, 8))
+    for offset, read_len, valid in ((0, 1, True), (size, 1, False), (size, 0, True), (2 * size, 1, True)):
+        result, flags = evaluate(program, (*common, read_len, offset, size))
         if valid:
             assert flags == set()
-            assert result == ((1 + offset // 8 if read_len else 0), 0, 1, 2, 3)
+            assert result == ((1 + offset // size if read_len else 0), 0, 1, 2, 3)
         else:
             assert flags == {'trap.invalid_memory'}
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-def test_vp_floating_memory_ignores_tail_pointer_and_mask_poison(family, tmp_path):
-    vector, load, _, declaration, address = memory_intrinsics(family, 32, alignment='align 1', stride='16')
+@pytest.mark.parametrize('width', [16, 32])
+def test_vp_floating_memory_ignores_tail_pointer_and_mask_poison(family, width, tmp_path):
+    vector, load, _, declaration, address = memory_intrinsics(family, width, alignment='align 1', stride='16')
+    snan = payloads(width)[7]
     pointers = ('%p = insertelement <2 x ptr> poison, ptr %bank, i32 0' if family == 'indexed' else
                 '%p = getelementptr i8, ptr %bank, i64 0')
     source = f'''{declaration}
-define i32 @compute(i1 %lane, i32 %evl) {{
-  %bank = alloca i32
-  store i32 2141192193, ptr %bank
+define i{width} @compute(i1 %lane, i32 %evl) {{
+  %bank = alloca i{width}
+  store i{width} {snan}, ptr %bank
   {pointers}
   %data = call {vector} @{load}({address}, <2 x i1> <i1 true, i1 poison>, i32 %evl)
-  %bits = bitcast {vector} %data to <2 x i32>
-  %result = extractelement <2 x i32> %bits, i1 %lane
-  ret i32 %result
+  %bits = bitcast {vector} %data to <2 x i{width}>
+  %result = extractelement <2 x i{width}> %bits, i1 %lane
+  ret i{width} %result
 }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0, 1) == 2141192193
+        assert machine.invoke(0, 1) == snan
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1, 1)
         with pytest.raises(WasmTrap, match='unsupported_poison_vp_control'):
@@ -169,25 +173,43 @@ define i32 @compute(i1 %lane, i32 %evl) {{
 
 
 @pytest.mark.parametrize('family', FAMILIES)
-def test_vp_floating_memory_preserves_virtual_origins(family, tmp_path):
-    vector, load, store, declaration, address = memory_intrinsics(family, 64, alignment='align 1', stride='8')
+@pytest.mark.parametrize('width', [16, 64])
+def test_vp_floating_memory_preserves_virtual_origins(family, width, tmp_path):
+    vector, load, store, declaration, address = memory_intrinsics(
+        family, width, alignment='align 1', stride=str(width // 8)
+    )
+    lane = FLOAT_TYPES[width]
+    # A half can carry only the allocation identifier, so extract it from
+    # the original address and restore it before the final pointer cast.
+    if width == 16:
+        encode = '''%high = lshr i64 %address, 32
+  %id = trunc i64 %high to i16
+  %input = select i1 %forged, i16 1, i16 %id'''
+        decode = '''%id_wide = zext i16 %bits to i64
+  %restored = shl i64 %id_wide, 32'''
+        restored = '%restored'
+    else:
+        encode = '%input = select i1 %forged, i64 4294967296, i64 %address'
+        decode = ''
+        restored = '%bits'
     pointers = ('%p = insertelement <2 x ptr> poison, ptr %bank, i32 0' if family == 'indexed' else
                 '%p = getelementptr i8, ptr %bank, i64 0')
     source = f'''{declaration}
 define i32 @compute(i32 %x, i1 %forged) {{
   %target = alloca i32
-  %bank = alloca i64
+  %bank = alloca i{width}
   store i32 %x, ptr %target
   %address = ptrtoint ptr %target to i64
-  %input = select i1 %forged, i64 4294967296, i64 %address
-  %scalar = bitcast i64 %input to double
-  %value = insertelement {vector} poison, double %scalar, i32 0
+  {encode}
+  %scalar = bitcast i{width} %input to {lane}
+  %value = insertelement {vector} poison, {lane} %scalar, i32 0
   {pointers}
   call void @{store}({vector} %value, {address}, <2 x i1> <i1 true, i1 false>, i32 2)
   %data = call {vector} @{load}({address}, <2 x i1> <i1 true, i1 false>, i32 2)
   %f = extractelement {vector} %data, i32 0
-  %bits = bitcast double %f to i64
-  %out = inttoptr i64 %bits to ptr
+  %bits = bitcast {lane} %f to i{width}
+  {decode}
+  %out = inttoptr i64 {restored} to ptr
   %result = load i32, ptr %out
   ret i32 %result
 }}'''
@@ -197,10 +219,10 @@ define i32 @compute(i32 %x, i1 %forged) {{
             machine.invoke(109, 1)
 
 
-def test_unsupported_half_vp_memory_rejected_before_optimization():
-    source = '''declare <2 x half> @llvm.vp.load.v2f16.p0(ptr, <2 x i1>, i32)
+def test_unsupported_bfloat_vp_memory_rejected_before_optimization():
+    source = '''declare <2 x bfloat> @llvm.vp.load.v2bf16.p0(ptr, <2 x i1>, i32)
 define void @compute() {
-  %v = call <2 x half> @llvm.vp.load.v2f16.p0(ptr null, <2 x i1> zeroinitializer, i32 0)
+  %v = call <2 x bfloat> @llvm.vp.load.v2bf16.p0(ptr null, <2 x i1> zeroinitializer, i32 0)
   ret void
 }'''
     with pytest.raises(LLVMError, match='unsupported intrinsic'):

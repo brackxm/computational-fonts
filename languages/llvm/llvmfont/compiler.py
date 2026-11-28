@@ -356,7 +356,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
-    memory_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64)|p0)'
+    memory_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64)|p0)'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
@@ -4366,9 +4366,9 @@ class Lowering:
         typ = inst.type if op in ('load','gather') else operands[0].type
         element = vector_elements(typ)[0]
         width = 64 if element.is_pointer else bit_width(element)
-        if str(element) in ('float','double'): self.floating_bits_used = True
+        if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
-            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -4380,8 +4380,8 @@ class Lowering:
         self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if strided or op in ('gather','scatter') else typ)
 
     def masked_memory_shape(self, shape):
-        count,code = re.fullmatch(r'v([0-9]+)(i[0-9]+|f32|f64|p0)',shape).groups()
-        element = self.typed_source({'p0':'ptr','f32':'float','f64':'double'}.get(code,code))
+        count,code = re.fullmatch(r'v([0-9]+)(i[0-9]+|f16|f32|f64|p0)',shape).groups()
+        element = self.typed_source({'p0':'ptr','f16':'half','f32':'float','f64':'double'}.get(code,code))
         return int(count),element
 
     def vp_memory(self, name, args, active):
