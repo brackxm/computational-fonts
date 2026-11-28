@@ -244,6 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; target-neutral `va_start`, `va_arg`, `va_copy`, and `va_end` |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -477,8 +478,8 @@ python languages/llvm/run.py languages/llvm/fonts/sideeffect_spin.ttf 1
 ~~~
 
 `llvm.fake.use(...)` accepts exactly one value through its `void (...)`
-declaration. The variadic spelling lets LLVM accept different operand types;
-ordinary variadic functions and indirect intrinsic calls remain unsupported.
+declaration. LLVM uses the variadic spelling to accept different operand types
+in direct calls to this intrinsic.
 Integer i1–i128 values, default-space pointers, binary32/binary64 bit payloads,
 bounded fixed vectors and aggregates follow the usual operand limits, checked
 before normalization.
@@ -1351,7 +1352,8 @@ fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque 
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
-varargs, calling conventions other than `ccc`/`fastcc`, other ABI attributes such
+external variadic calls and target-specific `va_list` layouts, calling conventions
+other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
@@ -1930,10 +1932,27 @@ Each candidate receives a runtime guard comparing function identity, zero code
 offset and non-poison status. Only that guard enables its calls and memory
 effects, and its result is selected into the caller's SSA value. Null, poison,
 data addresses, nonzero code offsets and incompatible signature/convention
-targets report `trap.invalid_indirect_call`. Unsupported external/intrinsic
-function addresses and variadic calls are rejected at compile time. The ordinary
+targets report `trap.invalid_indirect_call`. External function addresses are
+limited to the supported library, and intrinsic addresses are rejected. The ordinary
 call-depth and block budgets also apply to indirect recursion. Manifests expose
 the function identities, candidate sets and constructor order for inspection.
+
+Closed-module variadic functions use an explicit function type at each call,
+such as `call i32 (i32, ...) @sum(i32 2, i32 10, i32 20)`. For indirect calls,
+the candidate must match the fixed parameters, return type, calling convention,
+and variadic marker. An exported entry uses a fixed-signature wrapper.
+
+Target-neutral IR can allocate eight bytes aligned to eight for a `va_list`
+and use `llvm.va_start`, `va_arg`, `llvm.va_copy`, and `llvm.va_end` to access it.
+Each `va_arg` reads the next argument with its LLVM type and advances the
+cursor. A copy advances independently. An internal helper can consume or copy
+a caller's list while that variadic frame is live. Reading past the list,
+reading after `va_end` or frame return, and requesting a mismatched type
+report `undefined_behavior`. Argument poison and pointer provenance follow
+the ordinary value rules. The compiler lowers variadic modules directly from
+verified IR and records `variadic-calls` when it skips optional optimization.
+Platform ABI representations used by native frontends require separate
+lowering. [LLVM variable argument handling](https://releases.llvm.org/20.1.0/docs/LangRef.html#variable-argument-handling-intrinsics)
 
 `blockaddress(@function, %label)` and `indirectbr` support GNU C computed goto.
 Each non-entry label has a private identity scoped to its defining function;

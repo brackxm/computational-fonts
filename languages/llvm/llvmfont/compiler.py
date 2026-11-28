@@ -155,7 +155,12 @@ def callee_span(text):
     for token in re.finditer(tokens,text):
         if token[0].startswith('"'): continue
         opening = re.match(r'\s*\(',text[token.end():])
-        if opening: return token.start(),token.end()+opening.end()
+        if not opening: continue
+        # A named result type can precede an explicit function parameter list.
+        suffix = mask_strings(text[token.end():])
+        if token[0].startswith('%') and re.match(r'\s*\([^()]*\)\s*(?:[@%]|(?:null|poison|undef)\b)',suffix):
+            continue
+        return token.start(),token.end()+opening.end()
     raise LLVMError('unsupported call syntax')
 
 
@@ -196,14 +201,7 @@ def call_parts(inst):
                     match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"\((.*)\)',bundle,re.S)
                     if not match: raise LLVMError('unsupported call operand bundle syntax')
                     bundles.append((match[1],split_top(match[2]) if match[2].strip() else []))
-            prefix = text[:callee_start]
-            if '...' in syntax_text(prefix):
-                callee = list(inst.operands)[-1]
-                # fake.use is variadic solely to accept a single value of any
-                # supported type. It never uses the ordinary varargs ABI.
-                if callee.value_kind.name!='function' or callee.name!='llvm.fake.use':
-                    raise LLVMError('variadic call sites are unsupported')
-            return prefix,split_top(text[start:end]) if text[start:end].strip() else [],bundles
+            return text[:callee_start],split_top(text[start:end]) if text[start:end].strip() else [],bundles
     raise LLVMError('unsupported call syntax')
 
 
@@ -339,6 +337,7 @@ def intrinsic_kind(name):
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
+    if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
@@ -592,6 +591,11 @@ class Lowering:
         self.source_types = {}
         self.store_sizes = {}
         self.frames = [[]]  # The outer ABI adapter owns entry/result storage.
+        self.variadic_ir_used = False
+        self.variadic_argument_types = {}
+        self.variadic_frames = {}
+        self.variadic_frame_stack = []
+        self.next_variadic_frame = 1
         self.address_taken = set()
         self.indirect_calls = {}
         self.block_ids = {}
@@ -1026,10 +1030,23 @@ class Lowering:
                 tuple(abi_attribute(' '.join(x.decode() for x in p.attributes)) for p in function.arguments))
         return self.function_signatures[key]
 
-    def call_signature(self, inst):
+    def call_signature(self, inst, parts=None):
         operands = list(inst.operands)
-        prefix,parameters,_ = call_parts(inst)
-        return inst.type,tuple(x.type for x in operands[:-1]),calling_convention(prefix),False,tuple(map(abi_attribute,parameters))
+        prefix,parameters,_ = call_parts(inst) if parts is None else parts
+        variadic = re.search(r'\(([^()]*)\.\.\.\)\s*$',mask_strings(prefix))
+        count = len(parameters)
+        if variadic:
+            fixed_types = prefix[variadic.start(1):variadic.end(1)].strip().removesuffix(',').strip()
+            count = len(split_top(fixed_types)) if fixed_types else 0
+        return (inst.type,tuple(x.type for x in operands[:count]),calling_convention(prefix),
+                bool(variadic),tuple(map(abi_attribute,parameters[:count])))
+
+    def check_va_list(self, pointer):
+        if str(pointer.type)!='ptr':
+            raise LLVMError('va_list storage requires a default-space pointer')
+        if self.module.triple not in ('','unknown-unknown-unknown'):
+            raise LLVMError('target-specific va_list layouts are unsupported')
+        self.variadic_ir_used = True
 
     def abi_type(self, attribute):
         if attribute[1] not in self.abi_types:
@@ -1361,6 +1378,8 @@ class Lowering:
         self.destructors.sort(key=lambda item:item['priority'],reverse=True)
 
     def prepare(self, entry):
+        if entry.global_value_type.is_function_vararg:
+            raise LLVMError('variadic entry functions require an explicit fixed-signature wrapper')
         self.discover_initializers()
         for item in self.initializers+self.destructors: self.check_function(self.functions[item['function']])
         self.check_function(entry)
@@ -1490,7 +1509,7 @@ class Lowering:
         self.validated.add(key)
         if function.is_declaration: raise LLVMError(f'external function: {symbol_spelling(key)}')
         self.check_definition(function)
-        if function.global_value_type.is_function_vararg: raise LLVMError('variadic functions are unsupported')
+        if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
         # Frontends can leave a personality after all EH paths are removed.
@@ -1519,7 +1538,7 @@ class Lowering:
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
-                   'call','indirectbr','alloca','load','store','getelementptr','insertvalue','extractvalue',
+                   'call','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
                    'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','frem','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
@@ -1631,6 +1650,8 @@ class Lowering:
                         else: integer_width(lane)
                 if inst.opcode in ('load','store'):
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
+                if inst.opcode=='va_arg':
+                    self.check_va_list(operands[0])
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -1654,14 +1675,27 @@ class Lowering:
                 if inst.opcode == 'call':
                     callee = operands[-1]
                     callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
-                    prefix,parameters,bundles = call_parts(inst)
+                    parts = call_parts(inst)
+                    prefix,parameters,bundles = parts
                     if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
                     prohibited = r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swifterror)\b'
                     if re.search(prohibited,syntax_text(prefix+' '+ ' '.join(parameters))):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
-                    convention = calling_convention(prefix)
+                    signature = self.call_signature(inst,parts)
+                    convention = signature[2]
+                    if signature[3] and callee_name!='llvm.fake.use':
+                        if direct and self.functions[callee_name].is_declaration:
+                            raise LLVMError('external variadic call sites are unsupported')
+                        count = len(signature[1])
+                        types = tuple(x.type for x in operands[count:-1])
+                        for typ,parameter in zip(types,parameters[count:]):
+                            if abi_attribute(parameter):
+                                raise LLVMError('unsupported ABI attribute on variadic argument')
+                            self.zero(typ)
+                        self.variadic_argument_types[inst] = types
+                        self.variadic_ir_used = True
                     self.check_nofpclass_type(inst.type,prefix)
                     for operand,parameter in zip(operands,parameters):
                         self.check_nofpclass_type(operand.type,parameter)
@@ -1671,7 +1705,7 @@ class Lowering:
                         if direct: raise LLVMError('!callees is supported only on indirect calls')
                         self.callee_constraints[inst] = self.callee_constraint(inst)
                     if not direct:
-                        self.indirect_calls[inst] = self.call_signature(inst)
+                        self.indirect_calls[inst] = signature
                         if str(inst.type)!='void': self.zero(inst.type)
                         continue
                     definition = self.functions.get(callee_name)
@@ -1688,6 +1722,12 @@ class Lowering:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
                         if kind=='ptrmask' and not self.virtual_pointers:
                             raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
+                        if kind=='va_list':
+                            if any(abi_attribute(parameter) for parameter in parameters):
+                                raise LLVMError('unsupported ABI attribute on va_list intrinsic')
+                            for pointer in operands[:-1]: self.check_va_list(pointer)
+                            if callee.name=='llvm.va_start.p0' and not function.global_value_type.is_function_vararg:
+                                raise LLVMError('va_start requires a variadic function')
                         if kind=='terminate':
                             self.terminators_used.add(callee_name)
                             if callee_name=='llvm.ubsantrap':
@@ -1966,7 +2006,7 @@ class Lowering:
                     elif definition.is_declaration and callee_name in LIBRARY_SIGNATURES:
                         self.check_library_call(inst,definition)
                     else:
-                        if self.function_signature(definition)!=self.call_signature(inst):
+                        if self.function_signature(definition)!=signature:
                             raise LLVMError('call/definition signature mismatch')
                         self.check_function(self.functions[callee_name])
                 if str(inst.type) != 'void': self.zero(inst.type)
@@ -5692,7 +5732,7 @@ class Lowering:
         if facts is not None: self.record_pointer_facts(result,facts)
         return result
 
-    def call_function(self, function, args, active, depth, *, call_contracts=('', ())):
+    def call_function(self, function, args, active, depth, *, call_contracts=('', ()), variadic_types=()):
         name = self.symbol_key(function)
         if function.name.startswith('llvm.'): return self.intrinsic(function.name,args,active)
         if function.is_declaration:
@@ -5705,7 +5745,51 @@ class Lowering:
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
-        return self.invoke(function,args,active,depth,call_contracts=call_contracts)
+        return self.invoke(function,args,active,depth,call_contracts=call_contracts,variadic_types=variadic_types)
+
+    def va_list_intrinsic(self, name, args, active):
+        # List storage holds an invocation identity and the next argument index.
+        # Copies keep their own cursor while sharing the invocation's values.
+        c = self.c
+        storage_type = self.typed_source('i64')
+        destination = args[0]
+        if name=='llvm.va_start.p0':
+            cursor = Scalar(c.const(self.variadic_frame_stack[-1]<<32,64))
+        else:
+            source = args[1] if name=='llvm.va_copy.p0' else destination
+            current = self.memory_access(source,storage_type,active,alignment=8)
+            frame,index = Value(current.value.bits[32:]),Value(current.value.bits[:32])
+            valid = 0
+            for identity,arguments in self.variadic_frames.items():
+                same_frame = c.eq(frame,c.const(identity,32))
+                in_range = c.NOT(c.lt(c.const(len(arguments),32),index))
+                valid = c.OR(valid,c.AND(same_frame,in_range))
+            valid = c.AND(valid,c.NOT(current.poison))
+            self.flag('trap.undefined_behavior',c.NOT(valid),active)
+            active = c.AND(active,valid)
+            cursor = current if name=='llvm.va_copy.p0' else Scalar(c.const(0,64))
+        return self.memory_access(destination,storage_type,active,cursor,alignment=8)
+
+    def va_arg(self, pointer, typ, active):
+        c = self.c
+        storage_type = self.typed_source('i64')
+        cursor = self.memory_access(pointer,storage_type,active,alignment=8)
+        result = self.zero(typ,1)
+        valid = 0
+        for identity,arguments in self.variadic_frames.items():
+            self.lowered += len(arguments)
+            if self.lowered>self.limits.max_lowered_instructions:
+                raise ResourceLimit('max_lowered_instructions exceeded')
+            for index,(argument_type,value) in enumerate(arguments):
+                if argument_type!=typ: continue
+                hit = c.eq(cursor.value,c.const((identity<<32)|index,64))
+                result = self.mux(hit,value,result)
+                valid = c.OR(valid,hit)
+        valid = c.AND(valid,c.NOT(cursor.poison))
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        advanced = Scalar(c.add(cursor.value,c.const(1,64)))
+        self.memory_access(pointer,storage_type,c.AND(active,valid),advanced,alignment=8)
+        return result
 
     def instruction(self, inst, env, active, depth, allocations):
         c, op = self.c, inst.opcode
@@ -5713,6 +5797,8 @@ class Lowering:
         if op == 'alloca':
             if inst in allocations: return allocations[inst]
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
+        if op=='va_arg':
+            return self.va_arg(self.operand(operands[0],env),inst.type,active)
         if op == 'call':
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
             kind = intrinsic_kind(operands[-1].name) if name else None
@@ -5725,6 +5811,7 @@ class Lowering:
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else self.operand(x,env)
                     for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
+            variadic_types = self.variadic_argument_types.get(inst,())
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
@@ -5808,8 +5895,11 @@ class Lowering:
                                                      widened_binary32=inst in self.remainders_from_binary32)
                 elif kind=='vp_structure':
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
+                elif kind=='va_list':
+                    result = self.va_list_intrinsic(definition.name,args,active)
                 else:
-                    result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters))
+                    result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters),
+                                                variadic_types=variadic_types)
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'annotation','float_bits','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
@@ -5826,7 +5916,8 @@ class Lowering:
                     hit = c.AND(hit,c.NOT(callee.poison))
                     target_active = c.AND(active,hit)
                     if candidate.is_declaration: target_active = self.live(target_active)
-                    value = self.call_function(candidate,args,target_active,depth+1,call_contracts=(prefix,parameters))
+                    value = self.call_function(candidate,args,target_active,depth+1,call_contracts=(prefix,parameters),
+                                               variadic_types=variadic_types)
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
@@ -6001,7 +6092,7 @@ class Lowering:
         return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value),
                       origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
 
-    def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ())):
+    def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ()), variadic_types=()):
         active = self.live(active)
         c = self.c
         result_type = function.global_value_type.get_function_return()
@@ -6037,6 +6128,13 @@ class Lowering:
                 if str(inst.type)!='void': env[inst] = self.zero(inst.type,1)
         owned = []
         self.frames.append(owned)
+        variadic_frame = 0
+        if function.global_value_type.is_function_vararg:
+            variadic_frame = self.next_variadic_frame
+            self.next_variadic_frame += 1
+            fixed_count = len(self.function_signature(function)[1])
+            self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
+        self.variadic_frame_stack.append(variadic_frame)
         allocations = {}
         for inst in instructions[blocks[0]]:
             if inst.opcode == 'alloca' and list(inst.operands)[0].value_kind.name=='constant_int':
@@ -6121,6 +6219,8 @@ class Lowering:
             self.alive.pop(identity,None)
             self.stack_live.pop(identity,None)
         self.frames.pop()
+        self.variadic_frame_stack.pop()
+        if variadic_frame: del self.variadic_frames[variadic_frame]
         return result
 
 
@@ -6185,7 +6285,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
-                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'floating-bit-operations'}
+                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'variadic-calls'}
+                            if lowering.variadic_ir_used else {'reason':'floating-bit-operations'}
                             if lowering.floating_bits_used else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
