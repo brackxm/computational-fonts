@@ -22,7 +22,7 @@ PREDICATES = (
 
 
 def predicate_mask_ir(width):
-    typ = 'float' if width == 32 else 'double'
+    typ = {16: 'half', 32: 'float', 64: 'double'}[width]
     instructions = [
         f'define i16 @compute(i{width} %a, i{width} %b) {{',
         f'%left = bitcast i{width} %a to {typ}',
@@ -40,7 +40,7 @@ def predicate_mask_ir(width):
     return '\n'.join(instructions + [f'ret i16 {previous}', '}'])
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary,optimize', [(False, False), (True, True)])
 def test_all_floating_predicates_against_native(width, binary, optimize, tmp_path):
     source = predicate_mask_ir(width)
@@ -55,7 +55,7 @@ def test_all_floating_predicates_against_native(width, binary, optimize, tmp_pat
             assert machine.invoke(a, b) == native(a, b), (hex(a), hex(b))
 
 
-@pytest.mark.parametrize('width,typ', [(32, 'float'), (64, 'double')])
+@pytest.mark.parametrize('width,typ', [(16, 'half'), (32, 'float'), (64, 'double')])
 def test_fixed_vector_floating_comparison(width, typ, tmp_path):
     integers = f'<2 x i{width}>'
     floats = f'<2 x {typ}>'
@@ -106,10 +106,10 @@ def test_comparison_uses_input_denormal_mode_by_type(attributes, subnormal, tmp_
         assert machine.invoke(0x7f800001, 0x7ff8000000000042) == 0
 
 
-@pytest.mark.parametrize('flags', ['', 'nnan ninf nsz '])
-def test_vector_comparison_poison_is_lane_local(tmp_path, flags):
+@pytest.mark.parametrize(('typ', 'flags'), [('half', ''), ('float', ''), ('float', 'nnan ninf nsz ')])
+def test_vector_comparison_poison_is_lane_local(tmp_path, typ, flags):
     source = f'''define i1 @compute(i1 %lane) {{
-        %mask = fcmp {flags}oeq <2 x float> <float -0.0, float 1.0>, <float 0.0, float poison>
+        %mask = fcmp {flags}oeq <2 x {typ}> <{typ} -0.0, {typ} 1.0>, <{typ} 0.0, {typ} poison>
         %value = extractelement <2 x i1> %mask, i1 %lane
         ret i1 %value
     }}'''

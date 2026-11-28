@@ -292,7 +292,7 @@ def intrinsic_kind(name):
             re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name) or
             re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
-    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.(v[1-9][0-9]*|)f32\.\1f64',name):
         return 'float_fptrunc_round'
@@ -1571,9 +1571,10 @@ class Lowering:
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
                 if is_atomic(inst): self.check_atomic(inst,operands)
                 if inst.opcode=='fcmp':
-                    self.fcmp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,'floating comparisons')[1]
+                    self.fcmp_modes[inst] = self.floating_denormal_modes(
+                        function,operands[0].type,'floating comparisons',allow_half=True)[1]
                 if inst.opcode=='fneg':
-                    self.floating_type(inst.type,'floating sign negation')
+                    self.floating_type(inst.type,'floating sign negation',allow_half=True)
                 if inst.opcode in FLOAT_PRECISION_CASTS:
                     self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
@@ -1707,7 +1708,7 @@ class Lowering:
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
                             overload = definition.name.rsplit('.',2)[-2 if with_exponent else -1]
-                            scalar_float = 'float' if overload.endswith('f32') else 'double'
+                            scalar_float = {'f16':'half','f32':'float','f64':'double'}[overload[-3:]]
                             lanes = overload[1:-3] if overload.startswith('v') else ''
                             floating = f'<{lanes} x {scalar_float}>' if lanes else scalar_float
                             classify = definition.name.startswith('llvm.is.fpclass.')
@@ -2356,7 +2357,7 @@ class Lowering:
 
     def floating_class(self, magnitude, mask):
         c = self.c
-        fraction_width = 23 if magnitude.value.width==32 else 52
+        fraction_width = FLOAT_FRACTION_WIDTHS[magnitude.value.width]
         fraction = Value(magnitude.value.bits[:fraction_width])
         exponent = Value(magnitude.value.bits[fraction_width:-1])
         sign = magnitude.value.bits[-1]
@@ -2418,7 +2419,7 @@ class Lowering:
 
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
-        fraction_width = 23 if a.value.width==32 else 52
+        fraction_width = FLOAT_FRACTION_WIDTHS[a.value.width]
         unordered = c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag))
         if predicate in ('ord','uno'):
             result = unordered if predicate=='uno' else c.NOT(unordered)

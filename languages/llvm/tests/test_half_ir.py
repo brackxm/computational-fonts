@@ -1,12 +1,13 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Check transport and precision casts of LLVM's first-class half values."""
+"""Check operations on LLVM's first-class half values."""
 
 import math
 
 import pytest
 
 from test_bits_hints import bitcode
+from test_floating_bits import ieee_class, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_llvm import LLVMError, WasmTrap, compile_ir, font
 from test_vectors import native_vector
@@ -127,6 +128,74 @@ def test_half_bitcast_and_internal_calls_preserve_raw_payloads(tmp_path):
         assert machine.invoke(0x7c018000, 1) == 0x7c01
 
 
+def test_half_sign_operations_and_all_classes_match_native(tmp_path):
+    source = '''declare half @llvm.fabs.f16(half)
+    declare half @llvm.copysign.f16(half, half)
+    declare i1 @llvm.is.fpclass.f16(half, i32 immarg)
+    define { i16, i16, i16, i16 } @compute(i16 %bits, i16 %donor_bits) {
+        %value = bitcast i16 %bits to half
+        %donor = bitcast i16 %donor_bits to half
+        %absolute = call half @llvm.fabs.f16(half %value)
+        %signed = call half @llvm.copysign.f16(half %value, half %donor)
+        %negated = fneg half %value
+        %abs_bits = bitcast half %absolute to i16
+        %sign_bits = bitcast half %signed to i16
+        %neg_bits = bitcast half %negated to i16
+        %classes0 = or i16 0, 0
+    '''
+    for i in range(10):
+        source += f'''%matches{i} = call i1 @llvm.is.fpclass.f16(half %value, i32 {1 << i})
+        %wide{i} = zext i1 %matches{i} to i16
+        %class{i} = shl i16 %wide{i}, {i}
+        %classes{i+1} = or i16 %classes{i}, %class{i}
+        '''
+    source += '''%r0 = insertvalue { i16, i16, i16, i16 } poison, i16 %abs_bits, 0
+        %r1 = insertvalue { i16, i16, i16, i16 } %r0, i16 %sign_bits, 1
+        %r2 = insertvalue { i16, i16, i16, i16 } %r1, i16 %neg_bits, 2
+        %r3 = insertvalue { i16, i16, i16, i16 } %r2, i16 %classes10, 3
+        ret { i16, i16, i16, i16 } %r3
+    }'''
+    with native_vector(tmp_path, source, link_flags=('-lm',)) as native, font(
+        tmp_path, bitcode(source), optimize=True
+    ) as machine:
+        for bits in payloads(16):
+            for donor in (0x7c01, 0xfe42):
+                absolute = bits & 0x7fff
+                classification = ieee_class(bits, 16)
+                expected = absolute, absolute | (donor & 0x8000), bits ^ 0x8000, classification
+                assert machine.invoke(bits, donor) == expected
+                native_result = native(bits, donor)
+                assert native_result[-1] == classification
+                # Targets that promote half sign operations can quiet signaling NaNs.
+                if classification != 1:
+                    assert native_result == expected
+
+
+@pytest.mark.parametrize('attributes,flushed', [
+    ('"denormal-fp-math-f32"="positive-zero"', 0),
+    ('"denormal-fp-math"="positive-zero,ieee"', 0),
+    ('"denormal-fp-math"="preserve-sign" "denormal-fp-math-f32"="ieee"', 1),
+    ('"denormal-fp-math"="dynamic,positive-zero" "denormal-fp-math-f32"="ieee,dynamic"', 1),
+])
+def test_half_compare_uses_generic_input_denormal_policy(attributes, flushed, tmp_path):
+    source = f'''declare i1 @llvm.is.fpclass.f16(half, i32 immarg)
+    define {{ i1, i1 }} @compute(i16 %bits) {attributes} {{
+        %value = bitcast i16 %bits to half
+        %equal = fcmp oeq half %value, 0.0
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 144)
+        %r0 = insertvalue {{ i1, i1 }} poison, i1 %equal, 0
+        %r1 = insertvalue {{ i1, i1 }} %r0, i1 %subnormal, 1
+        ret {{ i1, i1 }} %r1
+    }}'''
+    with font(tmp_path, source) as machine:
+        for bits in (0x0001, 0x03ff, 0x8001, 0x83ff):
+            assert machine.invoke(bits) == (flushed, 1)
+        for bits in (0x0000, 0x8000):
+            assert machine.invoke(bits) == (1, 0)
+        for bits in (0x0400, 0xfe01):
+            assert machine.invoke(bits) == (0, 0)
+
+
 @pytest.mark.parametrize('direction,mode,f32_mode,bits,expected', [
     ('widen', 'dynamic,preserve-sign', 'ieee,dynamic', 0x8001, 0x80000000),
     ('widen', 'ieee,positive-zero', 'ieee', 0x8001, 0),
@@ -176,7 +245,6 @@ def test_half_cast_and_storage_forward_virtual_pointer_origin(tmp_path):
 @pytest.mark.parametrize('source,message', [
     ('define i16 @compute(half %x) { %r = bitcast half %x to i16\nret i16 %r }', 'unsupported integer type'),
     ('define half @compute() { ret half 0.0 }', 'unsupported integer type'),
-    ('define i16 @compute() { %h = fneg half 0.0\n%r = bitcast half %h to i16\nret i16 %r }', 'binary32 or binary64'),
     ('define i16 @compute() { %h = fadd half 1.0, 2.0\n%r = bitcast half %h to i16\nret i16 %r }', 'binary32 or binary64'),
 ])
 def test_transport_does_not_admit_half_entry_values_or_arithmetic(source, message):

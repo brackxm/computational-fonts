@@ -17,8 +17,11 @@ from fontcircuit.runtime import WasmTrap
 from build_examples import DEMOS, demo_options
 
 
+IEEE_FIELDS = {16: (10, 5), 32: (23, 8), 64: (52, 11)}
+
+
 def ieee_class(bits,width):
-    fraction_width,exponent_width=(23,8) if width==32 else (52,11)
+    fraction_width,exponent_width=IEEE_FIELDS[width]
     sign=bits>>(width-1)
     fraction=bits&((1<<fraction_width)-1)
     exponent=(bits>>fraction_width)&((1<<exponent_width)-1)
@@ -31,7 +34,7 @@ def ieee_class(bits,width):
 
 
 def payloads(width):
-    f,e=(23,8) if width==32 else (52,11)
+    f,e=IEEE_FIELDS[width]
     top=((1<<e)-1)<<f
     positive=[0,1,(1<<f)-1,1<<f,(1<<f)+1,top-1,top,top|1,top|(1<<(f-1)),top|(1<<(f-1))|0x42]
     return positive+[x|(1<<(width-1)) for x in positive]
@@ -67,6 +70,8 @@ ret i1 %r}}'''
 
 
 @pytest.mark.parametrize('width,lanes,mask,binary', [
+    (16, 1, 912, False),
+    (16, 3, 19, True),
     (32, 2, 19, False),
     (32, 3, 0, True),
     (64, 1, 19, True),
@@ -75,7 +80,7 @@ ret i1 %r}}'''
 ])
 def test_float_bit_intrinsics_match_native_per_lane(width, lanes, mask, binary, tmp_path):
     source = (HERE / 'examples/floating-vector-bits.ll').read_text()
-    typ = 'float' if width == 32 else 'double'
+    typ = {16: 'half', 32: 'float', 64: 'double'}[width]
     source = source.replace('v2f32', f'v{lanes}f{width}').replace('<2 x ', f'<{lanes} x ')
     source = source.replace('x i32>', f'x i{width}>').replace('x float>', f'x {typ}>')
     source = source.replace('i32 19)', f'i32 {mask})')
@@ -92,33 +97,47 @@ def test_float_bit_intrinsics_match_native_per_lane(width, lanes, mask, binary, 
             signed = tuple(value | (donor & sign) for value, donor in zip(absolute, donors))
             classes = tuple(int(bool(ieee_class(value, width) & mask)) for value in magnitudes)
             args = magnitudes + donors
-            assert machine.invoke(*args) == native(*args) == absolute + signed + classes
+            assert machine.invoke(*args) == absolute + signed + classes
+            native_result = native(*args)
+            assert native_result[2 * lanes:] == classes
+            for lane, value in enumerate(magnitudes):
+                # Targets that promote half sign operations can quiet signaling NaNs.
+                if width != 16 or ieee_class(value, width) != 1:
+                    assert native_result[lane] == absolute[lane]
+                    assert native_result[lanes + lane] == signed[lane]
 
 
-@pytest.mark.parametrize('operation', ['fabs', 'copysign', 'fpclass'])
-def test_vector_bit_intrinsics_keep_poison_in_the_selected_lane(operation, tmp_path):
+@pytest.mark.parametrize('operation', ['fneg', 'fabs', 'copysign', 'fpclass'])
+@pytest.mark.parametrize('width,typ,one', [(16, 'half', 0x3c00), (32, 'float', 0x3f800000)])
+def test_vector_sign_and_classification_keep_poison_in_the_selected_lane(operation, width, typ, one, tmp_path):
+    floats = f'<2 x {typ}>'
+    suffix = f'v2f{width}'
+    sign = 1 << (width - 1)
     if operation == 'fpclass':
-        declaration = 'declare <2 x i1> @llvm.is.fpclass.v2f32(<2 x float>, i32 immarg)'
-        call = 'call <2 x i1> @llvm.is.fpclass.v2f32(<2 x float> <float 1.0, float poison>, i32 0)'
+        declaration = f'declare <2 x i1> @llvm.is.fpclass.{suffix}({floats}, i32 immarg)'
+        instruction = f'call <2 x i1> @llvm.is.fpclass.{suffix}({floats} <{typ} 1.0, {typ} poison>, i32 0)'
         vector, lane, cast, expected = '<2 x i1>', 'i1', 'zext', 0
     else:
-        vector, lane, cast = '<2 x float>', 'float', 'bitcast'
-        declaration = f'declare {vector} @llvm.{operation}.v2f32({vector}'
-        if operation == 'fabs':
-            declaration += ')'
-            call = f'call {vector} @llvm.fabs.v2f32({vector} <float -1.0, float poison>)'
-            expected = 0x3f800000
+        vector, lane, cast = floats, typ, 'bitcast'
+        if operation == 'fneg':
+            declaration = ''
+            instruction = f'fneg {vector} <{typ} 1.0, {typ} poison>'
+            expected = sign | one
+        elif operation == 'fabs':
+            declaration = f'declare {vector} @llvm.fabs.{suffix}({vector})'
+            instruction = f'call {vector} @llvm.fabs.{suffix}({vector} <{typ} -1.0, {typ} poison>)'
+            expected = one
         else:
-            declaration += f', {vector})'
-            call = (f'call {vector} @llvm.copysign.v2f32({vector} <float 1.0, float 1.0>,'
-                    f' {vector} <float -0.0, float poison>)')
-            expected = 0xbf800000
+            declaration = f'declare {vector} @llvm.copysign.{suffix}({vector}, {vector})'
+            instruction = (f'call {vector} @llvm.copysign.{suffix}({vector} <{typ} 1.0, {typ} 1.0>,'
+                           f' {vector} <{typ} -0.0, {typ} poison>)')
+            expected = sign | one
     source = f'''{declaration}
-    define i32 @compute(i1 %index) {{
-        %values = {call}
+    define i{width} @compute(i1 %index) {{
+        %values = {instruction}
         %selected = extractelement {vector} %values, i1 %index
-        %result = {cast} {lane} %selected to i32
-        ret i32 %result
+        %result = {cast} {lane} %selected to i{width}
+        ret i{width} %result
     }}'''
     with font(tmp_path, source) as machine:
         assert machine.invoke(0) == expected
@@ -288,9 +307,9 @@ ret i64 %r}'''
     'define i32 @compute(float %x){%r=bitcast float %x to i32\nret i32 %r}',
     'define {float} @compute(){ret {float} {float 1.0}}',
     'define i64 @compute(i64 %bits){%x=bitcast i64 %bits to double\n%f=frem double 1.0,%x\n%r=bitcast double %f to i64\nret i64 %r}',
-    'define i1 @compute(){%r=fcmp oeq half poison,undef\nret i1 %r}',
+    'define i1 @compute(){%r=fcmp oeq bfloat poison,undef\nret i1 %r}',
     'define i16 @compute(){%r=bitcast bfloat 1.0 to i16\nret i16 %r}',
-    'declare <2 x half> @llvm.fabs.v2f16(<2 x half>)\ndefine i32 @compute(){%v=call <2 x half> @llvm.fabs.v2f16(<2 x half> zeroinitializer)\n%r=bitcast <2 x half> %v to i32\nret i32 %r}',
+    'declare <2 x bfloat> @llvm.fabs.v2bf16(<2 x bfloat>)\ndefine i32 @compute(){%v=call <2 x bfloat> @llvm.fabs.v2bf16(<2 x bfloat> zeroinitializer)\n%r=bitcast <2 x bfloat> %v to i32\nret i32 %r}',
     'declare <2 x i1> @llvm.is.fpclass.v2f32(<2 x float>, i32 immarg)\ndefine <2 x i1> @compute(){%r=call <2 x i1> @llvm.is.fpclass.v2f32(<2 x float> zeroinitializer, i32 1024)\nret <2 x i1> %r}',
     'declare i1 @llvm.is.fpclass.f32(float,i32 immarg)\ndefine i1 @compute(i32 %mask){%r=call i1 @llvm.is.fpclass.f32(float 1.0,i32 %mask)\nret i1 %r}',
     'declare i1 @llvm.is.fpclass.f32(float,i32 immarg)\ndefine i1 @compute(){%r=call i1 @llvm.is.fpclass.f32(float 1.0,i32 1024)\nret i1 %r}',
