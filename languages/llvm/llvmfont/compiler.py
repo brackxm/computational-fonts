@@ -521,12 +521,21 @@ CXX_EXCEPTIONS = {
     '_ZSt17current_exceptionv':('void',('ptr',)),
     '__cxa_uncaught_exceptions':('i32',()), '_ZSt19uncaught_exceptionsv':('i32',()),
     '__cxa_uncaught_exception':('i1',()), '_ZSt18uncaught_exceptionv':('i1',()),
+    '__cxa_call_unexpected':('void',('ptr',)), '_ZSt10unexpectedv':('void',()),
+    '_ZSt14get_unexpectedv':('ptr',()), '_ZSt14set_unexpectedPFvvE':('ptr',('ptr',)),
+    '_ZNKSt13bad_exception4whatEv':('ptr',('ptr',)),
     **{name:('void',('ptr',)) for name in EXCEPTION_PTR_RETHROW},
     **{name:(result,parameters) for name,(_,result,parameters) in EXCEPTION_PTR_METHODS.items()},
 }
 EH_RESULT_TYPE = '{ ptr, i32 }'
 EH_CATCH_ALL = 0x7fffffff
 EH_UNWIND_HEADER_BYTES = 32
+EH_DEFAULT_UNEXPECTED = 0x50000000
+EH_BAD_EXCEPTION_WHAT = 0x50000001
+EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
+EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception'}
+EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
+                                '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
 EH_RTTI_VTABLES = {
     '_ZTVN10__cxxabiv117__class_type_infoE':'leaf',
     '_ZTVN10__cxxabiv120__si_class_type_infoE':'single',
@@ -757,10 +766,20 @@ class Lowering:
         self.exception_base_paths = {}
         self.exception_throw_types = set()
         self.dynamic_exception_rtti = False
+        self.dynamic_exception_destructor = False
         self.exception_rtti_pointers = {}
         self.exception_type_uses = {}
         self.exception_destructors = set()
-        self.landing_pads = {}
+        self.landing_pads = {None:(False,(EH_CATCH_ALL,))}  # The runtime catch inside __cxa_call_unexpected.
+        self.exception_filters = {}
+        self.exception_filter_ids = {}
+        self.exception_unexpected_used = False
+        self.unexpected_targets = []
+        self.default_unexpected = Pointer(self.c.const(self.function_ids.get('_ZSt9terminatev',EH_DEFAULT_UNEXPECTED),32),
+                                          self.c.const(0,64))
+        self.unexpected_handler = self.default_unexpected
+        self.bad_exception_vtable = None
+        self.bad_exception_message = None
         self.exceptions_used = False
         self.terminators_used = set()
         self.ubsantrap_codes = set()
@@ -1526,7 +1545,8 @@ class Lowering:
         # other through tables, parameters, globals and callbacks. Reach closure
         # before emitting any execution stages.
         while True:
-            before = len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds)
+            before = (len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds),
+                      self.dynamic_exception_destructor,self.exception_unexpected_used)
             for inst,signature in list(self.indirect_calls.items()):
                 candidates = [self.functions[name] for name in self.functions if name in self.address_taken
                               and self.function_signature(self.functions[name])==signature
@@ -1544,7 +1564,24 @@ class Lowering:
                     raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
                 self.destructor_targets[arity] = candidates
                 for candidate in candidates: self.check_function(candidate)
-            if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds)): break
+            if self.dynamic_exception_destructor:
+                for name in sorted(self.address_taken):
+                    function = self.functions[name]
+                    if not function.is_declaration and self.destructor_signature(
+                            function,1,returns_this=self.va_list_abi=='darwin_arm64'):
+                        self.exception_destructors.add(name)
+                        self.check_function(function)
+                if len(self.exception_destructors)>self.limits.max_indirect_targets:
+                    raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+            if self.exception_unexpected_used:
+                self.unexpected_targets = [name for name in sorted(self.address_taken)
+                    if not self.functions[name].is_declaration and
+                    self.unexpected_signature(self.function_signature(self.functions[name]))]
+                if len(self.unexpected_targets)>self.limits.max_indirect_targets:
+                    raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+                for name in self.unexpected_targets: self.check_function(self.functions[name])
+            if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds),
+                        self.dynamic_exception_destructor,self.exception_unexpected_used): break
         if self.dynamic_exception_rtti:
             for name,pointer in self.global_pointers.items():
                 if not name.startswith('_ZTI'): continue
@@ -1556,6 +1593,9 @@ class Lowering:
             if not self.exception_rtti_pointers:
                 raise LLVMError('__cxa_throw has no reachable supported RTTI globals')
             self.exception_throw_types.update(self.exception_rtti_pointers)
+        standard = set(self.exception_types.get(name) for name in EH_RUNTIME_CLASSES)
+        if self.exception_unexpected_used and any(standard.intersection(types) for types in self.exception_filters.values()):
+            self.exception_throw_types.add(self.exception_type_id(EH_BAD_EXCEPTION))
 
     def global_pointer(self, name):
         if name in ('llvm.global_ctors','llvm.global_dtors','llvm.used','llvm.compiler.used'):
@@ -1599,7 +1639,8 @@ class Lowering:
             self.global_pointers[name] = pointer
             return pointer
         if (global_value.is_declaration and name.startswith('_ZTI') and
-                (name[4:] in EH_FUNDAMENTAL_TYPES or external_exception_pointer_type(name[4:]))):
+                (name in EH_RUNTIME_CLASSES or name[4:] in EH_FUNDAMENTAL_TYPES or
+                 external_exception_pointer_type(name[4:]))):
             if (global_value.linkage.name!='external' or name in self.thread_local_models or
                     not re.search(r'\bconstant\b',syntax_text(str(global_value))) or
                     '!absolute_symbol' in metadata_tags(global_value)):
@@ -1686,7 +1727,7 @@ class Lowering:
 
     def exception_type(self, operand):
         if str(operand.type)!='ptr':
-            raise LLVMError('Itanium exception filters and non-default pointers are unsupported')
+            raise LLVMError('Itanium exception types require default-space pointers')
         if operand.value_kind.name=='constant_pointer_null': return EH_CATCH_ALL
         if operand.value_kind.name!='global_variable':
             raise LLVMError('Itanium exception type must be a constant RTTI global')
@@ -1704,7 +1745,10 @@ class Lowering:
         fields = []
         kind = 'leaf'
         pointer = None
-        if suffix not in EH_FUNDAMENTAL_TYPES:
+        if name in EH_RUNTIME_CLASSES and (info is None or info.is_declaration):
+            base = EH_RUNTIME_CLASSES[name]
+            if base is not None: bases = ((f'ptr @{base}',0,False,True),)
+        elif suffix not in EH_FUNDAMENTAL_TYPES:
             if info is None: raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
             initializer = re.search(r'\bconstant (.*)',str(info)) if not info.is_declaration else None
             body = split_top(self.untyped(info.global_value_type,initializer[1]))[0] if initializer else ''
@@ -1856,7 +1900,29 @@ class Lowering:
         if str(inst.type)!=EH_RESULT_TYPE:
             raise LLVMError('Itanium landingpad requires a payload { ptr, i32 }')
         cleanup = re.search(r'\bcleanup\b',syntax_text(str(inst))) is not None
-        self.landing_pads[inst] = cleanup,tuple(self.exception_type(operand) for operand in inst.operands)
+        clauses = tuple(self.exception_filter(operand) if operand.type.is_array else self.exception_type(operand)
+                        for operand in inst.operands)
+        self.landing_pads[inst] = cleanup,clauses
+
+    def exception_filter(self, operand):
+        typ = operand.type
+        if str(next(iter(typ.elements)))!='ptr':
+            raise LLVMError('Itanium exception filters require default-space pointer arrays')
+        types = []
+        if array_length(typ):
+            if operand.value_kind.name!='constant_array':
+                raise LLVMError('Itanium exception filters require constant RTTI globals')
+            text = self.untyped(typ,str(operand))
+            for entry in split_top(text[1:-1]):
+                if not entry.startswith('ptr @'):
+                    raise LLVMError('Itanium exception filters require constant RTTI globals')
+                types.append(self.exception_type_id(self.global_name(entry[4:])))
+        key = tuple(types)
+        if key not in self.exception_filter_ids:
+            selector = -len(self.exception_filter_ids)-1
+            self.exception_filter_ids[key] = selector
+            self.exception_filters[selector] = key
+        return self.exception_filter_ids[key]
 
     def check_function(self, function):
         key = self.symbol_key(function)
@@ -5018,7 +5084,7 @@ class Lowering:
                                          exception_sret=name in EXCEPTION_PTR_SRET)
             self.check_builtin_control(inst,function,'Itanium exception runtime')
             operands = call_operands(inst)
-            if operands[-1].value_kind.name!='function':
+            if operands[-1].value_kind.name!='function' and name not in ('_ZSt9terminatev','_ZNKSt13bad_exception4whatEv'):
                 raise LLVMError('Itanium exception runtime requires direct calls')
             if name in EXCEPTION_INITIALIZERS:
                 type_id = self.exception_type_uses.get(inst)
@@ -5034,7 +5100,8 @@ class Lowering:
                         raise LLVMError('unsupported exception destructor callback signature')
                     self.exception_destructors.add(self.symbol_key(target))
                 elif callback.value_kind.name!='constant_pointer_null':
-                    raise LLVMError('exception destructor must be a direct function or null')
+                    self.dynamic_exception_destructor = True
+            if name in EH_UNEXPECTED_CALLS: self.exception_unexpected_used = True
             self.exceptions_used = True
         elif name in DESTRUCTOR_LIBRARY:
             self.check_library_signature(function,inst,'destructor runtime calls require the standard ccc signature')
@@ -5642,11 +5709,19 @@ class Lowering:
     def exception_matches(self, thrown_type, clause):
         if clause==EH_CATCH_ALL: return 1
         c = self.c
+        if clause<0:
+            return c.NOT(self.exception_filter_allows(thrown_type,self.exception_filters[clause]))
         matches = 0
         for typ in sorted(self.exception_throw_types):
             if self.exception_conversion(typ,clause) is not None:
                 matches = c.OR(matches,c.eq(thrown_type,c.const(typ,32)))
         return matches
+
+    def exception_filter_allows(self, thrown_type, allowed_types):
+        allowed = 0
+        for typ in allowed_types:
+            allowed = self.c.OR(allowed,self.exception_matches(thrown_type,typ))
+        return allowed
 
     def exception_selector(self, thrown_type, clauses):
         c = self.c
@@ -5704,6 +5779,7 @@ class Lowering:
         # The personality's search phase captures the adjusted pointer before
         # unwind cleanups can change the pointed-to object's vtable or lifetime.
         c = self.c
+        matched = 0
         for identity,hit in self.exception_hits(pointer,flights=True):
             thrown_here = c.AND(active,hit)
             if thrown_here==0: continue
@@ -5716,7 +5792,7 @@ class Lowering:
                 if not clauses or in_frame==0: continue
                 selector = self.exception_selector(record.type_id,clauses)
                 for clause in dict.fromkeys(clauses):
-                    if clause==EH_CATCH_ALL: continue
+                    if clause<0 or clause==EH_CATCH_ALL: continue
                     selected = c.AND(in_frame,c.eq(selector,c.const(clause,32)))
                     if selected==0: continue
                     for typ in sorted(self.exception_throw_types):
@@ -5729,13 +5805,16 @@ class Lowering:
                 remaining = c.AND(remaining,c.NOT(c.AND(enabled,c.nonzero(selector))))
                 if remaining==0: break
             record.catch_pointer = self.mux(thrown_here,adjusted,record.catch_pointer)
+            matched = c.OR(matched,c.AND(thrown_here,c.NOT(remaining)))
+        return matched
 
     def route_exception(self, pad, active):
         c = self.c
         cleanup,clauses = self.landing_pads[pad]
         pointer = self.thrown_exception
         type_id = c.const(0,32)
-        for identity,hit in self.exception_hits(pointer,flights=True):
+        flights = tuple(self.exception_hits(pointer,flights=True))
+        for identity,hit in flights:
             type_id = c.mux(hit,self.exception_flights[identity].type_id,type_id)
         selector = self.exception_selector(type_id,clauses)
         handled = c.nonzero(selector)
@@ -5748,6 +5827,10 @@ class Lowering:
         routed = c.AND(active,self.unwinding)
         routed = c.AND(routed,handled)
         self.unwinding = c.AND(self.unwinding,c.NOT(routed))
+        if self.exception_filters:
+            for identity,hit in flights:
+                record = self.exception_flights[identity]
+                record.selector = c.mux(c.AND(routed,hit),selector,record.selector or c.const(0,32))
         return routed,(self.exception_handle(pointer),Scalar(selector))
 
     def current_exception_handler(self, active, *, pop=False, required=True):
@@ -5769,6 +5852,130 @@ class Lowering:
             if not pop: self.halted = c.OR(self.halted,remaining)
         return pointer,c.AND(active,c.NOT(remaining))
 
+    @staticmethod
+    def unexpected_signature(signature):
+        return str(signature[0])=='void' and signature[1:]==((),'ccc',False,())
+
+    def valid_exception_callback(self, pointer, targets, *, include_default=False):
+        c = self.c
+        valid = self.pointer_is_null(pointer)
+        start = c.NOT(c.nonzero(pointer.offset))
+        if include_default:
+            valid = c.OR(valid,c.AND(start,c.eq(pointer.object,self.default_unexpected.object)))
+        for name in sorted(targets):
+            same = c.eq(pointer.object,c.const(self.function_ids[name],32))
+            valid = c.OR(valid,c.AND(start,same))
+        return c.AND(valid,c.NOT(pointer.poison))
+
+    def terminate_exception(self, active):
+        self.flag('trap.uncaught_exception',active)
+        self.halted = self.c.OR(self.halted,active)
+        return ()
+
+    def invoke_unexpected_handler(self, handler, active, depth):
+        c = self.c
+        base = c.AND(c.NOT(handler.poison),c.NOT(c.nonzero(handler.offset)))
+        for name in self.unexpected_targets:
+            hit = c.AND(base,c.eq(handler.object,c.const(self.function_ids[name],32)))
+            enabled = c.AND(active,hit)
+            if enabled!=0: self.invoke(self.functions[name],[],self.live(enabled),depth+1)
+        self.terminate_exception(self.normal(active))
+
+    def exception_message(self):
+        if self.bad_exception_message is None:
+            text = b'std::bad_exception\0'
+            self.bad_exception_message = self.allocate_bytes(len(text))
+            identity = self.c.known(self.bad_exception_message.object)
+            self.memory[identity] = [Scalar(self.c.const(byte,8)) for byte in text]
+            self.readonly.add(identity)
+        return self.bad_exception_message
+
+    def bad_exception_address_point(self, type_id):
+        if self.bad_exception_vtable is None:
+            c = self.c
+            table = self.allocate_bytes(40)
+            storage = self.typed_source('ptr')
+            rtti = Pointer(c.const(0x30000000+type_id,32),c.const(0,64))
+            what = Pointer(c.const(EH_BAD_EXCEPTION_WHAT,32),c.const(0,64))
+            self.memory_access(Pointer(table.object,c.const(8,64)),storage,1,rtti,alignment=8)
+            self.memory_access(Pointer(table.object,c.const(32,64)),storage,1,what,alignment=8)
+            self.readonly.add(c.known(table.object))
+            # Offset-to-top, RTTI, two destructor slots, then what().
+            self.bad_exception_vtable = Pointer(table.object,c.const(16,64))
+        return self.bad_exception_vtable
+
+    def call_unexpected(self, handle, active, depth):
+        c = self.c
+        pointer = self.exception_payload(handle)
+        valid = 0
+        selected = c.const(0,32)
+        handler = self.default_unexpected
+        for identity,hit in self.exception_hits(pointer,flights=True):
+            flight = self.exception_flights[identity]
+            if flight.selector is None: continue
+            enabled = c.AND(c.AND(active,hit),c.AND(flight.propagating,flight.selector.bits[-1]))
+            valid = c.OR(valid,enabled)
+            selected = c.mux(enabled,flight.selector,selected)
+            handler = self.mux(enabled,flight.unexpected or self.default_unexpected,handler)
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        if valid==0: return ()
+
+        # Catch the callback's exception inside the runtime first. It may only
+        # reach the surrounding frames after the selected filter permits it.
+        self.exception_handler_call('__cxa_begin_catch',[handle],valid,depth)
+        self.exception_continuations.append((valid,None))
+        self.invoke_unexpected_handler(handler,valid,depth)
+        raised,payload = self.route_exception(None,self.live(valid))
+        self.exception_continuations.pop()
+        if raised==0: return ()
+        replacement_handle = payload[0]
+        replacement = self.exception_payload(replacement_handle)
+        replacement_type = c.const(0,32)
+        for identity,hit in self.exception_hits(replacement,flights=True):
+            replacement_type = c.mux(hit,self.exception_flights[identity].type_id,replacement_type)
+
+        permitted,substitute = 0,0
+        bad_type = self.exception_types.get(EH_BAD_EXCEPTION)
+        for selector,types in self.exception_filters.items():
+            uses_filter = c.AND(raised,c.eq(selected,c.const(selector,32)))
+            allowed = self.exception_filter_allows(replacement_type,types)
+            permitted = c.OR(permitted,c.AND(uses_filter,allowed))
+            if bad_type in self.exception_throw_types:
+                bad_allowed = self.exception_filter_allows(c.const(bad_type,32),types)
+                substitute = c.OR(substitute,c.AND(uses_filter,c.AND(c.NOT(allowed),bad_allowed)))
+        self.terminate_exception(c.AND(raised,c.NOT(c.OR(permitted,substitute))))
+
+        bad_exception = None
+        if substitute!=0:
+            bad_exception = self.allocate_exception(Scalar(c.const(8,64)),substitute)
+            substitute = self.live(substitute)
+            storage = self.typed_source('ptr')
+            if substitute!=0:
+                vtable = self.bad_exception_address_point(bad_type)
+                self.memory_access(bad_exception,storage,substitute,vtable,alignment=8)
+            substitute = self.initialize_exception(bad_exception,self.zero(storage),self.zero(storage),
+                                                   substitute,bad_type,throwing=True)
+
+        release_replacement = substitute
+        if self.apple_exception_rtti:
+            # libc++abi exits the original catch before rethrowing an allowed
+            # replacement, and exits a rejected replacement before throwing bad_exception.
+            self.exception_handler_call('__cxa_begin_catch',[replacement_handle],release_replacement,depth)
+            self.exception_handler_call('__cxa_end_catch',[],release_replacement,depth)
+            self.exception_handler_call('__cxa_end_catch',[],permitted,depth)
+        permitted = self.live(permitted)
+        substitute = self.live(substitute)
+        found = self.prepare_exception_catch(replacement,permitted)
+        found_bad = self.prepare_exception_catch(bad_exception,substitute) if substitute!=0 else 0
+        if not self.apple_exception_rtti:
+            self.exception_handler_call('__cxa_begin_catch',[replacement_handle],found_bad,depth)
+            self.exception_handler_call('__cxa_end_catch',[],found_bad,depth)
+            found_bad = c.OR(found,found_bad)
+        self.exception_handler_call('__cxa_end_catch',[],self.live(found_bad),depth)
+        self.raise_exception(replacement,self.live(permitted),resumed=True)
+        if substitute!=0: self.raise_exception(bad_exception,self.live(substitute),resumed=True)
+        return ()
+
     def initialize_exception(self, pointer, rtti, destructor, active, type_id, *, throwing):
         c = self.c
         thrown_type = c.const(type_id or 0,32)
@@ -5777,11 +5984,13 @@ class Lowering:
             for typ,candidate in self.exception_rtti_pointers.items():
                 match = c.AND(base,c.eq(rtti.object,candidate.object))
                 thrown_type = c.mux(match,c.const(typ,32),thrown_type)
+        callback = self.valid_exception_callback(destructor,self.exception_destructors)
+        payload_valid = c.AND(c.nonzero(thrown_type),callback)
         valid = 0
         for identity,hit in self.exception_hits(pointer):
             record = self.exception_objects[identity]
             untyped = c.NOT(c.nonzero(record.type_id))
-            hit = c.AND(c.AND(hit,active),c.AND(untyped,c.nonzero(thrown_type)))
+            hit = c.AND(c.AND(hit,active),c.AND(untyped,payload_valid))
             if hit==0: continue
             valid = c.OR(valid,hit)
             record.type_id = c.mux(hit,thrown_type,record.type_id)
@@ -5792,6 +6001,7 @@ class Lowering:
                 flight.type_id = record.type_id
                 flight.live = c.OR(flight.live,hit)
                 flight.propagating = c.OR(flight.propagating,hit)
+                flight.unexpected = self.mux(hit,self.unexpected_handler,flight.unexpected or self.default_unexpected)
         self.flag('trap.undefined_behavior',c.NOT(valid),active)
         return valid
 
@@ -5815,6 +6025,7 @@ class Lowering:
             primary = self.exception_flights[identity].primary
             for callback in sorted(self.exception_destructors):
                 matches = c.eq(record.destructor.object,c.const(self.function_ids[callback],32))
+                matches = c.AND(matches,c.NOT(c.nonzero(record.destructor.offset)))
                 enabled = c.AND(last,matches)
                 if enabled!=0:
                     self.invoke(self.functions[callback],[primary],enabled,depth+1)
@@ -5850,7 +6061,8 @@ class Lowering:
         identity = self.next_object
         self.next_object += 1
         flight = Pointer(c.const(identity,32),c.const(EH_UNWIND_HEADER_BYTES,64))
-        self.exception_flights[identity] = ExceptionFlight(primary,type_id,primary,valid,valid)
+        self.exception_flights[identity] = ExceptionFlight(primary,type_id,primary,valid,valid,
+                                                           unexpected=self.unexpected_handler)
         self.raise_exception(flight,valid)
 
     def exception_ptr_method(self, action, args, active, depth):
@@ -5877,36 +6089,49 @@ class Lowering:
             if action=='release' and destroyed!=0:
                 self.memory_access(slot,storage,destroyed,self.zero(storage),alignment=8)
 
+    def allocate_exception(self, amount, active):
+        c = self.c
+        size = amount.value
+        self.flag('trap.undefined_behavior',amount.poison,active)
+        too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+        self.flag('limit.heap_alloc_bytes',too_large,active)
+        upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
+        capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+        invalid = c.OR(too_large,amount.poison)
+        self.halted = c.OR(self.halted,c.AND(active,invalid))
+        alive = c.AND(active,c.NOT(invalid))
+        if alive==0: return self.zero(self.typed_source('ptr'),1)
+        # Clang binds a reference to a thrown pointer just past
+        # _Unwind_Exception. Both addresses share an allocation identity.
+        handle = self.allocate_bytes(capacity,alive)
+        identity = c.known(handle.object)
+        self.object_sizes[identity] = c.add(size,c.const(EH_UNWIND_HEADER_BYTES,64))
+        pointer = self.exception_payload(handle)
+        self.exception_objects[identity] = ExceptionAllocation(
+            c.const(0,32),self.zero(self.typed_source('ptr')),c.const(0,self.exception_reference_width))
+        self.exception_flights[identity] = ExceptionFlight(pointer,c.const(0,32),pointer)
+        return pointer
+
     def cxx_exception(self, function, args, active, depth, type_id=None):
         c = self.c
         name = self.symbol_key(function)
         args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
                 for value,parameter in zip(args,function.arguments)]
-        if name=='_ZSt9terminatev':
-            self.flag('trap.uncaught_exception',active)
-            self.halted = c.OR(self.halted,active)
+        if name=='_ZSt9terminatev': return self.terminate_exception(active)
+        if name=='_ZNKSt13bad_exception4whatEv': return self.exception_message()
+        if name=='__cxa_call_unexpected': return self.call_unexpected(args[0],active,depth)
+        if name=='_ZSt10unexpectedv':
+            self.invoke_unexpected_handler(self.unexpected_handler,active,depth)
             return ()
-        if name=='__cxa_allocate_exception':
-            size = args[0].value
-            self.flag('trap.undefined_behavior',args[0].poison,active)
-            too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
-            self.flag('limit.heap_alloc_bytes',too_large,active)
-            upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
-            capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
-            invalid = c.OR(too_large,args[0].poison)
-            self.halted = c.OR(self.halted,c.AND(active,invalid))
-            alive = c.AND(active,c.NOT(invalid))
-            if alive==0: return Pointer(c.const(0,32),c.const(0,64),1)
-            # Clang uses the address just past _Unwind_Exception to bind a
-            # reference to a thrown pointer. Both addresses share storage.
-            handle = self.allocate_bytes(capacity,alive)
-            identity = c.known(handle.object)
-            self.object_sizes[identity] = c.add(size,c.const(EH_UNWIND_HEADER_BYTES,64))
-            pointer = self.exception_payload(handle)
-            self.exception_objects[identity] = ExceptionAllocation(
-                c.const(0,32),self.zero(self.typed_source('ptr')),c.const(0,self.exception_reference_width))
-            self.exception_flights[identity] = ExceptionFlight(pointer,c.const(0,32),pointer)
-            return pointer
+        if name=='_ZSt14get_unexpectedv': return self.unexpected_handler
+        if name=='_ZSt14set_unexpectedPFvvE':
+            old = self.unexpected_handler
+            valid = self.valid_exception_callback(args[0],self.unexpected_targets,include_default=True)
+            self.flag('trap.undefined_behavior',c.NOT(valid),active)
+            handler = self.mux(self.pointer_is_null(args[0]),self.default_unexpected,args[0])
+            self.unexpected_handler = self.mux(c.AND(active,valid),handler,old)
+            return old
+        if name=='__cxa_allocate_exception': return self.allocate_exception(args[0],active)
 
         if name in EXCEPTION_INITIALIZERS:
             throwing = name=='__cxa_throw'
@@ -5951,7 +6176,10 @@ class Lowering:
         if name in EXCEPTION_PTR_METHODS:
             self.exception_ptr_method(EXCEPTION_PTR_METHODS[name][0],args,active,depth)
             return args[0] if str(function.global_value_type.get_function_return())=='ptr' else ()
+        return self.exception_handler_call(name,args,active,depth)
 
+    def exception_handler_call(self, name, args, active, depth):
+        c = self.c
         if name in ('__cxa_rethrow','__cxa_end_catch'):
             pointer,active = self.current_exception_handler(active,pop=name=='__cxa_end_catch')
         else:
@@ -6546,6 +6774,8 @@ class Lowering:
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in CXX_HEAP: return self.cxx_heap(function,args,active)
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
+            if name=='_ZSt9terminatev': return self.terminate_exception(active)
+            if name=='_ZNKSt13bad_exception4whatEv': return self.exception_message()
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth,call_contracts=call_contracts,variadic_types=variadic_types)
@@ -7189,6 +7419,19 @@ class Lowering:
                                                variadic_types=variadic_types)
                     result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
+                if self.exception_unexpected_used and self.unexpected_signature(self.indirect_calls[inst]):
+                    default = c.AND(c.eq(callee.object,self.default_unexpected.object),
+                                    c.NOT(c.OR(callee.poison,c.nonzero(callee.offset))))
+                    self.terminate_exception(c.AND(self.live(active),default))
+                    valid = c.OR(valid,default)
+                signature = self.indirect_calls[inst]
+                if (self.bad_exception_vtable is not None and str(signature[0])=='ptr' and
+                        tuple(map(str,signature[1]))==('ptr',) and signature[2:]==('ccc',False,(None,))):
+                    what = c.AND(c.eq(callee.object,c.const(EH_BAD_EXCEPTION_WHAT,32)),
+                                 c.NOT(c.OR(callee.poison,c.nonzero(callee.offset))))
+                    if what!=0:
+                        result = self.mux(what,self.exception_message(),result)
+                        valid = c.OR(valid,what)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
             if self.unwinding!=0:
                 attributes = list(inst.attributes)
@@ -7587,6 +7830,8 @@ class ExceptionFlight:
     catch_pointer: Pointer
     live: int = 0
     propagating: int = 0
+    unexpected: Pointer | None = None
+    selector: Value | None = None
 
 
 @dataclass

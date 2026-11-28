@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
+| Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
@@ -3272,6 +3272,19 @@ destructors can return `this` as `ptr(ptr)`. An exception that escapes the
 module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
 reports `undefined_behavior`.
 
+`landingpad` filters take constant RTTI arrays and match exceptions outside
+the list. Catch and filter clauses run in source order. A matching filter
+produces a negative selector, including when its list is empty.
+`__cxa_call_unexpected` uses the handler saved when the exception was thrown.
+Closed `std::set_unexpected` callbacks can throw an allowed replacement. A
+rejected replacement becomes `std::bad_exception` when the filter permits it,
+including a `what()` message through the standard vtable slot. Otherwise the
+runtime terminates. An optimized throw may select its destructor from the
+closed callback set as well as selecting its RTTI.
+[LLVM throw filters](https://releases.llvm.org/20.1.0/docs/ExceptionHandling.html#throw-filters)
+[libstdc++ personality](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/libsupc%2B%2B/eh_personality.cc)
+[libc++abi personality](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libcxxabi/src/cxa_personality.cpp)
+
 The 64-bit libstdc++ and libc++ `std::exception_ptr` call paths retain the
 primary exception until its last owner and its last active unwind release it.
 `std::current_exception` captures the primary from a primary or dependent
@@ -3284,7 +3297,7 @@ libc++abi C entry points can be used directly.
 [libstdc++ exception-pointer implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/libsupc%2B%2B/eh_ptr.cc)
 [libc++abi exception runtime](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libcxxabi/src/cxa_exception.cpp)
 
-EH filters, foreign personalities, funclets, and relative vtables remain
+Foreign personalities, funclets, and relative vtables remain
 outside this profile. Manifests record `itanium-cxx` under
 `exception_handling`, and optional LLVM optimization skips exception modules.
 [Itanium exception ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html)
