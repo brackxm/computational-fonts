@@ -428,12 +428,16 @@ BYTE_LIBRARY = {
     'memcmp': ('i32',('ptr','ptr','i64')),
     'bcmp': ('i32',('ptr','ptr','i64')),
     'memchr': ('ptr',('ptr','i32','i64')),
+    'memrchr': ('ptr',('ptr','i32','i64')),
+    'memmem': ('ptr',('ptr','i64','ptr','i64')),
     'strlen': ('i64',('ptr',)),
     'strnlen': ('i64',('ptr','i64')),
     'strcmp': ('i32',('ptr','ptr')),
     'strncmp': ('i32',('ptr','ptr','i64')),
     'strchr': ('ptr',('ptr','i32')),
+    'strchrnul': ('ptr',('ptr','i32')),
     'strrchr': ('ptr',('ptr','i32')),
+    'strstr': ('ptr',('ptr','ptr')),
     'strspn': ('i64',('ptr','ptr')),
     'strcspn': ('i64',('ptr','ptr')),
     'strpbrk': ('ptr',('ptr','ptr')),
@@ -4737,6 +4741,8 @@ class Lowering:
             result = self.copy_string(name,args,active)
         elif name in ('strspn','strcspn','strpbrk'):
             result = self.scan_string_set(name,args,active)
+        elif name in ('strstr','memmem'):
+            result = self.scan_substring(name,args,active)
         else:
             result = self.scan_bytes(name,args,active)
         header = self.function_header(function)
@@ -4745,9 +4751,11 @@ class Lowering:
     def scan_bytes(self, name, args, active):
         c = self.c
         compare = name in ('memcmp','bcmp','strcmp','strncmp')
-        string = name in ('strlen','strnlen','strcmp','strncmp','strchr','strrchr')
-        search = name in ('memchr','strchr','strrchr')
-        bounded = name in ('memcmp','bcmp','memchr','strnlen','strncmp')
+        string = name in ('strlen','strnlen','strcmp','strncmp','strchr','strchrnul','strrchr')
+        search = name in ('memchr','memrchr','strchr','strchrnul','strrchr')
+        bounded = name in ('memcmp','bcmp','memchr','memrchr','strnlen','strncmp')
+        first_string_match = name in ('strchr','strchrnul')
+        reverse = name=='memrchr'
         length = args[-1] if bounded else None
         if bounded: self.flag('trap.undefined_behavior',length.poison,active)
         capacity = max((len(cells) for cells in self.memory.values()),default=0)
@@ -4761,11 +4769,15 @@ class Lowering:
         if search:
             self.flag('trap.undefined_behavior',args[1].poison,
                       c.AND(active,c.nonzero(length.value)) if bounded else active)
+        if reverse:
+            active = c.AND(active,c.NOT(length.poison))
+            active = self.validate_search_span(args[0],length.value,active)
         running = active
         found = 0
         result = self.zero(self.typed_source('ptr' if search else 'i32' if compare else 'i64'))
         byte_type = self.typed_source('i8')
-        for i in range(count):
+        offsets = range(count-1,-1,-1) if reverse else range(count)
+        for i in offsets:
             enabled = c.AND(running,c.lt(c.const(i,64),length.value)) if bounded else running
             pointer = Pointer(args[0].object,c.add(args[0].offset,c.const(i,64)),args[0].poison,args[0].origins)
             a = self.memory_access(pointer,byte_type,enabled)
@@ -4784,13 +4796,15 @@ class Lowering:
                 done = c.OR(different,c.NOT(c.nonzero(a.value))) if string else different
             elif search:
                 value = args[1]
-                match = c.AND(enabled,c.eq(a.value,self.resize(value.value,8)))
-                take = c.AND(match,c.NOT(found)) if name=='strchr' else match
+                equal = c.eq(a.value,self.resize(value.value,8))
+                hit = c.OR(equal,c.NOT(c.nonzero(a.value))) if name=='strchrnul' else equal
+                match = c.AND(enabled,hit)
+                take = c.AND(match,c.NOT(found)) if first_string_match else match
                 result = self.mux(take,pointer,result)
-                if name=='strchr': found = c.OR(found,match)
+                if first_string_match: found = c.OR(found,match)
                 # String searches include the NUL in the search and validate
                 # the complete string, even if an earlier character matches.
-                done = c.NOT(c.nonzero(a.value)) if string else c.eq(a.value,self.resize(value.value,8))
+                done = c.NOT(c.nonzero(a.value)) if string else equal
             else:
                 done = c.NOT(c.nonzero(a.value))
                 result = self.mux(c.AND(enabled,c.NOT(done)),Scalar(c.const(i+1,64)),result)
@@ -4802,42 +4816,59 @@ class Lowering:
         self.flag('trap.invalid_memory',c.AND(running,exhausted),active)
         return result
 
+    def validate_search_span(self, pointer, length, active):
+        c = self.c
+        invalid = c.AND(c.nonzero(length),c.OR(pointer.poison,c.NOT(self.valid_span(pointer,length))))
+        self.flag('trap.invalid_memory',invalid,active)
+        return c.AND(active,c.NOT(invalid))
+
+    def byte_search_capacity(self, base, length=None):
+        c = self.c
+        identity = c.known(base.object)
+        if identity is None:
+            size = max((len(cells) for cells in self.memory.values()),default=0)
+        else:
+            size = len(self.memory.get(identity,()))
+        capacity = max(0,size-(c.known(base.offset) or 0))
+        bound = c.known(length) if length is not None else None
+        return min(bound,capacity) if bound is not None else capacity
+
+    def byte_search_pointer(self, base, index):
+        c = self.c
+        return Pointer(base.object,c.add(base.offset,c.const(index,64)),base.poison,base.origins)
+
+    def read_search_byte(self, pointer, enabled, *, cost=1):
+        self.lowered += cost
+        if self.lowered > self.limits.max_lowered_instructions:
+            raise ResourceLimit('max_lowered_instructions exceeded')
+        byte = self.memory_access(pointer,self.typed_source('i8'),enabled)
+        self.flag('trap.unsupported_poison_bytes',byte.poison,enabled)
+        return byte.value
+
+    def read_search_string(self, base, active):
+        c = self.c
+        # Each entry's guard excludes the terminator and any bytes after it.
+        entries = []
+        running = active
+        for i in range(self.byte_search_capacity(base)):
+            if running==0: break
+            value = self.read_search_byte(self.byte_search_pointer(base,i),running)
+            running = c.AND(running,c.nonzero(value))
+            if running!=0: entries.append((running,value))
+        self.flag('trap.invalid_memory',running,active)
+        return entries
+
     def scan_string_set(self, name, args, active):
         c = self.c
         source,members = args
         search = name=='strpbrk'
-        byte_type = self.typed_source('i8')
-        capacity = max((len(cells) for cells in self.memory.values()),default=0)
-
-        def scan_capacity(base):
-            identity = c.known(base.object)
-            size = capacity if identity is None else len(self.memory.get(identity,()))
-            return max(0,size-(c.known(base.offset) or 0))
-
-        def read_byte(base, index, enabled, cost):
-            self.lowered += cost
-            if self.lowered > self.limits.max_lowered_instructions:
-                raise ResourceLimit('max_lowered_instructions exceeded')
-            pointer = Pointer(base.object,c.add(base.offset,c.const(index,64)),base.poison,base.origins)
-            byte = self.memory_access(pointer,byte_type,enabled)
-            self.flag('trap.unsupported_poison_bytes',byte.poison,enabled)
-            return pointer,byte.value
-
-        # Each entry's guard excludes the terminator and any bytes after it.
-        entries = []
-        running = active
-        for i in range(scan_capacity(members)):
-            if running==0: break
-            _,value = read_byte(members,i,running,1)
-            running = c.AND(running,c.nonzero(value))
-            if running!=0: entries.append((running,value))
-        self.flag('trap.invalid_memory',running,active)
-
+        entries = self.read_search_string(members,active)
         running = active
         result = self.zero(self.typed_source('ptr' if search else 'i64'))
-        for i in range(scan_capacity(source)):
+        for i in range(self.byte_search_capacity(source)):
             if running==0: break
-            pointer,value = read_byte(source,i,running,1+len(entries))
+            pointer = self.byte_search_pointer(source,i)
+            value = self.read_search_byte(pointer,running,cost=1+len(entries))
             matches = 0
             for present,member in entries:
                 matches = c.OR(matches,c.AND(present,c.eq(value,member)))
@@ -4848,6 +4879,56 @@ class Lowering:
             if not search:
                 result = self.mux(running,Scalar(c.const(i+1,64)),result)
         self.flag('trap.invalid_memory',running,active)
+        return result
+
+    def scan_substring(self, name, args, active):
+        c = self.c
+        bounded = name=='memmem'
+        haystack = args[0]
+        haystack_length = None
+        if bounded:
+            _,haystack_count,needle,needle_count = args
+            poisoned_length = c.OR(haystack_count.poison,needle_count.poison)
+            self.flag('trap.undefined_behavior',poisoned_length,active)
+            active = c.AND(active,c.NOT(poisoned_length))
+            haystack_length,needle_length = haystack_count.value,needle_count.value
+            valid_haystack = self.validate_search_span(haystack,haystack_length,active)
+            valid_needle = self.validate_search_span(needle,needle_length,active)
+            active = c.AND(valid_haystack,valid_needle)
+            nonempty = c.nonzero(needle_length)
+            fits = c.NOT(c.lt(haystack_length,needle_length))
+            running = c.AND(active,c.AND(nonempty,fits))
+            last_start = c.add(haystack_length,needle_length,True)
+            members = [(c.lt(c.const(j,64),needle_length),None)
+                       for j in range(self.byte_search_capacity(needle,needle_length))]
+        else:
+            needle = args[1]
+            members = self.read_search_string(needle,active)
+            nonempty = members[0][0] if members else 0
+            running = c.AND(active,nonempty)
+
+        result = self.mux(c.AND(active,c.NOT(nonempty)),haystack,self.zero(self.typed_source('ptr')))
+        for i in range(self.byte_search_capacity(haystack,haystack_length)):
+            if bounded:
+                running = c.AND(running,c.NOT(c.lt(last_start,c.const(i,64))))
+            if running==0: break
+            start = self.byte_search_pointer(haystack,i)
+            if not bounded:
+                first = self.read_search_byte(start,running)
+                running = c.AND(running,c.nonzero(first))
+            match = running
+            for j,(present,member) in enumerate(members):
+                probe = c.AND(match,present)
+                if probe==0: break
+                if bounded:
+                    member = self.read_search_byte(self.byte_search_pointer(needle,j),probe)
+                byte = self.read_search_byte(self.byte_search_pointer(haystack,i+j),probe,cost=2)
+                # Bytes beyond the needle do not participate in the candidate.
+                different = c.AND(present,c.NOT(c.eq(byte,member)))
+                match = c.AND(match,c.NOT(different))
+            result = self.mux(match,start,result)
+            running = c.AND(running,c.NOT(match))
+        if not bounded: self.flag('trap.invalid_memory',running,active)
         return result
 
     def copy_string(self, name, args, active, *, bound=None):
