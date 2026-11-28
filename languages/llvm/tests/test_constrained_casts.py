@@ -271,6 +271,39 @@ def test_constrained_integer_to_half_call_site_nofpclass(noundef, trap, tmp_path
             machine.invoke(65520)
 
 
+@pytest.mark.parametrize('op,rounding,finite,overflow,expected', [
+    ('uitofp', 'upward', 65504, 65505, 0x7bff),
+    ('sitofp', 'downward', -65504, -65505, 0xfbff),
+])
+def test_constrained_integer_to_half_fast_math_flags(op, rounding, finite, overflow, expected, tmp_path):
+    source = cast_ir(op, 32, 16, rounding=rounding)
+    source = source.replace('call half', 'call nnan ninf nsz half')
+    with font(tmp_path, source, optimize=True) as machine:
+        assert machine.invoke(0) == 0
+        assert machine.invoke(finite & 0xffffffff) == expected
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(overflow & 0xffffffff)
+    # Overflow toward zero still produces a finite result.
+    with font(tmp_path, source.replace(f'round.{rounding}', 'round.towardzero')) as machine:
+        assert machine.invoke(overflow & 0xffffffff) == expected
+
+
+def test_constrained_integer_to_half_fast_math_flags_are_lane_local(tmp_path):
+    source = '''declare <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i32(
+        <2 x i32>, metadata, metadata)
+    define i16 @compute(<2 x i32> %input, i1 %lane) strictfp {
+        %converted = call ninf <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i32(
+            <2 x i32> %input, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %value = extractelement <2 x half> %converted, i1 %lane
+        %bits = bitcast half %value to i16
+        ret i16 %bits
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(65519, 65520, 0) == 0x7bff
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(65519, 65520, 1)
+
+
 @pytest.mark.parametrize('mode', MODES)
 def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(mode, tmp_path):
     source = '''declare double @llvm.experimental.constrained.uitofp.f64.i64(i64, metadata, metadata)

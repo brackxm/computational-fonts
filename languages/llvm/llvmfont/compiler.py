@@ -1828,10 +1828,14 @@ class Lowering:
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
                     flags = set(flags[1].split())
-                    if inst.opcode not in FLOAT_MATH_FLAG_OPS or flags-FLOAT_MATH_FLAGS.keys():
+                    integer_to_float_call = kind=='constrained_cast' and callee_name.split('.')[3] in ('sitofp','uitofp')
+                    flagged_call = integer_to_float_call or kind=='constrained_round'
+                    if ((inst.opcode not in FLOAT_MATH_FLAG_OPS and not flagged_call) or
+                            flags-FLOAT_MATH_FLAGS.keys()):
                         raise LLVMError('unsupported fast-math flags on floating bit operation')
-                    self.check_float_class_type(operands[0].type,'fast-math flags')
-                    if inst.opcode in FLOAT_PRECISION_CASTS:
+                    if not integer_to_float_call:
+                        self.check_float_class_type(operands[0].type,'fast-math flags')
+                    if flagged_call or inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
                 if is_atomic(inst): self.check_atomic(inst,operands)
@@ -6834,6 +6838,9 @@ class Lowering:
                 if name: attributes.extend(self.functions[name].attributes)
                 if any(re.search(r'\bnounwind\b',mask_strings(attr.decode())) for attr in attributes):
                     self.stop_unwinding(active,'undefined_behavior')
+            # Integral rounding preserves NaNs and infinities as classes.
+            # Checking the result also covers forbidden floating inputs.
+            result = self.poison_float_classes(result,self.float_math_masks.get(inst,0))
             # Return contracts apply only on the normal return edge.
             active = self.normal(active)
             return self.call_argument(self.result_metadata(inst,result,active),prefix,active)

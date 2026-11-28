@@ -231,7 +231,7 @@ tests and further backend work.
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with `fpexcept.ignore` |
-| Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and internal calls, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
+| Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -1023,6 +1023,14 @@ input that narrows to infinity. These instructions also accept `nsz` and preserv
 computed zero signs. The `half-nofpclass.ll`, `half-arithmetic-flags.ll`, and
 `half-compare-cast-flags.ll` demos exercise these rules with binary16 values.
 [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
+
+Calls to constrained `sitofp`, `uitofp`, `ceil`, `floor`, `trunc`, `round`,
+`roundeven`, `rint`, and `nearbyint` also accept `nnan`, `ninf`, and `nsz`.
+A forbidden result class poisons its scalar or vector lane. For example, an
+`ninf` integer-to-half cast poisons a result rounded to infinity, while a
+result rounded to the largest finite half remains defined. These calls also
+preserve computed zero signs with `nsz`.
+[LLVM call instruction](https://releases.llvm.org/20.1.0/docs/LangRef.html#call-instruction)
 
 The opt-in floating entry ABI exposes typed entry values through the existing
 integer register carriers.

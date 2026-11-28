@@ -214,6 +214,33 @@ def test_constrained_half_rounding_checks_argument_and_return_classes_per_lane(t
                 machine.invoke(0x3e00, raw, 1)
 
 
+@pytest.mark.parametrize('flags,allowed,rejected', [
+    ('nnan', (0xfc00,), (0x7e00, 0xfc01)),
+    ('ninf', (0x7e00,), (0x7c00, 0xfc00)),
+    ('nsz', (0x7e00, 0xfc00), ()),
+])
+def test_constrained_half_rounding_fast_math_per_lane(flags, allowed, rejected, tmp_path):
+    source = f'''declare <2 x half> @llvm.experimental.constrained.nearbyint.v2f16(
+        <2 x half>, metadata, metadata)
+    define i16 @compute(<2 x i16> %bits, i1 %index) strictfp {{
+        %value = bitcast <2 x i16> %bits to <2 x half>
+        %rounded = call {flags} <2 x half> @llvm.experimental.constrained.nearbyint.v2f16(
+            <2 x half> noundef %value,
+            metadata !"round.upward", metadata !"fpexcept.ignore") strictfp
+        %lane = extractelement <2 x half> %rounded, i1 %index
+        %result = bitcast half %lane to i16
+        ret i16 %result
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x3e00, 0xb400, 1) == 0x8000
+        for raw in allowed:
+            assert machine.invoke(0x3e00, raw, 1) == raw
+        for raw in rejected:
+            assert machine.invoke(0x3e00, raw, 0) == 0x4000
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(0x3e00, raw, 1)
+
+
 @pytest.mark.parametrize('noundef', ['', 'noundef'])
 def test_constrained_half_integer_rounding_checks_argument_class(noundef):
     source = f'''declare i32 @llvm.experimental.constrained.lrint.i32.f16(half, metadata, metadata)
