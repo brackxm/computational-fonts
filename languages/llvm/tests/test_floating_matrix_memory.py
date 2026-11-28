@@ -7,11 +7,12 @@ import pytest
 from test_llvm import LLVMError, WasmTrap, compile_ir, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
+from test_floating_matrix_arithmetic import float_type
 from test_matrices import native_matrix
 
 
 def matrix_memory_ir(op, width, stride_width, *, slots=6, layout=''):
-    element = 'float' if width == 32 else 'double'
+    element = float_type(width)
     vector = f'<4 x {element}>'
     bits = f'<4 x i{width}>'
     bank = f'<{slots} x i{width}>'
@@ -53,14 +54,14 @@ def expected_memory(op, initial, values, second_column, offset=0):
 
 
 @pytest.mark.parametrize('op', ['load', 'store'])
-@pytest.mark.parametrize('width,stride_width', [(32, 32), (64, 64)])
+@pytest.mark.parametrize('width,stride_width', [(16, 32), (16, 64), (32, 32), (64, 64)])
 def test_floating_matrix_memory_matches_native(op, width, stride_width, tmp_path):
     source = matrix_memory_ir(op, width, stride_width)
     sign = 1 << (width - 1)
     snan = payloads(width)[7]
     initial = (snan, sign, 1, sign | snan, sign | 1, 0)
     values = (sign | snan, 1, snan, sign)
-    binary = width == 64
+    binary = stride_width == 64
     with native_matrix(tmp_path, source) as native, font(
         tmp_path, bitcode(source) if binary else source, optimize=binary
     ) as machine:
@@ -78,7 +79,7 @@ def test_floating_matrix_memory_matches_native(op, width, stride_width, tmp_path
 
 
 @pytest.mark.parametrize('op', ['load', 'store'])
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_matrix_memory_distinguishes_allocation_stride_from_packed_rows(op, width, tmp_path):
     # Each scalar occupies two slots for GEPs. Each loaded or stored column
     # still covers two consecutive packed slots rather than four slots.
@@ -119,7 +120,8 @@ def test_floating_matrix_memory_preserves_selected_virtual_origins(tmp_path):
 
 
 @pytest.mark.parametrize('op', ['load', 'store'])
-def test_floating_matrix_memory_rejects_volatile_access(op):
-    source = matrix_memory_ir(op, 32, 64).replace('i1 false', 'i1 true')
+@pytest.mark.parametrize('width', [16, 32])
+def test_floating_matrix_memory_rejects_volatile_access(op, width):
+    source = matrix_memory_ir(op, width, 64).replace('i1 false', 'i1 true')
     with pytest.raises(LLVMError, match='volatile matrix memory'):
         compile_ir(source, optimize=True)

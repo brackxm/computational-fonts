@@ -18,7 +18,7 @@ from fontcircuit.runtime import WasmTrap
 
 
 def float_type(width):
-    return 'float' if width == 32 else 'double'
+    return {16: 'half', 32: 'float', 64: 'double'}[width]
 
 
 def transpose_ir(width, rows, columns):
@@ -58,7 +58,7 @@ define {out_int} @compute({inputs}) {attributes} {{
 }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary,optimize', [(False, False), (True, True)])
 def test_floating_matrix_transpose_preserves_raw_payloads(width, binary, optimize, tmp_path):
     source = transpose_ir(width, 2, 3)
@@ -71,10 +71,9 @@ def test_floating_matrix_transpose_preserves_raw_payloads(width, binary, optimiz
         assert machine.manifest['matrix_intrinsics'] == [f'llvm.matrix.transpose.v6f{width}']
 
 
-@pytest.mark.parametrize('width,rows', [(32, 2), (64, 1)])
-def test_floating_matrix_multiply_matches_uncontracted_native_lowering(width, rows, tmp_path):
+@pytest.mark.parametrize('width,rows,binary', [(16, 2, False), (16, 2, True), (32, 2, False), (64, 1, True)])
+def test_floating_matrix_multiply_matches_uncontracted_native_lowering(width, rows, binary, tmp_path):
     source = multiply_ir(width, rows, 2, 1)
-    binary = width == 64
     one = float_bits(1.0, width)
     sign = 1 << (width - 1)
     # The second product rounds to 1.0 separately. Contracting it with
@@ -108,11 +107,11 @@ def test_floating_matrix_multiply_matches_uncontracted_native_lowering(width, ro
             assert machine.invoke(*args) == (canonical[0] if rows == 1 else canonical)
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_matrix_products_accumulate_in_inner_index_order(width, tmp_path):
     source = multiply_ir(width, 1, 3, 1, unit_rhs=True)
     program = compile_ir(bitcode(source), optimize=True)
-    large = float_bits(2**100, width)
+    large = float_bits(2**15 if width == 16 else 2**100, width)
     sign = 1 << (width - 1)
     one = float_bits(1.0, width)
     with native_matrix(tmp_path, source) as native:
@@ -122,43 +121,55 @@ def test_floating_matrix_products_accumulate_in_inner_index_order(width, tmp_pat
     assert evaluate(program, (large, one, large | sign)) == ((0,), set())
 
 
-@pytest.mark.parametrize('mode,expected', [
-    ('ieee,ieee', 0x80400000),
-    ('preserve-sign,ieee', 0x80000000),
-    ('ieee,preserve-sign', 0x80000000),
-    ('positive-zero,ieee', 0),
+@pytest.mark.parametrize('width', [16, 32])
+@pytest.mark.parametrize('mode,expected_scale', [
+    ('ieee,ieee', -0.5),
+    ('preserve-sign,ieee', -0.0),
+    ('ieee,preserve-sign', -0.0),
+    ('positive-zero,ieee', 0.0),
 ])
-def test_floating_matrix_multiply_uses_denormal_modes_per_operation(mode, expected):
-    attributes = f'"denormal-fp-math-f32"="{mode}"'
-    program = compile_ir(multiply_ir(32, 1, 2, 1, attributes=attributes))
-    operands = (0x80800000, 0x80000000, 0x3f000000, 0x3f800000)
-    assert evaluate(program, operands) == ((expected,), set())
+def test_floating_matrix_multiply_uses_denormal_modes_per_operation(width, mode, expected_scale):
+    if width == 16:
+        attributes = f'"denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic"'
+        minimum_normal = 2**-14
+    else:
+        attributes = f'"denormal-fp-math-f32"="{mode}"'
+        minimum_normal = 2**-126
+    program = compile_ir(multiply_ir(width, 1, 2, 1, attributes=attributes))
+    # Both products are negative. Flush the subnormal product on output or
+    # when the later addition consumes it.
+    operands = tuple(float_bits(value, width) for value in (-minimum_normal, -0.0, 0.5, 1.0))
+    expected = minimum_normal * expected_scale
+    assert evaluate(program, operands) == ((float_bits(expected, width),), set())
 
 
 @pytest.mark.parametrize('op', ['transpose', 'multiply'])
-def test_floating_matrix_poison_follows_its_lanes(op, tmp_path):
+@pytest.mark.parametrize('width', [16, 32])
+def test_floating_matrix_poison_follows_its_lanes(op, width, tmp_path):
+    typ = float_type(width)
+    v2, v4 = f'<2 x {typ}>', f'<4 x {typ}>'
     if op == 'transpose':
-        name = '@llvm.matrix.transpose.v4f32'
-        signature = '<4 x float>, i32, i32'
-        args = '<4 x float> <float 1.0, float poison, float 3.0, float 4.0>, i32 2, i32 2'
-        result_type = '<4 x float>'
+        name = f'@llvm.matrix.transpose.v4f{width}'
+        signature = f'{v4}, i32, i32'
+        args = f'{v4} <{typ} 1.0, {typ} poison, {typ} 3.0, {typ} 4.0>, i32 2, i32 2'
+        result_type = v4
         good_lane, bad_lane, expected = 1, 2, 3.0
     else:
-        name = '@llvm.matrix.multiply.v2f32.v4f32.v2f32'
-        signature = '<4 x float>, <2 x float>, i32, i32, i32'
-        args = ('<4 x float> <float poison, float 2.0, float 3.0, float 4.0>, '
-                '<2 x float> <float 1.0, float 2.0>, i32 2, i32 2, i32 1')
-        result_type = '<2 x float>'
+        name = f'@llvm.matrix.multiply.v2f{width}.v4f{width}.v2f{width}'
+        signature = f'{v4}, {v2}, i32, i32, i32'
+        args = (f'{v4} <{typ} poison, {typ} 2.0, {typ} 3.0, {typ} 4.0>, '
+                f'{v2} <{typ} 1.0, {typ} 2.0>, i32 2, i32 2, i32 1')
+        result_type = v2
         good_lane, bad_lane, expected = 1, 0, 10.0
     source = f'''declare {result_type} {name}({signature})
-define i32 @compute(i32 %lane) {{
+define i{width} @compute(i32 %lane) {{
   %m = call {result_type} {name}({args})
   %value = extractelement {result_type} %m, i32 %lane
-  %result = bitcast float %value to i32
-  ret i32 %result
+  %result = bitcast {typ} %value to i{width}
+  ret i{width} %result
 }}'''
     with font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(good_lane) == float_bits(expected, 32)
+        assert machine.invoke(good_lane) == float_bits(expected, width)
         with pytest.raises(WasmTrap, match='^poison_result$'):
             machine.invoke(bad_lane)
 
@@ -180,6 +191,7 @@ def test_floating_matrix_shape_contract_poison_taints_result(op, tmp_path):
     ('"denormal-fp-math"="dynamic,ieee"', '', 'dynamic output denormal'),
     ('', 'contract ', 'fast-math flags'),
 ])
-def test_floating_matrix_multiply_rejects_unimplemented_semantics(attributes, flags, error):
+@pytest.mark.parametrize('width', [16, 32])
+def test_floating_matrix_multiply_rejects_unimplemented_semantics(attributes, flags, error, width):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(multiply_ir(32, 1, 1, 1, attributes=attributes, flags=flags), optimize=True)
+        compile_ir(multiply_ir(width, 1, 1, 1, attributes=attributes, flags=flags), optimize=True)

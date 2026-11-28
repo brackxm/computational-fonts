@@ -348,12 +348,12 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
-    matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:32|64))'
+    matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
-        return 'float_matrix' if name.split('.')[3].endswith(('f32','f64')) else 'matrix'
+        return 'float_matrix' if name.split('.')[3].endswith(('f16','f32','f64')) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
@@ -3767,8 +3767,8 @@ class Lowering:
         typ = inst.type if load else operands[0].type
         lanes = vector_elements(typ)
         element = lanes[0]
-        if str(element) in ('float','double'):
-            self.floating_type(element,'matrix memory')
+        if str(element) in FLOAT_BIT_WIDTHS:
+            self.floating_type(element,'matrix memory',allow_half=True)
         else:
             integer_width(element)
         self.validate_memory_type(typ)
@@ -3800,11 +3800,9 @@ class Lowering:
         """Packed row vectors separated by scalar-GEP column strides."""
         c = self.c
         load = name.startswith('llvm.matrix.column.major.load.')
-        shape = re.fullmatch(r'v([0-9]+)(i[0-9]+|f32|f64)',name.split('.')[5])
-        count,code = int(shape[1]),shape[2]
-        element_name = {'f32':'float','f64':'double'}.get(code,code)
-        typ = self.typed_source(f'<{count} x {element_name}>')
-        element = vector_elements(typ)[0]
+        typ = self.typed_source(overloaded_type(name.split('.')[5]))
+        lanes = vector_elements(typ)
+        count,element = len(lanes),lanes[0]
         if load: pointer,stride,volatile,rows,columns,alignment = args
         else: payload,pointer,stride,volatile,rows,columns,alignment = args
         poison = self.any_poison((stride,volatile,rows,columns))
@@ -3819,7 +3817,7 @@ class Lowering:
         if active==0: return self.zero(typ) if load else ()
         self.lowered += count
         if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
-        column_type = self.typed_source(f'<{rows} x {element_name}>')
+        column_type = self.typed_source(f'<{rows} x {element}>')
         # Scalar GEPs include allocation padding; each column's vector access
         # packs the row elements (e.g. four-byte i24 stride, three-byte rows).
         allocation_stride = self.layout.get_abi_size(element)
@@ -3864,15 +3862,15 @@ class Lowering:
         if len({str(lanes[0]) for lanes in elements})!=1:
             raise LLVMError('matrix operands and result require matching element types')
         element = elements[0][0]
-        if str(element) in ('float','double'):
-            self.floating_type(inst.type,'floating matrix operations')
+        if str(element) in FLOAT_BIT_WIDTHS:
+            self.floating_type(inst.type,'floating matrix operations',allow_half=True)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
             if multiply:
                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                     raise LLVMError('strictfp floating matrix multiplication is unsupported')
-                self.check_floating_arithmetic(inst,function,'floating matrix multiplication')
+                self.check_floating_arithmetic(inst,function,'floating matrix multiplication',allow_half=True)
         else:
             integer_width(element)
         dimensions = operands[len(data):-1]
