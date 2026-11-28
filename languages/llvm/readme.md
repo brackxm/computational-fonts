@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-420 executable fonts, paired manifests and benchmark results.
+423 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -231,7 +231,7 @@ tests and further backend work.
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, and precision casts with `fpexcept.ignore`. Binary32/binary64 also support comparisons, integer casts, extrema, exponent scaling, integer powers, and integral rounding. |
-| Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
+| Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and internal calls, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -986,19 +986,22 @@ binary16 payload conversions. `half-ir.c` uses Clang `_Float16` to narrow a
 double, store and select half values, and widen the selected value. The bundled
 `clang-half-ir.ll` is Clang `-O0` output. Its bitcode is serialized by LLVM 20.
 
-`nofpclass` checks raw binary32/binary64 classes before denormal flushing. The
-call-site and callee masks on an internal call both apply, and violating a mask
-produces poison in the affected lane. A `noundef` contract on that value reports
-undefined behavior when the boundary executes. `nnan` and `ninf` likewise
-poison binary32 and binary64 lanes for forbidden operands or results of
-plain `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem`.
-On binary32 and binary64 `fcmp`, the flags
-check both operands. For precision casts between binary32 and binary64, they
-check the input and converted result, including a finite double that narrows
-to infinity under `ninf`. These instructions also accept `nsz` and preserve
-the computed zero signs. The `floating-contracts.ll` and
-`float-compare-cast-flags.ll` demos exercise arithmetic, comparison, cast,
-parameter, and return contracts. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes) · [LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
+`nofpclass` checks raw binary16, binary32, and binary64 classes before denormal
+flushing on function arguments and results, including typed entries. The
+call-site and selected callee masks both apply on internal direct and
+finite-target indirect calls. Violating a mask produces poison in the affected
+lane. A `noundef` contract on that value reports undefined behavior when the
+boundary executes. [LLVM parameter attributes](https://releases.llvm.org/20.1.0/docs/LangRef.html#parameter-attributes)
+
+`nnan` and `ninf` produce poison for forbidden operands or results of
+plain `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, and `frem` in all three
+formats. The checks apply per lane for fixed vectors.
+On `fcmp` they check both operands. On `fpext` and `fptrunc`
+they check the input and converted result, so an `ninf` cast can poison a finite
+input that narrows to infinity. These instructions also accept `nsz` and preserve
+computed zero signs. The `half-nofpclass.ll`, `half-arithmetic-flags.ll`, and
+`half-compare-cast-flags.ll` demos exercise these rules with binary16 values.
+[LLVM fast-math flags](https://releases.llvm.org/20.1.0/docs/LangRef.html#fast-math-flags)
 
 The opt-in floating entry ABI exposes typed entry values through the existing
 integer register carriers.
@@ -3519,7 +3522,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 420 fonts and manifests, writes
+The example builder validates outputs, rebuilds 423 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3633,7 +3636,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 420 bundled fonts also execute in the independent browser HarfBuzz build
+The 423 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

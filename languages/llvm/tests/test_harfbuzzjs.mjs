@@ -10,6 +10,25 @@ import {RegisterFont} from '../../shared/playground/runtime.mjs';
 const assets = new URL('../fonts/', import.meta.url);
 const octets = values => values.flatMap(n => Array.from({length:8}, (_,i) => String((n >> BigInt(i*8)) & 255n)));
 const cases = {
+  half_nofpclass: [
+    [['15360','64513','1','0','0'],'15360'],
+    [['15360','64513','0','1','0'],'64513'],
+    [['15360','31744','0','1','0'],'31744'],
+    [['64513','31744','0','0','1'],'64513'],
+    [['15360','16384','1','1','1'],'16384'],
+  ],
+  half_arithmetic_flags: [
+    [['15360','16384','1'],'16896'],
+    [['0','64513','0'],'32768'], [['32768','0','0'],'0'],
+    [['32768','32768','1'],'32768'], [['48128','48128','2'],'0'],
+    [['32768','16384','3'],'32768'], [['15360','16896','4'],'13653'],
+    [['50688','16896','5'],'32768'],
+  ],
+  half_compare_cast_flags: [
+    [['4608308318706860032','1073741824','32768'],['1','15616','16384','2147483648','9223372036854775808']],
+    [['9223372036854775808','0','0'],['0','32768','0','0','0']],
+    [['4679237676375736320','1199566592','1'],['0','31743','31743','864026624','4499096027743125504']],
+  ],
   constrained_half_arithmetic: [
     [['15360','4096','0'],['15360','15361','15361','15360','15360']],
     [['48128','36864','0'],['48128','48129','48128','48129','48128']],
@@ -897,6 +916,24 @@ for (const [name, inputs] of Object.entries(cases)) {
       assert.deepEqual(typed.slice(0, 4).map(result => result.value), [2,4,-0,0.5]);
       assert.equal(typed[2].hex, '0x8000000000000000');
       assert.equal(typed[4].unsigned, '7');
+    }
+    if (name==='half_nofpclass') {
+      for (const [value,check] of [['64513','1'],['31744','1'],['32768','0']]) {
+        assert.throws(() => font.invoke(['15360',value,check,'1','0']), {name:'WasmTrap',message:'poison_result'});
+        assert.throws(() => font.invoke(['15360',value,check,'0','1']), {name:'WasmTrap',message:'undefined_behavior'});
+      }
+    }
+    if (name==='half_arithmetic_flags') {
+      for (const args of [['64513','0','0'],['31744','0','1'],['31743','16384','3'],
+                          ['15360','0','4'],['15360','0','5']]) {
+        assert.throws(() => font.invoke(args), {name:'WasmTrap',message:'poison_result'});
+      }
+    }
+    if (name==='half_compare_cast_flags') {
+      for (const args of [['4679237813814689792','0','0'],['0','1199566848','0'],
+                          ['9221120237041090560','0','0'],['0','0','64513'],['0','0','31744']]) {
+        assert.throws(() => font.invoke(args), {name:'WasmTrap',message:'poison_result'});
+      }
     }
     if (name==='half_masked_memory') {
       assert.throws(() => font.invoke(['64513','32768','2','2']), {name:'WasmTrap',message:'invalid_memory'});
