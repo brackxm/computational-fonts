@@ -314,10 +314,11 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
-    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(16|32|64)',name)
+    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
+            constrained[2]!='16' or constrained[1] in FLOAT_BINARY | {'frem'}):
         return 'constrained_arithmetic'
-    if constrained and constrained[1] in VP_FLOAT_MINMAX:
+    if constrained and constrained[2]!='16' and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
     if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name):
         return 'constrained_ldexp'
@@ -2158,9 +2159,7 @@ class Lowering:
     def check_constrained_arithmetic(self, inst, definition, operands, function, parameters, instruction_map):
         operation,overload = definition.name.split('.')[3:]
         arity = 3 if operation in FLOAT_FUSED else 1 if operation=='sqrt' else 2
-        scalar_float = 'float' if overload.endswith('f32') else 'double'
-        lanes = overload[1:-3]
-        floating = f'<{lanes} x {scalar_float}>' if lanes else scalar_float
+        floating = overloaded_type(overload)
         expected = (floating,)*arity+('metadata','metadata')
         signature = definition.global_value_type
         if (str(inst.type)!=floating or signature.is_function_vararg or str(signature.get_function_return())!=floating or
@@ -2168,7 +2167,7 @@ class Lowering:
                 tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('constrained arithmetic requires matching floating types and two metadata arguments')
         if operation=='frem':
-            self.check_floating_remainder(inst,operands,instruction_map)
+            self.check_floating_remainder(inst,operands,instruction_map,allow_half=True)
         else:
             self.check_static_float_rounding(inst,operands[-3],f'constrained {operation}')
         if str(operands[-2])!='!"fpexcept.ignore"':
@@ -2180,7 +2179,8 @@ class Lowering:
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                 function,inst.type,'constrained square root',allow_strictfp=True)[1]
         else:
-            self.check_floating_arithmetic(inst,function,'constrained arithmetic',allow_strictfp=True)
+            self.check_floating_arithmetic(
+                inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True)
 
     def check_constrained_minmax_ldexp(self, inst, definition, operands, function, parameters, kind):
         scaling = kind=='constrained_ldexp'

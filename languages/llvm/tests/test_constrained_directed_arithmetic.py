@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check constrained arithmetic using exact rational IEEE rounding."""
 
+from contextlib import nullcontext
 from fractions import Fraction
 from itertools import product
 import random
@@ -16,7 +17,7 @@ from test_llvm import WasmTrap, compile_ir, evaluate, font
 
 
 MODES = ('tonearest', 'tonearestaway', 'upward', 'downward', 'towardzero')
-FRACTION_AND_BIAS = {32: (23, 127), 64: (52, 1023)}
+FRACTION_AND_BIAS = {16: (10, 15), 32: (23, 127), 64: (52, 1023)}
 
 
 def reference(operation, a, b, width, mode):
@@ -31,6 +32,11 @@ def reference(operation, a, b, width, mode):
     product_sign = (a ^ b) & sign_bit
     if max(a_mag, b_mag) > infinity:
         return quiet_nan
+    if operation == 'frem':
+        if a_mag == infinity or b_mag == 0:
+            return quiet_nan
+        if a_mag == 0 or b_mag == infinity:
+            return a
     if operation == 'fdiv':
         if a_mag == b_mag and a_mag in (0, infinity):
             return quiet_nan
@@ -49,13 +55,17 @@ def reference(operation, a, b, width, mode):
         return Fraction(struct.unpack(FLOATS[width][1], bits.to_bytes(width // 8, 'big'))[0])
 
     left, right = rational(a), rational(b)
-    if operation == 'fdiv':
+    if operation == 'frem':
+        exact = left - int(left / right) * right
+    elif operation == 'fdiv':
         exact = left / right
     elif operation == 'fmul':
         exact = left * right
     else:
         exact = left + right
     if exact == 0:
+        if operation == 'frem':
+            return a & sign_bit
         if operation == 'fmul':
             return product_sign
         if product_sign:
@@ -127,18 +137,45 @@ def cases(width, operation):
 
 
 @pytest.mark.parametrize('rounding', MODES)
-@pytest.mark.parametrize('width', [32, 64])
-@pytest.mark.parametrize('operation', ['fadd', 'fsub', 'fmul', 'fdiv'])
+@pytest.mark.parametrize('operation,width', [
+    *product(('fadd', 'fsub', 'fmul', 'fdiv'), (16, 32, 64)), ('frem', 16),
+])
 @pytest.mark.parametrize('lanes', [1, 2])
-def test_constrained_arithmetic_rounding(operation, width, lanes, rounding):
+def test_constrained_arithmetic_rounding(operation, width, lanes, rounding, tmp_path):
     source = constrained_ir(operation, width, lanes if lanes > 1 else None, rounding='round.' + rounding)
-    program = compile_ir(bitcode(source) if lanes > 1 else source, optimize=True)
+    ir = bitcode(source) if lanes > 1 else source
+    program = compile_ir(ir, optimize=True)
     inputs = list(cases(width, operation))
-    for index in range(0, len(inputs), lanes):
-        pairs = inputs[index:index + lanes]
-        left, right = zip(*pairs)
-        expected = tuple(reference(operation, a, b, width, rounding) for a, b in pairs)
-        assert evaluate(program, left + right) == (expected, set()), (operation, width, rounding, pairs)
+    with (font(tmp_path, ir, optimize=True) if width == 16 else nullcontext()) as machine:
+        for index in range(0, len(inputs), lanes):
+            pairs = inputs[index:index + lanes]
+            left, right = zip(*pairs)
+            expected = tuple(reference(operation, a, b, width, rounding) for a, b in pairs)
+            assert evaluate(program, left + right) == (expected, set()), (operation, width, rounding, pairs)
+            if machine is not None:
+                assert machine.invoke(*(left + right)) == (expected if lanes > 1 else expected[0])
+
+
+@pytest.mark.parametrize('mode,quotient,tiny,remainder', [
+    ('ieee', 0xe400, 0x8001, 0x8001),
+    ('preserve-sign,ieee', 0xe400, 0x8000, 0x8000),
+    ('positive-zero,ieee', 0xe400, 0, 0),
+    ('ieee,preserve-sign', 0xfc00, 0x8000, 0x7e00),
+    ('ieee,positive-zero', 0x7c00, 0, 0x7e00),
+])
+def test_directed_half_division_and_remainder_use_generic_denormal_modes(mode, quotient, tiny, remainder):
+    attributes = f'strictfp "denormal-fp-math"="{mode}" "denormal-fp-math-f32"="dynamic"'
+    division = compile_ir(constrained_ir('fdiv', 16, rounding='round.downward', attributes=attributes))
+    exact_remainder = compile_ir(constrained_ir('frem', 16, rounding='round.upward', attributes=attributes))
+    assert evaluate(division, (0x0400, 0x8001)) == ((quotient,), set())
+    assert evaluate(division, (0x8001, 0x4000)) == ((tiny,), set())
+    assert evaluate(exact_remainder, (0x8400, 3)) == ((remainder,), set())
+
+
+def test_constrained_half_remainder_ignores_dynamic_rounding(tmp_path):
+    source = constrained_ir('frem', 16, rounding='round.dynamic')
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x8400, 3) == 0x8001
 
 
 @pytest.mark.parametrize('mode,expected', [

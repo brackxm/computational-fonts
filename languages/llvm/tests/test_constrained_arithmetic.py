@@ -82,31 +82,38 @@ def test_constrained_arithmetic_uses_static_denormal_modes(attributes, inputs, e
     assert evaluate(program, inputs) == ((expected,), set())
 
 
-def test_constrained_arithmetic_propagates_poison_in_each_lane(tmp_path):
-    name = '@llvm.experimental.constrained.fadd.v2f32'
-    source = f'''declare <2 x float> {name}(<2 x float>, <2 x float>, metadata, metadata)
-define i32 @compute(i1 %lane) strictfp {{
-  %r = call <2 x float> {name}(<2 x float> <float 1.0, float poison>, <2 x float> zeroinitializer,
-                               metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
-  %value = extractelement <2 x float> %r, i1 %lane
-  %bits = bitcast float %value to i32
-  ret i32 %bits
+@pytest.mark.parametrize('operation,width,other', [
+    ('fadd', 32, '0.0'), ('fadd', 16, '0.0'), ('frem', 16, '2.0'),
+])
+def test_constrained_arithmetic_propagates_poison_in_each_lane(operation, width, other, tmp_path):
+    floating = FLOATS[width][0]
+    name = f'@llvm.experimental.constrained.{operation}.v2f{width}'
+    source = f'''declare <2 x {floating}> {name}(<2 x {floating}>, <2 x {floating}>, metadata, metadata)
+define i{width} @compute(i1 %lane) strictfp {{
+  %r = call <2 x {floating}> {name}(<2 x {floating}> <{floating} 1.0, {floating} poison>,
+                                  <2 x {floating}> <{floating} {other}, {floating} {other}>,
+                                  metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+  %value = extractelement <2 x {floating}> %r, i1 %lane
+  %bits = bitcast {floating} %value to i{width}
+  ret i{width} %bits
 }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == 0x3f800000
+        assert machine.invoke(0) == float_bits(1.0, width)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
 
+@pytest.mark.parametrize('width', [16, 32])
 @pytest.mark.parametrize('operation,options,error', [
     ('fadd', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
     ('fdiv', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
     ('fadd', {'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
     ('fadd', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
+    ('frem', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
     ('fadd', {'attributes': 'strictfp "denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ('fadd', {'attributes': 'strictfp "denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
     ('fadd', {'flags': 'fast '}, 'fast-math'),
 ])
-def test_constrained_arithmetic_rejects_unsupported_semantics(operation, options, error):
+def test_constrained_arithmetic_rejects_unsupported_semantics(operation, width, options, error):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(constrained_ir(operation, 32, **options), optimize=True)
+        compile_ir(constrained_ir(operation, width, **options), optimize=True)
