@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-397 executable fonts, paired manifests and benchmark results.
+400 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -226,11 +226,11 @@ tests and further backend work.
 | Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary32/binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and fixed-vector binary32 `frem`; binary64 with a literal divisor or with both operands directly widened from binary32, including VP and constrained forms |
-| Floating conversion | Scalar and fixed-vector binary32 to binary64 `fpext` and binary64 to binary32 `fptrunc` or `llvm.fptrunc.round` |
+| Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
-| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above |
+| Constrained floating-point operations | Binary32/binary64 arithmetic, comparisons, casts, square root, fused multiply-add, extrema, exponent scaling, integer powers and rounding with `fpexcept.ignore`, plus remainder in the formats above and precision casts to and from binary16 |
 | Floating-point contracts | Scalar and fixed-vector binary32/binary64 `nofpclass` on internal calls and functions, and `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, and `fptrunc` |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary32/binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary32/binary64 to i1–i128 |
@@ -276,7 +276,7 @@ tests and further backend work.
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary32/binary64 arithmetic, fused multiply-add, square root, min/max, sign operations, comparison, classification, casts and reductions; integer, pointer and floating `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary32/binary64 arithmetic, fused multiply-add, square root, min/max, comparison, classification, casts and reductions; binary16/binary32/binary64 sign operations; integer, pointer and floating `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -300,7 +300,7 @@ tests and further backend work.
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
-| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr`, `strspn/strcspn/strpbrk`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
+| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr/memrchr/memmem`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr/strchrnul/strstr`, `strspn/strcspn/strpbrk`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local alloca bases, including bounded variable counts and non-entry allocations; whole-object sizes |
 | Immutable regions | `llvm.invariant.start/end.p0`; constant sizes or `-1`, opaque direct-use descriptors and matching end validation |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
@@ -836,8 +836,9 @@ format. Numeric results retain the input's virtual pointer origin. Canonical
 NaNs and zeros produced by flushing carry no pointer origin.
 See the [LLVM conversion specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptrunc-to-instruction).
 
-`llvm.fptrunc.round` narrows binary64 to binary32 with literal rounding
-metadata. It supports nearest-even, nearest with ties away from zero,
+`llvm.fptrunc.round` narrows binary64 to binary32 or narrows either wider
+format directly to binary16, with literal rounding metadata. It supports
+nearest-even, nearest with ties away from zero,
 toward zero, toward positive infinity, and toward negative infinity.
 In IEEE denormal mode the rounding direction determines whether overflow
 yields infinity or the largest finite value, and whether underflow yields a
@@ -884,19 +885,22 @@ The `constrained-directed-division.ll` demo compares three rounding modes for
 inexact normal and subnormal quotients, overflow, and division by zero.
 Constrained `fcmp` and `fcmps` accept the
 fourteen ordered and unordered comparison predicates, and constrained
-`fpext` widens binary32 to binary64. These operations accept `strictfp`
+`fpext` widens binary32 to binary64 or widens binary16 to either format.
+These operations accept `strictfp`
 with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
 poison follow the supported arithmetic, comparison, and conversion rules.
 The `constrained-floating.ll` demo widens, adds, and compares in a single
 `strictfp` function. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
-Constrained `fptrunc` supports the same five static modes as `llvm.fptrunc.round`.
+Constrained `fptrunc` supports the same format pairs and five static modes as
+`llvm.fptrunc.round`. The `half-directed-casts.ll` demo narrows a binary64
+input in two directions and widens the upward-rounded half to binary32.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
 out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
 rounding modes. At the upper binary32 boundary, unsigned i128 values can round
 to the largest finite value or positive infinity, depending on the mode.
-These casts support scalars and fixed vectors, with binary32 or binary64 and
-integer widths from i1 through i128 for the integer conversions. The
+These casts support scalars and fixed vectors. The integer conversions pair
+binary32 or binary64 with integer widths from i1 through i128. The
 `constrained-casts.ll` demo rounds upward before converting to integers and
 interprets the same i32 input as signed and unsigned. [LLVM constrained casts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fptrunc-intrinsic)
 The `constrained-directed-integer-to-float.ll` demo compares signed and unsigned
@@ -1517,6 +1521,20 @@ complete requested spans, even if the first pair differs.
 respectively, or null on a miss. Both include the terminating NUL in the search,
 convert the character argument to its low byte, and validate the string through
 its terminator. They never search bytes after that terminator.
+
+`strchrnul` returns the first character match or the terminating NUL and
+validates the string through that terminator. Its character argument is
+converted to a byte. `memrchr` validates its requested span and searches it
+backward, returning the last matching byte or null.
+`strstr` finds the first occurrence of a NUL-terminated needle, and `memmem`
+finds the first occurrence of a sized byte sequence, including embedded NULs.
+Both return the original haystack pointer for an empty needle and null on a
+miss. `memmem` validates both requested nonempty spans. `strstr` validates
+the needle through its terminator and reads the haystack through the first
+match or its terminator. A match retains the haystack pointer's allocation
+provenance. Substring comparisons count against the existing lowering budget. The
+`clang-substring-search.ll` demo packs four one-based match positions, using
+zero for null results. [GNU C Library search functions](https://sourceware.org/glibc/manual/latest/html_node/Search-Functions.html)
 
 `strspn` counts the initial bytes in the accepted set, and `strcspn` counts
 the initial bytes outside the rejected set. `strpbrk` returns a pointer into
@@ -3154,7 +3172,7 @@ on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
-| Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
+| Floating-point arithmetic and signs | Binary32/binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, and `sqrt`; binary16/binary32/binary64 `fneg`, `fabs`, and `copysign` |
 | Floating-point remainder | Binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
@@ -3210,6 +3228,9 @@ or explicit length before returning the integer bit patterns.
 `vp.fmuladd` takes the fused result permitted by LLVM's contraction rules.
 Both apply static input and output denormal modes. `vp.copysign` copies the
 sign bit from the second operand and preserves the remaining bits of the first.
+The `vp-half-sign.ll` demo uses all three sign operations with binary16
+vectors. It freezes disabled result lanes to zero and preserves signaling
+NaN payloads in enabled lanes.
 Floating `vp.select` and `vp.merge` preserve the selected bit pattern, including
 signaling NaNs and signed zeros. The `vp-floating-fused-selection.ll` demo shows
 all five operations and the difference between a zeroed `vp.select` tail and
@@ -3460,7 +3481,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 397 fonts and manifests, writes
+The example builder validates outputs, rebuilds 400 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3574,7 +3595,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 397 bundled fonts also execute in the independent browser HarfBuzz build
+The 400 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,

@@ -17,6 +17,11 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('clang_substring_search','clang-substring-search.ll','substring_search',(0x62616261,0x6162,97),0x02010103),
+    ('half_directed_casts','half-directed-casts.ll','half_directed_casts',
+     (4607184617823272960,),(15361,15360,1065361408)),
+    ('vp_half_sign','vp-half-sign.ll','vp_half_sign',
+     (64513,32768,0,32768,3,2),(31745,0,31745,0,31745,32768)),
     ('clang_string_spans','clang-string-spans.ll','string_spans',(25185,),131330),
     ('float_compare_cast_flags','float-compare-cast-flags.ll','float_compare_cast_flags',
      (4608308318706860032,1073741824),(1,1067450368,4611686018427387904)),
@@ -465,9 +470,14 @@ def demo_limits(source):
 
 
 def demo_options(source):
+    virtual = ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll',
+               'indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll',
+               'matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll',
+               'clang-substring-search.ll')
     options = {'limits':demo_limits(source),
-               'pointer_model':'virtual' if source in ('clang-pointers.ll','pointer-addresses.ll','new-delete.ll','vp-pointer-casts.ll','indirect-label-bits.ll','vector-search-addresses.ll','matrix-byte-copy.ll','matrix-memory-addresses.ll','histogram-addresses.ll','partial-reduction-addresses.ll') else 'opaque'}
-    if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll'):
+               'pointer_model':'virtual' if source in virtual else 'opaque'}
+    if source in ('floating-entry.ll','float-compare-cast-flags.ll','half-sign-class-compare.ll',
+                  'half-directed-casts.ll','vp-half-sign.ll'):
         options['float_entry'] = True
     return options
 

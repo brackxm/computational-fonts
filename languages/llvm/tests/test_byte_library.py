@@ -13,7 +13,7 @@ import pytest
 from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
-from build_examples import demo_options
+from build_examples import DEMOS, demo_options
 from test_bits_hints import bitcode
 from test_vectors import native_vector
 from llvmfont import build, compile_ir, LLVMError, Limits
@@ -21,17 +21,19 @@ from fontcircuit.runtime import NativeFont, WasmTrap
 from fontcircuit.gsub.circuit import ResourceLimit
 
 
-def test_clang_string_spans_demo_reproduces_font(tmp_path):
-    path = HERE / 'examples/clang-string-spans.ll'
+@pytest.mark.parametrize('demo', ['clang_string_spans', 'clang_substring_search'])
+def test_clang_string_search_demo_reproduces_font(demo, tmp_path):
+    name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
+    path = HERE / 'examples' / source
     binary = path.with_suffix('.bc').read_bytes()
     with llvm.create_context() as context, llvm.parse_assembly(path.read_text(), context=context) as module:
         module.verify()
         assert module.as_bitcode() == binary
-    bundled = HERE / 'fonts/clang_string_spans.ttf'
-    with font(tmp_path, binary, function='string_spans', **demo_options(path.name)) as machine:
+    bundled = HERE / 'fonts' / f'{name}.ttf'
+    with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
         assert machine.path.read_bytes() == bundled.read_bytes()
         assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
-        assert machine.invoke(0x6261) == 0x020102
+        assert machine.invoke(*inputs) == expected
 
 
 def comparison_source(name):
