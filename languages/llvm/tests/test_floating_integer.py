@@ -17,16 +17,15 @@ from test_masked_memory import encode
 from test_vectors import native_vector
 
 
-FLOATS = {32: ('float', '>f'), 64: ('double', '>d')}
+FLOATS = {16: ('half', '>e'), 32: ('float', '>f'), 64: ('double', '>d')}
 
 
-def int_to_float_ir(width):
-    result = '{i32, i64, i32, i64}'
+def int_to_float_ir(width, fp_widths=(32, 64)):
+    casts = [(op, fp_width) for op in ('sitofp', 'uitofp') for fp_width in fp_widths]
+    result = '{' + ', '.join(f'i{fp_width}' for _, fp_width in casts) + '}'
     lines = [f'define {result} @compute(i{width} %value) {{']
     previous = 'poison'
-    for index, (op, fp_width) in enumerate(
-        (('sitofp', 32), ('sitofp', 64), ('uitofp', 32), ('uitofp', 64))
-    ):
+    for index, (op, fp_width) in enumerate(casts):
         typ = FLOATS[fp_width][0]
         lines.extend([
             f'%f{index} = {op} i{width} %value to {typ}',
@@ -98,8 +97,28 @@ def test_unsigned_i128_rounds_directly_to_float_at_ties_and_overflow(tmp_path):
             assert machine.invoke(*encode([value], 128)) == expected
 
 
-@pytest.mark.parametrize('width', [1, 8, 33, 65, 128])
-@pytest.mark.parametrize('fp_width', [32, 64])
+@pytest.mark.parametrize('width', [1, 8, 16, 17, 33, 65, 128])
+def test_integer_to_half_rounds_directly_at_ties_and_overflow(width, tmp_path):
+    source = int_to_float_ir(width, (16,))
+    maximum = (1 << width) - 1
+    sign = 1 << (width - 1)
+    inputs = {0, 1, sign, sign - 1, maximum}
+    for edge in (2049, 2051, 65504, 65520, 65536, 2**32, 2**64, 2**126):
+        for value in range(edge - 1, edge + 2):
+            if value <= maximum:
+                inputs.update((value, -value & maximum))
+    binary = width > 16
+    with font(tmp_path, bitcode(source) if binary else source, optimize=binary) as machine:
+        for value in sorted(inputs):
+            signed = value - (1 << width) if value & sign else value
+            # Integers near the binary16 finite range are exact as binary64.
+            expected = float_bits(float(signed), 16), float_bits(float(value), 16)
+            assert machine.invoke(*encode([value], width)) == expected, (width, value)
+
+
+@pytest.mark.parametrize('width,fp_width', [
+    (width, fp_width) for width in (1, 8, 33, 65, 128) for fp_width in (16, 32, 64)
+] + [(15, 16), (16, 16), (17, 16)])
 def test_float_to_integer_ranges_after_truncation(width, fp_width, tmp_path):
     source = float_to_int_ir(width, fp_width)
     values = set(payloads(fp_width))
@@ -134,13 +153,35 @@ def test_fixed_vector_signed_cast_roundtrip_against_native(tmp_path):
         assert machine.invoke(*args) == native(*args) == args
 
 
+@pytest.mark.parametrize('signed', [False, True])
+def test_fixed_vector_half_cast_roundtrip(signed, tmp_path):
+    to_half, from_half = ('sitofp', 'fptosi') if signed else ('uitofp', 'fptoui')
+    source = f'''define <3 x i32> @compute(<3 x i17> %value) {{
+        %f = {to_half} <3 x i17> %value to <3 x half>
+        %r = {from_half} <3 x half> %f to <3 x i32>
+        ret <3 x i32> %r
+    }}'''
+    args = (2049, 2051, -65519 if signed else 65519)
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(*(x & 0x1ffff for x in args)) == (
+            2048, 2052, (-65504 if signed else 65504) & 0xffffffff
+        )
+        outside = (-65520 if signed else 65520) & 0x1ffff
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(args[0], args[1], outside)
+
+
 @pytest.mark.parametrize('operation,result,expected', [
     pytest.param('uitofp nneg <2 x i8> <i8 127, i8 -1> to <2 x float>', 'float', 0x42fe0000, id='nneg'),
+    pytest.param('uitofp nneg <2 x i8> <i8 127, i8 -1> to <2 x half>', 'half', 0x57f0, id='half-nneg'),
+    pytest.param('sitofp <2 x i8> <i8 -1, i8 poison> to <2 x half>', 'half', 0xbc00, id='half-signed'),
     pytest.param('fptosi <2 x double> <double -128.75, double 128.0> to <2 x i8>', 'i8', 128, id='range'),
+    pytest.param('fptosi <2 x half> <half 0xHD806, half 0xH5800> to <2 x i8>', 'i8', 128, id='half-range'),
+    pytest.param('fptoui <2 x half> <half 0xHBBFF, half 0xHFC01> to <2 x i8>', 'i8', 0, id='half-unsigned'),
 ])
 def test_cast_poison_is_lane_local(operation, result, expected, tmp_path):
-    width = 32 if result == 'float' else 8
-    cast = '%r = bitcast float %lane to i32' if result == 'float' else ''
+    width = {'half': 16, 'float': 32, 'i8': 8}[result]
+    cast = f'%r = bitcast {result} %lane to i{width}' if result != 'i8' else ''
     source = f'''define i{width} @compute(i1 %index) {{
         %vector = {operation}
         %lane = extractelement <2 x {result}> %vector, i1 %index
@@ -153,17 +194,19 @@ def test_cast_poison_is_lane_local(operation, result, expected, tmp_path):
             machine.invoke(1)
 
 
-def test_denormal_modes_do_not_change_integer_cast_results(tmp_path):
-    source = '''define i8 @compute(i32 %bits) "denormal-fp-math"="dynamic" {
-        %f = bitcast i32 %bits to float
-        %i = fptoui float %f to i8
-        %g = uitofp i8 %i to float
-        %r = fptoui float %g to i8
+@pytest.mark.parametrize('width', [16, 32])
+def test_denormal_modes_do_not_change_integer_cast_results(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''define i8 @compute(i{width} %bits) "denormal-fp-math"="dynamic" {{
+        %f = bitcast i{width} %bits to {typ}
+        %i = fptoui {typ} %f to i8
+        %g = uitofp i8 %i to {typ}
+        %r = fptoui {typ} %g to i8
         ret i8 %r
-    }'''
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0x80000001) == 0
-        assert machine.invoke(float_bits(19.75, 32)) == 19
+        assert machine.invoke((1 << (width - 1)) | 1) == 0
+        assert machine.invoke(float_bits(19.75, width)) == 19
 
 
 def test_integer_float_roundtrip_retains_virtual_pointer_origin(tmp_path):
@@ -184,7 +227,7 @@ def test_integer_float_roundtrip_retains_virtual_pointer_origin(tmp_path):
 @pytest.mark.parametrize('source,message', [
     ('define i32 @compute(i32 %x) strictfp { %f = uitofp i32 %x to float\n'
      '%r = bitcast float %f to i32\nret i32 %r }', 'strictfp integer/float conversions'),
-    ('define i32 @compute() { %r = fptosi half poison to i32\nret i32 %r }', 'binary32 or binary64'),
+    ('define i32 @compute() { %r = fptosi bfloat poison to i32\nret i32 %r }', 'binary16'),
     ('define i32 @compute() { %f = sitofp i129 0 to float\n'
      '%r = bitcast float %f to i32\nret i32 %r }', 'unsupported integer type'),
 ])

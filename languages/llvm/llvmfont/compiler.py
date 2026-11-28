@@ -1598,7 +1598,7 @@ class Lowering:
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation)
                 if inst.opcode in INT_FLOAT_CASTS:
-                    self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function)
+                    self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
@@ -2313,10 +2313,10 @@ class Lowering:
             input_mode = 'ieee'
         self.float_rounding[inst] = policy,input_mode
 
-    def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False):
+    def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False, allow_half=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
         integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
-        self.floating_type(floating,'integer/float conversions')
+        self.floating_type(floating,'integer/float conversions',allow_half=allow_half)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
     def check_constrained_cast(self, inst, definition, operands, parameters, function):
@@ -3272,13 +3272,16 @@ class Lowering:
         source = data.value
         sign = source.bits[-1] if signed else 0
         magnitude = c.add_subtract(c.const(0,source.width),source,sign) if signed else source
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
+        largest_exponent = bias+source.width-1
+        exponent_bits = max(exponent_width,largest_exponent.bit_length())
 
         normalized,distance = self.normalize_unsigned(magnitude)
-        exponent = c.add(c.const(bias+source.width-1,exponent_width),
-                         self.resize(distance,exponent_width),True)
+        exponent = c.add(c.const(largest_exponent,exponent_bits),
+                         self.resize(distance,exponent_bits),True)
 
         discarded = source.width-precision
         if discarded>0:
@@ -3291,10 +3294,17 @@ class Lowering:
         else:
             fraction = (0,)*(-discarded)+normalized.bits[:-1]
             increment = 0
-        packed = Value(fraction+exponent.bits)
+        packed = Value(fraction+exponent.bits[:exponent_width])
         # A rounding carry may increase the exponent, including to infinity
         # for an unsigned i128 near the binary32 overflow boundary.
         packed = c.add(packed,Value((increment,)+(0,)*(width-2)))
+        infinite_exponent = (1<<exponent_width)-1
+        if largest_exponent>=infinite_exponent:
+            # Large integers may exceed the binary16 exponent field before rounding.
+            overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits)))
+            infinity = c.const(infinite_exponent<<fraction_width,width-1)
+            huge = self.floating_overflow_magnitude(infinity,rounding,self.floating_round_away(rounding,sign))
+            packed = c.mux(overflow,huge,packed)
         packed = c.mux(c.nonzero(magnitude),packed,c.const(0,width-1))
         poison = c.OR(data.poison,source.bits[-1]) if nneg else data.poison
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
@@ -3302,7 +3312,7 @@ class Lowering:
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False):
         c = self.c
         bits = data.value.bits
-        fraction_width = 23 if data.value.width==32 else 52
+        fraction_width = FLOAT_FRACTION_WIDTHS[data.value.width]
         exponent = Value(bits[fraction_width:-1])
         bias = (1<<(exponent.width-1))-1
         sign = bits[-1]
@@ -3319,16 +3329,19 @@ class Lowering:
         shifted = self.resize(self.shift('shr_u',significand,distance),width)
         magnitude = c.mux(below_one,zero,shifted)
 
+        infinite_exponent = (1<<exponent.width)-1
+        biased_limit = bias+width-int(signed)
+        # A wide integer can represent every finite binary16 magnitude.
+        limit = c.const(min(biased_limit,infinite_exponent),exponent.width)
         if signed:
-            limit = c.const(bias+width-1,exponent.width)
             too_large = c.lt(limit,exponent)
             # The signed minimum is allowed, including negative fractional
             # inputs that truncate to it. No other magnitude at this exponent fits.
-            beyond_min = c.OR(c.NOT(sign),c.nonzero(Value(magnitude.bits[:-1])))
+            beyond_min = (1 if biased_limit>=infinite_exponent else
+                          c.OR(c.NOT(sign),c.nonzero(Value(magnitude.bits[:-1]))))
             invalid = c.OR(too_large,c.AND(c.eq(exponent,limit),beyond_min))
             result = c.add_subtract(zero,magnitude,sign)
         else:
-            limit = c.const(bias+width,exponent.width)
             # Negative values between -1 and zero truncate to unsigned zero.
             invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
             result = magnitude
