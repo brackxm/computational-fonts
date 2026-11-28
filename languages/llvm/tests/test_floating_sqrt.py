@@ -26,13 +26,13 @@ def sqrt_ir(width, attributes='', call_flags='', call_attributes=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary,optimize', [(False, False), (True, True)])
 def test_square_root_matches_native(width, binary, optimize, tmp_path):
     source = sqrt_ir(width)
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
-    preferred_nan = infinity | (1 << (22 if width == 32 else 51))
+    preferred_nan = float_bits(float('nan'), width)
     random_bits = random.Random(701 + width)
     inputs = set(payloads(width))
     inputs.update(random_bits.getrandbits(width - 1) for _ in range(64))
@@ -48,7 +48,7 @@ def test_square_root_matches_native(width, binary, optimize, tmp_path):
             assert machine.invoke(bits) == expected, hex(bits)
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('attributes,flush', [
     ('"denormal-fp-math"="dynamic,ieee"', 'ieee'),
     ('"denormal-fp-math"="ieee,preserve-sign"', 'preserve-sign'),
@@ -61,9 +61,9 @@ def test_square_root_input_denormal_modes(width, attributes, flush):
     if flush == 'override':
         flush = 'ieee' if width == 32 else 'preserve-sign'
     if flush == 'ieee':
-        # sqrt(2 * min_subnormal) is exactly representable in binary32.
-        # sqrt(min_subnormal) is exactly representable in binary64.
-        sample, root = (2, 2.0**-74) if width == 32 else (1, 2.0**-537)
+        # Use subnormal inputs whose roots are exactly representable.
+        sample, exponent = {16: (1, -12), 32: (2, -74), 64: (1, -537)}[width]
+        root = 2.0**exponent
         positive, negative = float_bits(root, width), float_bits(float('nan'), width)
     else:
         sample, positive, negative = 1, 0, sign if flush == 'preserve-sign' else 0
@@ -72,7 +72,7 @@ def test_square_root_input_denormal_modes(width, attributes, flush):
     assert evaluate(program, (sign,)) == ((sign,), set())
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_vector_square_root_preserves_each_lane(width, tmp_path):
     typ = FLOATS[width][0]
     source = f'''declare <2 x {typ}> @llvm.sqrt.v2f{width}(<2 x {typ}>)
@@ -88,21 +88,23 @@ def test_vector_square_root_preserves_each_lane(width, tmp_path):
         assert machine.invoke(*reversed(args)) == tuple(reversed(native(*args)))
 
 
-def test_vector_square_root_propagates_poison_per_lane(tmp_path):
-    source = '''declare <2 x double> @llvm.sqrt.v2f64(<2 x double>)
-    define i64 @compute(i64 %bits, i1 %lane) {
-        %value = bitcast i64 %bits to double
-        %input = insertelement <2 x double> poison, double %value, i32 0
-        %root = call <2 x double> @llvm.sqrt.v2f64(<2 x double> %input)
-        %selected = extractelement <2 x double> %root, i1 %lane
-        %result = bitcast double %selected to i64
-        ret i64 %result
-    }'''
+@pytest.mark.parametrize('width', [16, 64])
+def test_vector_square_root_propagates_poison_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''declare <2 x {typ}> @llvm.sqrt.v2f{width}(<2 x {typ}>)
+    define i{width} @compute(i{width} %bits, i1 %lane) {{
+        %value = bitcast i{width} %bits to {typ}
+        %input = insertelement <2 x {typ}> poison, {typ} %value, i32 0
+        %root = call <2 x {typ}> @llvm.sqrt.v2f{width}(<2 x {typ}> %input)
+        %selected = extractelement <2 x {typ}> %root, i1 %lane
+        %result = bitcast {typ} %selected to i{width}
+        ret i{width} %result
+    }}'''
     with font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(float_bits(9.0, 64), 0) == float_bits(3.0, 64)
-        assert machine.invoke(1 << 63, 0) == 1 << 63
+        assert machine.invoke(float_bits(9.0, width), 0) == float_bits(3.0, width)
+        assert machine.invoke(1 << (width - 1), 0) == 1 << (width - 1)
         with pytest.raises(WasmTrap, match='poison_result'):
-            machine.invoke(float_bits(9.0, 64), 1)
+            machine.invoke(float_bits(9.0, width), 1)
 
 
 def test_square_root_preserves_numeric_origins_and_drops_nan_origins(tmp_path):
@@ -131,15 +133,16 @@ def test_square_root_preserves_numeric_origins_and_drops_nan_origins(tmp_path):
             machine.invoke(42, 1)
 
 
+@pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('attributes,call_flags,call_attributes,error', [
     ('"denormal-fp-math"="ieee,dynamic"', '', '', 'dynamic input denormal mode'),
     ('strictfp', '', '', 'strictfp floating square root'),
     ('', '', 'strictfp', 'strictfp floating square root'),
     ('', 'nnan ', '', 'fast-math'),
 ])
-def test_square_root_rejects_unsupported_modes(attributes, call_flags, call_attributes, error):
+def test_square_root_rejects_unsupported_modes(width, attributes, call_flags, call_attributes, error):
     with pytest.raises(LLVMError, match=error):
-        compile_ir(sqrt_ir(64, attributes, call_flags, call_attributes), optimize=True)
+        compile_ir(sqrt_ir(width, attributes, call_flags, call_attributes), optimize=True)
 
 
 def test_clang_square_root_bitcode_reproduces_font(tmp_path):

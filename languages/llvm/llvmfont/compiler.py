@@ -312,7 +312,7 @@ def intrinsic_kind(name):
         return 'constrained_powi'
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
     if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
-    if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:32|64)',name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
@@ -1797,7 +1797,8 @@ class Lowering:
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
                                 self.float_rounding[inst] = policy,'ieee'
                             if kind=='float_sqrt':
-                                self.float_sqrt_modes[inst] = self.floating_denormal_modes(function,inst.type,operation)[1]
+                                self.float_sqrt_modes[inst] = self.floating_denormal_modes(
+                                    function,inst.type,operation,allow_half=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)[1]
                             self.floating_bit_intrinsics.add(definition.name)
@@ -3084,7 +3085,8 @@ class Lowering:
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
         magnitude = Value(data.value.bits[:-1])
@@ -3111,7 +3113,7 @@ class Lowering:
         infinity = c.const(((1<<exponent_width)-1)<<fraction_width,width-1)
         result = self.mux(c.OR(zero,c.eq(magnitude,infinity)),data,value)
         invalid = c.OR(c.AND(sign,c.NOT(zero)),self.floating_is_nan(magnitude))
-        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         return self.mux(invalid,Scalar(c.const(preferred_nan,width),data.poison),result)
 
     def floating_round(self, operation, data, input_mode):
