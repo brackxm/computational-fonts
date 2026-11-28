@@ -14,7 +14,7 @@ import pytest
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
-from test_floating_bits import payloads
+from test_floating_bits import IEEE_FIELDS, payloads
 from test_floating_integer import FLOATS, float_bits
 from test_vectors import native_vector
 
@@ -51,13 +51,13 @@ def frexp_ir(width, *, lanes=0, attributes='', call='', exponent_width=32, round
 def reference(bits, width):
     infinity = float_bits(float('inf'), width)
     if (bits & ((1 << (width - 1)) - 1)) > infinity:
-        quiet_bit = 22 if width == 32 else 51
+        quiet_bit = IEEE_FIELDS[width][0] - 1
         return bits | (1 << quiet_bit), 0
     fraction, exponent = math.frexp(struct.unpack(FLOATS[width][1], bits.to_bytes(width // 8, 'big'))[0])
     return float_bits(fraction, width), exponent & I32_MASK
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('binary', [False, True])
 def test_frexp_matches_native_ieee_values(width, binary, tmp_path):
     source = frexp_ir(width)
@@ -98,7 +98,7 @@ def test_frexp_ldexp_roundtrip_for_finite_payloads(width, lanes, tmp_path):
                 assert machine.invoke(*args) == args
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_fixed_vector_frexp_returns_matching_vectors(width, tmp_path):
     sign = 1 << (width - 1)
     args = (1, float_bits(-3.75, width), sign)
@@ -108,7 +108,7 @@ def test_fixed_vector_frexp_returns_matching_vectors(width, tmp_path):
         assert machine.invoke(*args) == expected
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('mode,zero_sign', [
     ('dynamic,ieee', None),
     ('ieee,preserve-sign', True),
@@ -128,16 +128,29 @@ def test_frexp_f32_denormal_override():
     assert evaluate(program, (0x80000001,)) == (reference(0x80000001, 32), set())
 
 
-@pytest.mark.parametrize('field,typ,output', [(0, 'float', 0x3f000000), (1, 'i32', 2)])
-def test_frexp_keeps_poison_in_the_correct_lane_for_both_results(field, typ, output, tmp_path):
-    convert = '%result = bitcast float %lane to i32' if typ == 'float' else '%result = add i32 %lane, 0'
-    source = f'''declare {{ <2 x float>, <2 x i32> }} @llvm.frexp.v2f32.v2i32(<2 x float>)
-    define i32 @compute(i1 %index) {{
-        %pair = call {{ <2 x float>, <2 x i32> }} @llvm.frexp.v2f32.v2i32(<2 x float> <float 2.0, float poison>)
-        %field = extractvalue {{ <2 x float>, <2 x i32> }} %pair, {field}
+def test_frexp_half_uses_generic_denormal_mode(tmp_path):
+    attributes = '"denormal-fp-math"="ieee,preserve-sign" "denormal-fp-math-f32"="dynamic,dynamic"'
+    with font(tmp_path, frexp_ir(16, attributes=attributes)) as machine:
+        assert machine.invoke(0x8001) == (0x8000, 0)
+        assert machine.invoke(0x0400) == (0x3800, -13 & I32_MASK)
+
+
+@pytest.mark.parametrize('width', [16, 32])
+@pytest.mark.parametrize('field', [0, 1])
+def test_frexp_keeps_poison_in_the_correct_lane_for_both_results(width, field, tmp_path):
+    floating = FLOATS[width][0]
+    pair = f'{{ <2 x {floating}>, <2 x i32> }}'
+    typ = floating if field == 0 else 'i32'
+    result_type = f'i{width}' if field == 0 else 'i32'
+    output = float_bits(0.5, width) if field == 0 else 2
+    convert = f'%result = bitcast {floating} %lane to {result_type}' if field == 0 else '%result = add i32 %lane, 0'
+    source = f'''declare {pair} @llvm.frexp.v2f{width}.v2i32(<2 x {floating}>)
+    define {result_type} @compute(i1 %index) {{
+        %pair = call {pair} @llvm.frexp.v2f{width}.v2i32(<2 x {floating}> <{floating} 2.0, {floating} poison>)
+        %field = extractvalue {pair} %pair, {field}
         %lane = extractelement <2 x {typ}> %field, i1 %index
         {convert}
-        ret i32 %result
+        ret {result_type} %result
     }}'''
     with font(tmp_path, source) as machine:
         assert machine.invoke(0) == output
@@ -187,15 +200,45 @@ def test_frexp_exponent_does_not_grant_virtual_pointer_origin(tmp_path):
             machine.invoke(19, 1 << 32)
 
 
+def test_half_frexp_preserves_origin_only_on_fraction(tmp_path):
+    source = '''declare { half, i32 } @llvm.frexp.f16.i32(half)
+    define i32 @compute(i32 %initial, i1 %use_exponent) {
+        %p = alloca i32
+        store i32 %initial, ptr %p
+        %address = ptrtoint ptr %p to i64
+        %id = lshr i64 %address, 32
+        %bits = trunc i64 %id to i16
+        %value = bitcast i16 %bits to half
+        %pair = call { half, i32 } @llvm.frexp.f16.i32(half %value)
+        %fraction = extractvalue { half, i32 } %pair, 0
+        %exp = extractvalue { half, i32 } %pair, 1
+        %fraction_bits = bitcast half %fraction to i16
+        %fraction_id = sub i16 %fraction_bits, 14335
+        %from_fraction = zext i16 %fraction_id to i32
+        %from_exp = add i32 %exp, 24
+        %object = select i1 %use_exponent, i32 %from_exp, i32 %from_fraction
+        %wide = zext i32 %object to i64
+        %restored = shl i64 %wide, 32
+        %q = inttoptr i64 %restored to ptr
+        %out = load i32, ptr %q
+        ret i32 %out
+    }'''
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(19, 0) == 19
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(19, 1)
+
+
+@pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('options,message', [
     ({'exponent_width': 64}, 'unsupported intrinsic'),
     ({'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ({'attributes': 'strictfp'}, 'strictfp'),
     ({'call': 'strictfp'}, 'strictfp'),
 ])
-def test_frexp_rejects_unsupported_overloads_and_modes(options, message):
+def test_frexp_rejects_unsupported_overloads_and_modes(options, message, width):
     with pytest.raises(LLVMError, match=message):
-        compile_ir(frexp_ir(64, **options), optimize=True)
+        compile_ir(frexp_ir(width, **options), optimize=True)
 
 
 def test_clang_frexp_example(tmp_path):

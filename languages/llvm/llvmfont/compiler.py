@@ -311,7 +311,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
         return 'constrained_powi'
     if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_ldexp'
-    if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i32',name): return 'float_frexp'
+    if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:32|64)',name)
@@ -1800,7 +1800,8 @@ class Lowering:
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
                             if kind=='float_frexp':
-                                self.float_frexp_modes[inst] = self.floating_denormal_modes(function,operands[0].type,operation)[1]
+                                self.float_frexp_modes[inst] = self.floating_denormal_modes(
+                                    function,operands[0].type,operation,allow_half=True)[1]
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -3066,7 +3067,8 @@ class Lowering:
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         bias = (1<<(exponent_width-1))-1
         magnitude = Value(data.value.bits[:-1])
         sign = data.value.bits[-1]
