@@ -291,7 +291,7 @@ def overloaded_type(overload):
 
 
 def intrinsic_kind(name):
-    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:32|64)',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_compare'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
         return 'constrained_fpext'
@@ -2259,7 +2259,7 @@ class Lowering:
                 raise LLVMError('constrained fcmp/fcmps requires a constant floating comparison metadata string')
             self.constrained_fcmp_predicates[inst] = predicate[1]
             self.fcmp_modes[inst] = self.floating_denormal_modes(
-                function,operands[0].type,'constrained comparisons',allow_strictfp=True)[1]
+                function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True)[1]
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 
