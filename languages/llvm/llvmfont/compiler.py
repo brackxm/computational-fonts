@@ -378,7 +378,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     if re.fullmatch(r'llvm\.vp\.ptrtoint\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*p0',name): return 'vp'
     if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
-    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:32|64))'
+    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
     if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
@@ -4244,8 +4244,8 @@ class Lowering:
 
     def check_vp_structure(self, inst, definition, operands, parameters):
         lanes = vector_elements(inst.type)
-        if str(lanes[0]) in ('float','double'):
-            self.floating_type(inst.type,'VP vector structure')
+        if str(lanes[0]) in FLOAT_BIT_WIDTHS:
+            self.floating_type(inst.type,'VP vector structure',allow_half=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')

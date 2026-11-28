@@ -15,6 +15,7 @@ from fontcircuit.gsub.circuit import ResourceLimit
 OPERATIONS = ('splat', 'reverse', 'splice')
 TYPES = (
     ('i7', 7, (1, 127, 65), (10, 20, 30)),
+    ('f16', 16, (0x7c01, 0x8000, 1), (0x7e42, 0x7c00, 0xfc01)),
     ('f32', 32, (0x7f800001, 0x80000000, 1), (0x7fc00123, 0x7f800000, 0xff800001)),
     ('f64', 64, (0x7ff0000000000001, 1 << 63, 1), (0x7ff8000000000123, 0x7ff0000000000000, 0xfff0000000000001)),
     ('i128', 128, (1 << 127, (1 << 128) - 1, 1), (2, (1 << 80) - 1, 1 << 70)),
@@ -25,7 +26,7 @@ def vp_ir(op, suffix, width, *, offset, native):
     """Use ordinary native LLVM instructions to avoid VP legalization limitations."""
     raw = f'i{width}'
     integer = f'<3 x {raw}>'
-    element = {'f32': 'float', 'f64': 'double'}.get(suffix, raw)
+    element = {'f16': 'half', 'f32': 'float', 'f64': 'double'}.get(suffix, raw)
     vector = f'<3 x {element}>'
     first = element if op == 'splat' else vector
     first_raw = raw if op == 'splat' else integer
@@ -47,7 +48,8 @@ def vp_ir(op, suffix, width, *, offset, native):
     parameters.append('i32 %evl')
     name = f'@llvm.experimental.vp.{op}.v3{suffix}'
     lines = [] if native else [f'declare {vector} {name}({", ".join(formals)})']
-    lines.append(f'define {integer} @compute({", ".join(parameters)}) {{')
+    attributes = ' "denormal-fp-math"="positive-zero,dynamic"' if suffix == 'f16' else ''
+    lines.append(f'define {integer} @compute({", ".join(parameters)}){attributes} {{')
     if not native:
         lines.append(f'%a = bitcast {first_raw} %input to {first}')
         if op == 'splice':
@@ -138,28 +140,32 @@ define i8 @compute(i32 %evl) {{
 
 
 @pytest.mark.parametrize('op', OPERATIONS)
-def test_vp_structure_poison_and_controls(op, tmp_path):
-    name = f'@llvm.experimental.vp.{op}.v3i8'
-    vector, mask = '<3 x i8>', '<3 x i1>'
-    data = {'splat': 'i8', 'reverse': vector, 'splice': f'{vector}, {vector}, i32'}[op]
-    call = {'splat': 'i8 %scalar', 'reverse': f'{vector} %v',
-            'splice': f'{vector} %v, {vector} <i8 20, i8 30, i8 40>, i32 -1'}[op]
+@pytest.mark.parametrize('suffix,element,literal,payload', [
+    ('i8', 'i8', '10', 10), ('f16', 'half', '0xH8001', 0x8001),
+])
+def test_vp_structure_poison_and_controls(op, suffix, element, literal, payload, tmp_path):
+    name = f'@llvm.experimental.vp.{op}.v3{suffix}'
+    vector, mask = f'<3 x {element}>', '<3 x i1>'
+    data = {'splat': element, 'reverse': vector, 'splice': f'{vector}, {vector}, i32'}[op]
+    call = {'splat': f'{element} %scalar', 'reverse': f'{vector} %v',
+            'splice': f'{vector} %v, {vector} zeroinitializer, i32 -1'}[op]
     length = 'i32, i32' if op == 'splice' else 'i32'
     lengths = 'i32 %source_length, i32 %length' if op == 'splice' else 'i32 %length'
     source = f'''declare {vector} {name}({data}, {mask}, {length})
-define i8 @compute(i32 %lane, i1 %bad_source, i1 %bad_mask, i1 %bad_length, i32 %first, i32 %evl) {{
-  %scalar = select i1 %bad_source, i8 poison, i8 10
+define {element} @compute(i32 %lane, i1 %bad_source, i1 %bad_mask, i1 %bad_length, i32 %first, i32 %evl) {{
+  %scalar = select i1 %bad_source, {element} poison, {element} {literal}
   %pred = select i1 %bad_mask, i1 poison, i1 true
   %mask = insertelement {mask} <i1 poison, i1 false, i1 poison>, i1 %pred, i32 0
-  %v = insertelement {vector} poison, i8 %scalar, i32 0
+  %v = insertelement {vector} poison, {element} %scalar, i32 0
   %length = select i1 %bad_length, i32 poison, i32 %evl
   %source_length = select i1 %bad_length, i32 poison, i32 %first
   %result = call {vector} {name}({call}, {mask} %mask, {lengths})
   %bits = extractelement {vector} %result, i32 %lane
-  ret i8 %bits
+  ret {element} %bits
 }}'''
-    with font(tmp_path, source) as machine:
-        assert machine.invoke(0, 0, 0, 0, 1, 1) == 10
+    half = suffix == 'f16'
+    with font(tmp_path, bitcode(source) if half else source, float_entry=half) as machine:
+        assert machine.invoke(0, 0, 0, 0, 1, 1) == payload
         for args, flag in (
             ((0, 1, 0, 0, 1, 1), 'poison_result'),
             ((1, 0, 0, 0, 1, 2), 'poison_result'),

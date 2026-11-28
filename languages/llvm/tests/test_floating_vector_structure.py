@@ -17,7 +17,7 @@ OPERATIONS = ('reverse', 'splice', 'interleave2', 'deinterleave2', 'insert', 'ex
 
 
 def floating_structure_ir(op, width, count, index, *, poison_lane=None, freeze=False):
-    element = 'float' if width == 32 else 'double'
+    element = {16: 'half', 32: 'float', 64: 'double'}[width]
     integer = f'i{width}'
     source, inputs, result = structure_ir(op, integer, count, index)
     source = source.replace('@compute(', '@permute(')
@@ -56,7 +56,8 @@ def floating_structure_ir(op, width, count, index, *, poison_lane=None, freeze=F
     else:
         body.append(f'%bits = bitcast {floating_result} {value} to {result}')
     body.append(f'ret {result} %bits')
-    source += f'\ndefine {result} @compute({", ".join(parameters)}) {{\n'
+    attributes = ' "denormal-fp-math"="positive-zero,dynamic"' if width == 16 else ''
+    source += f'\ndefine {result} @compute({", ".join(parameters)}){attributes} {{\n'
     return source + '\n'.join(body) + '\n}', inputs
 
 
@@ -76,7 +77,7 @@ def permute(op, a, b, index):
 
 
 @pytest.mark.parametrize('op', OPERATIONS)
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_structure_matches_native(op, width, tmp_path):
     index = 3 if op in ('insert', 'extract') else -1
     source, inputs = floating_structure_ir(op, width, 3, index)
@@ -97,16 +98,17 @@ def test_floating_structure_matches_native(op, width, tmp_path):
 
 
 @pytest.mark.parametrize('op', OPERATIONS)
-def test_floating_structure_only_retains_selected_poison_lanes(op, tmp_path):
+@pytest.mark.parametrize('width', [16, 32])
+def test_floating_structure_only_retains_selected_poison_lanes(op, width, tmp_path):
     index = 2 if op in ('insert', 'extract') else 1
-    source, inputs = floating_structure_ir(op, 32, 2, index, poison_lane=0)
-    bits = tuple(payloads(32)[1:sum(inputs) + 1])
+    source, inputs = floating_structure_ir(op, width, 2, index, poison_lane=0)
+    bits = tuple(payloads(width)[1:sum(inputs) + 1])
     expected = permute(op, (0,) + bits[1:inputs[0]], bits[inputs[0]:], index)
     result, flags = evaluate(compile_ir(source, function='compute'), bits)
     assert result == expected
     assert flags == ({'trap.poison_result'} if 0 in expected else set())
-    frozen, _ = floating_structure_ir(op, 32, 2, index, poison_lane=0, freeze=True)
-    with font(tmp_path, frozen, function='compute') as machine:
+    frozen, _ = floating_structure_ir(op, width, 2, index, poison_lane=0, freeze=True)
+    with font(tmp_path, bitcode(frozen) if width == 16 else frozen, function='compute') as machine:
         assert machine.invoke(*bits) == expected
 
 
