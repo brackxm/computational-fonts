@@ -279,6 +279,9 @@ SYSV_GP_LIMIT = 48
 SYSV_SSE_LIMIT = 176
 SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
+AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
+AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
+AAPCS64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
 
 
 def vp_memory_parts(name):
@@ -609,6 +612,8 @@ class Lowering:
                 self.va_list_abi = 'sysv'
             elif 'windows' in triple:
                 self.va_list_abi = 'win64'
+        elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
+            self.va_list_abi = 'aapcs64'
         self.abi_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
@@ -1526,6 +1531,11 @@ class Lowering:
         if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
+        if self.va_list_abi=='aapcs64':
+            parameter_alignments = sum(len(AAPCS64_STACK_ALIGNMENT.findall(
+                ' '.join(attribute.decode() for attribute in arg.attributes))) for arg in function.arguments)
+            if parameter_alignments==len(AAPCS64_STACK_ALIGNMENT.findall(header)):
+                header = AAPCS64_STACK_ALIGNMENT.sub('',header)
         # Frontends can leave a personality after all EH paths are removed.
         # The closed supported graph cannot unwind: EH instructions and calls
         # to unknown runtimes are still rejected below and during closure.
@@ -1668,6 +1678,7 @@ class Lowering:
                     self.check_va_list(operands[0])
                     if self.va_list_abi=='sysv': self.sysv_argument_class(inst.type)
                     elif self.va_list_abi=='win64': self.win64_argument_layout(inst.type)
+                    elif self.va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
                 if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
                     raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
@@ -5828,16 +5839,16 @@ class Lowering:
         return (Scalar(c.const(gp,32)),Scalar(c.const(sse,32)),
                 Pointer(overflow.object,c.const(overflow_offset,64)),registers)
 
-    def sysv_va_list_intrinsic(self, name, args, active):
+    def record_va_list_intrinsic(self, name, args, active, layout):
         c = self.c
-        storage_type = self.typed_source(SYSV_VA_LIST_TYPE)
+        storage_type = self.typed_source(layout)
         if name=='llvm.va_start.p0':
             fields = self.variadic_frames[self.variadic_frame_stack[-1]]
             return self.memory_access(args[0],storage_type,active,fields,alignment=8)
         if name=='llvm.va_copy.p0':
             size = Scalar(c.const(self.store_size(storage_type),64))
             return self.memory_intrinsic('llvm.memmove.p0.p0.i64',[*args,size,Scalar(c.const(0,1))],active)
-        return ()  # SysV va_end needs no machine operation.
+        return ()  # These ABI cursors need no cleanup before destroying the frame.
 
     def sysv_va_arg(self, pointer, typ, active):
         c = self.c
@@ -5916,9 +5927,105 @@ class Lowering:
         self.memory_access(pointer,pointer_type,active,advanced,alignment=WIN64_VA_SLOT_SIZE)
         return result
 
+    def aapcs64_argument_layout(self, typ, alignment=0):
+        member = next(iter(typ.elements)) if typ.is_array else typ
+        count = array_length(typ) if typ.is_array else 1
+        align = max(8,alignment,self.layout.get_abi_alignment(typ))
+        simd = str(member) in FLOAT_BIT_WIDTHS
+        if member.is_vector:
+            self.validate_memory_type(member)
+            simd = self.store_size(member) in (8,16)
+        if simd and 1<=count<=4: return 'vr',16*count,align
+        if str(typ)=='ptr' or re.fullmatch(r'i[0-9]+',str(typ)):
+            size = (self.store_size(typ)+7)&-8
+            return 'gr',size,max(align,size)
+        if typ.is_array and str(member)=='i64' and count in (1,2):
+            return 'gr',8*count,align
+        raise LLVMError(f'unsupported Linux AArch64 variadic ABI argument type: {typ}')
+
+    def aapcs64_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        """Materialize the incoming argument banks and initialize the AAPCS64 cursor."""
+        c = self.c
+        _,fixed_types,_,_,fixed_abi = self.function_signature(function)
+        attributes = [' '.join(attribute.decode() for attribute in arg.attributes) for arg in function.arguments]
+        cursors = {'gr':0,'vr':0,'stack':0}
+        initial = None
+        stores = []
+        for index,(typ,value) in enumerate(zip(fixed_types+variadic_types,args)):
+            if index==len(fixed_types): initial = cursors.copy()
+            fixed = index<len(fixed_types)
+            abi = fixed_abi[index] if fixed else None
+            if abi:
+                if abi[0]=='sret': continue  # AAPCS64 passes the result address in x8.
+                raise LLVMError('Linux AArch64 variadic parameters require ABI-lowered argument types')
+            spelling = parameters[index]+(' '+attributes[index] if fixed else '')
+            alignments = AAPCS64_STACK_ALIGNMENT.findall(syntax_text(spelling))
+            bank,extent,align = self.aapcs64_argument_layout(typ,max(map(int,alignments),default=0))
+            register_align = 16 if bank=='gr' and align>=16 else 8
+            offset = (cursors[bank]+register_align-1)&-register_align
+            limit = AAPCS64_REGISTER_LIMITS[bank]
+            if offset+extent<=limit:
+                cursors[bank] = offset+extent
+            else:
+                cursors[bank] = limit
+                bank = 'stack'
+                offset = (cursors[bank]+align-1)&-align
+                cursors[bank] = offset+((self.layout.get_abi_size(typ)+7)&-8)
+            if not fixed: stores.append((bank,offset,typ,value))
+
+        if initial is None: initial = cursors
+        used = {bank for bank,_,_,_ in stores}
+        tops = {bank:extent if bank in used else 0 for bank,extent in AAPCS64_REGISTER_LIMITS.items()}
+        sizes = {**tops,'stack':cursors['stack']}
+        areas = {bank:self.allocate_bytes(max(1,size),active) for bank,size in sizes.items()}
+        owned.extend(c.known(area.object) for area in areas.values())
+        for bank,offset,typ,value in stores:
+            area = areas[bank]
+            if bank=='vr' and typ.is_array:
+                for index,(member,element) in enumerate(zip(value,aggregate_elements(typ))):
+                    self.memory_access(Pointer(area.object,c.const(offset+16*index,64)),element,active,member)
+            else:
+                self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+        return (Pointer(areas['stack'].object,c.const(initial['stack'],64)),
+                *(Pointer(areas[bank].object,c.const(tops[bank],64)) for bank in ('gr','vr')),
+                *(Scalar(c.const(initial[bank]-AAPCS64_REGISTER_LIMITS[bank],32)) for bank in ('gr','vr')))
+
+    def aapcs64_va_arg(self, pointer, typ, active):
+        c = self.c
+        storage_type = self.typed_source(AAPCS64_VA_LIST_TYPE)
+        stack,gr_top,vr_top,gr,vr = self.memory_access(pointer,storage_type,active,alignment=8)
+        bank,extent,align = self.aapcs64_argument_layout(typ)
+        top,cursor = (gr_top,gr) if bank=='gr' else (vr_top,vr)
+        self.flag('trap.undefined_behavior',cursor.poison,active)
+        old = cursor.value
+        register_offset = old
+        if bank=='gr' and align>=16:
+            register_offset = c.bitwise('and',c.add(old,c.const(15,32)),c.const(-16,32))
+        next_register = c.add(register_offset,c.const(extent,32))
+        from_register = c.AND(old.bits[-1],c.NOT(c.lt(c.const(0,32),next_register,True)))
+        register_address = c.add(top.offset,self.resize(register_offset,64,True))
+        stack_offset = c.bitwise('and',c.add(stack.offset,c.const(align-1,64)),c.const(-align,64))
+        register_arg = Pointer(top.object,register_address,top.poison,top.origins)
+        stack_arg = Pointer(stack.object,stack_offset,stack.poison,stack.origins)
+        if bank=='vr' and typ.is_array:
+            from_stack = self.memory_access(stack_arg,typ,c.AND(active,c.NOT(from_register)))
+            from_bank = tuple(self.memory_access(
+                Pointer(top.object,c.add(register_address,c.const(16*i,64)),top.poison,top.origins),element,
+                c.AND(active,from_register)) for i,element in enumerate(aggregate_elements(typ)))
+            result = self.mux(from_register,from_bank,from_stack)
+        else:
+            result = self.memory_access(self.mux(from_register,register_arg,stack_arg),typ,active)
+        advanced = Scalar(c.mux(old.bits[-1],next_register,old),cursor.poison)
+        next_offset = c.add(stack_offset,c.const((self.layout.get_abi_size(typ)+7)&-8,64))
+        stack = self.mux(from_register,stack,Pointer(stack.object,next_offset,stack.poison,stack.origins))
+        fields = (stack,gr_top,vr_top,advanced,vr) if bank=='gr' else (stack,gr_top,vr_top,gr,advanced)
+        self.memory_access(pointer,storage_type,active,fields,alignment=8)
+        return result
+
     def va_list_intrinsic(self, name, args, active):
-        if self.va_list_abi=='sysv': return self.sysv_va_list_intrinsic(name,args,active)
+        if self.va_list_abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
         if self.va_list_abi=='win64': return self.win64_va_list_intrinsic(name,args,active)
+        if self.va_list_abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
         c = self.c
@@ -5944,6 +6051,7 @@ class Lowering:
     def va_arg(self, pointer, typ, active):
         if self.va_list_abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
         if self.va_list_abi=='win64': return self.win64_va_arg(pointer,typ,active)
+        if self.va_list_abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
         cursor = self.memory_access(pointer,storage_type,active,alignment=8)
@@ -6309,6 +6417,9 @@ class Lowering:
             if self.symbol_key(function) in self.abi_va_start_functions:
                 if self.va_list_abi=='sysv':
                     self.variadic_frames[variadic_frame] = self.sysv_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
+                elif self.va_list_abi=='aapcs64':
+                    self.variadic_frames[variadic_frame] = self.aapcs64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
                 else:
                     self.variadic_frames[variadic_frame] = self.win64_argument_area(

@@ -244,7 +244,7 @@ tests and further backend work.
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, and Windows x64 |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature; `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, Linux x86-64 System V, Windows x64, and Linux AArch64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
@@ -1353,7 +1353,7 @@ zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile memory, exceptions, inline assembly,
 external variadic calls and platform `va_list` layouts outside Linux x86-64
-System V and Windows x64, calling conventions
+System V, Windows x64, and Linux AArch64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, `inreg` and Swift-specific parameters,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
@@ -1973,6 +1973,16 @@ aggregates to integers or pointers before the call. `llvm.va_copy` copies the
 cursor, so each list advances independently.
 The slot area and vector copies count toward `max_memory_bytes` and remain
 live through the variadic call. [Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#varargs)
+
+Little-endian Linux AArch64 modules use the AAPCS64 five-field `va_list`
+record. The compiler lays out the general and FP/SIMD save areas and the
+overflow stack area. A homogeneous floating-point or vector aggregate uses
+one register slot per member when it fits. A spill uses the aggregate's
+contiguous memory layout instead. The caller's lowered `alignstack` parameter
+alignment applies to stack placement. The hidden `sret` address uses x8 and
+leaves the argument registers available. The areas count toward
+`max_memory_bytes`. Clang IR that aligns a wide stack argument through
+`llvm.ptrmask` uses `--pointer-model virtual`. [Arm AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst)
 
 The compiler lowers variadic modules directly from verified IR and records
 `variadic-calls` when it skips optional optimization.
