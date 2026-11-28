@@ -1593,11 +1593,10 @@ class Lowering:
                     self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
                     if inst.opcode=='frem':
-                        self.check_floating_remainder(inst,operands,instruction_map)
+                        self.check_floating_remainder(inst,operands,instruction_map,allow_half=True)
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
-                    self.check_floating_arithmetic(
-                        inst,function,operation,allow_half=inst.opcode in ('fadd','fsub','fmul'))
+                    self.check_floating_arithmetic(inst,function,operation,allow_half=True)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
@@ -2114,9 +2113,9 @@ class Lowering:
         element = vector_elements(source)[0] if source.is_vector else source
         return str(element)=='float'
 
-    def check_floating_remainder(self, inst, operands, instruction_map):
+    def check_floating_remainder(self, inst, operands, instruction_map, *, allow_half=False):
         divisor = operands[1]
-        if self.floating_type(divisor.type,'floating remainder')=='float':
+        if self.floating_type(divisor.type,'floating remainder',allow_half=allow_half)!='double':
             return
         if all(self.is_binary32_extension(instruction_map.get(operand)) for operand in operands[:2]):
             self.remainders_from_binary32.add(inst)
@@ -2816,7 +2815,8 @@ class Lowering:
         left = self.flush_float_subnormal(left,input_mode)
         right = self.flush_float_subnormal(right,input_mode)
         width = left.value.width
-        fraction_width,exponent_width = (23,8) if width==32 else (52,11)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
@@ -2863,7 +2863,7 @@ class Lowering:
                        origins=self.merge_origins(left.origins,right.origins))
         invalid = c.OR(c.AND(a_zero,b_zero),c.AND(a_inf,b_inf))
         nan = c.OR(invalid,c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)))
-        preferred_nan = 0x7fc00000 if width==32 else 0x7ff8000000000000
+        preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         return self.flush_float_subnormal(result,output_mode)
 
@@ -2882,17 +2882,23 @@ class Lowering:
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode)
         right = self.flush_float_subnormal(right,input_mode)
-        if left.value.width==64:
+        width = left.value.width
+        if width==64:
             return self.floating_remainder_f64(left,right,output_mode)
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        exponent_width = width-fraction_width-1
+        infinite_exponent = (1<<exponent_width)-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         sign = left.value.bits[-1]
-        a_significand,a_exponent = self.floating_significand(a_mag,23)
-        b_significand,b_exponent = self.floating_significand(b_mag,23)
+        a_significand,a_exponent = self.floating_significand(a_mag,fraction_width)
+        b_significand,b_exponent = self.floating_significand(b_mag,fraction_width)
 
-        # Reduce the significands in units of the divisor's least significant
-        # bit. For finite magnitudes |a| >= |b| > 0 the exponent gap is 0..253.
+        # Reduce in units of the divisor's least significant bit. For finite
+        # magnitudes |a| >= |b| > 0 the effective exponents start at 1, even
+        # for subnormals, and end at the exponent just below infinity.
         gap = c.add(a_exponent,b_exponent,True)
-        dividend = self.shift('shl',self.resize(a_significand,24+253),gap)
+        max_gap = infinite_exponent-2
+        dividend = self.shift('shl',self.resize(a_significand,fraction_width+1+max_gap),gap)
         remainder = c.unsigned_remainder(dividend,b_significand)
         packed = self.pack_floating_remainder(remainder,b_exponent,sign)
         poison = c.OR(left.poison,right.poison)
@@ -2900,10 +2906,11 @@ class Lowering:
         result = self.mux(c.lt(a_mag,b_mag),Scalar(left.value,poison,origins=left.origins),
                           Scalar(packed,poison,origins=origins))
 
-        infinity = c.const(0x7f800000,a_mag.width)
+        infinity = c.const(infinite_exponent<<fraction_width,width-1)
         bad_dividend = c.NOT(c.lt(a_mag,infinity))
         bad_divisor = c.OR(c.NOT(c.nonzero(b_mag)),self.floating_is_nan(b_mag))
-        result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(0x7fc00000,32),poison),result)
+        preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
+        result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(preferred_nan,width),poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
     def pack_floating_remainder(self, remainder, unit_exponent, sign):

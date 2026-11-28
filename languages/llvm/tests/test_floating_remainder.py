@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Exact binary32 remainder through LLVM and the GSUB font backend."""
+"""Exact binary16 and binary32 remainder through LLVM and the GSUB font backend."""
 
 from itertools import product
 import json
@@ -11,16 +11,18 @@ import pytest
 from test_llvm import HERE, LLVMError, Limits, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
+from test_floating_integer import FLOATS
 from test_vectors import native_vector
 
 
-def remainder_ir(attributes='', flags=''):
-    return f'''define i32 @compute(i32 %x, i32 %y) {attributes} {{
-        %a = bitcast i32 %x to float
-        %b = bitcast i32 %y to float
-        %r = frem {flags}float %a, %b
-        %bits = bitcast float %r to i32
-        ret i32 %bits
+def remainder_ir(attributes='', flags='', *, width=32):
+    typ = FLOATS[width][0]
+    return f'''define i{width} @compute(i{width} %x, i{width} %y) {attributes} {{
+        %a = bitcast i{width} %x to {typ}
+        %b = bitcast i{width} %y to {typ}
+        %r = frem {flags}{typ} %a, %b
+        %bits = bitcast {typ} %r to i{width}
+        ret i{width} %bits
     }}'''
 
 
@@ -43,6 +45,24 @@ def test_remainder_matches_native_across_exponents_and_ieee_classes(binary, tmp_
             assert evaluate(program, (a, b)) == ((preferred_nan(native(a, b)),), set()), (hex(a), hex(b))
 
 
+@pytest.mark.parametrize('binary', [False, True])
+def test_half_remainder_matches_native_across_exponents_and_ieee_classes(binary, tmp_path):
+    source = remainder_ir(width=16)
+    rng = random.Random(516)
+    pairs = list(product(payloads(16), repeat=2))
+    pairs += [(0x7bff, divisor) for divisor in range(1, 16)]
+    pairs += [(rng.getrandbits(16), rng.getrandbits(16)) for _ in range(64)]
+    with font(tmp_path, bitcode(source) if binary else source, optimize=binary) as machine, native_vector(
+        tmp_path, source, link_flags=('-lm',)
+    ) as native:
+        for a, b in pairs:
+            actual = native(a, b)
+            expected = 0x7e00 if (actual & 0x7fff) > 0x7c00 else actual
+            assert machine.invoke(a, b) == expected, (hex(a), hex(b))
+        assert machine.invoke(0x8400, 3) == 0x8001
+        assert machine.invoke(0xfbff, 1) == 0x8000
+
+
 @pytest.mark.parametrize('attributes,subnormal_remainder,small_input', [
     ('', 0x80000002, 0x80000001),
     ('"denormal-fp-math"="preserve-sign,ieee"', 0x80000000, 0x80000000),
@@ -56,6 +76,49 @@ def test_remainder_applies_denormal_modes(attributes, subnormal_remainder, small
     assert evaluate(program, (0x80800000, 3)) == ((subnormal_remainder,), set())
     assert evaluate(program, (0x80000001, 0x3f800000)) == ((small_input,), set())
     assert evaluate(program, (0x80000000, 0x3f800000)) == ((0x80000000,), set())
+
+
+@pytest.mark.parametrize('attributes,subnormal_remainder,small_input', [
+    ('', 0x8001, 0x8001),
+    ('"denormal-fp-math"="preserve-sign,ieee"', 0x8000, 0x8000),
+    ('"denormal-fp-math"="positive-zero,ieee"', 0, 0),
+    ('"denormal-fp-math"="ieee,preserve-sign"', 0x7e00, 0x8000),
+    ('"denormal-fp-math"="ieee,positive-zero"', 0x7e00, 0),
+    ('"denormal-fp-math"="preserve-sign" "denormal-fp-math-f32"="ieee"', 0x7e00, 0x8000),
+])
+def test_half_remainder_applies_denormal_modes(attributes, subnormal_remainder, small_input):
+    program = compile_ir(remainder_ir(attributes, width=16))
+    assert evaluate(program, (0x8400, 3)) == ((subnormal_remainder,), set())
+    assert evaluate(program, (0x8001, 0x3c00)) == ((small_input,), set())
+    assert evaluate(program, (0x8000, 0x3c00)) == ((0x8000,), set())
+
+
+def test_half_vector_remainder_has_independent_lanes(tmp_path):
+    source = '''define <3 x i16> @compute(<3 x i16> %x, <3 x i16> %y) {
+        %a = bitcast <3 x i16> %x to <3 x half>
+        %b = bitcast <3 x i16> %y to <3 x half>
+        %r = frem <3 x half> %a, %b
+        %bits = bitcast <3 x half> %r to <3 x i16>
+        ret <3 x i16> %bits
+    }'''
+    args = (0x8400, 0xfbff, 0xc700, 3, 1, 0xc000)
+    with font(tmp_path, bitcode(source)) as machine, native_vector(
+        tmp_path, source, link_flags=('-lm',)
+    ) as native:
+        assert machine.invoke(*args) == native(*args) == (0x8001, 0x8000, 0xbc00)
+
+
+def test_half_vector_remainder_propagates_poison_per_lane(tmp_path):
+    source = '''define i16 @compute(i1 %index) {
+        %r = frem <2 x half> <half -4.0, half 0.0>, <half 2.0, half poison>
+        %lane = extractelement <2 x half> %r, i1 %index
+        %bits = bitcast half %lane to i16
+        ret i16 %bits
+    }'''
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0) == 0x8000
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
 
 
 @pytest.mark.parametrize('operands', ['poison, 1.0', '0.0, poison'])

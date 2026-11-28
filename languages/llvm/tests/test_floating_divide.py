@@ -27,10 +27,10 @@ def divide_ir(width, attributes='', flags=''):
     }}'''
 
 
-@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('width', [16, 32, 64])
 def test_division_against_native_and_rounding_boundaries(width, tmp_path):
     source = divide_ir(width)
-    fraction_width, exponent_width = (23, 8) if width == 32 else (52, 11)
+    fraction_width, exponent_width = {16: (10, 5), 32: (23, 8), 64: (52, 11)}[width]
     bias = (1 << (exponent_width - 1)) - 1
     sign = 1 << (width - 1)
     infinity = float_bits(float('inf'), width)
@@ -85,28 +85,52 @@ def test_division_applies_input_and_output_denormal_modes(
     assert evaluate(program, (1, 1)) == ((both_flushed,), set())
 
 
-def test_vector_division_rounds_and_preserves_sign_per_lane(tmp_path):
-    source = '''define <2 x i32> @compute(<2 x i32> %x, <2 x i32> %y) {
-        %a = bitcast <2 x i32> %x to <2 x float>
-        %b = bitcast <2 x i32> %y to <2 x float>
-        %quotient = fdiv <2 x float> %a, %b
-        %bits = bitcast <2 x float> %quotient to <2 x i32>
-        ret <2 x i32> %bits
-    }'''
-    args = (1, 0x3f800000, 0xc0000000, 0x40400000)
+@pytest.mark.parametrize('attributes,scaled,halved,divisor_flushed,both_flushed', [
+    ('', 0x9400, 0x8200, 0x6400, 0x3c00),
+    ('"denormal-fp-math"="ieee,positive-zero"', 0, 0x8200, 0x7c00, 0x7e00),
+    ('"denormal-fp-math"="ieee,preserve-sign"', 0x8000, 0x8200, 0x7c00, 0x7e00),
+    ('"denormal-fp-math"="preserve-sign,ieee"', 0x9400, 0x8000, 0x6400, 0x3c00),
+    ('"denormal-fp-math"="positive-zero,ieee"', 0x9400, 0, 0x6400, 0x3c00),
+    ('"denormal-fp-math"="preserve-sign" "denormal-fp-math-f32"="ieee"',
+     0x8000, 0x8000, 0x7c00, 0x7e00),
+])
+def test_half_division_applies_input_and_output_denormal_modes(
+    attributes, scaled, halved, divisor_flushed, both_flushed
+):
+    program = compile_ir(divide_ir(16, attributes))
+    assert evaluate(program, (0x8001, 0x0400)) == ((scaled,), set())
+    assert evaluate(program, (0x8400, 0x4000)) == ((halved,), set())
+    assert evaluate(program, (0x0400, 1)) == ((divisor_flushed,), set())
+    assert evaluate(program, (1, 1)) == ((both_flushed,), set())
+
+
+@pytest.mark.parametrize('width', [16, 32])
+def test_vector_division_rounds_and_preserves_sign_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    ints, floats = f'<2 x i{width}>', f'<2 x {typ}>'
+    source = f'''define {ints} @compute({ints} %x, {ints} %y) {{
+        %a = bitcast {ints} %x to {floats}
+        %b = bitcast {ints} %y to {floats}
+        %quotient = fdiv {floats} %a, %b
+        %bits = bitcast {floats} %quotient to {ints}
+        ret {ints} %bits
+    }}'''
+    args = (1, float_bits(1.0, width), float_bits(-2.0, width), float_bits(3.0, width))
     with native_vector(tmp_path, source) as native, font(tmp_path, bitcode(source)) as machine:
-        assert machine.invoke(*args) == native(*args) == (0x80000000, 0x3eaaaaab)
+        assert machine.invoke(*args) == native(*args) == (1 << (width - 1), float_bits(1.0 / 3.0, width))
 
 
-def test_division_propagates_poison_per_lane(tmp_path):
-    source = '''define i64 @compute(i1 %index) {
-        %quotient = fdiv <2 x double> <double 2.0, double poison>, <double -0.0, double 1.0>
-        %value = extractelement <2 x double> %quotient, i1 %index
-        %bits = bitcast double %value to i64
-        ret i64 %bits
-    }'''
+@pytest.mark.parametrize('width', [16, 64])
+def test_division_propagates_poison_per_lane(width, tmp_path):
+    typ = FLOATS[width][0]
+    source = f'''define i{width} @compute(i1 %index) {{
+        %quotient = fdiv <2 x {typ}> <{typ} 2.0, {typ} poison>, <{typ} -0.0, {typ} 1.0>
+        %value = extractelement <2 x {typ}> %quotient, i1 %index
+        %bits = bitcast {typ} %value to i{width}
+        ret i{width} %bits
+    }}'''
     with font(tmp_path, source) as machine:
-        assert machine.invoke(0) == float_bits(float('-inf'), 64)
+        assert machine.invoke(0) == float_bits(float('-inf'), width)
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(1)
 
@@ -152,11 +176,11 @@ def test_division_rejects_unsupported_environment(attributes, flags, error):
 
 def test_division_rejects_other_float_formats():
     source = '''define i16 @compute() {
-        %quotient = fdiv half poison, undef
-        %bits = bitcast half %quotient to i16
+        %quotient = fdiv bfloat poison, undef
+        %bits = bitcast bfloat %quotient to i16
         ret i16 %bits
     }'''
-    with pytest.raises(LLVMError, match='expected binary32 or binary64'):
+    with pytest.raises(LLVMError, match='expected binary16, binary32 or binary64'):
         compile_ir(source)
 
 
