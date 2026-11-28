@@ -1581,8 +1581,7 @@ class Lowering:
                     flags = set(flags[1].split())
                     if inst.opcode not in FLOAT_MATH_FLAG_OPS or flags-FLOAT_MATH_FLAGS.keys():
                         raise LLVMError('unsupported fast-math flags on floating bit operation')
-                    self.check_float_class_type(operands[0].type,'fast-math flags',
-                                                allow_half=inst.opcode in FLOAT_MATH_OPS)
+                    self.check_float_class_type(operands[0].type,'fast-math flags')
                     if inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
@@ -2390,16 +2389,14 @@ class Lowering:
             if mask_bits & (1<<i): result = c.OR(result,test)
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
-    def check_float_class_type(self, typ, operation, *, allow_half=False):
+    def check_float_class_type(self, typ, operation):
         element = vector_elements(typ)[0] if typ.is_vector else typ
-        formats = FLOAT_BIT_WIDTHS if allow_half else ('float','double')
-        if str(element) not in formats:
-            supported = 'binary16, binary32, or binary64' if allow_half else 'binary32 or binary64'
-            raise LLVMError(f'{operation} requires scalar or fixed-vector {supported}')
+        if str(element) not in FLOAT_BIT_WIDTHS:
+            raise LLVMError(f'{operation} requires scalar or fixed-vector binary16, binary32, or binary64')
 
     def check_nofpclass_type(self, typ, attributes):
         if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
-            self.check_float_class_type(typ,'nofpclass',allow_half=True)
+            self.check_float_class_type(typ,'nofpclass')
 
     def poison_float_classes(self, data, mask):
         if not mask: return data

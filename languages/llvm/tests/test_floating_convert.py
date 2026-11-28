@@ -173,15 +173,15 @@ def test_conversion_rejects_other_formats():
 
 
 @pytest.mark.parametrize('expression', [
-    'fpext nnan half undef to float',
-    'fptrunc nsz float undef to half',
+    'fpext nnan bfloat undef to float',
+    'fptrunc nsz float undef to bfloat',
 ])
-def test_precision_cast_flags_require_binary32_and_binary64(expression):
+def test_precision_cast_flags_require_supported_float_formats(expression):
     source = f'''define i1 @compute() {{
         %converted = {expression}
         ret i1 false
     }}'''
-    with pytest.raises(LLVMError, match='fast-math flags requires scalar or fixed-vector binary32 or binary64'):
+    with pytest.raises(LLVMError, match='fast-math flags requires scalar or fixed-vector binary16, binary32, or binary64'):
         compile_ir(source, optimize=True)
 
 

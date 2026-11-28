@@ -106,7 +106,9 @@ def test_comparison_uses_input_denormal_mode_by_type(attributes, subnormal, tmp_
         assert machine.invoke(0x7f800001, 0x7ff8000000000042) == 0
 
 
-@pytest.mark.parametrize(('typ', 'flags'), [('half', ''), ('float', ''), ('float', 'nnan ninf nsz ')])
+@pytest.mark.parametrize(('typ', 'flags'), [
+    ('half', ''), ('half', 'nnan ninf nsz '), ('float', ''), ('float', 'nnan ninf nsz '),
+])
 def test_vector_comparison_poison_is_lane_local(tmp_path, typ, flags):
     source = f'''define i1 @compute(i1 %lane) {{
         %mask = fcmp {flags}oeq <2 x {typ}> <{typ} -0.0, {typ} 1.0>, <{typ} 0.0, {typ} poison>
