@@ -56,6 +56,58 @@ export function registerLayout(manifest) {
   return layout;
 }
 
+const floatCarriers = new Map([['half', 'i16'], ['float', 'i32'], ['double', 'i64']]);
+
+function floatAnnotations(entries, carriers, indexKey) {
+  const types = new Map();
+  if (entries === undefined) return types;
+  const invalid = () => { throw new Error('Invalid floating-point entry ABI annotation.'); };
+  if (!Array.isArray(entries) || entries.length > carriers.length) invalid();
+  for (const annotation of entries) {
+    if (!annotation || typeof annotation !== 'object' || Array.isArray(annotation)) invalid();
+    const index = annotation[indexKey];
+    if (!Number.isInteger(index) || index < 0 || index >= carriers.length || types.has(index) ||
+        floatCarriers.get(annotation.type) !== carriers[index]) invalid();
+    if (indexKey === 'argument' ? typeof annotation.name !== 'string' :
+        !Array.isArray(annotation.path) || Array.from(annotation.path).some(element =>
+          !Number.isSafeInteger(element) || element < 0)) invalid();
+    types.set(index, annotation.type);
+  }
+  return types;
+}
+
+function encodeHalf(value, view) {
+  if (typeof view.setFloat16 === 'function') {
+    view.setFloat16(0, value);
+    return view.getUint16(0);
+  }
+  const sign = value < 0 || Object.is(value, -0) ? 0x8000 : 0;
+  const magnitude = Math.abs(value);
+  if (Number.isNaN(magnitude)) return 0x7e00;
+  if (magnitude >= 65520) return sign | 0x7c00;
+  // Scaling by the binary16 unit is exact in binary64. Use the encoded
+  // binary64 exponent so values adjacent to a power of two use the right unit.
+  view.setFloat64(0, magnitude);
+  const exponent = (view.getUint16(0) >>> 4) - 1023;
+  const units = magnitude * 2 ** (10 - Math.max(exponent, -14));
+  const whole = Math.floor(units);
+  const fraction = units - whole;
+  const rounded = whole + Number(fraction > 0.5 || (fraction === 0.5 && (whole & 1) !== 0));
+  return sign | ((Math.max(exponent + 14, 0) << 10) + rounded);
+}
+
+function decodeHalf(bits, view) {
+  if (typeof view.getFloat16 === 'function') {
+    view.setUint16(0, bits);
+    return view.getFloat16(0);
+  }
+  const sign = (bits & 0x8000) === 0 ? 1 : -1;
+  const exponent = (bits >>> 10) & 0x1f;
+  const fraction = bits & 0x3ff;
+  if (exponent === 31) return fraction === 0 ? sign * Infinity : NaN;
+  return sign * (exponent === 0 ? fraction * 2 ** -24 : (1024 + fraction) * 2 ** (exponent - 25));
+}
+
 export class RegisterFont {
   static async create(hb, bytes, manifest) {
     const layout = registerLayout(manifest);
@@ -130,5 +182,53 @@ export class RegisterFont {
         hex: '0x' + unsigned.toString(16).padStart(Math.ceil(width / 4), '0'), binary};
     });
     return {results, milliseconds, registers: layout.length};
+  }
+
+  invokeTyped(inputs, enabled = true) {
+    const manifest = this.manifest;
+    if (!Array.isArray(inputs) || inputs.length !== manifest.parameter_types.length) {
+      throw new Error('Wrong argument count.');
+    }
+    const abi = manifest.entry_abi;
+    if (abi !== undefined && (!abi || typeof abi !== 'object' || Array.isArray(abi))) {
+      throw new Error('Invalid floating-point entry ABI annotation.');
+    }
+    const parameters = floatAnnotations(abi?.float_parameters, manifest.parameter_types, 'argument');
+    const results = floatAnnotations(abi?.float_results, manifest.result_types, 'result');
+    const view = new DataView(new ArrayBuffer(8));
+    const args = Array.from(inputs, (input, index) => {
+      const type = parameters.get(index);
+      if (type === undefined) {
+        if (typeof input !== 'bigint' && typeof input !== 'string' && !Number.isSafeInteger(input)) {
+          throw new TypeError('Integer registers require a BigInt, integer string, or safe integer Number.');
+        }
+        return input;
+      }
+      if (typeof input !== 'number') throw new TypeError('Floating-point registers require a Number.');
+      if (type === 'half') return encodeHalf(input, view);
+      if (type === 'float') {
+        view.setFloat32(0, input);
+        return view.getUint32(0);
+      }
+      view.setFloat64(0, input);
+      return view.getBigUint64(0);
+    });
+    const execution = this.invoke(args, enabled);
+    execution.results = execution.results.map((result, index) => {
+      const type = results.get(index);
+      if (type === undefined) return result;
+      let value;
+      if (type === 'half') {
+        value = decodeHalf(Number(result.unsigned), view);
+      } else if (type === 'float') {
+        view.setUint32(0, Number(result.unsigned));
+        value = view.getFloat32(0);
+      } else {
+        view.setBigUint64(0, BigInt(result.unsigned));
+        value = view.getFloat64(0);
+      }
+      return {...result, type, value};
+    });
+    return execution;
   }
 }
