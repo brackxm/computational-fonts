@@ -81,7 +81,7 @@ def test_frexp_matches_native_ieee_values(width, binary, tmp_path):
                 assert (native(bits)[0] & (sign - 1)) > infinity, hex(bits)
 
 
-@pytest.mark.parametrize('width,lanes', [(32, 0), (64, 0), (32, 3), (64, 2)])
+@pytest.mark.parametrize('width,lanes', [(16, 0), (32, 0), (64, 0), (16, 3), (32, 3), (64, 2)])
 def test_frexp_ldexp_roundtrip_for_finite_payloads(width, lanes, tmp_path):
     source = frexp_ir(width, lanes=lanes, roundtrip=True)
     sign = 1 << (width - 1)

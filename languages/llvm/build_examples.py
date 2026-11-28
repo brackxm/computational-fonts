@@ -17,6 +17,10 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('half_frexp','half-frexp.ll','half_frexp',(50816,),(47744,3)),
+    ('half_ldexp','half-ldexp.ll','half_ldexp',(1024,4294967295),512),
+    ('half_extrema_reductions','half-extrema-reductions.ll','half_extrema_reductions',
+     (64513,32768,0,16384),(32768,16384,32256,32256)),
     ('half_division_remainder','half-division-remainder.ll','half_division_remainder',
      (50944,16384),(49920,48128)),
     ('half_square_root','half-square-root.ll','half_square_root',(16384,),15784),
@@ -501,7 +505,8 @@ def demo_options(source):
                   'half-directed-casts.ll','vp-half-sign.ll','half-integer-casts.ll','half-extrema.ll',
                   'half-integral-rounding.ll','half-saturating-casts.ll','half-canonicalize.ll',
                   'vp-half-predicates-selection.ll','half-masked-memory.ll','vp-half-memory.ll',
-                  'clang-half-arithmetic.ll','half-division-remainder.ll','half-square-root.ll','half-fused.ll'):
+                  'clang-half-arithmetic.ll','half-division-remainder.ll','half-square-root.ll','half-fused.ll',
+                  'half-frexp.ll','half-ldexp.ll','half-extrema-reductions.ll'):
         options['float_entry'] = True
     return options
 

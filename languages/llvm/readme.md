@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-414 executable fonts, paired manifests and benchmark results.
+417 executable fonts, paired manifests and benchmark results.
 
 ## Quick start
 
@@ -217,13 +217,13 @@ tests and further backend work.
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
 | Floating bit payloads | Internal IEEE binary32/binary64 values, scalar and fixed-vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage and bitcasts; integer entry wrappers |
 | Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
-| Floating extrema reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
+| Floating extrema reductions | Fixed-vector binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed-vector binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary32/binary64 to signed i1–i128 |
 | Floating arithmetic | Scalar and fixed-vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and fixed-vector binary32/binary64 `llvm.powi` with a scalar signed i32 literal or an exponent directly extended from a narrower integer |
-| Floating decomposition and scaling | Scalar and fixed-vector binary32/binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
+| Floating decomposition and scaling | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and fixed-vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. The binary32 and binary64 profiles also apply to VP and constrained forms. |
 | Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
@@ -799,7 +799,9 @@ for a mixed-zero minimum and positive zero for a mixed-zero maximum.
 `fminimum` and `fmaximum` propagate any NaN and require the same zero
 ordering. The compiler applies the input denormal mode to each lane and the
 output mode to the final extremum. Each lane contributes poison, and only
-the selected numeric lane contributes virtual pointer origins.
+the selected numeric lane contributes virtual pointer origins. The
+`half-extrema-reductions.ll` demo returns all four results from one vector,
+including the different outcomes for a mix of NaN and numeric lanes.
 See the [LLVM extrema reduction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-reduce-fmax-intrinsic).
 
 `llvm.vector.reduce.fadd` and `fmul` start with the explicit scalar
@@ -809,13 +811,14 @@ lane poisons the result. The usual gate and glyph limits apply to fully
 dynamic vectors.
 See the [LLVM ordered reduction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-reduce-fadd-intrinsic).
 
-`llvm.ldexp` scales a binary32 or binary64 value by an integer power of two.
+`llvm.ldexp` scales a binary16, binary32, or binary64 value by an integer power of two.
 Each lane takes a signed i32 exponent. The compiler rounds tiny results to
 nearest with ties to even and preserves gradual underflow in IEEE mode.
 Overflow produces signed infinity, and underflow to zero preserves the sign.
 NaNs retain their sign, payload, and quiet or signaling bit. Infinities and
 signed zeros retain their bits. Static denormal modes apply to the input and result.
-Poison propagates independently per lane.
+Poison propagates independently per lane. The `half-ldexp.ll` demo scales the
+smallest normal binary16 value into the subnormal range.
 See the [LLVM scaling rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ldexp-intrinsic).
 
 `llvm.frexp` returns a floating fraction and signed i32 exponent. For a finite
@@ -826,6 +829,7 @@ handling follows the function's static input denormal mode. Signed zeros and
 infinities keep their bits. NaNs keep their sign and payload and become quiet.
 The font returns exponent zero for zero, infinity, and NaN. Poison affects both
 fields of the corresponding lane. Virtual pointer origins follow the fraction.
+The `half-frexp.ll` demo exposes both binary16 decomposition fields.
 See the [LLVM decomposition rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-frexp-intrinsic).
 
 `llvm.canonicalize` quiets signaling NaNs while keeping their sign and payload.
@@ -3507,7 +3511,7 @@ with optional LLVM optimization enabled and disabled.
 # 13: reverse-table slot one selects xor7.
 ~~~
 
-The example builder validates outputs, rebuilds 414 fonts and manifests, writes
+The example builder validates outputs, rebuilds 417 fonts and manifests, writes
 `benchmarks/latest.json` and captures a full HarfBuzz before/after tape in
 `benchmarks/max-trace.json`. Font bytes/manifests are deterministic with pinned
 dependencies; timings are kept separately.
@@ -3621,7 +3625,7 @@ pointers. Diagnostics cover declared bounds, actual memory, poison, overlap,
 signature mismatches and `nobuiltin` restrictions. Clang text/bitcode at `-O0`
 and `-O1` is tested against native shared libraries; browser tests include
 runtime size queries and checked-call overflow diagnostics.
-The 414 bundled fonts also execute in the independent browser HarfBuzz build
+The 417 bundled fonts also execute in the independent browser HarfBuzz build
 through the unchanged shared JavaScript register runtime.
 
 [Benchmark results](benchmarks/latest.json) record build/shaping time, bytes,
