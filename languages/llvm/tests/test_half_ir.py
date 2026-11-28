@@ -245,8 +245,8 @@ def test_half_cast_and_storage_forward_virtual_pointer_origin(tmp_path):
 @pytest.mark.parametrize('source,message', [
     ('define i16 @compute(half %x) { %r = bitcast half %x to i16\nret i16 %r }', 'unsupported integer type'),
     ('define half @compute() { ret half 0.0 }', 'unsupported integer type'),
-    ('define i16 @compute() { %h = fadd half 1.0, 2.0\n%r = bitcast half %h to i16\nret i16 %r }', 'binary32 or binary64'),
+    ('define i16 @compute() { %h = fdiv half 1.0, 2.0\n%r = bitcast half %h to i16\nret i16 %r }', 'binary32 or binary64'),
 ])
-def test_transport_does_not_admit_half_entry_values_or_arithmetic(source, message):
+def test_unsupported_half_entry_and_division_rejected_before_optimization(source, message):
     with pytest.raises(LLVMError, match=message):
         compile_ir(source, optimize=True)
