@@ -297,8 +297,8 @@ def intrinsic_kind(name):
         return 'constrained_fpext'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'constrained_fptrunc'
-    if (re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:32|64)',name) or
-            re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:32|64)\.\1i[1-9][0-9]*',name)):
+    if (re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:16|32|64)',name) or
+            re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
     if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_bits'
@@ -2350,7 +2350,7 @@ class Lowering:
                 self.check_static_float_rounding(inst,operands[1],f'constrained {op}')
             # Integer inputs cannot produce subnormals, and subnormal floating
             # inputs always truncate to zero in the integer format.
-            self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_strictfp=True)
+            self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_strictfp=True,allow_half=True)
 
     def floating_is_nan(self, magnitude):
         fraction_width = FLOAT_FRACTION_WIDTHS[magnitude.width+1]
