@@ -249,7 +249,7 @@ tests and further backend work.
 | Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal aggregates and vectors, vector splats, byte strings, fixed-vector constant extraction and insertion, `freeze`, `select` |
-| Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
+| Vectors | Fixed and [scalable vectors with an exact entry scale](#scalable-vectors-with-an-exact-entry-scale), up to 16 actual lanes. Elementwise arithmetic, comparisons, conversions, `select`, `extractelement`, `insertelement`, and constant `shufflevector`. |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, `callbr` for supported `asm goto` templates, parallel `phi`, `ret`, `unreachable` |
 | Functions | Closed calls with matching LLVM signatures, bounded recursion, and same-depth `musttail` transfers. Supports typed arguments and results, void returns, register-preserving conventions, and explicit x86-64 conventions. |
@@ -285,13 +285,13 @@ tests and further backend work.
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
-| Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
+| Integer vector intrinsics | Fixed and scalable forms of the supported elementwise bit/min/max, overflow and saturation intrinsics and `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}`. |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
-| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8. Fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
+| Vector structure | Fixed and scalable `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8 for integer, default-space pointer, and binary16/binary32/binary64 lanes. Integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
-| Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
+| Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -311,9 +311,9 @@ tests and further backend work.
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128, pointers, or binary16/binary32/binary64 with no scalar allocation padding in the default address space |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128, default-space pointers, or binary16/binary32/binary64; guarded scalar accesses, including odd integer widths and padded scalar stride |
 | Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
-| Strided VP memory | `llvm.experimental.vp.strided.load/store`; fixed integer, default-space pointer, and binary16/binary32/binary64 vectors, signed runtime byte strides, negative traversal, broadcasts and overlapping stores |
-| Vector compaction | `llvm.experimental.vector.compress` for fixed integer, pointer, and binary16/binary32/binary64 vectors; lane-ordered packing with passthrough suffixes |
-| Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed integer, default-space pointer, and binary16/binary32/binary64 vectors |
+| Strided VP memory | `llvm.experimental.vp.strided.load/store` for fixed and scalable integer, default-space pointer, and binary16/binary32/binary64 vectors. Signed runtime byte strides, negative traversal, broadcasts and overlapping stores. |
+| Vector compaction | `llvm.experimental.vector.compress` for fixed and scalable integer, pointer, and binary16/binary32/binary64 vectors. Lane-ordered packing with passthrough suffixes. |
+| Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed and scalable integer, default-space pointer, and binary16/binary32/binary64 vectors. |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
 | Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and pointer-width `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
@@ -506,10 +506,10 @@ operations for these requests and uses the runtime definitions in the input IR.
 declaration. LLVM uses the variadic spelling to accept different operand types
 in direct calls to this intrinsic.
 Integer i1–i128 values, default-space pointers, binary32/binary64 bit payloads,
-bounded fixed vectors and aggregates follow the usual operand limits, checked
+bounded vectors and aggregates follow the usual operand limits, checked
 before normalization.
 Constant operands are accepted as well, including values left by folding.
-Other floating formats, scalable vectors and unbound external references are rejected.
+Other floating formats and unbound external references are rejected.
 The single-operand rule is checked explicitly because LLVM 20's verifier also
 accepts empty and multi-operand calls despite the documented restriction.
 
@@ -1549,7 +1549,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 Explicitly rejected: external calls/addresses outside the supported library profile,
 `available_externally` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs outside the ELF profile below,
-unlisted floating arithmetic and conversions, scalable vectors,
+unlisted floating arithmetic and conversions, scalable vectors without an exact entry scale,
 integer widths above 128 bits, global declarations without definitions except `extern_weak` references, the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
@@ -4072,7 +4072,26 @@ native comparisons use a 128-byte test bank for unoptimized stack frames; the
 eight bundled -O1 fonts use the existing 64-byte bank. All prior demonstration
 fonts and manifests remain unchanged.
 
-Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
+### Scalable vectors with an exact entry scale
+
+An entry function with a singleton `vscale_range`, such as
+`vscale_range(2)`, determines the number of lanes in every scalable vector
+used by that compilation. For example, `<vscale x 4 x i32>` has eight lanes
+at scale two. The 16-lane limit applies to the scaled length. The entry ABI
+uses the same lane order as fixed vectors and records the scale in
+`scalable_vector_scale`. [LLVM vector types](https://releases.llvm.org/22.1.0/docs/LangRef.html#vector-type)
+
+Core vector instructions, supported integer intrinsics and integer VP
+operations, vector structure, typed loads and stores, and masked and VP
+memory can use scalable values. Storage supports individual vectors,
+arrays, and structures whose fields all have the same scalable vector type.
+A scalable allocation or GEP scales the ABI stride of the minimum vector,
+including its padding. Scalable carriers in variadic calls still require
+target-specific ABI support. [LLVM DataLayout size rules](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/DataLayout.cpp#L860-L893)
+
+### Vector structure
+
+Vector structure intrinsics use the same 1–16-lane limit as other vector
 operations. `reverse`, the splice forms, `insert`, `extract`, and the interleave
 and deinterleave forms support i1–i128, default-space pointer, and binary16,
 binary32, and binary64 lanes. Floating data move as raw bits, including
@@ -4101,13 +4120,16 @@ its splice intrinsics as the legacy form. The compiler checks legacy text
 before the upgrade so invalid immediate operands produce diagnostics.
 [LLVM 22 directional splices](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vector-splice-left-intrinsic)
 
-Subvector insert/extract require constant i64
-indices that are multiples of the subvector length and keep the entire
-subvector inside its enclosing vector. Validation runs before optional LLVM
-optimization. Scalable vectors remain unsupported. These rules follow the
+Subvector insert/extract require constant i64 indices that are multiples of
+the subvector's minimum length. A scalable subvector's index is multiplied
+by the entry scale. Fixed subvectors inserted into or extracted from a
+scalable vector use the original index. An access outside the actual
+scalable vector produces poison. For fixed enclosing vectors, validation
+checks that the complete subvector fits before optional LLVM optimization.
+These rules follow the
 [LLVM 20 vector-intrinsic contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-insert-intrinsic).
 
-Fixed `stepvector` produces lane indices starting at zero, with integer elements
+`stepvector` produces lane indices starting at zero, with integer elements
 at least 8 bits wide. Under the 16-lane limit, every generated index fits.
 `get.active.lane.mask` accepts equal-width i1–i128 base/bound arguments and
 returns i1 lanes. Its widened unsigned comparisons implement `base + lane < n`

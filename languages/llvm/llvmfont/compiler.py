@@ -113,7 +113,7 @@ def integer_width(typ):
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
 CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
-CONSTANT_VALUE_TYPE = rf'(?:<[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
+CONSTANT_VALUE_TYPE = rf'(?:<(?:vscale x )?[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
 
 
 def bit_width(typ):
@@ -136,28 +136,6 @@ def array_length(typ):
     # llvmlite 0.46's element_count uses LLVMGetArrayLength, which truncates
     # LLVM's 64-bit array lengths to 32 bits. Read the verified type spelling.
     return int(re.match(r'\[(\d+) x ',str(typ))[1])
-
-
-def vector_elements(typ):
-    if typ.type_kind.name!='vector': raise LLVMError('only fixed-length integer, pointer or floating bit vectors are supported')
-    count = typ.element_count
-    if count>16: raise ResourceLimit('vector exceeds 16 lanes')
-    element = next(iter(typ.elements))
-    if element.is_pointer:
-        if str(element)!='ptr': raise LLVMError('non-default pointer vector address space is unsupported')
-    else: bit_width(element)
-    return [element]*count
-
-
-def aggregate_elements(typ):
-    if typ.is_vector: return vector_elements(typ)
-    if typ.is_array:
-        count = array_length(typ)
-        if count>256: raise ResourceLimit('aggregate exceeds 256 elements')
-        return list(typ.elements)*count
-    elements = list(typ.elements)
-    if len(elements)>256: raise ResourceLimit('aggregate exceeds 256 elements')
-    return elements
 
 
 def callee_span(text):
@@ -305,6 +283,8 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
+VECTOR_SHAPE = r'(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
+VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
@@ -398,9 +378,9 @@ def vp_memory_parts(name):
 
 
 def overloaded_type(overload):
-    lanes,element = re.fullmatch(r'(?:v([1-9][0-9]*))?([if][0-9]+)',overload).groups()
-    element = {'f16':'half','f32':'float','f64':'double'}.get(element,element)
-    return f'<{lanes} x {element}>' if lanes else element
+    scalable,lanes,element = re.fullmatch(r'(?:(nx)?v([1-9][0-9]*))?([ifp][0-9]+)',overload).groups()
+    element = {'f16':'half','f32':'float','f64':'double','p0':'ptr'}.get(element,element)
+    return f'<{"vscale x " if scalable else ""}{lanes} x {element}>' if lanes else element
 
 
 TYPE_METADATA_INTRINSICS = {'llvm.type.test':'type_test', 'llvm.public.type.test':'type_test',
@@ -490,10 +470,11 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i[1-9][0-9]*|v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*)',name): return 'ptrmask'
-    memory_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64)|p0)'
+    memory_payload = VECTOR_SHAPE
+    pointer_vector = r'\.(?:nx)?v[1-9][0-9]*p0'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
-    if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'vp_memory'
     vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:16|32|64)',name)
     if vp_float:
         op = vp_float[1]
@@ -504,19 +485,20 @@ def intrinsic_kind(name):
     vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)'
                           r'\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
-    vp = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
+    vp = re.fullmatch(r'llvm\.vp\.(.+)\.(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
-    if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
-    if re.fullmatch(r'llvm\.vp\.ptrtoint\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*p0',name): return 'vp'
-    if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
-    shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
+    if re.fullmatch(r'llvm\.vp\.(?:trunc|zext|sext)\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
+    if re.fullmatch(r'llvm\.vp\.ptrtoint\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*\.(?:nx)?v[1-9][0-9]*p0',name): return 'vp'
+    if re.fullmatch(r'llvm\.vp\.inttoptr\.(?:nx)?v[1-9][0-9]*p0\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
+    shape = VECTOR_SHAPE
     if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
-    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8])\.'+shape,name):
-        return 'vector_shape'
-    if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
-    if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
-    if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
+    wiring = VECTOR_WIRING.match(name)
+    if wiring:
+        types = shape+r'\.'+shape if wiring[1] in ('insert','extract') else shape
+        if re.fullmatch(types,name[wiring.end():]): return 'vector_shape'
+    if re.fullmatch(r'llvm\.stepvector\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
+    if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.(?:nx)?v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
     if name in ('llvm.trap','llvm.ubsantrap'): return 'terminate'
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
     if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
@@ -526,7 +508,7 @@ def intrinsic_kind(name):
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
     if re.fullmatch(r'llvm\.[su]cmp\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',name): return 'threeway'
-    if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.'+memory_payload+r'\.v[1-9][0-9]*p0',name): return 'masked_memory'
+    if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:expandload|compressstore)\.'+memory_payload,name): return 'masked_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.compress\.'+shape,name): return 'compress'
@@ -534,7 +516,7 @@ def intrinsic_kind(name):
     if scalar and 1<=int(scalar[2])<=128:
         if scalar[1]=='bswap' and int(scalar[2])%16: return None
         return {'expect':'expect','expect.with.probability':'expect_probability'}.get(scalar[1],'scalar')
-    vector = re.fullmatch(r'llvm\.(.+)\.v([1-9][0-9]*)i([1-9][0-9]*)',name)
+    vector = re.fullmatch(r'llvm\.(.+)\.(?:nx)?v([1-9][0-9]*)i([1-9][0-9]*)',name)
     if vector:
         stem,count,width = vector.groups()
         if stem in ('vector.reduce.add','vector.reduce.mul','vector.reduce.and','vector.reduce.or',
@@ -1082,6 +1064,8 @@ class Lowering:
         self.abi_types = {}
         self.source_types = {}
         self.store_sizes = {}
+        self.scalable_types = {}
+        self.scalable_vectors_used = False
         self.frames = [[]]  # The outer ABI adapter owns entry/result storage.
         self.swift_async_context_calls = {}
         self.swift_error_arguments = {}
@@ -1543,7 +1527,7 @@ class Lowering:
         if not self.virtual_pointers: raise LLVMError("pointer casts require pointer_model='virtual'")
         if isinstance(data,tuple):
             return tuple(self.pointer_cast(lane,t,capture_provenance=capture_provenance)
-                         for lane,t in zip(data,vector_elements(typ)))
+                         for lane,t in zip(data,self.vector_elements(typ)))
         if isinstance(data,Pointer):
             address = self.pointer_address(data)
             if not capture_provenance: address = self.resize(address,self.pointer_index_width)
@@ -1584,6 +1568,36 @@ class Lowering:
         if len(cases)<=256:
             self.pointer_cases[(pointer.object.bits,pointer.offset.bits,pointer.poison)] = frozenset(cases)
 
+    def vector_scale(self):
+        minimum,maximum = self.entry_vscale_bounds
+        if minimum!=maximum:
+            raise LLVMError('scalable vector types are unsupported without an exact entry vscale_range')
+        self.scalable_vectors_used = True
+        return minimum
+
+    def vector_elements(self, typ):
+        kind = typ.type_kind.name
+        if kind not in ('vector','scalable_vector'):
+            raise LLVMError('expected an integer, pointer or floating bit vector')
+        count = typ.element_count
+        if kind=='scalable_vector': count *= self.vector_scale()
+        if count>16: raise ResourceLimit('vector exceeds 16 lanes')
+        element = next(iter(typ.elements))
+        if element.is_pointer:
+            if str(element)!='ptr': raise LLVMError('non-default pointer vector address space is unsupported')
+        else: bit_width(element)
+        return [element]*count
+
+    def aggregate_elements(self, typ):
+        if typ.is_vector: return self.vector_elements(typ)
+        if typ.is_array:
+            count = array_length(typ)
+            if count>256: raise ResourceLimit('aggregate exceeds 256 elements')
+            return list(typ.elements)*count
+        elements = list(typ.elements)
+        if len(elements)>256: raise ResourceLimit('aggregate exceeds 256 elements')
+        return elements
+
     def zero(self, typ, poison=0, _budget=None, _depth=0):
         if _budget is None: _budget = [0]
         _budget[0] += 1
@@ -1594,7 +1608,7 @@ class Lowering:
             return Pointer(self.c.const(0,32), self.c.const(0,64), poison)
         if typ.is_struct or typ.is_array or typ.is_vector:
             if typ.is_struct and typ.is_opaque_struct: raise LLVMError('opaque structure')
-            elements = aggregate_elements(typ)
+            elements = self.aggregate_elements(typ)
             return tuple(self.zero(t, poison, _budget, _depth+1) for t in elements)
         if str(typ) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         return Scalar(self.c.const(0,bit_width(typ)), poison)
@@ -1633,7 +1647,7 @@ class Lowering:
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
         scalar_bits = r'(?:i[1-9][0-9]*|half|float|double)'
-        bitcast = re.fullmatch(rf'bitcast\s*\((<\d+ x {scalar_bits}>|{scalar_bits}) (.*) to [^()]+\)',text,re.S)
+        bitcast = re.fullmatch(rf'bitcast\s*\((<(?:vscale x )?\d+ x {scalar_bits}>|{scalar_bits}) (.*) to [^()]+\)',text,re.S)
         if bitcast:
             source = self.typed_source(bitcast[1])
             return self.bitcast(self.constant(source,bitcast[2],alias_path),typ)
@@ -1643,7 +1657,7 @@ class Lowering:
                 raise LLVMError("constant pointer casts require pointer_model='virtual'")
             value = self.typed_constant(cast[2],alias_path)
             if cast[1]=='trunc':
-                target = vector_elements(typ)[0] if typ.is_vector else typ
+                target = self.vector_elements(typ)[0] if typ.is_vector else typ
                 width = integer_width(target)
                 def truncate(lane):
                     return Scalar(self.resize(lane.value,width),lane.poison,origins=lane.origins)
@@ -1662,7 +1676,7 @@ class Lowering:
         if structure:
             args = [self.typed_constant(field,alias_path) for field in split_top(structure[2])]
             return self.vector_element(structure[1],typ,args)
-        if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
+        if typ.is_pointer or (typ.is_vector and self.vector_elements(typ)[0].is_pointer):
             if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
             if typ.is_pointer and text.startswith('dso_local_equivalent '):
@@ -1683,7 +1697,7 @@ class Lowering:
                 return self.gep_values('getelementptr '+match[1]+', '.join(parts),args,typ)
             if typ.is_pointer: raise LLVMError(f'unsupported pointer constant: {text}')
         if typ.is_array or typ.is_struct or typ.is_vector:
-            elements = aggregate_elements(typ)
+            elements = self.aggregate_elements(typ)
             splat = re.fullmatch(r'splat \((.*)\)',text,re.S) if typ.is_vector else None
             if splat:
                 lane = self.constant(elements[0],self.untyped(elements[0],splat[1]),alias_path)
@@ -1881,7 +1895,7 @@ class Lowering:
         if key not in self.abi_types:
             typ = self.typed_source(pointee)
             self.zero(typ)
-            size = self.store_size(typ) if kind=='byref' else self.layout.get_abi_size(typ)
+            size = self.store_size(typ) if kind=='byref' else self.abi_size(typ)
             if size>self.limits.max_memory_bytes: raise ResourceLimit('ABI storage type exceeds byte budget')
             self.abi_types[key] = typ
         return self.abi_types[key]
@@ -2088,7 +2102,7 @@ class Lowering:
         tags = metadata_tags(inst)
         intervals,attributes = [],[]
         if '!range' in tags:
-            typ = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+            typ = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
             integer_width(typ)
             bounds = [self.constant(typ,self.untyped(typ,x)).value for x in self.metadata_values(inst,'!range')]
             intervals = list(zip(bounds[::2],bounds[1::2]))
@@ -2431,7 +2445,7 @@ class Lowering:
             typ = global_value.global_value_type
             byte_tag = str(typ)=='i8' or (typ.is_struct and len(list(typ.elements))==1 and
                                         str(next(iter(typ.elements)))=='i8')
-            if (not byte_tag or self.layout.get_abi_size(typ)!=1 or global_value.linkage.name!='external' or
+            if (not byte_tag or self.abi_size(typ)!=1 or global_value.linkage.name!='external' or
                     re.search(r'\b(?:thread_local|addrspace|externally_initialized)\b',syntax_text(str(global_value))) or
                     '!absolute_symbol' in metadata_tags(global_value)):
                 raise LLVMError('std::nothrow must be an ordinary external one-byte tag declaration')
@@ -2499,7 +2513,7 @@ class Lowering:
             raise LLVMError(f'unsupported absolute-address global: {symbol_spelling(name)}')
         typ = global_value.global_value_type
         self.zero(typ)
-        size = self.layout.get_abi_size(typ)
+        size = self.abi_size(typ)
         self.reserve_memory(size)
         identity = self.next_object; self.next_object += 1
         self.memory[identity] = [Scalar(self.c.const(0,8)) for _ in range(size)]
@@ -2893,6 +2907,9 @@ class Lowering:
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
         if function.global_value_type.is_function_vararg:
+            result,parameters,*_ = self.function_signature(function)
+            if any(self.has_scalable_size(typ) for typ in (result,*parameters)):
+                raise LLVMError('scalable vectors are unsupported in variadic signatures')
             self.check_variadic_convention(definition_cc,va_list_abi)
             if va_list_abi=='ppc64':
                 for arg in function.arguments:
@@ -2909,7 +2926,10 @@ class Lowering:
                 if function.global_value_type.is_function_vararg and (
                         attribute.kind in FIXED_ARITY_ABI_ATTRIBUTES or attribute.swift):
                     raise LLVMError('unsupported ABI attribute on variadic function')
-                if attribute[1] is not None: self.abi_type(attribute)
+                if attribute.pointee is not None:
+                    typ = self.abi_type(attribute)
+                    if function.global_value_type.is_function_vararg and self.has_scalable_size(typ):
+                        raise LLVMError('scalable vectors are unsupported in variadic signatures')
         result_type = function.global_value_type.get_function_return()
         self.zero(result_type)
         self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
@@ -3069,7 +3089,7 @@ class Lowering:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
-                    pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
+                    pointer = compared.is_pointer or (compared.is_vector and self.vector_elements(compared)[0].is_pointer)
                     if pointer:
                         comparison = ICMP_PREDICATE.search(syntax)
                         if comparison[1]: self.pointer_samesign_used = True
@@ -3088,17 +3108,19 @@ class Lowering:
                 if inst.opcode=='shufflevector': self.shuffle_mask(inst)
                 if inst.opcode=='bitcast':
                     for typ in (inst.type,operands[0].type):
-                        lane = vector_elements(typ)[0] if typ.is_vector else typ
+                        lane = self.vector_elements(typ)[0] if typ.is_vector else typ
                         if not (self.virtual_pointers and str(lane)=='ptr'): bit_width(lane)
                 if inst.opcode in ('ptrtoint','ptrtoaddr','inttoptr'):
                     for typ in (inst.type,operands[0].type):
-                        lane = vector_elements(typ)[0] if typ.is_vector else typ
+                        lane = self.vector_elements(typ)[0] if typ.is_vector else typ
                         if lane.is_pointer:
                             if str(lane)!='ptr': raise LLVMError('only default-space pointer casts are supported')
                         else: integer_width(lane)
                 if inst.opcode in ('load','store') and not atomic:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg':
+                    if self.has_scalable_size(inst.type):
+                        raise LLVMError('scalable vector va_arg carriers are unsupported')
                     self.check_va_list(operands[0],va_list_abi)
                     if va_list_abi=='sysv': self.sysv_argument_class(inst.type)
                     elif va_list_abi=='ppc32': self.ppc32_va_arg_layout(inst.type,function)
@@ -3183,11 +3205,15 @@ class Lowering:
                         self.check_variadic_convention(convention,call_abi)
                         count = len(signature[1])
                         types = tuple(x.type for x in operands[count:-1])
+                        if any(self.has_scalable_size(typ) for typ in types):
+                            raise LLVMError('scalable vectors are unsupported as variadic arguments')
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
                             if abi and (call_abi not in VARIADIC_BYVAL_ABIS or
                                         abi.kind!='byval' or abi.swift):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
+                            if abi and self.has_scalable_size(self.typed_source(abi.pointee)):
+                                raise LLVMError('scalable vectors are unsupported as variadic arguments')
                             if call_abi in WASM_VA_LIST_ABIS:
                                 self.check_wasm_variadic_vector(typ,function,call_abi)
                             if call_abi=='ppc64': self.check_ppc64_variadic_carrier(typ,function)
@@ -3249,7 +3275,7 @@ class Lowering:
                             if not self.virtual_pointers:
                                 raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
                             mask = operands[1].type
-                            mask_type = vector_elements(mask)[0] if mask.is_vector else mask
+                            mask_type = self.vector_elements(mask)[0] if mask.is_vector else mask
                             if integer_width(mask_type)!=self.pointer_index_width:
                                 raise LLVMError('llvm.ptrmask mask width must match the pointer index width')
                         if kind=='load_relative': integer_width(operands[1].type)
@@ -3295,7 +3321,7 @@ class Lowering:
                                 elif inst.type.is_vector:
                                     self.fcmp_modes[inst] = tuple(
                                         'dynamic' if lane in demanded else 'ieee'
-                                        for lane in range(len(vector_elements(inst.type))))
+                                        for lane in range(len(self.vector_elements(inst.type))))
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
@@ -3389,7 +3415,7 @@ class Lowering:
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation,allow_half=True)
-                                target = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                                target = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
@@ -3547,7 +3573,7 @@ class Lowering:
                         if kind=='fixed':
                             scale = operands[2]
                             typ = operands[0].type
-                            width = integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+                            width = integer_width(self.vector_elements(typ)[0] if typ.is_vector else typ)
                             maximum = width-int(callee_name.startswith('llvm.s'))
                             if (str(scale.type)!='i32' or scale.value_kind.name!='constant_int' or
                                     scale.get_constant_value()>maximum):
@@ -3782,7 +3808,7 @@ class Lowering:
         if typ.is_vector:
             if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
                 raise LLVMError('atomic vectors require a load, store, or floating read-modify-write operation')
-            lanes = vector_elements(typ)
+            lanes = self.vector_elements(typ)
             lane_width = self.pointer_width if lanes[0].is_pointer else bit_width(lanes[0])
             width = len(lanes)*lane_width
         else:
@@ -3869,11 +3895,11 @@ class Lowering:
             parts = split_top(source)
             typ = self.typed_source(parts[0])
             self.zero(typ)
-            self.alloca_strides[inst] = self.layout.get_abi_size(typ)
+            self.alloca_strides[inst] = self.abi_size(typ)
         return self.alloca_strides[inst]
 
     def floating_type(self, typ, operation, *, allow_half=False):
-        element = str(vector_elements(typ)[0] if typ.is_vector else typ)
+        element = str(self.vector_elements(typ)[0] if typ.is_vector else typ)
         if element not in FLOAT_BIT_WIDTHS or (element=='half' and not allow_half):
             formats = 'binary16, binary32 or binary64' if allow_half else 'binary32 or binary64'
             raise LLVMError(f'unsupported type {element} for {operation}, expected {formats}')
@@ -3921,7 +3947,7 @@ class Lowering:
                                    intrinsic_kind(operands[-1].name)!='constrained_fpext'):
             return False
         source = operands[0].type
-        element = vector_elements(source)[0] if source.is_vector else source
+        element = self.vector_elements(source)[0] if source.is_vector else source
         return str(element)=='float'
 
     def check_floating_remainder(self, inst, operands, instruction_map, *, allow_half=False):
@@ -4125,7 +4151,7 @@ class Lowering:
     def demanded_result_lanes(self, inst, users):
         """Find result lanes that can reach a use beyond lane and aggregate routing."""
         def lane_count(value):
-            return len(vector_elements(value.type)) if value.type.is_vector else 1
+            return len(self.vector_elements(value.type)) if value.type.is_vector else 1
 
         pending = [(inst,lane,lane,()) for lane in range(lane_count(inst))]
         seen = set()
@@ -4200,8 +4226,8 @@ class Lowering:
                             continue
                     pending.append((user,lane,origin,path))
                 elif opcode=='bitcast':
-                    source = vector_elements(value.type)[0] if value.type.is_vector else value.type
-                    target = vector_elements(user.type)[0] if user.type.is_vector else user.type
+                    source = self.vector_elements(value.type)[0] if value.type.is_vector else value.type
+                    target = self.vector_elements(user.type)[0] if user.type.is_vector else user.type
                     source_width,target_width = bit_width(source),bit_width(target)
                     # Reversing both lane sequences leaves their overlaps unchanged.
                     first = lane*source_width//target_width
@@ -4257,7 +4283,7 @@ class Lowering:
         return True
 
     def is_integral_rounding_source(self, operand, result_width, producer, instruction_map):
-        element = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
+        element = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         float_width = FLOAT_BIT_WIDTHS.get(str(element))
         if float_width is None: return False
         fraction_width = FLOAT_FRACTION_WIDTHS[float_width]
@@ -4326,7 +4352,7 @@ class Lowering:
             signed = producer.opcode=='sext'
             operand = next(producer.operands)
             producer = instruction_map.get(operand)
-        typ = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
+        typ = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         width = integer_width(typ)
         sign = 1<<(width-1) if signed else 0
         full_range = sign,(1<<width)-sign-1
@@ -4490,13 +4516,13 @@ class Lowering:
 
     def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False, allow_half=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
-        integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
+        integer_width(self.vector_elements(integer)[0] if integer.is_vector else integer)
         self.floating_type(floating,'integer/float conversions',allow_half=allow_half)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
     def exact_integer_to_float_cast(self, operand, target, signed, instruction_map):
         """Prove that every defined source lane converts without rounding or overflow."""
-        target_width = bit_width(vector_elements(target)[0] if target.is_vector else target)
+        target_width = bit_width(self.vector_elements(target)[0] if target.is_vector else target)
         precision = FLOAT_FRACTION_WIDTHS[target_width]+1
         max_magnitude_bits = 1<<(target_width-precision-1)
         constant_kinds = ('constant_int','constant_vector','constant_data_vector',
@@ -4511,7 +4537,7 @@ class Lowering:
             return data[lane] if isinstance(data,tuple) else data
 
         def vector_indices(vector, index):
-            count = len(vector_elements(vector.type))
+            count = len(self.vector_elements(vector.type))
             if index.value_kind.name=='poison_value': return ()
             if index.value_kind.name=='constant_int':
                 at = index.get_constant_value()
@@ -4519,7 +4545,7 @@ class Lowering:
             # Out-of-bounds choices produce poison and have no defined lane.
             return range(min(count,1<<integer_width(index.type)))
 
-        lanes = range(len(vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
         pending = [(operand,lane,signed) for lane in lanes]
         seen = set()
         while pending:
@@ -4528,7 +4554,7 @@ class Lowering:
             if key in seen: continue
             seen.add(key)
             typ = value.type
-            width = integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+            width = integer_width(self.vector_elements(typ)[0] if typ.is_vector else typ)
             # The signed minimum is a power of two, even if its magnitude
             # requires one more bit than the positive end of the input range.
             if width-int(signed)<=precision and width<=max_magnitude_bits:
@@ -4571,7 +4597,7 @@ class Lowering:
                 selection = shuffle_masks[producer][lane]
                 if not selection.poison:
                     left,right = producer.operands
-                    source,at = divmod(self.c.known(selection.value),len(vector_elements(left.type)))
+                    source,at = divmod(self.c.known(selection.value),len(self.vector_elements(left.type)))
                     pending.append(((left,right)[source],at,signed))
                 continue
             masked = opcode=='and'
@@ -4695,7 +4721,7 @@ class Lowering:
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
     def check_float_class_type(self, typ, operation):
-        element = vector_elements(typ)[0] if typ.is_vector else typ
+        element = self.vector_elements(typ)[0] if typ.is_vector else typ
         if str(element) not in FLOAT_BIT_WIDTHS:
             raise LLVMError(f'{operation} requires scalar or fixed-vector binary16, binary32, or binary64')
 
@@ -4716,7 +4742,7 @@ class Lowering:
     def float_value_class_mask(self, operand, function, instruction_map):
         """Return classes excluded from every defined lane of a floating operand."""
         excluded = FLOAT_CLASS_MASKS['all']
-        lanes = range(len(vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
         pending = [(operand,lane,excluded) for lane in lanes]
         visited = {}
         branch_guards = {}
@@ -4760,7 +4786,7 @@ class Lowering:
                 vector,value,index = producer.operands
                 if index.value_kind.name=='constant_int':
                     at = index.get_constant_value()
-                    if at<len(vector_elements(vector.type)):
+                    if at<len(self.vector_elements(vector.type)):
                         pending.append((value,0,candidates) if lane==at else (vector,lane,candidates))
                 else:
                     pending.extend(((vector,lane,candidates),(value,0,candidates)))
@@ -4771,11 +4797,11 @@ class Lowering:
                 index = shuffle_masks[producer][lane]
                 if index is not None:
                     left,right = producer.operands
-                    source_index,source_lane = divmod(index,len(vector_elements(left.type)))
+                    source_index,source_lane = divmod(index,len(self.vector_elements(left.type)))
                     pending.append(((left,right)[source_index],source_lane,candidates))
             elif opcode=='extractelement':
                 vector,index = producer.operands
-                count = len(vector_elements(vector.type))
+                count = len(self.vector_elements(vector.type))
                 inputs = (index.get_constant_value(),) if index.value_kind.name=='constant_int' else range(count)
                 pending.extend((vector,input_lane,candidates) for input_lane in inputs if input_lane<count)
             else:
@@ -5994,7 +6020,7 @@ class Lowering:
 
     def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0,
                            input_mode='ieee', active=1, demanded=None):
-        lane_type = vector_elements(typ)[0] if typ.is_vector else typ
+        lane_type = self.vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         vector = isinstance(data,tuple)
         lanes = data if vector else (data,)
@@ -6404,7 +6430,7 @@ class Lowering:
         if kind=='vp': return self.vector_predication(name,args,active)
         if kind=='vp_memory': return self.vp_memory(name,args,active)
         if kind=='vector_shape':
-            op = name.removeprefix('llvm.vector.').partition('.v')[0]
+            op = VECTOR_WIRING.match(name)[1]
             if op=='reverse': return args[0][::-1]
             if op.startswith('interleave'): return tuple(lane for row in zip(*args) for lane in row)
             if op.startswith('deinterleave'):
@@ -6419,15 +6445,23 @@ class Lowering:
                     signed = index-(1<<32) if index>>31 else index
                     start = signed%count
                 return (args[0]+args[1])[start:start+count]
-            if op=='insert': return args[0][:index]+args[1]+args[0][index+len(args[1]):]
-            count = int(re.match(r'v([0-9]+)',name.split('.')[3])[1])
-            return args[0][index:index+count]
+            _,first_type,second_type = name.rsplit('.',2)
+            narrow = second_type if op=='insert' else first_type
+            if narrow.startswith('nxv'): index *= self.vector_scale()
+            if op=='insert':
+                if index+len(args[1])>len(args[0]):
+                    return tuple(self.add_poison(lane,1) for lane in args[0])
+                return args[0][:index]+args[1]+args[0][index+len(args[1]):]
+            result_type = self.typed_source(overloaded_type(narrow))
+            count = len(self.vector_elements(result_type))
+            return self.zero(result_type,1) if index+count>len(args[0]) else args[0][index:index+count]
         if kind=='stepvector':
-            count,width = map(int,re.fullmatch(r'v([0-9]+)i([0-9]+)',name.split('.')[2]).groups())
+            lanes = self.vector_elements(self.typed_source(overloaded_type(name.split('.')[2])))
+            count,width = len(lanes),integer_width(lanes[0])
             return tuple(Scalar(c.const(i,width)) for i in range(count))
         if kind=='active_mask':
             base,end = args
-            count = int(re.fullmatch(r'v([0-9]+)i1',name.split('.')[5])[1])
+            count = len(self.vector_elements(self.typed_source(overloaded_type(name.split('.')[5]))))
             # LLVM compares mathematical integers, so lanes past the maximum
             # machine integer remain inactive instead of wrapping back to zero.
             width = max(base.value.width+1,count.bit_length()+1)
@@ -6464,7 +6498,7 @@ class Lowering:
             return self.add_poison(tuple(result),self.any_poison(mask))
         if kind=='vector':
             stem,shape = name[5:].rsplit('.',1)
-            width = re.fullmatch(r'v[0-9]+i([0-9]+)',shape)[1]
+            width = re.fullmatch(r'(?:nx)?v[0-9]+i([0-9]+)',shape)[1]
             values = [self.intrinsic('llvm.'+stem+'.i'+width,
                                     [a[i] if isinstance(a,tuple) else a for a in args],active)
                       for i in range(len(args[0]))]
@@ -6560,8 +6594,8 @@ class Lowering:
         return Scalar(value,poison)
 
     def check_histogram(self, inst, operands, definition):
-        pointers = vector_elements(operands[0].type)
-        mask = vector_elements(operands[2].type)
+        pointers = self.vector_elements(operands[0].type)
+        mask = self.vector_elements(operands[2].type)
         integer_width(operands[1].type)
         if str(pointers[0])!='ptr' or len(pointers)!=len(mask) or str(mask[0])!='i1':
             raise LLVMError('histogram requires matching default-space pointer and i1 mask vectors')
@@ -6611,7 +6645,7 @@ class Lowering:
     def check_matrix_memory(self, inst, name, operands, definition):
         load = name.startswith('llvm.matrix.column.major.load.')
         typ = inst.type if load else operands[0].type
-        lanes = vector_elements(typ)
+        lanes = self.vector_elements(typ)
         element = lanes[0]
         if str(element) in FLOAT_BIT_WIDTHS:
             self.floating_type(element,'matrix memory',allow_half=True)
@@ -6647,7 +6681,7 @@ class Lowering:
         c = self.c
         load = name.startswith('llvm.matrix.column.major.load.')
         typ = self.typed_source(overloaded_type(name.split('.')[5]))
-        lanes = vector_elements(typ)
+        lanes = self.vector_elements(typ)
         count,element = len(lanes),lanes[0]
         if load: pointer,stride,volatile,rows,columns,alignment = args
         else: payload,pointer,stride,volatile,rows,columns,alignment = args
@@ -6666,7 +6700,7 @@ class Lowering:
         column_type = self.typed_source(f'<{rows} x {element}>')
         # Scalar GEPs include allocation padding; each column's vector access
         # packs the row elements (e.g. four-byte i24 stride, three-byte rows).
-        allocation_stride = self.layout.get_abi_size(element)
+        allocation_stride = self.abi_size(element)
         store_stride = self.store_size(element)
         base_alignment = c.known(alignment.value)
         known_stride = c.known(stride.value)
@@ -6705,7 +6739,7 @@ class Lowering:
         """Check column-major shapes before optional LLVM normalization."""
         multiply = definition.name.startswith('llvm.matrix.multiply.')
         data = operands[:2 if multiply else 1]
-        elements = [vector_elements(typ) for typ in [inst.type,*[x.type for x in data]]]
+        elements = [self.vector_elements(typ) for typ in [inst.type,*[x.type for x in data]]]
         if len({str(lanes[0]) for lanes in elements})!=1:
             raise LLVMError('matrix operands and result require matching element types')
         element = elements[0][0]
@@ -6765,8 +6799,8 @@ class Lowering:
         return self.add_poison(tuple(result),poison)
 
     def check_partial_reduction(self, inst, operands):
-        result = vector_elements(inst.type)
-        accumulator,values = [vector_elements(value.type) for value in operands[:2]]
+        result = self.vector_elements(inst.type)
+        accumulator,values = [self.vector_elements(value.type) for value in operands[:2]]
         for elements in (result,accumulator,values): integer_width(elements[0])
         if str(inst.type)!=str(operands[0].type) or str(result[0])!=str(values[0]):
             raise LLVMError('partial reduction requires matching accumulator/result types and integer elements')
@@ -6785,7 +6819,7 @@ class Lowering:
         return tuple(result)
 
     def check_vector_search(self, inst, name, operands):
-        elements = vector_elements(operands[0].type)
+        elements = self.vector_elements(operands[0].type)
         if '.cttz.elts.' in name:
             integer_width(elements[0])
             width = integer_width(inst.type)
@@ -6794,16 +6828,16 @@ class Lowering:
             if str(operands[1].type)!='i1' or operands[1].value_kind.name!='constant_int':
                 raise LLVMError('cttz.elts requires a constant i1 zero-poison flag')
             if name.startswith('llvm.vp.'):
-                mask = vector_elements(operands[2].type)
+                mask = self.vector_elements(operands[2].type)
                 if len(mask)!=len(elements) or str(mask[0])!='i1':
                     raise LLVMError('vector search requires matching data and mask lane counts')
                 if str(operands[3].type)!='i32': raise LLVMError('VP search length must be i32')
             return
-        mask = vector_elements(operands[2 if '.vector.match.' in name else 1].type)
+        mask = self.vector_elements(operands[2 if '.vector.match.' in name else 1].type)
         if len(mask)!=len(elements) or str(mask[0])!='i1':
             raise LLVMError('vector search requires matching data and mask lane counts')
         if '.vector.match.' in name:
-            other = vector_elements(operands[1].type)
+            other = self.vector_elements(operands[1].type)
             integer_width(elements[0]); integer_width(other[0])
             if str(elements[0])!=str(other[0]):
                 raise LLVMError('vector.match requires matching integer element types')
@@ -6869,36 +6903,35 @@ class Lowering:
         return Scalar(result,poison,origins=origins)
 
     def check_vp(self, inst, name, operands):
-        op = name[8:].rsplit('.v',1)[0]
-        if op.startswith(('trunc.','zext.','sext.','ptrtoint.','inttoptr.')): op = op.split('.')[0]
+        op = re.split(r'\.(?:nx)?v',name[8:],maxsplit=1)[0]
         if str(operands[-2].type)!='i32': raise LLVMError('VP length/pivot must be i32')
         if op in ('select','merge'):
-            vector_elements(inst.type)
+            self.vector_elements(inst.type)
             return
         if op in ('ptrtoint','inttoptr'):
             if not self.virtual_pointers: raise LLVMError('VP pointer casts require --pointer-model virtual')
-            source = vector_elements(operands[0].type)
-            target = vector_elements(inst.type)
-            mask = vector_elements(operands[-3].type)
+            source = self.vector_elements(operands[0].type)
+            target = self.vector_elements(inst.type)
+            mask = self.vector_elements(operands[-3].type)
             if len(source)!=len(target) or len(mask)!=len(target):
                 raise LLVMError('VP pointer casts require matching source, result and mask lane counts')
             if ((op=='ptrtoint' and (not source[0].is_pointer or target[0].is_pointer)) or
                     (op=='inttoptr' and (source[0].is_pointer or not target[0].is_pointer))):
                 raise LLVMError('VP pointer cast has incompatible source/result types')
             return
-        if op=='icmp' and vector_elements(operands[0].type)[0].is_pointer:
+        if op=='icmp' and self.vector_elements(operands[0].type)[0].is_pointer:
             if self.vp_predicates[inst] not in ('eq','ne') and not self.virtual_pointers:
                 raise LLVMError('ordered VP pointer comparisons require --pointer-model virtual')
             return
         for operand in operands[:-1]:
             if operand.type.is_vector:
-                integer_width(vector_elements(operand.type)[0])
+                integer_width(self.vector_elements(operand.type)[0])
         if op in ('trunc','zext','sext'):
-            out = integer_width(vector_elements(inst.type)[0])
-            source = integer_width(vector_elements(operands[0].type)[0])
+            out = integer_width(self.vector_elements(inst.type)[0])
+            source = integer_width(self.vector_elements(operands[0].type)[0])
             if not (out<source if op=='trunc' else out>source):
                 raise LLVMError('VP integer conversion requires strictly decreasing/increasing element widths')
-        if op=='bswap' and integer_width(vector_elements(inst.type)[0])%16:
+        if op=='bswap' and integer_width(self.vector_elements(inst.type)[0])%16:
             raise LLVMError('VP bswap requires element widths divisible by 16')
 
     def check_vp_float(self, inst, definition, operands, function, parameters, instruction_map):
@@ -6939,7 +6972,7 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
         if reduction:
-            vector_elements(operands[1].type)
+            self.vector_elements(operands[1].type)
         if reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in FLOAT_FUSED or op in ('fcmp','sqrt'):
             operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
@@ -6963,9 +6996,9 @@ class Lowering:
     def vector_predication(self, name, args, active, *, modes=('ieee','ieee'), widened_binary32=False):
         """Only enabled lanes execute; disabled arithmetic lanes stay poison."""
         c = self.c
-        op,*shapes = name[8:].rsplit('.v',2)
+        op,*shapes = re.split(r'\.(?:nx)?v',name[8:],maxsplit=2)
         shape = shapes[0]
-        count = int(re.match(r'([0-9]+)',shape)[1])
+        count = len(args[-2])
         evl = args[-1]
         self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
         bad_length = c.lt(c.const(count,32),evl.value)
@@ -7088,7 +7121,7 @@ class Lowering:
         return self.mux(any_enabled,self.flush_float_subnormal(result,output_mode),start)
 
     def check_vp_structure(self, inst, definition, operands, parameters):
-        lanes = vector_elements(inst.type)
+        lanes = self.vector_elements(inst.type)
         if str(lanes[0]) in FLOAT_BIT_WIDTHS:
             self.floating_type(inst.type,'VP vector structure',allow_half=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
@@ -7106,7 +7139,7 @@ class Lowering:
     def vp_structure(self, op, typ, args, active):
         """Copy selected payload lanes while keeping the EVL and mask controls separate."""
         c = self.c
-        lanes = vector_elements(typ)
+        lanes = self.vector_elements(typ)
         count = len(lanes)
         zero = self.zero(lanes[0])
         poison = self.add_poison(zero,1)
@@ -7200,7 +7233,7 @@ class Lowering:
         """Validate static lane wiring and immediates before optimization."""
         kind = intrinsic_kind(name)
         if kind=='stepvector':
-            if integer_width(vector_elements(inst.type)[0])<8:
+            if integer_width(self.vector_elements(inst.type)[0])<8:
                 raise LLVMError('stepvector requires integer elements at least 8 bits wide')
             return
         if kind=='active_mask':
@@ -7209,22 +7242,23 @@ class Lowering:
         if VECTOR_INTERLEAVE.match(name):
             parameters = tuple(arg.type for arg in operands[:-1])
             wide = interleave_wide_type(name,inst.type,parameters)
-            elements = vector_elements(wide)
+            elements = self.vector_elements(wide)
             element = str(elements[0])
             suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
             signature = self.functions[name].global_value_type
-            if (name.rsplit('.',1)[1]!=f'v{len(elements)}{suffix}' or signature.is_function_vararg or
+            scalable = 'nx' if wide.type_kind.name=='scalable_vector' else ''
+            if (name.rsplit('.',1)[1]!=f'{scalable}v{wide.element_count}{suffix}' or signature.is_function_vararg or
                     signature.get_function_return()!=inst.type or signature.get_function_parameters()!=parameters):
                 raise LLVMError('vector interleave requires a matching overload and declaration')
             return
-        op = name.removeprefix('llvm.vector.').partition('.v')[0]
+        op = VECTOR_WIRING.match(name)[1]
         if op not in VECTOR_SPLICES and op not in ('insert','extract'): return
         index = operands[-2]
         bits = 32 if op in VECTOR_SPLICES else 64
         if str(index.type)!=f'i{bits}' or index.value_kind.name!='constant_int':
             raise LLVMError(f'vector {op} requires a constant i{bits} index')
         number = index.get_constant_value()
-        count = len(vector_elements(operands[0].type))
+        count = len(self.vector_elements(operands[0].type))
         if op=='splice':
             signed = number-(1<<32) if number>>31 else number
             if not -count<=signed<count: raise LLVMError('vector splice index must be in [-N,N)')
@@ -7233,8 +7267,11 @@ class Lowering:
         elif op=='splice.right':
             if number>count: raise LLVMError('vector splice.right index must be in [0,N]')
         else:
-            subcount = len(vector_elements(operands[1].type if op=='insert' else inst.type))
-            if number%subcount or number+subcount>count:
+            subvector = operands[1].type if op=='insert' else inst.type
+            subcount = len(self.vector_elements(subvector))
+            if subvector.type_kind.name=='scalable_vector': number *= self.vector_scale()
+            out_of_bounds = number+subcount>count and operands[0].type.type_kind.name!='scalable_vector'
+            if number%subcount or out_of_bounds:
                 raise LLVMError(f'vector {op} index must be a subvector-length multiple within the source vector')
 
     def fixed_point(self, name, args, active):
@@ -7277,10 +7314,10 @@ class Lowering:
     def check_vp_memory(self, inst, name, operands, definition):
         op,_,strided = vp_memory_parts(name)
         typ = inst.type if op in ('load','gather') else operands[0].type
-        element = vector_elements(typ)[0]
+        element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
-        if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
+        if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
             raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
@@ -7293,9 +7330,8 @@ class Lowering:
         self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if strided or op in ('gather','scatter') else typ)
 
     def masked_memory_shape(self, shape):
-        count,code = re.fullmatch(r'v([0-9]+)(i[0-9]+|f16|f32|f64|p0)',shape).groups()
-        element = self.typed_source({'p0':'ptr','f16':'half','f32':'float','f64':'double'}.get(code,code))
-        return int(count),element
+        lanes = self.vector_elements(self.typed_source(overloaded_type(shape)))
+        return len(lanes),lanes[0]
 
     def vp_memory(self, name, args, active):
         """VP memory is masked memory with a finite, checked length predicate."""
@@ -7343,10 +7379,10 @@ class Lowering:
     def check_masked_memory(self, inst, name, operands, definition):
         op = name.split('.')[2]
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
-        element = vector_elements(typ)[0]
+        element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
-        if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
+        if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
             raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
@@ -7465,7 +7501,7 @@ class Lowering:
             if not abi or not abi[0] or abi[0][0]!='sret' or any(abi[1:]): raise LLVMError(message)
             storage = self.abi_type(abi[0])
             invalid_abi = (not storage.is_struct or tuple(map(str,storage.elements))!=('ptr',) or
-                           self.layout.get_abi_size(storage)!=8 or self.layout.get_abi_alignment(storage)!=8)
+                           self.abi_size(storage)!=8 or self.layout.get_abi_alignment(storage)!=8)
         if (str(result)!=expected_result or tuple(map(str,parameters))!=expected_parameters or convention!='ccc' or
                 varargs or invalid_abi or unsupported or
                 (inst is not None and self.call_signature(inst)!=self.function_signature(function))):
@@ -9525,7 +9561,7 @@ class Lowering:
             self.stack_live[marker] = active
             slots = {}
             for index,typ in sorted(self.preallocated_setups[inst].items()):
-                pointer = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+                pointer = self.allocate_bytes(self.abi_size(typ),active)
                 identity = c.known(pointer.object)
                 self.frames[-1].append(identity)
                 self.stack_live[identity] = active
@@ -9585,7 +9621,7 @@ class Lowering:
             return Scalar(Value(tuple(bits)))
         def fields(recurse, typ, name):
             if typ.is_struct or typ.is_array or typ.is_vector:
-                elements = aggregate_elements(typ)
+                elements = self.aggregate_elements(typ)
                 return tuple(recurse(recurse,t,f'{name}.{i}') for i,t in enumerate(elements))
             return scalar(typ,name)
         for i,parameter in enumerate(entry.arguments):
@@ -9612,13 +9648,13 @@ class Lowering:
             # The external register ABI cannot supply or decode pointers.
             def validate_entry_fields(t):
                 if t.is_struct or t.is_array or t.is_vector:
-                    for element in aggregate_elements(t): validate_entry_fields(element)
+                    for element in self.aggregate_elements(t): validate_entry_fields(element)
                 else: entry_width(t)
             validate_entry_fields(typ)
-            pointer = self.allocate_bytes(self.layout.get_abi_size(typ))
+            pointer = self.allocate_bytes(self.abi_size(typ))
             self.frames[0].append(self.c.known(pointer.object))
             args.append(pointer)
-            description = {'parameter':i,'name':name,'type':attribute[1],'bytes':self.layout.get_abi_size(typ)}
+            description = {'parameter':i,'name':name,'type':attribute[1],'bytes':self.abi_size(typ)}
             if attribute[0]=='sret':
                 result_buffer = pointer,typ
                 adapter['sret'] = description
@@ -9761,7 +9797,7 @@ class Lowering:
             return self.memory_access(dest,typ,active,pattern)
 
         self.materialize_runtime_rtti(dest)
-        stride = self.layout.get_abi_size(typ)
+        stride = self.abi_size(typ)
         capacity = max((len(cells) for cells in self.memory.values()),default=0)
         count_max = (1<<count.value.width)-1
         limit = min(count_max,max(0,(capacity-size)//stride+1))
@@ -9874,14 +9910,49 @@ class Lowering:
             self.memory_access(ptr,byte_type,c.AND(enabled,c.NOT(payload_poison)),value,raw=True)
         return ()
 
+    def has_scalable_size(self, typ):
+        kind = typ.type_kind.name
+        if kind=='scalable_vector': return True
+        if kind not in ('struct','array'): return False
+        if typ not in self.scalable_types:
+            self.scalable_types[typ] = False  # Guard against recursive unsized types.
+            self.scalable_types[typ] = any(self.has_scalable_size(t) for t in typ.elements)
+        return self.scalable_types[typ]
+
+    def scalable_struct_elements(self, typ):
+        elements = self.aggregate_elements(typ)
+        first = elements[0]
+        if first.type_kind.name!='scalable_vector' or any(t!=first for t in elements):
+            raise LLVMError('scalable struct storage requires identical scalable vector fields')
+        return elements
+
+    def abi_size(self, typ):
+        if not self.has_scalable_size(typ): return self.layout.get_abi_size(typ)
+        if typ.is_array:
+            return array_length(typ)*self.abi_size(next(iter(typ.elements)))
+        scale = self.vector_scale()
+        if typ.is_vector:
+            minimum = self.store_size(typ)//scale
+        else:
+            elements = self.scalable_struct_elements(typ)
+            minimum = len(elements)*(self.abi_size(elements[0])//scale)
+        alignment = self.layout.get_abi_alignment(typ)
+        # LLVM rounds up the known minimum TypeSize before applying vscale.
+        return ((minimum+alignment-1)//alignment*alignment)*scale
+
+    def element_offset(self, typ, index):
+        if self.has_scalable_size(typ): return self.abi_size(self.scalable_struct_elements(typ)[0])*index
+        return self.layout.get_element_offset(typ,index)
+
     def validate_memory_type(self, typ):
         if typ.is_pointer: self.pointer_storage_used = True
         elif typ.is_vector:
-            element = vector_elements(typ)[0]
+            element = self.vector_elements(typ)[0]
             if element.is_pointer: self.pointer_storage_used = True
             elif bit_width(element)%8: self.packed_vector_memory_used = True
         elif typ.is_struct or typ.is_array:
-            for t in aggregate_elements(typ): self.validate_memory_type(t)
+            if typ.is_struct and self.has_scalable_size(typ): self.scalable_struct_elements(typ)
+            for t in self.aggregate_elements(typ): self.validate_memory_type(t)
 
     def store_size(self, typ):
         """LLVM store span, distinct from allocation/GEP stride including padding.
@@ -9896,15 +9967,18 @@ class Lowering:
                 size = self.pointer_size
             elif typ.is_vector:
                 self.validate_memory_type(typ)
-                lanes = vector_elements(typ)
+                lanes = self.vector_elements(typ)
                 width = self.pointer_width if lanes[0].is_pointer else bit_width(lanes[0])
-                size = (len(lanes)*width+7)//8
+                if typ.type_kind.name=='scalable_vector':
+                    size = ((typ.element_count*width+7)//8)*self.vector_scale()
+                else:
+                    size = (len(lanes)*width+7)//8
             elif typ.is_array:
-                size = array_length(typ)*self.layout.get_abi_size(next(iter(typ.elements)))
+                size = array_length(typ)*self.abi_size(next(iter(typ.elements)))
             elif typ.is_struct:
-                elements = aggregate_elements(typ)
+                elements = self.aggregate_elements(typ)
                 if elements:
-                    end = self.layout.get_element_offset(typ,len(elements)-1)+self.layout.get_abi_size(elements[-1])
+                    end = self.element_offset(typ,len(elements)-1)+self.abi_size(elements[-1])
                     align = 1 if typ.is_packed_struct else max(self.layout.get_abi_alignment(t) for t in elements)
                     size = (end+align-1)//align*align
                 else: size = 0
@@ -10128,15 +10202,15 @@ class Lowering:
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
                            PointerByte(data,c.const(i,3))) for i in self.endian_order(range(size))]
         if typ.is_vector:
-            element = vector_elements(typ)[0]
+            element = self.vector_elements(typ)[0]
             if not element.is_pointer and bit_width(element)%8:
                 return self.pack_bit_fields(data,size)
             return [cell for lane in data for cell in self.pack(lane,element)]
         if typ.is_struct or typ.is_array:
             out = [None]*size
-            elements = aggregate_elements(typ)
+            elements = self.aggregate_elements(typ)
             for i,(element,t) in enumerate(zip(data,elements)):
-                offset = self.layout.get_element_offset(typ,i) if typ.is_struct else self.layout.get_abi_size(t)*i
+                offset = self.element_offset(typ,i) if typ.is_struct else self.abi_size(t)*i
                 packed = self.pack(element,t)
                 out[offset:offset+len(packed)] = packed
             return out
@@ -10149,17 +10223,17 @@ class Lowering:
         c = self.c
         if typ.is_vector:
             self.validate_memory_type(typ)
-            lanes = vector_elements(typ)
+            lanes = self.vector_elements(typ)
             element = lanes[0]
             if not element.is_pointer and bit_width(element)%8:
                 return self.unpack_bit_fields(cells,bit_width(element),len(lanes),active)
             stride = self.store_size(element)
             return tuple(self.unpack(cells[i*stride:(i+1)*stride],element,active) for i in range(len(lanes)))
         if typ.is_struct or typ.is_array:
-            elements = aggregate_elements(typ)
+            elements = self.aggregate_elements(typ)
             out = []
             for i,t in enumerate(elements):
-                offset = self.layout.get_element_offset(typ,i) if typ.is_struct else self.layout.get_abi_size(t)*i
+                offset = self.element_offset(typ,i) if typ.is_struct else self.abi_size(t)*i
                 out.append(self.unpack(cells[offset:offset+self.store_size(t)],t,active))
             return tuple(out)
         if not typ.is_pointer and any(cell.byte_parts for cell in cells):
@@ -10211,20 +10285,20 @@ class Lowering:
 
     def vector_gep_stride(self, typ):
         self.validate_memory_type(typ)
-        element = vector_elements(typ)[0]
+        element = self.vector_elements(typ)[0]
         if not element.is_pointer and bit_width(element)%8:
             raise LLVMError('vector element GEP requires byte-aligned lanes')
         stride = self.store_size(element)
         # LLVM 20 InstCombine can misfold an indexed vector load if scalar
         # allocation padding differs from the packed lane stride. Preserve the
         # source graph instead of feeding this case to the optional pipeline.
-        if stride!=self.layout.get_abi_size(element): self.overaligned_vector_gep = True
+        if stride!=self.abi_size(element): self.overaligned_vector_gep = True
         return stride
 
     def gep_values(self, text, args, typ):
         if typ.is_vector:
             return tuple(self.gep_text(text,[arg[i] if isinstance(arg,tuple) else arg for arg in args])
-                         for i in range(len(vector_elements(typ))))
+                         for i in range(len(self.vector_elements(typ))))
         return self.gep_text(text,args)
 
     def gep_text(self, text, args):
@@ -10262,7 +10336,7 @@ class Lowering:
             if i and typ.is_struct:
                 known = c.known(index.value)
                 if known is None or known >= len(list(typ.elements)): raise LLVMError('nonconstant structure index')
-                step = c.const(self.layout.get_element_offset(typ,known),width)
+                step = c.const(self.element_offset(typ,known),width)
                 typ = list(typ.elements)[known]
             else:
                 vector_index = bool(i and typ.is_vector)
@@ -10272,7 +10346,7 @@ class Lowering:
                     typ = list(typ.elements)[0]
                 # Vector lanes are tightly packed. Arrays and the initial
                 # object index retain allocation strides, including padding.
-                scale = vector_stride if vector_index else self.layout.get_abi_size(typ)
+                scale = vector_stride if vector_index else self.abi_size(typ)
                 # LLVM truncates to the pointer index width before scaling.
                 # Inbounds requires that truncation to preserve the signed
                 # value; nuw also requires preserving the unsigned value.
@@ -10402,7 +10476,7 @@ class Lowering:
         if typ.is_vector:
             self.validate_memory_type(typ)
             if typ.element_count==1:
-                return self.sysv_argument_class(vector_elements(typ)[0])
+                return self.sysv_argument_class(self.vector_elements(typ)[0])
             size = self.store_size(typ)
             if size in (8,16): return 'sse',16,size
             # LLVM 20 places legal 256- and 512-bit vectors on the stack of
@@ -10434,7 +10508,7 @@ class Lowering:
                 on_stack = bank=='stack' or offsets[bank]+slot>limits[bank]
             if on_stack:
                 offset = (stack_size+alignment-1)&-alignment
-                size = self.layout.get_abi_size(typ)
+                size = self.abi_size(typ)
                 stack_size = offset+((size+7)&-8)
             else:
                 offset = offsets[bank]
@@ -10450,7 +10524,7 @@ class Lowering:
             area = overflow if on_stack else registers
             destination = Pointer(area.object,c.const(offset,64))
             if byval:
-                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                size = Scalar(c.const(self.abi_size(typ),64))
                 self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[destination,value,size,Scalar(c.const(0,1))],active)
             else:
                 self.memory_access(destination,typ,active,value)
@@ -10475,7 +10549,7 @@ class Lowering:
         bank,slot,alignment = self.sysv_argument_class(typ)
         stack_offset = c.bitwise('and',c.add(overflow.offset,c.const(alignment-1,64)),c.const(-alignment,64))
         stack_arg = Pointer(overflow.object,stack_offset,overflow.poison,overflow.origins)
-        size = (self.layout.get_abi_size(typ)+7)&-8
+        size = (self.abi_size(typ)+7)&-8
         next_offset = c.add(stack_offset,c.const(size,64))
         next_stack = Pointer(overflow.object,next_offset,overflow.poison,overflow.origins)
         if bank=='stack':
@@ -10513,7 +10587,7 @@ class Lowering:
             return ('gp' if self.ppc32_float_uses_gpr(function) else 'fp'),size,size
         if typ.is_vector:
             features = self.target_features(function)
-            element = str(vector_elements(typ)[0])
+            element = str(self.vector_elements(typ)[0])
             standard = self.store_size(typ)==16 and element in ('i8','i16','i32','float')
             vsx = self.store_size(typ)==16 and element in ('i64','double') and '+vsx' in features
             if (standard or vsx or spelling=='<2 x i32>') and (
@@ -10531,7 +10605,7 @@ class Lowering:
         while pending:
             part = pending.pop()
             if part.is_struct or part.is_array:
-                pending.extend(aggregate_elements(part))
+                pending.extend(self.aggregate_elements(part))
             elif str(part)!='void':
                 bank,size,_ = self.ppc32_argument_layout(part,function)
                 counts[bank] += size//4 if bank=='gp' else 1
@@ -10683,7 +10757,7 @@ class Lowering:
         size = self.store_size(typ)
         if size<=16: return 8 if size<=8 else 16
         # LLVM splits these wide vectors into full 16-byte register pieces.
-        element = vector_elements(typ)[0]
+        element = self.vector_elements(typ)[0]
         if size&(size-1)==0 and str(element) in ('i8','i16','i32','i64','float','double'):
             return size
         return None
@@ -10714,7 +10788,7 @@ class Lowering:
         size = self.store_size(typ)
         element = typ
         while element.is_struct:
-            fields = aggregate_elements(element)
+            fields = self.aggregate_elements(element)
             if len(fields)!=1: break
             element = fields[0]
         if element.is_vector and self.store_size(element)==size<=16 and self.systemz_vector_abi(function):
@@ -10731,7 +10805,7 @@ class Lowering:
         while pending:
             part = pending.pop()
             if part.is_array or part.is_struct:
-                pending.extend(aggregate_elements(part))
+                pending.extend(self.aggregate_elements(part))
             elif str(part)!='void':
                 bank,slot,indirect = self.systemz_argument_layout(part,function)
                 if indirect is not None: return True
@@ -10776,7 +10850,7 @@ class Lowering:
             if attribute and attribute.kind=='byval':
                 value = self.byval_copy(value,self.abi_type(attribute),active,self.frames[-2])
             elif indirect is not None:
-                copy = self.allocate_bytes(self.layout.get_abi_size(indirect),active)
+                copy = self.allocate_bytes(self.abi_size(indirect),active)
                 owned.append(c.known(copy.object))
                 bits = self.resize(value.value,128,signed=bool(re.search(r'\bsignext\b',syntax_text(parameter))))
                 self.memory_access(copy,indirect,active,Scalar(bits,value.poison,origins=value.origins))
@@ -10832,7 +10906,7 @@ class Lowering:
         if typ.is_vector:
             self.validate_memory_type(typ)
             if typ.element_count==1:
-                return self.win64_argument_layout(vector_elements(typ)[0])
+                return self.win64_argument_layout(self.vector_elements(typ)[0])
             # LLVM's Win64 calling convention passes multi-lane vectors by reference.
             return WIN64_VA_SLOT_SIZE,True
         if typ.is_struct or typ.is_array:
@@ -10852,7 +10926,7 @@ class Lowering:
         for typ,value,(size,indirect) in zip(types,args,layouts):
             slot = Pointer(area.object,c.const(offset,64))
             if indirect:
-                copy = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+                copy = self.allocate_bytes(self.abi_size(typ),active)
                 owned.append(c.known(copy.object))
                 self.memory_access(copy,typ,active,value)
                 typ,value = pointer_type,copy
@@ -10936,7 +11010,7 @@ class Lowering:
                 cursors[bank] = limit
                 bank = 'stack'
                 offset = (cursors[bank]+align-1)&-align
-                slot_size = (self.layout.get_abi_size(typ)+7)&-8
+                slot_size = (self.abi_size(typ)+7)&-8
                 cursors[bank] = offset+slot_size
             if not fixed:
                 if re.fullmatch(r'i[0-9]+',str(typ)) and re.search(r'\bsignext\b',spelling):
@@ -10956,7 +11030,7 @@ class Lowering:
         for bank,offset,slot_size,typ,value in stores:
             area = areas[bank]
             if bank=='vr' and typ.is_array:
-                for index,(member,element) in enumerate(zip(value,aggregate_elements(typ))):
+                for index,(member,element) in enumerate(zip(value,self.aggregate_elements(typ))):
                     address = offset+slot_size*index+self.big_endian_slot_padding(element,slot_size)
                     self.memory_access(Pointer(area.object,c.const(address,64)),element,active,member)
             else:
@@ -10981,7 +11055,7 @@ class Lowering:
         from_register = c.AND(old.bits[-1],c.NOT(c.lt(c.const(0,32),next_register,True)))
         register_address = c.add(top.offset,self.resize(register_offset,64,True))
         stack_offset = c.bitwise('and',c.add(stack.offset,c.const(align-1,64)),c.const(-align,64))
-        stack_size = (self.layout.get_abi_size(typ)+7)&-8
+        stack_size = (self.abi_size(typ)+7)&-8
         stack_address = c.add(stack_offset,c.const(self.big_endian_slot_padding(typ,stack_size),64))
         stack_arg = Pointer(stack.object,stack_address,stack.poison,stack.origins)
         if bank=='vr' and typ.is_array:
@@ -10989,7 +11063,7 @@ class Lowering:
             from_bank = tuple(self.memory_access(
                 Pointer(top.object,c.add(register_address,c.const(16*i+self.big_endian_slot_padding(element,16),64)),
                         top.poison,top.origins),element,
-                c.AND(active,from_register)) for i,element in enumerate(aggregate_elements(typ)))
+                c.AND(active,from_register)) for i,element in enumerate(self.aggregate_elements(typ)))
             result = self.mux(from_register,from_bank,from_stack)
         else:
             bias = self.big_endian_slot_padding(typ,16 if bank=='vr' else extent)
@@ -11004,7 +11078,7 @@ class Lowering:
 
     def darwin_arm64_variadic_layout(self, typ):
         self.aapcs64_argument_layout(typ)
-        size = (self.layout.get_abi_size(typ)+7)&-8
+        size = (self.abi_size(typ)+7)&-8
         # LLVM assigns contiguous array carriers to eight-byte stack slots.
         # Scalar i128 and 128-bit vectors use sixteen-byte alignment instead.
         alignment = 8 if typ.is_array else max(8,self.layout.get_abi_alignment(typ))
@@ -11022,7 +11096,7 @@ class Lowering:
             if abi and abi[0]=='sret': continue  # The result pointer uses x8.
             if abi:
                 pointee = self.abi_type(abi)
-                size = max(8,self.layout.get_abi_size(pointee))
+                size = max(8,self.abi_size(pointee))
                 alignment = max(8,abi[2] or self.layout.get_abi_alignment(pointee))
             else:
                 bank,extent,_ = self.aapcs64_argument_layout(typ)
@@ -11031,7 +11105,7 @@ class Lowering:
                     registers[bank] += extent
                     continue
                 registers[bank] = limit
-                size = self.layout.get_abi_size(typ)
+                size = self.abi_size(typ)
                 attributes = ' '.join(attribute.decode() for attribute in parameter.attributes)
                 alignments = map(int,AARCH64_STACK_ALIGNMENT.findall(attributes))
                 alignment = min(16,max(self.layout.get_abi_alignment(typ),max(alignments,default=0)))
@@ -11107,7 +11181,7 @@ class Lowering:
     def register_save_return_pieces(self, typ, native_double):
         if str(typ)=='void': return 0
         if typ.is_struct or typ.is_array:
-            return sum(self.register_save_return_pieces(element,native_double) for element in aggregate_elements(typ))
+            return sum(self.register_save_return_pieces(element,native_double) for element in self.aggregate_elements(typ))
         if typ.is_vector:
             raise LLVMError(f'{self.register_save_platform()} variadic calls require ABI-lowered vector results')
         if native_double and str(typ)=='double': return 1
@@ -11143,7 +11217,7 @@ class Lowering:
         for typ,value,parameter in zip(variadic_types,args[count:],parameters[count:]):
             carrier,size,alignment = self.register_save_argument_layout(typ)
             if carrier!=typ:
-                copy = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+                copy = self.allocate_bytes(self.abi_size(typ),active)
                 self.frames[-2].append(c.known(copy.object))
                 self.memory_access(copy,typ,active,value)
                 value = copy
@@ -11167,7 +11241,7 @@ class Lowering:
     def aapcs32_argument_layout(self, typ, attribute=None):
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
-            size = self.layout.get_abi_size(typ)
+            size = self.abi_size(typ)
             alignment = max(4,attribute.alignment or self.layout.get_abi_alignment(typ))
             return max(4,(size+3)&-4),alignment
 
@@ -11188,7 +11262,7 @@ class Lowering:
                 return array_length(typ)*size,size
         if typ.is_vector:
             size = self.store_size(typ)
-            lane = str(vector_elements(typ)[0])
+            lane = str(self.vector_elements(typ)[0])
             if size in (8,16) and lane in ('i8','i16','i32','i64','half','float','double'):
                 return size,8
         raise LLVMError(f'unsupported AAPCS32 variadic carrier: {typ}')
@@ -11196,7 +11270,7 @@ class Lowering:
     def aapcs32_result_words(self, typ):
         if str(typ)=='void': return 0
         if typ.is_struct or typ.is_array:
-            return sum(self.aapcs32_result_words(element) for element in aggregate_elements(typ))
+            return sum(self.aapcs32_result_words(element) for element in self.aggregate_elements(typ))
         return self.aapcs32_argument_layout(typ)[0]//4
 
     def wasm_slot_layout(self, typ, abi):
@@ -11210,7 +11284,7 @@ class Lowering:
             # Narrow integers occupy i32 slots. Integers above i64 split into two i64s.
             size = 4 if width<=32 else 8 if width<=64 else 16
         elif (typ.is_vector and self.store_size(typ)==16 and
-              str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double')):
+              str(self.vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double')):
             return 16,self.layout.get_abi_alignment(typ)
         else:
             raise LLVMError(f'unsupported {abi} variadic carrier: {typ}')
@@ -11219,7 +11293,7 @@ class Lowering:
 
     def ppc64_vector_carrier(self, typ):
         return (typ.is_vector and self.store_size(typ)==16 and
-                str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','i128','float','double'))
+                str(self.vector_elements(typ)[0]) in ('i8','i16','i32','i64','i128','float','double'))
 
     def ppc_soft_float(self, function):
         return ('-hard-float' in self.target_features(function) or
@@ -11231,7 +11305,7 @@ class Lowering:
             features = self.target_features(function)
             if '-altivec' in features or self.ppc_soft_float(function):
                 raise LLVMError('PowerPC64 variadic vector carriers require Altivec')
-            if str(vector_elements(element)[0])=='double' and '-vsx' in features:
+            if str(self.vector_elements(element)[0])=='double' and '-vsx' in features:
                 raise LLVMError('PowerPC64 variadic double-vector carriers require VSX')
         if typ.is_array and str(element)=='float' and self.ppc_soft_float(function):
             raise LLVMError('PowerPC64 variadic packed float carriers require hard float')
@@ -11242,7 +11316,7 @@ class Lowering:
             alignment = max(8,attribute.alignment or self.layout.get_abi_alignment(typ))
             if alignment>16:
                 raise LLVMError('PowerPC64 variadic byval requires at most sixteen-byte alignment')
-            return (self.layout.get_abi_size(typ)+7)&-8,alignment
+            return (self.abi_size(typ)+7)&-8,alignment
         spelling = str(typ)
         if spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling):
             return (self.store_size(typ)+7)&-8,8
@@ -11260,7 +11334,7 @@ class Lowering:
     def ppc64_slot_padding(self, typ, size, *, inline=False):
         if self.big_endian and (inline or typ.is_struct):
             # Small by-value aggregates occupy the low bytes of a single word.
-            return max(0,8-self.layout.get_abi_size(typ))
+            return max(0,8-self.abi_size(typ))
         return self.big_endian_slot_padding(typ,size)
 
     def ppc64_indirect_result(self, function, typ):
@@ -11270,7 +11344,7 @@ class Lowering:
         while pending:
             part = pending.pop()
             if part.is_array or part.is_struct:
-                pending.extend(aggregate_elements(part))
+                pending.extend(self.aggregate_elements(part))
             elif str(part) in FLOAT_BIT_WIDTHS:
                 gprs += int(soft_float)
                 fprs += int(not soft_float)
@@ -11289,12 +11363,12 @@ class Lowering:
             alignment = max(word,attribute.alignment or self.layout.get_abi_alignment(typ))
             if alignment>2*word:
                 raise LLVMError('MIPS variadic byval alignment exceeds the ABI stack alignment')
-            size = self.layout.get_abi_size(typ)
+            size = self.abi_size(typ)
             return max(word,(size+word-1)&-word),alignment
         spelling = str(typ)
         if (spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling) or
                 (typ.is_vector and self.store_size(typ)==16 and
-                 str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double'))):
+                 str(self.vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double'))):
             size = (self.store_size(typ)+word-1)&-word
             # LLVM aligns O32's wide register pieces. On N32/N64 Clang adds
             # an explicit padding operand before over-aligned source values.
@@ -11311,14 +11385,14 @@ class Lowering:
             part = pending.pop()
             spelling = str(part)
             if part.is_array or part.is_struct:
-                pending.extend(reversed(aggregate_elements(part)))
+                pending.extend(reversed(self.aggregate_elements(part)))
                 continue
             if spelling=='void': continue
             if spelling in FLOAT_BIT_WIDTHS and not soft_float:
                 fprs += 1
                 if fprs>2: return True
                 continue
-            if part.is_vector and word==4 and str(vector_elements(part)[0]) in FLOAT_BIT_WIDTHS:
+            if part.is_vector and word==4 and str(self.vector_elements(part)[0]) in FLOAT_BIT_WIDTHS:
                 return True
             size = self.store_size(part)
             gprs += (size+word-1)//word
@@ -11348,7 +11422,7 @@ class Lowering:
         while pending:
             part = pending.pop()
             if part.is_struct or part.is_array:
-                pending.extend(reversed(aggregate_elements(part)))
+                pending.extend(reversed(self.aggregate_elements(part)))
             elif str(part)!='void':
                 size,alignment = self.sparc_argument_layout(part,'sparcv9',inreg)
                 offset = ((offset+alignment-1)&-alignment)+size
@@ -11359,7 +11433,7 @@ class Lowering:
         # m68k places byval data inline. Lanai passes a pointer to a copy.
         if abi=='m68k' and attribute and attribute.kind=='byval':
             payload = self.abi_type(attribute)
-            size = self.layout.get_abi_size(payload)
+            size = self.abi_size(payload)
             alignment = attribute.alignment or self.layout.get_abi_alignment(payload)
             return max(4,(size+3)&-4),max(4,alignment)
         spelling = str(typ)
@@ -11373,7 +11447,7 @@ class Lowering:
         while pending:
             part = pending.pop()
             if part.is_array or part.is_struct or part.is_vector:
-                pending.extend(aggregate_elements(part))
+                pending.extend(self.aggregate_elements(part))
             elif str(part)=='ptr':
                 addresses += 1
             elif str(part)!='void':
@@ -11398,7 +11472,7 @@ class Lowering:
         if abi in ('lanai','m68k'):
             return self.word_stack_argument_layout(typ,abi,attribute)
         if attribute and attribute.kind=='byval':
-            extent = self.layout.get_abi_size(self.abi_type(attribute))
+            extent = self.abi_size(self.abi_type(attribute))
             return max(4,(extent+3)&-4),max(4,attribute.alignment or 4)
         spelling = str(typ)
         alignment = 4
@@ -11413,7 +11487,7 @@ class Lowering:
             size = 4 if width<=32 else 8 if width<=64 else 16
             if width==128: alignment = 16
         elif typ.is_vector:
-            lanes = vector_elements(typ)
+            lanes = self.vector_elements(typ)
             lane = str(lanes[0])
             size = self.store_size(typ)
             if size not in (16,32,64) or lane not in ('i8','i16','i32','i64','half','float','double'):
@@ -11433,7 +11507,7 @@ class Lowering:
         if abi=='m68k':
             alignment = self.layout.get_abi_alignment(typ)
             if typ.is_struct or typ.is_array:
-                size = self.layout.get_abi_size(typ)
+                size = self.abi_size(typ)
                 return typ,max(4,(size+3)&-4),max(4,alignment)
             size,_ = self.word_stack_argument_layout(typ,abi)
             if re.fullmatch(r'i[0-9]+',str(typ)) and integer_width(typ)<=16:
@@ -11442,24 +11516,24 @@ class Lowering:
                 size = self.store_size(typ)
             return typ,size,alignment
         if abi in SPARC_VA_LIST_ABIS and (typ.is_struct or typ.is_array):
-            size = self.layout.get_abi_size(typ)
+            size = self.abi_size(typ)
             if abi=='sparc32' or size>16:
                 return self.typed_source('ptr'),self.pointer_size,self.pointer_size
             return typ,max(8,(size+7)&-8),min(16,max(8,self.layout.get_abi_alignment(typ)))
         if abi in MIPS_VA_LIST_ABIS and (typ.is_struct or typ.is_array):
             word = 4 if abi=='mips_o32' else 8
-            size = self.layout.get_abi_size(typ)
+            size = self.abi_size(typ)
             alignment = min(2*word,max(word,self.layout.get_abi_alignment(typ)))
             return typ,(size+word-1)&-word,alignment
         if abi=='ppc64' and typ.is_struct:
-            size,alignment = self.layout.get_abi_size(typ),self.layout.get_abi_alignment(typ)
+            size,alignment = self.abi_size(typ),self.layout.get_abi_alignment(typ)
             return typ,(size+7)&-8,min(16,max(8,alignment))
         if typ.is_struct or typ.is_array:
             if abi in WASM_VA_LIST_ABIS:
                 typ = self.typed_source('ptr')
             elif abi!='ppc64':
                 alignment = min(8,max(4,self.layout.get_abi_alignment(typ))) if abi=='aapcs32' else 4
-                return typ,max(4,(self.layout.get_abi_size(typ)+3)&-4),alignment
+                return typ,max(4,(self.abi_size(typ)+3)&-4),alignment
         size,alignment = self.stack_slot_layout(typ,abi)
         return typ,size,alignment
 
@@ -11570,7 +11644,7 @@ class Lowering:
         for offset,typ,value,inline in placed:
             destination = Pointer(area.object,c.const(offset,64))
             if inline:
-                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                size = Scalar(c.const(self.abi_size(typ),64))
                 self.memory_intrinsic('llvm.memcpy.p0.p0.i64',
                                       [destination,value,size,Scalar(c.const(0,1))],active)
             else:
@@ -11609,7 +11683,7 @@ class Lowering:
     def hexagon_argument_layout(self, typ, attribute=None, *, split_stack=False):
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
-            return max(8,self.layout.get_abi_size(typ)),attribute.alignment or self.layout.get_abi_alignment(typ)
+            return max(8,self.abi_size(typ)),attribute.alignment or self.layout.get_abi_alignment(typ)
         spelling = str(typ)
         if spelling=='ptr' or spelling=='float': return 4,4
         if spelling=='double': return 8,8
@@ -11628,14 +11702,14 @@ class Lowering:
 
     def hexagon_va_arg_layout(self, typ):
         if typ.is_struct or typ.is_array:
-            size = (self.layout.get_abi_size(typ)+3)&-4
+            size = (self.abi_size(typ)+3)&-4
             return size,max(4,self.layout.get_abi_alignment(typ))
         return self.hexagon_argument_layout(typ,split_stack=True)
 
     def hexagon_result_words(self, typ):
         if str(typ)=='void': return 0
         if typ.is_array or typ.is_struct:
-            return sum(self.hexagon_result_words(part) for part in aggregate_elements(typ))
+            return sum(self.hexagon_result_words(part) for part in self.aggregate_elements(typ))
         return (self.store_size(typ)+3)//4
 
     def hexagon_argument_area(self, function, args, types, parameters, active, owned, musl):
@@ -11689,7 +11763,7 @@ class Lowering:
                 offset += overflow_offset-first_stack
             slot = Pointer(area.object,c.const(offset,64))
             if byval:
-                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                size = Scalar(c.const(self.abi_size(typ),64))
                 self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[slot,value,size,Scalar(c.const(0,1))],active)
             else:
                 self.memory_access(slot,typ,active,value)
@@ -11749,7 +11823,7 @@ class Lowering:
             byval = attributes and attributes[0]=='byval'
             if byval:
                 typ = self.abi_type(attributes)
-                size = max(8,self.layout.get_abi_size(typ))
+                size = max(8,self.abi_size(typ))
                 alignment = max(8,attributes[2] or self.layout.get_abi_alignment(typ))
             else:
                 size,alignment = self.windows_arm64_argument_layout(typ)
@@ -11774,7 +11848,7 @@ class Lowering:
         for offset,_,typ,value,byval in stores:
             slot = Pointer(area.object,c.const(offset-base,64))
             if byval:
-                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                size = Scalar(c.const(self.abi_size(typ),64))
                 self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[slot,value,size,Scalar(c.const(0,1))],active)
             else:
                 self.memory_access(slot,typ,active,value)
@@ -11951,12 +12025,12 @@ class Lowering:
                     result = self.floating_round(policy,args[0],input_mode,exceptions=exceptions,
                                                   signal_inexact=name.startswith('llvm.experimental.constrained.rint.'))
                 elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
-                    element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                    element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     rounding = self.current_float_rounding(self.fptrunc_round_modes.get(inst,'tonearest'))
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
                                                    result_width=bit_width(element),rounding=rounding,exceptions=exceptions)
                 elif kind in ('float_integer_round','constrained_integer_round'):
-                    element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                    element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
                     # The libm ties-away conversions raise invalid but suppress inexact.
                     signal_inexact = name.startswith(('llvm.experimental.constrained.lrint.',
@@ -11989,7 +12063,7 @@ class Lowering:
                                                  quiet_nan=kind=='constrained_ldexp',rounding=rounding,exceptions=exceptions)
                 elif kind=='float_frexp':
                     exponent_type = list(inst.type.elements)[1]
-                    element = vector_elements(exponent_type)[0] if exponent_type.is_vector else exponent_type
+                    element = self.vector_elements(exponent_type)[0] if exponent_type.is_vector else exponent_type
                     result = self.floating_frexp(args[0],self.float_frexp_modes[inst],integer_width(element))
                 elif kind=='float_canonicalize':
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
@@ -12118,7 +12192,7 @@ class Lowering:
             return self.floating_compare(predicate,*args,self.fcmp_modes[inst],class_mask=mask)
         if mask: args = [self.poison_float_classes(arg,mask) for arg in args]
         if op in FLOAT_PRECISION_CASTS:
-            element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+            element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
             result = self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
             return self.poison_float_classes(result,mask)
         if op in FLOAT_MATH_OPS:
@@ -12139,13 +12213,13 @@ class Lowering:
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
             if inst.type.is_vector:
-                elements = vector_elements(inst.type)
+                elements = self.vector_elements(inst.type)
                 return tuple(self.integer_instruction(inst,[x[i] for x in args],active,t) for i,t in enumerate(elements))
             return self.integer_instruction(inst,args,active,inst.type)
         if op in ('extractelement','insertelement'): return self.vector_element(op,inst.type,args)
         if op=='shufflevector':
             lanes = args[0]+args[1]
-            element = vector_elements(inst.type)[0]
+            element = self.vector_elements(inst.type)[0]
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
         if op=='bitcast': return self.bitcast(args[0],inst.type)
@@ -12232,7 +12306,9 @@ class Lowering:
             return Scalar(result,poison,origins=a.origins)
 
     def shuffle_mask(self, inst):
-        typ = self.typed_source(f'<{len(vector_elements(inst.type))} x i32>')
+        self.vector_elements(inst.type)
+        scalable = 'vscale x ' if inst.type.type_kind.name=='scalable_vector' else ''
+        typ = self.typed_source(f'<{scalable}{inst.type.element_count} x i32>')
         return self.constant(typ,self.untyped(typ,split_top(rhs_text(inst))[2]))
 
     def vector_element(self, op, typ, args):
@@ -12254,7 +12330,7 @@ class Lowering:
         lanes = self.endian_order(lanes)
         bits = tuple(bit for lane in lanes for bit in lane.value.bits)
         poisons = tuple(lane.poison for lane in lanes for _ in lane.value.bits)
-        types = self.endian_order(vector_elements(typ)) if typ.is_vector else [typ]
+        types = self.endian_order(self.vector_elements(typ)) if typ.is_vector else [typ]
         out,offset = [],0
         for t in types:
             width = bit_width(t)
@@ -12284,7 +12360,7 @@ class Lowering:
                       origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
 
     def byval_copy(self, pointer, typ, active, caller_frame):
-        size = self.layout.get_abi_size(typ)
+        size = self.abi_size(typ)
         copied = self.allocate_bytes(size)
         # The hidden byval object belongs to the caller and outlives the callee.
         caller_frame.append(self.c.known(copied.object))
@@ -12392,7 +12468,7 @@ class Lowering:
             for i,(arg,parameter) in enumerate(zip(args,parameters)):
                 attribute = abi_attribute(parameter)
                 if attribute and attribute[0]=='byval':
-                    size = self.layout.get_abi_size(self.abi_type(attribute))
+                    size = self.abi_size(self.abi_type(attribute))
                     if i not in existing.byval_slots:
                         slot = self.allocate_bytes(size,enabled)
                         identity = c.known(slot.object)
@@ -12506,7 +12582,7 @@ class Lowering:
         allocations,preallocated = {},{}
         if queries := self.swift_async_context_calls.get(function):
             typ = queries[0].type
-            slot = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+            slot = self.allocate_bytes(self.abi_size(typ),active)
             owned.append(c.known(slot.object))
             self.memory_access(slot,typ,active,self.zero(typ) if swift_context is None else swift_context)
             allocations.update(dict.fromkeys(queries,slot))
@@ -12837,7 +12913,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
         if isinstance(value,tuple):
             if str(typ)=='void': return
             start = len(results)
-            for i,(x,t) in enumerate(zip(value,aggregate_elements(typ))): flatten(x,t,path+(i,))
+            for i,(x,t) in enumerate(zip(value,lowering.aggregate_elements(typ))): flatten(x,t,path+(i,))
             if typ.is_vector:
                 adapter.setdefault('vector_results',[]).append({
                     'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
@@ -12938,6 +13014,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'dynamic_cast':'itanium-cxx'} if lowering.dynamic_cast_used else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
+                    **({'scalable_vector_scale':lowering.entry_vscale_bounds[0]} if lowering.scalable_vectors_used else {}),
                     **({'vector_length_policy':('min-count-scaled-vf' if lowering.scaled_vector_lengths else 'min-count-vf'),
                         'vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}
                        if lowering.vector_length_intrinsics else {}),
