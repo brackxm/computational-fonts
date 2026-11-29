@@ -3,11 +3,13 @@
 """Element-wise atomic bulk transfers in the closed single-thread memory model."""
 from contextlib import contextmanager, ExitStack
 import ctypes
+import json
 import random
 import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
@@ -126,6 +128,10 @@ def test_atomic_bulk_poison_controls_suppress_effects(op,control,tmp_path):
     if control=='length':source=source.replace('i64 4,i32 4','i64 range(i64 0, 4) 4,i32 4')
     if control=='element':source=source.replace('i32 4)','i32 range(i32 0, 4) 4)')
     if control=='pointer':source=source.replace('ptr align 4 %d','ptr align 4 poison')
+    if control=='element' and llvm.llvm_version_info[0]>=22:
+        with pytest.raises(LLVMError,match='immarg value 4 out of range'):
+            compile_ir(source,function='compute')
+        return
     program=compile_ir(source,function='compute')
     args=[0,16,4,0xa5]
     expected='trap.invalid_memory' if control=='pointer' else 'trap.undefined_behavior'
@@ -223,4 +229,10 @@ def test_atomic_bulk_bitcode_reproduces_fonts(name,source,function,args,expected
         assert machine.invoke(*args)==expected
         bundled=HERE/'fonts'/(name+'.ttf')
         assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==bundled.with_suffix('.json').read_bytes()
+        manifest = bundled.with_suffix('.json').read_bytes()
+        if llvm.llvm_version_info[0] == 20:
+            assert (tmp_path/'test.json').read_bytes()==manifest
+        else:
+            expected_manifest = json.loads(manifest)
+            expected_manifest['llvm_version'] = list(llvm.llvm_version_info)
+            assert machine.manifest == expected_manifest

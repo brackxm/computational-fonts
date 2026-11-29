@@ -17,6 +17,15 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
+For LLVM 22 text or bitcode using `atomicrmw fminimum` or `fmaximum`,
+create a separate virtual environment, install the requirements below,
+then install `llvmlite==0.50.0` in that environment. This wheel supplies
+the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
+bitcode and preserves the original size operands of legacy lifetime markers.
+LLVM 22 auto-upgrades those markers to its current lifetime model.
+[llvmlite LLVM 22 compatibility](https://llvmlite.readthedocs.io/en/v0.49.0/user-guide/llvm22.html)
+[LLVM 22 lifetime auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp)
+
 From the repository root:
 
 ~~~sh
@@ -1659,6 +1668,13 @@ sticky masked IEEE flags. Strict extrema quiet signaling NaNs and raise
 invalid. Strict floating updates require IEEE output denormals.
 [LLVM atomic RMW](https://releases.llvm.org/20.1.0/docs/LangRef.html#atomicrmw-instruction)
 [LLVM strict atomic expansion](https://github.com/llvm/llvm-project/blob/main/llvm/lib/CodeGen/AtomicExpandPass.cpp)
+
+The LLVM 22 reader also accepts `fminimum` and `fmaximum` for the same scalar
+and fixed-vector values. These operations propagate a NaN from either
+operand as a quiet NaN. They order negative zero below positive zero.
+In `strictfp` functions, signaling NaNs raise invalid and quiet NaNs leave
+the existing flags intact.
+[LLVM 22 floating atomic extrema](https://releases.llvm.org/22.1.0/docs/LangRef.html#atomicrmw-instruction)
 
 Masked vector memory performs one guarded access per enabled lane. Disabled
 lanes do not read or write memory, including outside an allocation, through a

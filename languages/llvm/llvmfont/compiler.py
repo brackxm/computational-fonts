@@ -705,7 +705,7 @@ LIBRARY_SIGNATURES = {
     GLIBCXX_ASSERT_FAIL:('void',('ptr','i32','ptr','ptr')),
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
-ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum'}
+ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
@@ -911,6 +911,7 @@ class Lowering:
         self.block_ids = {}
         self.block_lookups = {}
         self.indirect_branches = {}
+        self.switch_cases = {}
         self.call_targets = {}
         self.callee_constraints = {}
         self.result_contracts = {}
@@ -2458,6 +2459,19 @@ class Lowering:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
                 if is_atomic(inst): self.check_atomic(inst,operands,function)
+                if inst.opcode=='switch':
+                    if len(operands)>2 and operands[2].value_kind.name=='basic_block':
+                        # LLVM 22 exposes the destinations as operands and
+                        # stores the case values separately from the use list.
+                        words = re.findall(r'(?m)^\s*i[0-9]+\s+(-?[0-9]+|true|false),\s+label\b',syntax)
+                        values = [int({'true':'1','false':'0'}.get(word,word)) for word in words]
+                        destinations = operands[2:]
+                        if len(values)!=len(destinations):
+                            raise LLVMError('could not read LLVM switch case values')
+                    else:
+                        values = [value.get_constant_value() for value in operands[2::2]]
+                        destinations = operands[3::2]
+                    self.switch_cases[inst] = tuple(zip(values,destinations))
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(
                         function,operands[0].type,'floating comparisons',allow_half=True)[1]
@@ -9694,8 +9708,8 @@ class Lowering:
                         condition = self.operand(operands[0],local)
                         self.flag('trap.undefined_behavior',condition.poison,enabled)
                         taken = 0
-                        for constant,dst in zip(operands[2::2],operands[3::2]):
-                            hit = c.eq(condition.value,self.operand(constant,local).value)
+                        for constant,dst in self.switch_cases[inst]:
+                            hit = c.eq(condition.value,c.const(constant,condition.value.width))
                             edge(dst,hit); taken = c.OR(taken,hit)
                         edge(operands[1],c.NOT(taken))
                     elif op=='indirectbr':

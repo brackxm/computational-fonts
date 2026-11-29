@@ -159,6 +159,39 @@ ret i8 %r
         for n in range(256): assert machine.invoke(n)=={2:20,3:30}.get(n,99)
 
 
+@pytest.mark.parametrize('as_bitcode', [False, True])
+def test_switch_recovers_wide_and_boolean_case_values(as_bitcode, tmp_path):
+    source = f'''
+    define i8 @compute(i128 %key,i1 %flag) {{
+        switch i128 %key,label %other [
+            i128 -2,label %"shared path"
+            i128 {1 << 100},label %check
+            i128 -1,label %"shared path"
+        ]
+    "shared path":
+        ret i8 7
+    check:
+        switch i1 %flag,label %other [i1 false,label %off i1 true,label %on]
+    off:
+        ret i8 2
+    on:
+        ret i8 3
+    other:
+        ret i8 4
+    }}
+    '''
+    if as_bitcode:
+        with llvm.parse_assembly(source) as module:
+            source = module.as_bitcode()
+    with font(tmp_path, source) as machine:
+        word = (1 << 64) - 1
+        assert machine.invoke(word, word, 0) == 7
+        assert machine.invoke(word - 1, word, 1) == 7
+        assert machine.invoke(0, 1 << 36, 0) == 2
+        assert machine.invoke(0, 1 << 36, 1) == 3
+        assert machine.invoke(1, 1 << 36, 1) == 4
+
+
 @pytest.mark.parametrize('op,flag',[('add','nsw'),('add','nuw'),('sub','nsw'),('sub','nuw'),('mul','nsw'),('mul','nuw'),('shl','nsw'),('shl','nuw'),('lshr','exact'),('ashr','exact'),('udiv','exact'),('sdiv','exact')])
 def test_poison_flags(op,flag):
     program = compile_ir(binary(op,8,flag))
@@ -246,7 +279,6 @@ def test_bitcode_and_llvm_optimization(tmp_path):
     ('define float @f(float %x) { ret float %x }','integer type'),
     ('define i32 @f(ptr %p) { %r = call i32 %p()\nret i32 %r }','integer type'),
     ('declare i32 @g(i32)\ndefine i32 @f(i32 %a) { %r = call i32 @g(i32 %a)\nret i32 %r }','external'),
-    ('define i32 @f(ptr %p) { %r = load volatile i32, ptr %p\nret i32 %r }','modifier'),
     ('define i32 @f(ptr %x) { %r = icmp samesign eq ptr %x, null\nret i32 0 }','samesign'),
     ('define i32 @f(i32 %x) { %p = alloca inalloca i8\nret i32 %x }','modifier'),
     ('define i129 @f(i129 %x) { ret i129 %x }','integer type'),

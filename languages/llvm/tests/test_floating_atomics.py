@@ -17,7 +17,8 @@ from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
 
 
 OPERATIONS = ('xchg', 'fadd', 'fsub', 'fmin', 'fmax')
-EXTREMA = {'fmin': 'minnum', 'fmax': 'maxnum'}
+EXTREMA = {'fmin': 'minnum', 'fmax': 'maxnum', 'fminimum': 'minimum', 'fmaximum': 'maximum'}
+LLVM22_ATOMICS = pytest.mark.skipif(llvm.llvm_version_info[0] < 22, reason='requires the LLVM 22 reader')
 
 
 def atomic_ir(operation, width, *, lanes=0, attributes='', alignment=None):
@@ -64,7 +65,9 @@ def interesting_words(width):
             float_bits(1.5, width), float_bits(-7.0, width), inf - 1)
 
 
-@pytest.mark.parametrize('operation', OPERATIONS)
+@pytest.mark.parametrize('operation', (
+    *OPERATIONS, pytest.param('fminimum', marks=LLVM22_ATOMICS), pytest.param('fmaximum', marks=LLVM22_ATOMICS),
+))
 @pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation, width):
     source = atomic_ir(operation, width)
@@ -77,6 +80,8 @@ def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation,
 
 @pytest.mark.parametrize('operation,width,lanes', [
     ('fadd', 16, 8), ('fsub', 32, 2), ('fmin', 64, 2), ('fmax', 16, 16),
+    pytest.param('fminimum', 16, 4, marks=LLVM22_ATOMICS),
+    pytest.param('fmaximum', 64, 2, marks=LLVM22_ATOMICS),
 ])
 def test_fixed_vector_atomic_rmw_updates_every_lane(operation, width, lanes):
     program = compile_ir(bitcode(atomic_ir(operation, width, lanes=lanes)), optimize=True)
@@ -252,3 +257,90 @@ def test_strict_clang_atomic_float_updates_match_native_rounding_and_status(tmp_
                     if (bits & 0x7fffffff) > 0x7f800000:
                         bits = 0x7fc00000
                     assert actual_bits == bits, (mode, operation, left, right)
+
+
+@LLVM22_ATOMICS
+def test_strict_ieee_extrema_from_clang22_bitcode(tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    @cell = global float 0.0,align 4
+    declare i32 @fegetexceptflag(ptr,i32)
+    declare i32 @fesetexceptflag(ptr,i32)
+    declare i32 @feclearexcept(i32)
+    declare i32 @fetestexcept(i32)
+    define i64 @compute(i32 %left,i32 %right,i1 %max) strictfp {
+        %saved = alloca i16,align 2
+        call i32 @fegetexceptflag(ptr %saved,i32 61)
+        call i32 @feclearexcept(i32 61)
+        %a = bitcast i32 %left to float
+        %b = bitcast i32 %right to float
+        store atomic float %a,ptr @cell release,align 4
+        br i1 %max,label %maximum,label %minimum
+    maximum:
+        %old_max = atomicrmw volatile fmaximum ptr @cell,float %b acq_rel,align 4
+        br label %read
+    minimum:
+        %old_min = atomicrmw volatile fminimum ptr @cell,float %b acq_rel,align 4
+        br label %read
+    read:
+        %value = load atomic float,ptr @cell acquire,align 4
+        %flags = call i32 @fetestexcept(i32 61)
+        call i32 @fesetexceptflag(ptr %saved,i32 61)
+        %raw = bitcast float %value to i32
+        %bits = zext i32 %raw to i64
+        %extended = zext i32 %flags to i64
+        %high = shl i64 %extended,32
+        %packed = or i64 %bits,%high
+        ret i64 %packed
+    }'''
+    bitcode_path = tmp_path / 'extrema.bc'
+    options = [clang, '--target=x86_64-unknown-linux-gnu', '-x', 'ir', '-']
+    compiled = subprocess.run(options + ['-c', '-emit-llvm', '-o', str(bitcode_path)],
+                              input=source, text=True, capture_output=True)
+    if compiled.returncode and 'expected binary operation' in compiled.stderr:
+        pytest.skip('Clang LLVM reader lacks the new atomic extrema')
+    assert compiled.returncode == 0, compiled.stderr
+
+    native = None
+    triple = llvm.get_triple_parts(llvm.get_default_triple())
+    if (triple.Arch, triple.OS, triple.Env) == ('x86_64', 'linux', 'gnu'):
+        libm = ctypes.CDLL('libm.so.6')
+        if hasattr(libm, 'fminimumf') and hasattr(libm, 'fmaximumf'):
+            # Use libm's IEEE operations as the flag reference. Clang's x86
+            # atomic expansion can also raise invalid for quiet NaNs.
+            reference_source = '''
+            #include <fenv.h>
+            extern float fminimumf(float, float), fmaximumf(float, float);
+            unsigned long long compute(unsigned left, unsigned right, _Bool max) {
+                fexcept_t saved;
+                fegetexceptflag(&saved, FE_ALL_EXCEPT);
+                feclearexcept(FE_ALL_EXCEPT);
+                float a = __builtin_bit_cast(float, left), b = __builtin_bit_cast(float, right);
+                float result = max ? fmaximumf(a, b) : fminimumf(a, b);
+                unsigned flags = fetestexcept(FE_ALL_EXCEPT);
+                fesetexceptflag(&saved, FE_ALL_EXCEPT);
+                return ((unsigned long long)flags << 32) | __builtin_bit_cast(unsigned, result);
+            }
+            '''
+            library = tmp_path / 'extrema.so'
+            subprocess.run([clang, '-x', 'c', '-', '-shared', '-fPIC', '-fno-builtin', '-lm', '-o', str(library)],
+                           input=reference_source, text=True, capture_output=True, check=True)
+            native = ctypes.CDLL(str(library)).compute
+            native.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool]
+            native.restype = ctypes.c_uint64
+    with font(tmp_path, bitcode_path, optimize=True) as machine:
+        assert machine.manifest['floating_exception_status'] == 'ieee-sticky-masked-v1'
+        for maximum, operation in ((0, 'minimum'), (1, 'maximum')):
+            for a, b, invalid in ((0x7fc00001, 0x3f800000, 0), (0x3f800000, 0xff800001, 1),
+                                  (0x7f800001, 0x7fc00001, 1), (0x80000000, 0, 0),
+                                  (0xc0000000, 0x3f800000, 0)):
+                expected = (invalid << 32) | extrema(operation, a, b, 32)
+                assert machine.invoke(a, b, maximum) == expected
+                if native is not None:
+                    result = native(a, b, maximum)
+                    if (result & 0x7fffffff) > 0x7f800000:
+                        result = (result & ~0xffffffff) | 0x7fc00000
+                    assert result == expected, (operation, a, b)
