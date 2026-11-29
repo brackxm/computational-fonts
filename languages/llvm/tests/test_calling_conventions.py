@@ -91,7 +91,7 @@ def test_calling_convention_mismatch_is_checked_for_direct_and_indirect_calls(tm
         compile_ir(source.replace('i32 %target(i32 %x)', 'i32 @ordinary(i32 %x)'), function='f')
 
 
-@pytest.mark.parametrize('convention', ['cc 42', 'anyregcc', 'tailcc'])
+@pytest.mark.parametrize('convention', ['cc 42', 'anyregcc'])
 def test_unmodeled_calling_conventions_are_rejected(convention):
     with pytest.raises(LLVMError, match='unsupported calling convention'):
         compile_ir(fixed_call_ir(convention, convention), function='f')

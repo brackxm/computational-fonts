@@ -7,7 +7,7 @@ wires, including control, poison, memory addressing and execution-limit flags.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 import re
@@ -40,13 +40,15 @@ class Limits:
     max_initializers: int = 32
     max_destructors: int = 16
     max_finalizer_steps: int = 16
+    max_tail_calls: int = 16
 
     def __post_init__(self):
         for name, maximum in [('max_steps', 128), ('max_call_depth', 8),
                               ('max_memory_bytes', 4096), ('max_dynamic_alloca_bytes',4096),
                               ('max_heap_alloc_bytes',4096), ('max_gates', 32000),
                               ('max_lowered_instructions', 1000000), ('max_indirect_targets',256),
-                              ('max_initializers',256), ('max_destructors',128), ('max_finalizer_steps',128)]:
+                              ('max_initializers',256), ('max_destructors',128), ('max_finalizer_steps',128),
+                              ('max_tail_calls',128)]:
             value = getattr(self, name)
             if type(value) is not int or not 1 <= value <= maximum:
                 raise LLVMError(f'{name} must be between 1 and {maximum}')
@@ -245,7 +247,7 @@ def metadata_tags(inst):
 
 CLOSED_CALLING_CONVENTIONS = {
     'ccc', 'fastcc', 'coldcc', 'ghccc', 'preserve_mostcc', 'preserve_allcc', 'preserve_nonecc',
-    'cxx_fast_tlscc', 'swiftcc', 'x86_64_sysvcc', 'win64cc', 'x86_vectorcallcc', 'x86_regcallcc',
+    'cxx_fast_tlscc', 'swiftcc', 'tailcc', 'swifttailcc', 'x86_64_sysvcc', 'win64cc', 'x86_vectorcallcc', 'x86_regcallcc',
     'aarch64_vector_pcs', 'aarch64_sve_vector_pcs',
 }
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
@@ -274,7 +276,7 @@ FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'
                      'psub':128,'pnorm':256,'pinf':512,'nan':3,'inf':516,'norm':264,'sub':144,'zero':96,'all':1023}
 # Preserve the computed sign of zero, an allowed choice for nsz.
 FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf'],'nsz':0}
-FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
+FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|musttail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
@@ -947,6 +949,8 @@ class Lowering:
         self.abi_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
+        self.musttail_calls = {}
+        self.musttail_functions = set()
         self.block_ids = {}
         self.block_lookups = {}
         self.indirect_branches = {}
@@ -2573,7 +2577,7 @@ class Lowering:
                     if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
-                if re.search(r'\b(?:musttail|inalloca|swifterror|addrspace)\b',syntax):
+                if re.search(r'\b(?:inalloca|swifterror|addrspace)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
@@ -2691,6 +2695,21 @@ class Lowering:
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
                     convention = signature[2]
+                    tail = prefix.startswith('musttail ')
+                    if not tail and prefix.startswith('tail ') and definition_cc==convention and convention in ('tailcc','swifttailcc'):
+                        following = list(block.instructions)[-2:]
+                        tail = following[0]==inst and following[1].opcode=='ret' and (
+                            str(inst.type)=='void' or next(following[1].operands,None)==inst)
+                    if tail:
+                        if direct:
+                            target = self.functions[callee_name]
+                            if target.name.startswith('llvm.') or (target.is_declaration and callee_name in CXX_EXCEPTIONS):
+                                raise LLVMError('unsupported musttail target')
+                        value = next(iter(list(block.instructions)[-1].operands),None)
+                        if value is not None and value.value_kind.name not in ('undef_value','poison_value'):
+                            value = None
+                        self.musttail_calls[inst] = value
+                        self.musttail_functions.add(key)
                     if inreg := re.findall(r'\binreg\b',call_attributes):
                         sret_inreg = sum(bool(abi and abi[3]) for abi in signature[4][:2])
                         if self.va_list_abi!='windows_arm64' or len(inreg)!=sret_inreg:
@@ -9710,7 +9729,7 @@ class Lowering:
         count = len(fixed_types)
         for typ,value,parameter in zip(variadic_types,args[count:],parameters[count:]):
             size,alignment = self.riscv64_argument_layout(typ)
-            if abi := abi_attribute(parameter):
+            if (abi := abi_attribute(parameter)) and c.known(value.object) not in owned:
                 value = self.byval_copy(value,self.abi_type(abi),active,self.frames[-2])
             # Even register pairs and aligned stack arguments use the same
             # offsets because the register save area ends at a stack boundary.
@@ -10240,22 +10259,142 @@ class Lowering:
         return copied
 
     def invoke(self, function, args, active=1, depth=1, *, copy_byval=True, call_contracts=('', ()), variadic_types=()):
+        if self.symbol_key(function) not in self.musttail_functions:
+            result,_ = self.invoke_frame(function,args,active,depth,copy_byval=copy_byval,
+                                         call_contracts=call_contracts,variadic_types=variadic_types)
+            return result
+
+        root = TailFrame(function,list(args),active,call_contracts,variadic_types)
+        layers = []
+        pending = [root]
+        for step in range(self.limits.max_tail_calls+1):
+            if not pending: break
+            layers.append(pending)
+            targets = {} if step<self.limits.max_tail_calls else None
+            for frame in pending:
+                if frame.function.is_declaration:
+                    active = self.normal(frame.active)
+                    if active!=0:
+                        frame.result = self.call_function(frame.function,frame.args,active,depth,
+                                                          call_contracts=frame.contracts,variadic_types=frame.variadic_types)
+                        frame.returned = self.normal(active)
+                    self.release_frame_memory(frame.owned)
+                else:
+                    frame.result,frame.returned = self.invoke_frame(
+                        frame.function,frame.args,frame.active,depth,copy_byval=frame is root and copy_byval,
+                        call_contracts=frame.contracts,variadic_types=frame.variadic_types,tail_frame=frame,
+                        tail_targets=targets)
+                self.stop_unwinding(frame.nounwind,'undefined_behavior')
+            pending = list(targets.values()) if targets else []
+
+        # Transfers converge at the same callee and argument contracts. Route
+        # results back through the call sites after the frames have retired.
+        c = self.c
+        for layer in reversed(layers):
+            for frame in layer:
+                for inst,enabled,target in frame.transfers:
+                    returned = self.normal(c.AND(enabled,target.returned))
+                    if returned==0: continue
+                    prefix,_,_ = call_parts(inst)
+                    value = self.call_argument(self.result_metadata(inst,target.result,returned),prefix,returned)
+                    discarded = self.musttail_calls[inst]
+                    if discarded is not None: value = self.operand(discarded,{})
+                    header = self.function_header(frame.function)
+                    value = self.call_argument(value,header[:callee_span(header)[0]],returned,
+                                               float_attributes=frame.contracts[0])
+                    frame.result = self.mux(returned,value,frame.result)
+                    frame.returned = c.OR(frame.returned,returned)
+        return root.result
+
+    def transfer_musttail(self, inst, env, active, frame, targets):
+        c = self.c
+        *values,callee = call_operands(inst)
+        prefix,parameters,_ = call_parts(inst)
+        args = [self.call_argument(self.operand(value,env),parameter,active)
+                for value,parameter in zip(values,parameters)]
+        variadic_types = self.variadic_argument_types.get(inst,())
+        if parameters and parameters[-1]=='...':
+            fixed = len(self.function_signature(frame.function)[1])
+            args.extend(frame.args[fixed:])
+            parameters = parameters[:-1]+list(frame.contracts[1][fixed:])
+            variadic_types += frame.variadic_types
+
+        if callee.value_kind.name=='function':
+            candidates = [(self.functions[self.symbol_key(callee)],active)]
+        else:
+            pointer = self.operand(callee,env)
+            at_entry = c.NOT(c.OR(pointer.poison,c.nonzero(pointer.offset)))
+            candidates = []
+            valid = 0
+            for target in self.call_targets.get(inst,()):
+                hit = c.AND(at_entry,c.eq(pointer.object,c.const(self.function_ids[self.symbol_key(target)],32)))
+                valid = c.OR(valid,hit)
+                candidates.append((target,c.AND(active,hit)))
+            self.flag('trap.invalid_indirect_call',c.NOT(valid),active)
+
+        nounwind = (re.search(r'\bnounwind\b',mask_strings(self.function_attributes.get(frame.function,''))) or
+                    any(re.search(r'\bnounwind\b',mask_strings(attr.decode())) for attr in inst.attributes))
+        contracts = prefix,tuple(parameters)
+        for target,enabled in candidates:
+            if enabled==0: continue
+            if targets is None:
+                self.flag('limit.tail_calls',enabled)
+                continue
+            key = target,contracts,variadic_types
+            existing = targets.get(key)
+            if existing is None:
+                existing = targets[key] = TailFrame(target,list(args),enabled,contracts,variadic_types)
+
+            for i,(arg,parameter) in enumerate(zip(args,parameters)):
+                attribute = abi_attribute(parameter)
+                if attribute and attribute[0]=='byval':
+                    size = self.layout.get_abi_size(self.abi_type(attribute))
+                    if i not in existing.byval_slots:
+                        slot = self.allocate_bytes(size,enabled)
+                        identity = c.known(slot.object)
+                        existing.owned.append(identity)
+                        existing.byval_slots[i] = slot
+                    else:
+                        slot = existing.byval_slots[i]
+                        identity = c.known(slot.object)
+                        self.alive[identity] = c.OR(self.alive[identity],enabled)
+                    self.memory_intrinsic('llvm.memcpy.p0.p0.i64',
+                                          [slot,arg,Scalar(c.const(size,64)),Scalar(c.const(0,1))],enabled)
+                    existing.args[i] = slot
+                else:
+                    existing.args[i] = self.mux(enabled,arg,existing.args[i])
+            existing.active = c.OR(existing.active,enabled)
+            existing.nounwind = c.OR(existing.nounwind,enabled if nounwind else c.AND(enabled,frame.nounwind))
+            frame.transfers.append((inst,enabled,existing))
+
+    def release_frame_memory(self, owned):
+        for identity in owned:
+            del self.memory[identity]
+            self.alive.pop(identity,None)
+            self.stack_live.pop(identity,None)
+
+    def invoke_frame(self, function, args, active, depth, *, copy_byval, call_contracts, variadic_types,
+                     tail_frame=None, tail_targets=None):
         active = self.normal(active)
         c = self.c
         result_type = function.global_value_type.get_function_return()
         result = self.zero(result_type)
-        if active == 0: return result
+        owned = tail_frame.owned if tail_frame is not None else []
+        if active == 0:
+            self.release_frame_memory(owned)
+            return result,0
         if self.resolving_ifuncs and self.symbol_key(function) in self.checking_functions:
             raise LLVMError('ifunc resolver calls a function whose validation is in progress')
         if depth > self.limits.max_call_depth:
             self.flag('limit.call_depth',active)
-            return result
+            return result,0
         blocks = list(function.blocks)
         instructions = {b:list(b.instructions) for b in blocks}
         header = self.function_header(function)
         return_attributes = header[:callee_span(header)[0]]
         call_return,call_parameters = call_contracts
         env = dict(zip(function.arguments,args))
+        incoming_byval = []
         for i,(parameter,arg) in enumerate(zip(function.arguments,args)):
             attributes = ' '.join(x.decode() for x in parameter.attributes)
             attribute = abi_attribute(attributes)
@@ -10264,12 +10403,13 @@ class Lowering:
                 if attribute[0]=='byval' and copy_byval:
                     arg = self.byval_copy(arg,typ,active,self.frames[-1])
                 elif attribute[0]=='sret': self.sret_contract(arg,typ,attributes,active)
+                if attribute[0]=='byval' and tail_frame is not None:
+                    incoming_byval.append(c.known(arg.object))
             caller = call_parameters[i] if i<len(call_parameters) else ''
             env[parameter] = self.call_argument(arg,attributes,active,float_attributes=caller)
         for block in blocks:
             for inst in instructions[block]:
                 if str(inst.type)!='void': env[inst] = self.zero(inst.type,1)
-        owned = []
         self.frames.append(owned)
         variadic_frame = 0
         if function.global_value_type.is_function_vararg:
@@ -10307,6 +10447,7 @@ class Lowering:
                 owned.append(c.known(allocations[inst].object))
         edges = {(None,blocks[0]):active}
         landing_values = {}
+        returned = 0
         for tick in range(self.limits.max_steps):
             if not any(v != 0 for v in edges.values()): break
             previous = env
@@ -10341,6 +10482,9 @@ class Lowering:
                         key = (block,dst)
                         next_edges[key] = c.OR(next_edges.get(key,0),c.AND(enabled,predicate))
                     if op == 'phi': pass
+                    elif inst in self.musttail_calls:
+                        self.transfer_musttail(inst,local,enabled,tail_frame,tail_targets)
+                        break
                     elif inst in self.inline_assembly:
                         value,successors = self.lower_inline_asm(inst,local,enabled)
                         if value is not None: local[inst] = value
@@ -10408,6 +10552,7 @@ class Lowering:
                         value = self.operand(operands[0],local) if operands else ()
                         value = self.call_argument(value,return_attributes,enabled,float_attributes=call_return)
                         result = self.mux(enabled,value,result)
+                        if tail_frame is not None: returned = c.OR(returned,enabled)
                     elif op == 'unreachable': self.flag('trap.undefined_behavior',1,enabled)
                     else: local[inst] = self.instruction(inst,local,enabled,depth,allocations)
                     if str(inst.type)!='void': env[inst] = self.mux(enabled,local[inst],previous[inst])
@@ -10416,16 +10561,32 @@ class Lowering:
         remaining = 0
         for v in edges.values(): remaining = c.OR(remaining,v)
         self.flag('limit.block_steps',self.live(remaining))
-        for identity in owned:
-            del self.memory[identity]
-            self.alive.pop(identity,None)
-            self.stack_live.pop(identity,None)
+        if incoming_byval and tail_frame.transfers:
+            transferred = c.nonzero(Value(tuple(enabled for _,enabled,_ in tail_frame.transfers)))
+            for identity in incoming_byval:
+                self.alive[identity] = c.AND(self.alive[identity],c.NOT(transferred))
+        self.release_frame_memory(owned)
         self.frames.pop()
         self.variadic_frame_stack.pop()
         if variadic_frame: self.variadic_frames.pop(variadic_frame,None)
         if self.unwinding!=0 and re.search(r'\bnounwind\b',mask_strings(self.function_attributes.get(function,''))):
             self.stop_unwinding(active,'undefined_behavior')
-        return result
+        return result,returned
+
+
+@dataclass
+class TailFrame:
+    function: llvm.ValueRef
+    args: list
+    active: int
+    contracts: tuple
+    variadic_types: tuple
+    owned: list[int] = field(default_factory=list)
+    byval_slots: dict[int, Pointer] = field(default_factory=dict)
+    transfers: list = field(default_factory=list)
+    nounwind: int = 0
+    result: object = None
+    returned: int = 0
 
 
 @dataclass(frozen=True)
@@ -10610,6 +10771,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     flatten(result,result_buffer[1] if result_buffer else entry.global_value_type.get_function_return())
     limit_values = dict(vars(limits))
     if not lowering.heap_runtime_used: limit_values.pop('max_heap_alloc_bytes')
+    if not lowering.musttail_calls: limit_values.pop('max_tail_calls')
     lifecycle = bool(lowering.destructors or lowering.destructor_runtime_used or lowering.dso_handle_used)
     if not lifecycle:
         for key in ('max_destructors','max_finalizer_steps'): limit_values.pop(key)

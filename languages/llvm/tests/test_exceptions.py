@@ -591,7 +591,8 @@ cleanup:
             machine.invoke(1)
 
 
-def test_invoke_nounwind_contract_prevents_catching_escape(tmp_path):
+@pytest.mark.parametrize('site',['invoke','tail_call','tail_function'])
+def test_nounwind_contract_prevents_catching_escape(site,tmp_path):
     source = '''@_ZTIi = external constant ptr
 declare i32 @__gxx_personality_v0(...)
 declare ptr @__cxa_allocate_exception(i64)
@@ -622,6 +623,16 @@ catch:
   %routed = select i1 %distinct, i32 %value, i32 0
   ret i32 %routed
 }'''
+    if site!='invoke':
+        function_attr = ' nounwind' if site=='tail_function' else ''
+        call_attr = ' nounwind' if site=='tail_call' else ''
+        wrapper = f'''define i32 @forward(i1 %throw){function_attr} {{
+  %r = musttail call i32 @throw_if(i1 %throw){call_attr}
+  ret i32 %r
+}}
+'''
+        source = source.replace('define i32 @compute',wrapper+'define i32 @compute').replace(
+            'invoke i32 @throw_if(i1 %throw) nounwind','invoke i32 @forward(i1 %throw)')
     with font(tmp_path,source,function='compute') as machine:
         assert machine.invoke(0) == 11
         with pytest.raises(WasmTrap,match='undefined_behavior'):
