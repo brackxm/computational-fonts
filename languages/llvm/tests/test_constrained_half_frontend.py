@@ -127,6 +127,41 @@ def test_constrained_half_closed_fp_proofs_compose(tmp_path):
         assert machine.invoke(0x81, 0x7C01) == 0x081
 
 
+@pytest.mark.parametrize("as_bitcode", [False, True])
+def test_constrained_half_range_and_lane_proofs_compose(as_bitcode, tmp_path):
+    source = '''
+    declare half @llvm.experimental.constrained.sitofp.f16.i32(i32, metadata, metadata)
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    define i16 @compute(i32 range(i32 -2048, 2049) %integer, i16 %bits)
+        strictfp "denormal-fp-math"="ieee,dynamic" {
+      %converted = call half @llvm.experimental.constrained.sitofp.f16.i32(i32 %integer,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %unrelated = bitcast i16 %bits to half
+      %v0 = insertelement <2 x half> poison, half %unrelated, i32 0
+      %v1 = insertelement <2 x half> %v0, half %converted, i32 1
+      %lane = extractelement <2 x half> %v1, i32 1
+      %rounded = call half @llvm.experimental.constrained.rint.f16(half %lane,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %less = call i1 @llvm.experimental.constrained.fcmp.f16(half %rounded, half 0xH0000,
+          metadata !"olt", metadata !"fpexcept.ignore") strictfp
+      %selected = select i1 %less, {i16, i16} {i16 -1, i16 0}, {i16, i16} zeroinitializer
+      %mask = extractvalue {i16, i16} %selected, 0
+      %truncated = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %rounded,
+          metadata !"fpexcept.ignore") strictfp
+      %result = xor i16 %mask, %truncated
+      ret i16 %result
+    }
+    '''
+    with font(tmp_path, bitcode(source) if as_bitcode else source, optimize=as_bitcode) as machine:
+        assert 'floating_exception_status' not in machine.manifest
+        assert machine.invoke(2048, 0x7C01) == 2048
+        assert machine.invoke(0xFFFFF800, 0x0001) == 2047
+        assert machine.invoke(0xFFFFFFFF, 0x8001) == 0
+        assert machine.invoke(0, 0x3E00) == 0
+
+
 def test_constrained_half_unused_lanes_and_sticky_status_compose(tmp_path):
     source = '''
     target triple = "x86_64-unknown-linux-gnu"

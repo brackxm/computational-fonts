@@ -1703,6 +1703,15 @@ class Lowering:
         else: bit_width(element)
         return [element]*count
 
+    def possible_vector_indices(self, vector, index):
+        count = len(self.vector_elements(vector.type))
+        if index.value_kind.name=='poison_value': return ()
+        if index.value_kind.name=='constant_int':
+            at = index.get_constant_value()
+            return (at,) if at<count else ()
+        # Out-of-bounds choices produce poison and have no defined lane.
+        return range(min(count,1<<integer_width(index.type)))
+
     def aggregate_elements(self, typ):
         if typ.is_vector: return self.vector_elements(typ)
         if typ.is_array:
@@ -4441,15 +4450,6 @@ class Lowering:
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
 
-        def vector_indices(vector, index):
-            count = len(self.vector_elements(vector.type))
-            if index.value_kind.name=='poison_value': return ()
-            if index.value_kind.name=='constant_int':
-                at = index.get_constant_value()
-                return (at,) if at<count else ()
-            # Out-of-bounds choices produce poison.
-            return range(min(count,1<<integer_width(index.type)))
-
         lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
         pending = [(operand,lane) for lane in lanes]
         seen = set()
@@ -4479,7 +4479,7 @@ class Lowering:
                 pending.extend(((on_true,lane),(on_false,lane)))
             elif opcode=='insertelement':
                 vector,inserted,index = producer.operands
-                indices = vector_indices(vector,index)
+                indices = self.possible_vector_indices(vector,index)
                 if indices:
                     if lane in indices:
                         pending.append((inserted,0))
@@ -4487,7 +4487,7 @@ class Lowering:
                         pending.append((vector,lane))
             elif opcode=='extractelement':
                 vector,index = producer.operands
-                pending.extend((vector,at) for at in vector_indices(vector,index))
+                pending.extend((vector,at) for at in self.possible_vector_indices(vector,index))
             elif opcode=='shufflevector':
                 if producer not in shuffle_masks:
                     shuffle_masks[producer] = self.shuffle_mask(producer)
@@ -4770,15 +4770,6 @@ class Lowering:
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
 
-        def vector_indices(vector, index):
-            count = len(self.vector_elements(vector.type))
-            if index.value_kind.name=='poison_value': return ()
-            if index.value_kind.name=='constant_int':
-                at = index.get_constant_value()
-                return (at,) if at<count else ()
-            # Out-of-bounds choices produce poison and have no defined lane.
-            return range(min(count,1<<integer_width(index.type)))
-
         source = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         if exact_range_attribute(parameter,integer_width(source),signed): return True
 
@@ -4837,7 +4828,7 @@ class Lowering:
                 continue
             if opcode=='insertelement':
                 vector,inserted,index = producer.operands
-                indices = vector_indices(vector,index)
+                indices = self.possible_vector_indices(vector,index)
                 if indices:
                     if lane in indices:
                         pending.append((inserted,0,signed))
@@ -4846,7 +4837,7 @@ class Lowering:
                 continue
             if opcode=='extractelement':
                 vector,index = producer.operands
-                pending.extend((vector,at,signed) for at in vector_indices(vector,index))
+                pending.extend((vector,at,signed) for at in self.possible_vector_indices(vector,index))
                 continue
             if opcode=='shufflevector':
                 if producer not in shuffle_masks:

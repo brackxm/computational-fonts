@@ -1034,6 +1034,9 @@ that requires one operand to have a nonzero exponent allows the other
 operand to be subnormal.
 A binary16 comparison with an unused result accepts dynamic input denormals
 because flushing preserves the NaN classes used to update exception flags.
+A scalar comparison used as a `select` condition controls every field of an
+aggregate result. A constant integer mask can discard comparison bits while
+preserving their poison and exception effects.
 Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
@@ -1070,7 +1073,8 @@ The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
 constant bit masks through `phi` and `select` merges. It follows the source
 lanes of vector insertions, extractions, and shuffles. Poison lanes can be
-excluded from the exactness proof. At the upper binary32 boundary,
+excluded from the exactness proof. The proof also uses `range` attributes and
+`!range` metadata on loads and call results. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.
 These casts support scalars and vectors. The integer conversions pair
@@ -1145,8 +1149,9 @@ integer raises invalid. A valid fractional conversion raises inexact for
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
 modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. The proof follows
-integral literals and finite integer-to-float casts through `phi` and
-`select`. Integer extensions, constants, and masks can bound the cast input.
+integral literals and integer-to-float casts through `phi`, `select`, and
+vector lane operations. It checks only lanes reachable by the index or shuffle
+mask. Integer extensions, constants, and masks can bound the cast input.
 The proof accounts for the cast rounding either end of that range outward
 before checking whether the integer result can represent it.
 Floating-result rounding can also bypass rounding state and exception updates
