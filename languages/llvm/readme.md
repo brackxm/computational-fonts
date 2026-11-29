@@ -2265,12 +2265,15 @@ support ordinary SSA joins and loops. Poison consumed by a branch test or a
 Jump targets and modeled assembly steps respect the indirect-target and
 lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/LangRef.html#callbr-instruction)
 
-On x86-64 the supported AT&T instructions are width-qualified `cmp` and
-`test` with register or immediate sources, `jmp`, the sixteen condition codes
-and their aliases, and `nop`. Width-qualified `mov`, `add`, and `sub` can
-update a full output register. `bswap` reverses the bytes of a 32- or 64-bit
-output register without changing the flags. An output must use the early-clobber
-constraint if later instructions read independently allocated inputs.
+On x86-64 the LLVM template can use AT&T syntax or the `inteldialect`
+modifier. Clang dialect alternatives select the matching instructions.
+Both dialects support `cmp` and `test` with register or immediate sources,
+`jmp`, the sixteen condition codes and their aliases, and `nop`. `mov`,
+`add`, and `sub` can update an output register. `mov` and `movabs`
+accept full-width 64-bit immediates. `bswap` reverses the bytes of a
+32- or 64-bit output register without changing the flags. An output must use
+the early-clobber constraint if later instructions read independently
+allocated inputs.
 [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 
 AArch64 supports 32- and 64-bit register `mov`, `cmp`, `cmn`, and `tst`,

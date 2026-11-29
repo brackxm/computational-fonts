@@ -2933,8 +2933,8 @@ class Lowering:
         output_widths = tuple(register_widths[str(typ)] for typ in output_types)
         rendered = str(callee)
         # The supported operations use neither the stack nor the unwind mechanism.
-        literal = re.fullmatch(r'ptr asm(?: sideeffect)?(?: alignstack)?(?: unwind)? '
-                               r'"((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
+        literal = re.fullmatch(r'ptr asm(?: sideeffect)?(?: alignstack)?(?P<intel> inteldialect)?(?: unwind)? '
+                               r'"(?P<template>(?:[^"\\]|\\.)*)", "(?P<constraints>(?:[^"\\]|\\.)*)"',rendered)
         if not literal:
             raise LLVMError('unsupported inline asm dialect or modifier')
         text = rhs_text(inst)
@@ -2982,9 +2982,10 @@ class Lowering:
             constants.append(value)
         target = llvm.get_triple_parts(self.module.triple or llvm.get_default_triple())
         try:
-            template,constraints = (self.llvm_bytes(group).decode('ascii') for group in literal.groups())
+            template,constraints = (self.llvm_bytes(group).decode('ascii')
+                                    for group in literal.group('template','constraints'))
             decoded = inline_asm.decode(template,constraints,widths,constants,len(labels)-1,
-                                        arch=target.Arch,output_widths=output_widths)
+                                        arch=target.Arch,output_widths=output_widths,intel=bool(literal['intel']))
         except ValueError as error:
             raise LLVMError(str(error)) from None
         self.inline_assembly[inst] = inputs,labels,tuple(noundef),bool(prefix[1]),decoded

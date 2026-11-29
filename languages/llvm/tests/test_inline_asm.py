@@ -82,7 +82,7 @@ def test_register_inline_asm_invoke_can_only_take_the_normal_edge():
 @pytest.mark.parametrize('callee,diagnostic', [
     ('asm sideeffect "jmp ${0:l}", ""()', 'declared indirect label'),
     ('asm sideeffect "call external", ""()', 'unsupported inline asm instruction'),
-    ('asm sideeffect inteldialect "nop", ""()', 'unsupported inline asm dialect'),
+    ('asm sideeffect inteldialect "mov eax, [rax]", ""()', 'requires a register operand'),
     ('asm sideeffect "", ""() ["deopt"(i32 1)]', 'unsupported inline asm call syntax'),
 ])
 def test_inline_asm_call_rejects_unmodeled_effects(callee, diagnostic):
@@ -207,3 +207,77 @@ def test_clang_aarch64_w_register_write_zero_extends_into_x_register(tmp_path):
     '''
     with font(tmp_path, clang_aarch64_ir(source, True), optimize=True) as machine:
         assert machine.invoke(0xfedcba9812345678) == 0x78563412
+
+
+@pytest.mark.parametrize('dialect,binary', [('att', False), ('intel', True)])
+def test_clang_x86_asm_templates_select_the_requested_dialect(dialect, binary, tmp_path):
+    clang = shutil.which('clang')
+    target = llvm.get_triple_parts(llvm.get_default_triple())
+    if clang is None or (target.Arch, target.OS) != ('x86_64', 'linux'):
+        pytest.skip('native x86-64 Linux Clang required')
+    source = r'''
+    unsigned long long compute(unsigned long long value, unsigned long long amount) {
+        asm goto("sub{q %1, %0| %0, %1}; cmp{q $%c2, %0| %0, %c2}\n\tjb %l[below]"
+                 "\n\tbswap{q %0| %0}"
+            : "+r"(value) : "r"(amount), "i"(42) : "cc" : below);
+        unsigned long long mask;
+        asm("movabs{q $0xfedcba9876543210, %0| %0, 0xfedcba9876543210}" : "=r"(mask));
+        return value ^ mask;
+    below: return value ^ 0xf0f0f0f0f0f0f0f0ull;
+    }
+    '''
+    base = [clang, f'-masm={dialect}', '-O1', '-x', 'c', '-']
+    path = tmp_path / ('dialect.bc' if binary else 'dialect.ll')
+    subprocess.run(base + ['-emit-llvm', '-c' if binary else '-S', '-o', str(path)], input=source,
+                   text=True, capture_output=True, check=True)
+    library = tmp_path / 'dialect.so'
+    subprocess.run(base + ['-shared', '-fPIC', '-o', str(library)], input=source, text=True,
+                   capture_output=True, check=True)
+    native = ctypes.CDLL(str(library)).compute
+    native.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    native.restype = ctypes.c_uint64
+    with font(tmp_path, path, optimize=True) as machine:
+        for args in ((41, 0), (99, 57), (99, 58), (0, 1), (0x1234567890abcdef, 0x3456)):
+            assert machine.invoke(*args) == native(*args)
+
+
+def test_intel_inline_asm_literals_and_condition_carry():
+    source = X86 + r'''
+    define i64 @compute(i64 %input) {
+        %out = callbr i64 asm inteldialect
+            "cmp $0, 0xffffffffffffffff; je ${2:l}; sub $0, 012; add $0, 0ffh${:comment} ignored",
+            "=r,0,!i,~{cc}"(i64 %input) to label %fallthrough [label %equal]
+    fallthrough:
+        ret i64 %out
+    equal:
+        ret i64 42
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    for value, expected in ((0, 245), (20, 265), (0xffffffffffffffff, 42)):
+        assert evaluate(program, (value,)) == ((expected,), set())
+
+
+def test_att_inline_asm_infers_width_and_parses_octal_immediates():
+    source = X86 + r'''
+    define i32 @compute(i32 %x) {
+        %out = call i32 asm "sub $$010, $0; add $$2, $0", "=r,0,~{cc}"(i32 %x)
+        ret i32 %out
+    }'''
+    program = compile_ir(source)
+    assert evaluate(program, (10,)) == ((4,), set())
+
+
+@pytest.mark.parametrize('template,diagnostic', [
+    ('mov $0, $1', 'register width does not match'),
+    ('movabs $0, $0', 'requires a 64-bit register and an immediate'),
+    ('movq $0, 7', 'requires an unsuffixed mnemonic'),
+    ('mov $0, 7$(trailing', 'unterminated inline asm dialect alternative'),
+])
+def test_intel_inline_asm_checks_width_and_template_syntax(template, diagnostic):
+    source = X86 + f'''
+    define i64 @compute(i32 %x) {{
+        %out = call i64 asm inteldialect "{template}", "=r,r"(i32 %x)
+        ret i64 %out
+    }}'''
+    with pytest.raises(LLVMError, match=diagnostic):
+        compile_ir(source)

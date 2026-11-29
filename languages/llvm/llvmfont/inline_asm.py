@@ -55,8 +55,47 @@ WIDTHS = {'b': 8, 'w': 16, 'l': 32, 'q': 64}
 MODIFIER_WIDTHS = {'b': 8, 'w': 16, 'k': 32, 'q': 64}
 OPERAND = re.compile(r'\$(?:([0-9]+)|\{([0-9]+)(?::([a-z]))?\})')
 ARM_IMMEDIATE = re.compile(r'#(0[xX][0-9a-fA-F]+|[0-9]+)')
+INTEGER_LITERAL = re.compile(r'[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)')
+INTEL_HEX_LITERAL = re.compile(r'[+-]?[0-9][0-9a-fA-F]*[hH]')
+TEMPLATE_MARKERS = re.compile(r'\$\$|\$\(|\$\||\$\)|\$\{:comment\}')
 BYTE_REVERSES = {'bswap': None, 'rev': None, 'rev16': 16, 'rev32': 32, 'rev64': 64}
 SOURCE_WRITES = frozenset(('mov', *BYTE_REVERSES))
+
+
+def prepare_template(template, dialect, comment):
+    """Choose the LLVM dialect alternatives before parsing the assembly text."""
+    segments = []
+    start = 0
+    alternative = None
+    for marker in TEMPLATE_MARKERS.finditer(template):
+        selected = alternative in (None, dialect)
+        if selected:
+            segments.append(template[start:marker.start()])
+        token = marker[0]
+        if token == '$(':
+            if alternative is not None:
+                raise ValueError('nested inline asm dialect alternatives are unsupported')
+            alternative = 0
+        elif token in ('$|', '$)'):
+            if alternative is None:
+                raise ValueError('inline asm dialect alternative is missing its opening marker')
+            alternative = None if token == '$)' else alternative + 1
+        elif selected:
+            segments.append(comment if token == '${:comment}' else token)
+        start = marker.end()
+    if alternative is not None:
+        raise ValueError('unterminated inline asm dialect alternative')
+    segments.append(template[start:])
+    return ''.join(segments)
+
+
+def integer_literal(spelling):
+    digits = spelling.lstrip('+-')
+    if digits.lower().startswith('0x'):
+        return int(spelling, 16)
+    if digits.startswith('0'):
+        return int(spelling, 8)
+    return int(spelling, 10)
 
 
 def arm_logical_immediate(value, width):
@@ -73,7 +112,9 @@ def arm_logical_immediate(value, width):
     return False
 
 
-def decode(template, constraints, input_widths, constants, destination_count, *, arch, output_widths):
+def decode(template, constraints, input_widths, constants, destination_count, *, arch, output_widths, intel):
+    if intel and arch != 'x86_64':
+        raise ValueError('Intel inline asm requires an x86-64 target')
     fields = constraints.split(',') if constraints else []
     output_count = len(output_widths)
     input_end = output_count + len(input_widths)
@@ -111,31 +152,44 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         index = int(reference[1] or reference[2])
         return slots[index] if index < len(slots) else None
 
-    def operand(token, width, *, destination=False):
-        literal = re.fullmatch(r'\$\$([+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+))', token)
+    def x86_register_width(token):
         reference = OPERAND.fullmatch(token)
-        if literal and not destination:
-            spelling = literal[1]
-            value = int(spelling, 16 if 'x' in spelling.lower() else 10)
+        index = register_index(reference)
+        if index is None or kinds[index] != 'r':
+            raise ValueError(f'inline asm requires a register operand for {token}')
+        return MODIFIER_WIDTHS.get(reference[3], widths[index])
+
+    def operand(token, width, *, destination=False, wide_immediate=False):
+        att_prefix = not intel and token.startswith('$$')
+        spelling = token[2:] if att_prefix else token
+        reference = OPERAND.fullmatch(spelling)
+        if not destination and (intel or att_prefix) and INTEGER_LITERAL.fullmatch(spelling):
+            value = integer_literal(spelling)
+        elif not destination and intel and INTEL_HEX_LITERAL.fullmatch(spelling):
+            value = int(spelling[:-1], 16)
         elif reference:
             index = register_index(reference)
             if index is None:
                 raise ValueError(f'invalid inline asm input operand {token}')
             modifier = reference[3]
-            if kinds[index] == 'r':
+            if kinds[index] == 'r' and not att_prefix:
                 if (width != widths[index] if modifier is None else
                         MODIFIER_WIDTHS.get(modifier) != width or width > widths[index]):
                     raise ValueError(f'inline asm register width does not match the instruction for {token}')
                 return index, 0
-            if destination or modifier is not None:
+            immediate_modifier = modifier in (None, 'c') if intel else modifier == ('c' if att_prefix else None)
+            if kinds[index] != 'i' or destination or not immediate_modifier:
                 raise ValueError(f'unsupported inline asm immediate operand {token}')
             value = constants[index - output_count]
         else:
             raise ValueError(f'unsupported inline asm operand {token}')
 
-        # The supported 64-bit x86 immediate forms sign-extend from 32 bits.
-        limit = 32 if width == 64 else width
-        upper = 1 << (limit - int(width == 64))
+        # Arithmetic and comparisons with a 64-bit register sign-extend from imm32.
+        sign_extended = width == 64 and not wide_immediate
+        limit = 32 if sign_extended else width
+        upper = 1 << (limit - int(sign_extended))
+        if sign_extended and (1 << 63) <= value < (1 << 64):
+            value -= 1 << 64
         if not -(1 << (limit - 1)) <= value < upper:
             raise ValueError(f'inline asm immediate is out of range for {width} bits')
         return None, value
@@ -173,7 +227,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             literal = ARM_IMMEDIATE.fullmatch(operands[1])
             if not literal:
                 raise ValueError('inline asm bit test requires a constant bit index')
-            bit = int(literal[1], 16 if 'x' in literal[1].lower() else 10)
+            bit = integer_literal(literal[1])
             if bit >= min(width, widths[index]):
                 raise ValueError('inline asm bit test exceeds the defined register width')
         elif width > widths[index]:
@@ -219,8 +273,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             raise ValueError(f'inline asm {name} requires 64-bit registers')
         literal = ARM_IMMEDIATE.fullmatch(operands[1])
         if literal and name not in SOURCE_WRITES:
-            spelling = literal[1]
-            value = int(spelling, 16 if 'x' in spelling.lower() else 10)
+            value = integer_literal(literal[1])
             if name == 'tst':
                 if len(operands) != 2 or not arm_logical_immediate(value, width):
                     raise ValueError('inline asm tst requires an encodable AArch64 bitmask')
@@ -238,7 +291,8 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             add_operation(name, width, dest, source)
 
     comment = '#' if arch == 'x86_64' else '//'
-    for line in template.splitlines():
+    prepared = prepare_template(template, int(intel), comment)
+    for line in prepared.splitlines():
         for statement in line.partition(comment)[0].split(';'):
             instruction = statement.split(None, 1)
             if not instruction:
@@ -258,22 +312,26 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
                         check_reads(jump.register)
                     steps.append(jump)
                 continue
-            operation = re.fullmatch(r'(cmp|test|mov|add|sub)([bwlq])', name)
+            operation = re.fullmatch(r'(cmp|test|movabs|mov|add|sub)([bwlq]?)', name)
             if operation:
                 operands = args.split(',')
                 if len(operands) != 2:
                     raise ValueError(f'inline asm {name} requires two operands')
-                width = WIDTHS[operation[2]]
-                source, immediate = operand(operands[0].strip(), width)
-                dest, _ = operand(operands[1].strip(), width, destination=True)
-                add_operation(operation[1], width, dest, source, immediate)
+                mnemonic, suffix = operation.groups()
+                if intel and suffix:
+                    raise ValueError(f'inline asm Intel instruction {name} requires an unsuffixed mnemonic')
+                dest_text, source_text = (token.strip() for token in (operands if intel else reversed(operands)))
+                width = WIDTHS[suffix] if suffix else x86_register_width(dest_text)
+                move = mnemonic in ('mov', 'movabs')
+                source, immediate = operand(source_text, width, wide_immediate=move)
+                dest, _ = operand(dest_text, width, destination=True)
+                if mnemonic == 'movabs' and (width != 64 or source is not None):
+                    raise ValueError('inline asm movabs requires a 64-bit register and an immediate')
+                add_operation('mov' if move else mnemonic, width, dest, source, immediate)
             elif name in ('bswap', 'bswapl', 'bswapq'):
-                reference = OPERAND.fullmatch(args)
-                index = register_index(reference)
-                if index is None:
-                    raise ValueError('inline asm bswap requires one register operand')
-                width = (WIDTHS[name[-1]] if name != 'bswap'
-                         else MODIFIER_WIDTHS.get(reference[3], widths[index]))
+                if intel and name != 'bswap':
+                    raise ValueError(f'inline asm Intel instruction {name} requires an unsuffixed mnemonic')
+                width = WIDTHS[name[-1]] if name != 'bswap' else x86_register_width(args)
                 if width not in (32, 64):
                     raise ValueError('inline asm bswap requires a 32- or 64-bit register')
                 dest, _ = operand(args, width, destination=True)
