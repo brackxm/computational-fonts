@@ -448,7 +448,7 @@ def intrinsic_kind(name):
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
     if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
     if name=='llvm.prefetch.p0': return 'prefetch'
-    if name in ('llvm.donothing','llvm.sideeffect','llvm.fake.use'): return 'noop'
+    if name in ('llvm.donothing','llvm.sideeffect','llvm.fake.use','llvm.reloc.none'): return 'noop'
     if name=='llvm.threadlocal.address.p0': return 'threadlocal'
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
@@ -1006,6 +1006,7 @@ class Lowering:
         self.terminators_used = set()
         self.ubsantrap_codes = set()
         self.passthrough_intrinsics = set()
+        self.linker_relocation_symbols = set()
         self.annotation_intrinsics = set()
         self.floating_bits_used = False
         self.floating_bit_intrinsics = set()
@@ -2421,10 +2422,10 @@ class Lowering:
                     if kind=='noalias_scope' and index==0:
                         self.noalias_scope(inst)
                         continue
-                    if kind=='check_control' and operands[-1].name=='llvm.allow.runtime.check' and index==0:
+                    if callee_name in ('llvm.allow.runtime.check','llvm.reloc.none') and index==0:
                         if not re.fullmatch(r'!"(?:[^"\\]|\\(?:[0-9A-Fa-f]{2}|\\))*"',str(operand)):
-                            raise LLVMError('allow.runtime.check requires a metadata string')
-                        continue  # A compile-time check label, never a glyph value.
+                            raise LLVMError(f'{callee_name} requires a metadata string')
+                        continue  # Metadata labels and linker symbols have no glyph values.
                     if callee_name.startswith('llvm.vp.icmp.') and index==2 and kind=='vp':
                         predicate = re.fullmatch(r'!"(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)"',str(operand))
                         if not predicate: raise LLVMError('vp.icmp requires a constant integer comparison metadata string')
@@ -2832,6 +2833,11 @@ class Lowering:
                             # Validate even unused or poison operands before
                             # optional LLVM normalization can erase their use.
                             self.zero(operands[0].type)
+                        if definition.name=='llvm.reloc.none':
+                            if (str(definition.global_value_type)!='void (metadata)' or str(inst.type)!='void' or
+                                    len(operands)!=2 or str(operands[0].type)!='metadata'):
+                                raise LLVMError('reloc.none requires void (metadata) and one symbol argument')
+                            self.linker_relocation_symbols.add(str(operands[0])[2:-1])
                         if kind=='constant_query':
                             value = operands[0]
                             self.zero(value.type)
@@ -9568,7 +9574,7 @@ class Lowering:
                 return Scalar(c.const(self.exception_type_uses[inst],32))
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
-            if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
+            if name in ('llvm.allow.runtime.check','llvm.reloc.none') or kind=='noalias_scope': runtime_operands = ()
             elif kind in FLOAT_METADATA_CONTROLS or kind in ('type_test','type_checked_load'):
                 runtime_operands = [value for value in runtime_operands if str(value.type)!='metadata']
             type_id = self.exception_type_uses.get(inst)
@@ -10337,6 +10343,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.terminators_used else {}),
                     **({'ubsantrap_codes':sorted(lowering.ubsantrap_codes)} if lowering.ubsantrap_codes else {}),
                     **({'passthrough_intrinsics':sorted(lowering.passthrough_intrinsics)} if lowering.passthrough_intrinsics else {}),
+                    **({'linker_relocation_symbols':sorted(lowering.linker_relocation_symbols)}
+                       if lowering.linker_relocation_symbols else {}),
                     **({'annotation_model':'identity-and-local-marker-v1','annotation_intrinsics':sorted(lowering.annotation_intrinsics)}
                        if lowering.annotation_intrinsics else {}),
                     **({'floating_bits_model':'ieee-binary32-64-integer-entry-v1',

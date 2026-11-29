@@ -294,6 +294,7 @@ tests and further backend work.
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
+| Linker relocations | LLVM 22 `llvm.reloc.none` records requested linker symbols in the manifest |
 | Constant queries | `llvm.is.constant` for supported integer, pointer, floating bit, fixed-vector and aggregate operands; manifest IR constants are classified before circuit lowering |
 | Check controls | `llvm.allow.runtime.check` and `llvm.allow.ubsan.check` enable checks; `llvm.experimental.widenable.condition` chooses the default true value |
 | Optimizer hints | Integer `llvm.expect`/`expect.with.probability`; guarded boolean `llvm.assume` |
@@ -489,6 +490,12 @@ python languages/llvm/run.py languages/llvm/fonts/clang_constant_dispatch.ttf 5
 python languages/llvm/run.py languages/llvm/fonts/sideeffect_spin.ttf 1
 # ExecutionBoundExceeded: block_steps
 ~~~
+
+LLVM 22's `llvm.reloc.none` requests a symbol reference at native link time.
+The font compiler records the retained requests in `linker_relocation_symbols`
+as LLVM metadata strings without the surrounding quotes. Shaping emits no
+operations for these requests and uses the runtime definitions in the input IR.
+[LLVM no-op relocation](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-reloc-none-intrinsic)
 
 `llvm.fake.use(...)` accepts exactly one value through its `void (...)`
 declaration. LLVM uses the variadic spelling to accept different operand types
