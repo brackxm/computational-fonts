@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scoped alias declarations, conservative unrolling and metadata validation."""
 import ctypes
+import json
 import random
 import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
 from test_bits_hints import bitcode
@@ -169,4 +171,10 @@ def test_scope_bitcode_reproduces_bundled_fonts(name,path,function,args,expected
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
         assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        manifest = (HERE/'fonts'/(name+'.json')).read_bytes()
+        expected_manifest = json.loads(manifest)
+        version = list(llvm.llvm_version_info)
+        if expected_manifest['llvm_version']==version:
+            assert (tmp_path/'test.json').read_bytes()==manifest
+        else:
+            assert machine.manifest == {**expected_manifest, 'llvm_version': version}
