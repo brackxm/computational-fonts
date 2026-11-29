@@ -230,6 +230,10 @@ def test_aggregate_noundef_checks_all_output_registers():
     ('tbnz ${0:x}, #63, ${1:l}', 'bit test exceeds'),
     ('cbz ${0:x}, ${1:l}', 'zero test exceeds'),
     ('cbnz ${0:w}, label', 'declared indirect label'),
+    ('b.eq ${1:l}', 'preceding cmp, cmn, or tst'),
+    ('cmp ${0:w}, #4096', 'requires a 12-bit immediate'),
+    ('cmn ${0:w}, #1, lsl #13', 'requires a 12-bit immediate'),
+    ('tst ${0:w}, #0x80000005', 'requires an encodable AArch64 bitmask'),
 ])
 def test_aarch64_asm_goto_rejects_invalid_register_tests(template, diagnostic):
     with pytest.raises(LLVMError, match=diagnostic):
@@ -246,11 +250,20 @@ def test_aarch64_cbnz_and_hexadecimal_bit_index():
             assert evaluate(program, (operand,)) == ((expected,), set())
 
 
-@pytest.mark.parametrize('binary', [False, True])
-def test_clang_aarch64_asm_goto_register_and_bit_tests(binary, tmp_path):
+def clang_aarch64_ir(source, binary):
     clang = shutil.which('clang')
     if clang is None:
         pytest.skip('Clang unavailable')
+    result = subprocess.run(
+        [clang, '--target=aarch64-unknown-linux-gnu', '-O1', '-emit-llvm',
+         '-c' if binary else '-S', '-x', 'c', '-', '-o', '-'],
+        input=source.encode(), capture_output=True, check=True,
+    )
+    return result.stdout if binary else result.stdout.decode()
+
+
+@pytest.mark.parametrize('binary', [False, True])
+def test_clang_aarch64_asm_goto_register_and_bit_tests(binary, tmp_path):
     source = r'''
     unsigned compute(unsigned long long word, unsigned long long flags) {
         unsigned result;
@@ -262,17 +275,79 @@ def test_clang_aarch64_asm_goto_register_and_bit_tests(binary, tmp_path):
     clear: return result ^ 11;
     }
     '''
-    result = subprocess.run(
-        [clang, '--target=aarch64-unknown-linux-gnu', '-O1', '-emit-llvm',
-         '-c' if binary else '-S', '-x', 'c', '-', '-o', '-'],
-        input=source.encode(), capture_output=True, check=True,
-    )
-    ir = result.stdout if binary else result.stdout.decode()
+    ir = clang_aarch64_ir(source, binary)
     with font(tmp_path, ir, optimize=True) as machine:
         for args, expected in (
             ((1 << 32, 1 << 63), 7), ((1, 1 << 63), 8), ((3, 0), 8), ((1, 8), 4),
         ):
             assert machine.invoke(*args) == expected
+
+
+@pytest.mark.parametrize('binary', [False, True])
+def test_clang_aarch64_asm_goto_uses_latest_arithmetic_flags(binary, tmp_path):
+    source = r'''
+    unsigned compute(unsigned left, unsigned right) {
+        asm goto("cmp %w0, %w1\n\tb.lt %l[less]\n\tcmn %w0, #1, lsl #12\n\tb.cs %l[carry]"
+                 "\n\ttst %w0, %w1\n\tb.mi %l[negative]\n\ttst %w1, #0x55555555\n\tb.eq %l[clear]"
+                  : : "r"(left), "r"(right) : "cc" : less, carry, negative, clear);
+        return 0;
+    less: return 1;
+    carry: return 2;
+    negative: return 3;
+    clear: return 4;
+    }
+    '''
+    with font(tmp_path, clang_aarch64_ir(source, binary), optimize=True) as machine:
+        for args, expected in (
+            ((2, 3), 1), ((0xfffff000, 0x80000000), 2), ((0x80000000, 0x80000000), 3),
+            ((6, 2), 4), ((6, 3), 0),
+        ):
+            assert machine.invoke(*args) == expected
+
+
+@pytest.mark.parametrize('operation', ['cmp', 'cmn', 'tst'])
+@pytest.mark.parametrize('width', [32, 64])
+def test_aarch64_flag_predicates_match_integer_arithmetic(operation, width):
+    register = 'w' if width == 32 else 'x'
+    sign = 1 << (width - 1)
+    mask = (1 << width) - 1
+    scenarios = []
+    for left, right in ((0, 0), (0, 1), (1, 0), (sign, 1), (sign - 1, 1), (sign, sign),
+                        (mask, 1), (mask, mask), (sign - 1, mask), (1, mask)):
+        signed_left = left if left < sign else left - (1 << width)
+        signed_right = right if right < sign else right - (1 << width)
+        if operation == 'cmp':
+            exact = signed_left - signed_right
+            carry = left >= right
+        elif operation == 'cmn':
+            exact = signed_left + signed_right
+            carry = left + right > mask
+        else:
+            exact = signed_left & signed_right
+            carry = False
+        negative = bool(exact & sign)
+        overflow = operation != 'tst' and not -sign <= exact < sign
+        zero = (exact & mask) == 0
+        less = negative != overflow
+        scenarios.append(((left, right), {
+            'al': True, 'eq': zero, 'ne': not zero, 'cs': carry, 'hs': carry,
+            'cc': not carry, 'lo': not carry, 'hi': carry and not zero, 'ls': not carry or zero,
+            'mi': negative, 'pl': not negative, 'vs': overflow, 'vc': not overflow,
+            'lt': less, 'ge': not less, 'le': less or zero, 'gt': not less and not zero,
+        }))
+    for condition in scenarios[0][1]:
+        source = ARM + f'''
+        define i1 @compute(i{width} %left, i{width} %right) {{
+            callbr void asm sideeffect "{operation} ${{0:{register}}}, ${{1:{register}}}; b.{condition} ${{2:l}}",
+                "r,r,!i,~{{cc}}"(i{width} %left, i{width} %right) to label %fallthrough [label %jump]
+        fallthrough:
+            ret i1 false
+        jump:
+            ret i1 true
+        }}'''
+        program = compile_ir(source, optimize=True)
+        for args, expected in scenarios:
+            assert evaluate(program, args) == ((int(expected[condition]),), set())
 
 
 def test_aarch64_tied_output_reaches_both_successors():

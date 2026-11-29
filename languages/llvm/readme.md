@@ -2264,10 +2264,15 @@ On x86-64 the supported AT&T instructions are width-qualified `cmp` and
 and their aliases, and `nop`. Width-qualified `mov`, `add`, and `sub` can
 update a full output register. An output must use the early-clobber
 constraint if later instructions read independently allocated inputs.
-AArch64 supports register `mov` and register tests with `cbz`, `cbnz`,
-`tbz`, and `tbnz`, plus `b` and `nop`. These templates have no
-memory accesses. [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
-[Arm A64 instruction set guide](https://documentation-service.arm.com/static/674d8b61c7fc0d1f211dc776)
+[Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
+
+AArch64 supports 32- and 64-bit register `mov`, `cmp`, `cmn`, and `tst`,
+and conditional branches that use the flags set by those comparisons.
+`cmp` and `cmn` also accept a 12-bit immediate with an optional left shift by
+12. `tst` accepts encodable bitmask immediates. Register tests with `cbz`,
+`cbnz`, `tbz`, and `tbnz` remain available alongside `b` and `nop`.
+The supported templates perform only register operations and control flow.
+[Arm instruction set reference](https://documentation-service.arm.com/static/6245c734b059dc5ff9a8bdab)
 
 Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases
 (`linkonce_odr`, `weak_odr`) are alternate names

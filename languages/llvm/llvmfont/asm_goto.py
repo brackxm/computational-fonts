@@ -46,9 +46,29 @@ CONDITIONS = {
     'js': 8, 'jns': 9, 'jp': 10, 'jpe': 10, 'jnp': 11, 'jpo': 11,
     'jl': 12, 'jge': 13, 'jnge': 12, 'jnl': 13, 'jle': 14, 'jng': 14, 'jg': 15, 'jnle': 15,
 }
+# The circuit represents Arm's C flag inverted in the carry condition pair.
+ARM_CONDITIONS = {
+    'vs': 0, 'vc': 1, 'cc': 2, 'lo': 2, 'cs': 3, 'hs': 3, 'eq': 4, 'ne': 5,
+    'ls': 6, 'hi': 7, 'mi': 8, 'pl': 9, 'lt': 12, 'ge': 13, 'le': 14, 'gt': 15,
+}
 WIDTHS = {'b': 8, 'w': 16, 'l': 32, 'q': 64}
 MODIFIER_WIDTHS = {'b': 8, 'w': 16, 'k': 32, 'q': 64}
 OPERAND = re.compile(r'\$(?:([0-9]+)|\{([0-9]+)(?::([a-z]))?\})')
+ARM_IMMEDIATE = re.compile(r'#(0[xX][0-9a-fA-F]+|[0-9]+)')
+
+
+def arm_logical_immediate(value, width):
+    """Recognize a repeated bit pattern containing one circular run of ones."""
+    full_mask = (1 << width) - 1
+    for size in (2, 4, 8, 16, 32, 64):
+        if size > width:
+            break
+        mask = (1 << size) - 1
+        pattern = value & mask
+        rotated = ((pattern << 1) & mask) | (pattern >> (size - 1))
+        if (pattern ^ rotated).bit_count() == 2 and value == pattern * (full_mask // mask):
+            return True
+    return False
 
 
 def decode(template, constraints, input_widths, constants, destination_count, *, arch, output_widths):
@@ -111,7 +131,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         else:
             raise ValueError(f'unsupported asm goto operand {token}')
 
-        # A 64-bit CMP/TEST takes an immediate sign-extended from 32 bits.
+        # The supported 64-bit x86 immediate forms sign-extend from 32 bits.
         limit = 32 if width == 64 else width
         upper = 1 << (limit - int(width == 64))
         if not -(1 << (limit - 1)) <= value < upper:
@@ -133,8 +153,12 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         return index, 32 if reference[3] == 'w' else 64
 
     def aarch64_jump(name, args):
-        if name == 'b':
+        if name in ('b', 'b.al'):
             return Jump(None, label(args))
+        if name.startswith('b.') and name[2:] in ARM_CONDITIONS:
+            if not has_flags:
+                raise ValueError('asm goto conditional branch requires a preceding cmp, cmn, or tst')
+            return Jump(ARM_CONDITIONS[name[2:]], label(args))
         if name not in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             raise ValueError(f'unsupported asm goto instruction {name}')
         operands = [token.strip() for token in args.split(',')]
@@ -144,7 +168,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         index, width = aarch64_register(operands[0])
         bit = None
         if test_bit:
-            literal = re.fullmatch(r'#(0[xX][0-9a-fA-F]+|[0-9]+)', operands[1])
+            literal = ARM_IMMEDIATE.fullmatch(operands[1])
             if not literal:
                 raise ValueError('asm goto bit test requires a constant bit index')
             bit = int(literal[1], 16 if 'x' in literal[1].lower() else 10)
@@ -182,6 +206,33 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             written.add(dest)
             late_output_written |= outputs[dest] == '=r'
 
+    def aarch64_operation(name, args):
+        operands = [operand.strip() for operand in args.split(',')]
+        if not 2 <= len(operands) <= 3:
+            raise ValueError(f'asm goto {name} requires two operands')
+        dest, width = aarch64_register(operands[0])
+        if width > widths[dest]:
+            raise ValueError(f'asm goto {name} exceeds the defined register width')
+        literal = ARM_IMMEDIATE.fullmatch(operands[1])
+        if literal and name != 'mov':
+            spelling = literal[1]
+            value = int(spelling, 16 if 'x' in spelling.lower() else 10)
+            if name == 'tst':
+                if len(operands) != 2 or not arm_logical_immediate(value, width):
+                    raise ValueError('asm goto tst requires an encodable AArch64 bitmask')
+            else:
+                shift = re.fullmatch(r'lsl\s+#(0|12)', operands[2].lower()) if len(operands) == 3 else None
+                if value > 4095 or len(operands) == 3 and not shift:
+                    raise ValueError(f'asm goto {name} requires a 12-bit immediate with an optional lsl #12')
+                if shift:
+                    value <<= int(shift[1])
+            add_operation(name, width, dest, None, value)
+        else:
+            source, source_width = aarch64_register(operands[1])
+            if len(operands) != 2 or source_width != width or width > widths[source]:
+                raise ValueError(f'asm goto {name} requires matching, defined register widths')
+            add_operation(name, width, dest, source)
+
     comment = '#' if arch == 'x86_64' else '//'
     for line in template.splitlines():
         for statement in line.partition(comment)[0].split(';'):
@@ -195,15 +246,8 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             if name == 'nop' and not args:
                 continue
             if arch == 'aarch64':
-                if name == 'mov':
-                    operands = args.split(',')
-                    if len(operands) != 2:
-                        raise ValueError('asm goto mov requires two registers')
-                    dest, width = aarch64_register(operands[0].strip())
-                    source, source_width = aarch64_register(operands[1].strip())
-                    if source_width != width or width > widths[source]:
-                        raise ValueError('asm goto mov requires matching, defined register widths')
-                    add_operation(name, width, dest, source)
+                if name in ('mov', 'cmp', 'cmn', 'tst'):
+                    aarch64_operation(name, args)
                 else:
                     jump = aarch64_jump(name, args)
                     if isinstance(jump, RegisterJump):
@@ -229,7 +273,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
     return Template(tuple(steps), tuple(output_widths), tuple(tied))
 
 
-def x86_operation(circuit, operation, dest, source):
+def register_operation(circuit, operation, dest, source):
     if operation == 'mov':
         return source, None
     if operation in ('cmp', 'sub'):
@@ -237,14 +281,17 @@ def x86_operation(circuit, operation, dest, source):
         carry = circuit.lt(dest, source)
         different_signs = circuit.XOR(dest.bits[-1], source.bits[-1])
         overflow = circuit.AND(different_signs, circuit.XOR(dest.bits[-1], result.bits[-1]))
-    elif operation == 'add':
+    elif operation in ('add', 'cmn'):
         result = circuit.add(dest, source)
         carry = circuit.lt(result, dest)
+        if operation == 'cmn':
+            carry = circuit.NOT(carry)
         different_signs = circuit.XOR(dest.bits[-1], source.bits[-1])
         overflow = circuit.AND(circuit.NOT(different_signs), circuit.XOR(dest.bits[-1], result.bits[-1]))
     else:
         result = circuit.bitwise('and', dest, source)
-        carry = overflow = 0
+        carry = int(operation == 'tst')
+        overflow = 0
     zero = circuit.NOT(circuit.nonzero(result))
     sign = result.bits[-1]
     odd = 0

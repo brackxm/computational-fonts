@@ -3011,8 +3011,8 @@ class Lowering:
                 dest = values[step.destination]
                 source = (Scalar(c.const(step.source_immediate,step.width)) if step.source_register is None
                           else values[step.source_register])
-                value,updated_flags = asm_goto.x86_operation(c,step.operation,self.resize(dest.value,step.width),
-                                                            self.resize(source.value,step.width))
+                value,updated_flags = asm_goto.register_operation(c,step.operation,self.resize(dest.value,step.width),
+                                                                 self.resize(source.value,step.width))
                 if updated_flags is not None:
                     flags = updated_flags
                     poison = c.OR(dest.poison,source.poison)
