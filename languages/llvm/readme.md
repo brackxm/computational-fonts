@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1534,7 +1534,7 @@ cross-thread atomic communication, target-specific synchronization scopes,
 memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
-on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
+on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and PowerPC64LE, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
 little-endian Arm AAPCS32, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
@@ -2415,6 +2415,20 @@ Clang lowers aggregate and fixed-vector arguments to scalar, array, or
 pointer carriers. Explicit `byval` slots point to caller-owned copies.
 [LoongArch procedure calling standard](https://github.com/loongson/la-abi-specs/blob/release/lapcs.adoc)
 [LLVM LoongArch argument lowering](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/LoongArch/LoongArchISelLowering.cpp)
+
+Linux PowerPC64LE uses the ELFv2 pointer cursor into the parameter save area.
+It starts after the named argument slots, including the slots for named
+floating-point arguments and an implicit return pointer when required.
+Integer, `float`, `double`, and pointer carriers advance by doublewords.
+Scalar `i128` uses two doublewords at eight-byte alignment. Altivec vectors
+and their homogeneous aggregate carriers align to sixteen bytes. Vectors of
+`double` require VSX. With hard float, arrays of `float` pack their elements
+before rounding the total to a doubleword.
+Explicit `byval` payloads are copied inline. The backing area counts toward
+`max_memory_bytes`. IR that uses `llvm.ptrmask` or inspects the cursor address
+requires `--pointer-model virtual`.
+[OpenPOWER ELFv2 ABI](https://openpower.foundation/specifications/64bitelfabi/)
+[LLVM PowerPC stack slot placement](https://llvm.org/doxygen/PPCISelLowering_8cpp_source.html#l04007)
 
 Apple arm64 uses a pointer cursor over unnamed stack arguments. The compiler
 accounts for packed named spills, odd register pairs for named `i128`, and the
