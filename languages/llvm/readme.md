@@ -1373,7 +1373,7 @@ expressions outside GEP, block addresses and the virtual-pointer expressions bel
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
-volatile memory, exception handling outside the Itanium C++ profile below, inline assembly,
+volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below, inline assembly,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions
@@ -1523,9 +1523,9 @@ spaces and pointer-valued entry ABI fields remain unsupported.
 Atomic instructions execute sequentially within one fresh module instance per
 shape. There are no other LLVM threads, signal handlers or shared external
 memory in this execution model. Default-scope and `syncscope("singlethread")`
-operations are accepted; target-specific scopes and volatile accesses remain
-rejected. Valid LLVM memory orderings are verified by LLVM, and their operations
-retain program order in the glyph computation. Fences have no additional effect
+operations are accepted. LLVM verifies the memory orderings. Volatile loads,
+stores, read-modify-write operations, and compare-exchanges keep their program
+order on modeled memory, including under optional optimization. Fences have no additional effect
 in this closed single-thread model. This does not implement communication or
 synchronization between threads or shaping invocations. Manifests identify the
 model with `atomic_memory_model: "single-thread-per-shape"`.
@@ -3383,6 +3383,22 @@ owner is destroyed. Assignment changes the message and preserves the object's
 dynamic type. Virtual `what()` and the libstdc++ `__throw_*` C-string helpers
 use the same storage and ownership rules.
 [libc++ standard exception message storage](https://github.com/llvm/llvm-project/blob/main/libcxx/src/support/runtime/stdexcept_default.ipp)
+
+The same exception families accept `std::string` messages. The 64-bit
+libstdc++ C++11 ABI copies the string's recorded byte length, including any
+embedded NUL bytes, and appends a terminator. The classic libstdc++ ABI can
+share an existing copy-on-write representation, detach on a subsequent write,
+or copy the recorded bytes when the source already exposes mutable storage.
+The runtime models the libstdc++ allocation helpers, capacity growth, and
+`std::length_error` for requests beyond the library's size limit. Allocations
+within the library's size limit remain subject to the compiler's heap budget.
+[libstdc++ C++11 string implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/bits/basic_string.tcc)
+[libstdc++ copy-on-write string implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/bits/cow_string.h)
+
+For libc++, the runtime reads `c_str()` from short or long strings using the
+default or alternate 64-bit layout, including the Apple arm64 alternate
+layout. The exception message contains the bytes through the first NUL.
+[libc++ string layout](https://github.com/llvm/llvm-project/blob/main/libcxx/include/string)
 
 `landingpad` filters take constant RTTI arrays and match exceptions outside
 the list. Catch and filter clauses run in source order. A matching filter

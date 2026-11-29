@@ -482,8 +482,10 @@ DESTRUCTOR_LIBRARY = {**{name:('i32',('ptr','ptr','ptr')) for name in THREAD_DES
                       '__cxa_atexit':('i32',('ptr','ptr','ptr')),
                       '__cxa_finalize':('void',('ptr',)), 'atexit':('i32',('ptr',))}
 VIRTUAL_FAILURES = {'__cxa_pure_virtual':'pure_virtual','__cxa_deleted_virtual':'deleted_virtual'}
-TERMINATION_LIBRARY = {'abort',*VIRTUAL_FAILURES}
-TERMINATION_DIAGNOSTICS = {'abort':'abort','llvm.trap':'explicit_trap','llvm.ubsantrap':'ubsantrap',**VIRTUAL_FAILURES}
+GLIBCXX_ASSERT_FAIL = '_ZSt21__glibcxx_assert_failPKciS0_S0_'
+TERMINATION_LIBRARY = {'abort',GLIBCXX_ASSERT_FAIL,*VIRTUAL_FAILURES}
+TERMINATION_DIAGNOSTICS = {'abort':'abort','llvm.trap':'explicit_trap','llvm.ubsantrap':'ubsantrap',
+                           GLIBCXX_ASSERT_FAIL:'glibcxx_assert_fail',**VIRTUAL_FAILURES}
 HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
                 'realloc':('ptr',('ptr','i64')), 'free':('void',('ptr',))}
 # Itanium ABI, 64-bit size_t: (allocate, array, sized, aligned, nothrow).
@@ -530,10 +532,11 @@ EH_BAD_ALLOC = '_ZTISt9bad_alloc'
 EH_BAD_ARRAY_LENGTH = '_ZTISt20bad_array_new_length'
 EH_LOGIC_ERROR = '_ZTISt11logic_error'
 EH_RUNTIME_ERROR = '_ZTISt13runtime_error'
+EH_LENGTH_ERROR = '_ZTISt12length_error'
 EH_MESSAGE_CLASSES = {
     EH_LOGIC_ERROR:EH_STD_EXCEPTION, EH_RUNTIME_ERROR:EH_STD_EXCEPTION,
     '_ZTISt12domain_error':EH_LOGIC_ERROR, '_ZTISt16invalid_argument':EH_LOGIC_ERROR,
-    '_ZTISt12length_error':EH_LOGIC_ERROR, '_ZTISt12out_of_range':EH_LOGIC_ERROR,
+    EH_LENGTH_ERROR:EH_LOGIC_ERROR, '_ZTISt12out_of_range':EH_LOGIC_ERROR,
     '_ZTISt11range_error':EH_RUNTIME_ERROR, '_ZTISt14overflow_error':EH_RUNTIME_ERROR,
     '_ZTISt15underflow_error':EH_RUNTIME_ERROR,
 }
@@ -555,6 +558,22 @@ EH_WHAT_TARGETS = {name:0x50000001+index for index,name in enumerate(
 EH_STANDARD_VTABLES = {'_ZTV'+name[4:]:name for name in EH_WHAT_TARGETS}
 EH_STANDARD_DESTRUCTORS = {f'_ZN{name[4:]}D{variant}Ev':name
                            for name in EH_WHAT_TARGETS for variant in (1,2)}
+GNU_STRING = 'NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE'
+GNU_STRING_CREATE = '_Z'+GNU_STRING[:-1]+'9_M_createERmm'
+GNU_COW_EMPTY = '_ZNSs4_Rep20_S_empty_rep_storageE'
+GNU_COW_HEADER = 24
+GNU_STRING_LIBRARY = {
+    GNU_STRING_CREATE:('ptr',('ptr','ptr','i64')),
+    '_ZNSs4_Rep9_S_createEmmRKSaIcE':('ptr',('i64','i64','ptr')),
+    '_ZNSs4_Rep10_M_destroyERKSaIcE':('void',('ptr','ptr')),
+    '_ZNSs12_M_leak_hardEv':('void',('ptr',)),
+    '_ZNSsD1Ev':('void',('ptr',)), '_ZNSsD2Ev':('void',('ptr',)),
+}
+EH_STRING_SOURCES = {
+    GNU_STRING:'gnu_string', 'Ss':'gnu_cow',
+    'NSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE':'libcpp_string',
+    'NSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE':'libcpp_alternate',
+}
 EH_STANDARD_METHODS = {
     **{f'_ZN{name[4:]}C{variant}E{suffix}':(name,'construct',parameters)
        for name in EH_WHAT_TARGETS if name not in EH_MESSAGE_CLASSES for variant in (1,2)
@@ -562,6 +581,8 @@ EH_STANDARD_METHODS = {
     **{f'_ZN{name[4:]}C{variant}E{suffix}':(name,action,('ptr','ptr'))
        for name in EH_MESSAGE_CLASSES for variant in (1,2)
        for suffix,action in (('PKc','message'),('RKS_','copy_construct'),('OS_','move_construct'))},
+    **{f'_ZN{name[4:]}C{variant}ERK{source}':(name,action,('ptr','ptr'))
+       for name in EH_MESSAGE_CLASSES for variant in (1,2) for source,action in EH_STRING_SOURCES.items()},
     **{f'_ZN{name[4:]}aSE{suffix}':(name,action,('ptr','ptr'))
        for name in EH_MESSAGE_CLASSES
        for suffix,action in (('RKS_','copy_assign'),('OS_','move_assign'))},
@@ -632,6 +653,7 @@ LIBRARY_SIGNATURES = {
     **HEAP_LIBRARY,
     **CXX_PLACEMENT,
     **CXX_EXCEPTIONS,
+    **GNU_STRING_LIBRARY,
     **{name:('ptr' if action=='what' else 'void',parameters)
        for name,(_,action,parameters) in EH_STANDARD_METHODS.items()},
     '__dynamic_cast':('ptr',('ptr','ptr','ptr','i64')),
@@ -640,6 +662,7 @@ LIBRARY_SIGNATURES = {
              (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned+('ptr',)*nothrow)
        for name,(allocate,array,sized,aligned,nothrow) in CXX_HEAP.items()},
     **{name:('void',()) for name in TERMINATION_LIBRARY},
+    GLIBCXX_ASSERT_FAIL:('void',('ptr','i32','ptr','ptr')),
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
 ATOMIC_RMW = {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
@@ -742,7 +765,8 @@ class Lowering:
         self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
                                          relative_load and any(name in self.functions for name in
                                                                ('__cxa_call_unexpected',*EH_IMPLICIT_THROWS,*CXX_THROWING_NEW,
-                                                                *EH_MESSAGE_THROWS,*EH_STANDARD_METHODS)))
+                                                                *EH_MESSAGE_THROWS,*EH_STANDARD_METHODS,
+                                                                *GNU_STRING_LIBRARY)))
         self.relative_addresses = self.virtual_pointers and (
             relative_addresses or self.relative_runtime_vtables or relative_load or
             bool(re.search(r'\bi32 trunc \(i64 sub \(i64 ptrtoint \(',syntax)))
@@ -923,6 +947,10 @@ class Lowering:
         self.exception_message_runtime_used = False
         self.message_exception_payloads = set()
         self.empty_exception_message = None
+        self.gnu_cow_empty = None
+        self.gnu_cow_used = (GNU_COW_EMPTY in self.globals or any(
+            name in self.functions for name in GNU_STRING_LIBRARY if name!=GNU_STRING_CREATE) or any(
+            name in EH_STANDARD_METHODS and EH_STANDARD_METHODS[name][1]=='gnu_cow' for name in self.functions))
         self.exceptions_used = False
         self.terminators_used = set()
         self.ubsantrap_codes = set()
@@ -1813,6 +1841,22 @@ class Lowering:
         if len(self.global_initializing)>=64: raise ResourceLimit('global initializer graph exceeds depth 64')
         if name not in self.globals: raise LLVMError(f'unsupported global/function reference: {symbol_spelling(name)}')
         global_value = self.globals[name]
+        if name in (GNU_COW_EMPTY,'__libc_single_threaded') and global_value.is_declaration:
+            expected = ('[0 x i64]','[4 x i64]') if name==GNU_COW_EMPTY else ('i8',)
+            if (str(global_value.global_value_type) not in expected or global_value.linkage.name!='external' or
+                    str(global_value.type)!='ptr' or
+                    re.search(r'\b(?:thread_local|externally_initialized)\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('unsupported libstdc++ runtime data declaration')
+            if name==GNU_COW_EMPTY:
+                pointer = self.gnu_cow_empty_storage()
+            else:
+                pointer = self.allocate_bytes(1)
+                identity = self.c.known(pointer.object)
+                self.memory[identity] = [Scalar(self.c.const(1,8))]
+                self.readonly.add(identity)
+            self.global_pointers[name] = pointer
+            return pointer
         if name=='_ZSt7nothrow' and global_value.is_declaration:
             typ = global_value.global_value_type
             byte_tag = str(typ)=='i8' or (typ.is_struct and len(list(typ.elements))==1 and
@@ -2338,7 +2382,7 @@ class Lowering:
                     if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
-                if re.search(r'\b(?:volatile|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
+                if re.search(r'\b(?:musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
@@ -2825,7 +2869,7 @@ class Lowering:
         if width not in (8,16,32,64,128) or alignment is None or int(alignment[1])<width//8:
             raise LLVMError('atomics require natural alignment and i8/i16/i32/i64/i128 or pointer values')
         if inst.opcode=='atomicrmw':
-            operation = re.match(r'atomicrmw (\w+)',text)[1]
+            operation = re.match(r'atomicrmw (?:volatile )?(\w+)',text)[1]
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
 
     def atomic_instruction(self, inst, args, active):
@@ -2859,7 +2903,7 @@ class Lowering:
             # Choosing no spurious failures is a valid refinement of weak CAS.
             self.memory_access(pointer,typ,c.AND(active,equal),new,alignment)
             return old,Scalar(Value((equal,)))
-        operation = re.match(r'atomicrmw (\w+)',rhs_text(inst))[1]
+        operation = re.match(r'atomicrmw (?:volatile )?(\w+)',rhs_text(inst))[1]
         new = args[1]
         if operation!='xchg':
             a,b = old.value,new.value
@@ -5462,6 +5506,12 @@ class Lowering:
             self.check_library_signature(function,inst,'placement calls require the Itanium size_t64 ccc signature')
             self.check_builtin_control(inst,function,'C++ placement')
             self.cxx_placement_used = True
+        elif name in GNU_STRING_LIBRARY:
+            self.check_library_signature(function,inst,'libstdc++ string helpers require their size_t64 ccc signatures')
+            self.check_builtin_control(inst,function,'libstdc++ string helper')
+            self.exception_throw_types.add(self.exception_type_id(EH_LENGTH_ERROR))
+            self.exceptions_used = self.exception_message_runtime_used = True
+            self.heap_runtime_used = self.cxx_heap_used = True
         elif name=='__dynamic_cast':
             self.check_library_signature(function,inst,'Itanium dynamic_cast requires the standard ccc signature')
             self.check_builtin_control(inst,function,'Itanium dynamic_cast')
@@ -5558,8 +5608,9 @@ class Lowering:
         name = self.symbol_key(function)
         # A nonreturning ABI stub can occupy a slot for any ccc virtual method.
         virtual_slot = name in VIRTUAL_FAILURES and call_operands(inst)[-1].value_kind.name!='function'
+        signature = 'ccc void(ptr,i32,ptr,ptr)' if name==GLIBCXX_ASSERT_FAIL else 'ccc void(void)'
         self.check_library_signature(function,None if virtual_slot else inst,
-                                     f'{name} calls require the standard ccc void(void) signature')
+                                     f'{name} calls require the standard {signature} signature')
         self.check_builtin_control(inst,function,'termination library')
         self.terminators_used.add(name)
 
@@ -6129,7 +6180,6 @@ class Lowering:
         self.flag('trap.undefined_behavior',poison,active)
         allocate,array,sized,aligned,nothrow = CXX_HEAP[self.symbol_key(function)]
         if nothrow: self.cxx_nothrow_used = True
-        null = Pointer(c.const(0,32),c.const(0,64))
         alignment = args[-2 if nothrow else -1].value if aligned else None
         if allocate:
             size = args[0].value
@@ -6153,19 +6203,153 @@ class Lowering:
                     self.exception_throw_types.add(self.exception_types[EH_BAD_ALLOC])
                     self.throw_standard_exception(EH_BAD_ALLOC,failed)
             success = c.AND(active,c.AND(valid_align,c.NOT(too_large)))
-            result = null
-            if success!=0:
-                upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
-                capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
-                result = self.allocate_bytes(capacity,success)
-                identity = c.known(result.object)
-                self.heap_objects.add(identity)
-                self.object_sizes[identity] = size
-                self.cxx_allocations[identity] = array,size,alignment
-                result = self.mux(success,result,null)
+            result = self.allocate_cxx_storage(size,success,array=array,alignment=alignment)
             header = self.function_header(function)
             return self.call_argument(result,header[:callee_span(header)[0]],self.normal(active))
         return self.cxx_delete(args[0],active,array=array,size=args[1].value if sized else None,alignment=alignment)
+
+    def allocate_cxx_storage(self, size, active, *, array=False, alignment=None):
+        c = self.c
+        null = self.zero(self.typed_source('ptr'))
+        if active==0: return null
+        upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
+        capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+        result = self.allocate_bytes(capacity,active)
+        identity = c.known(result.object)
+        self.heap_objects.add(identity)
+        self.object_sizes[identity] = size
+        self.cxx_allocations[identity] = array,size,alignment
+        return self.mux(active,result,null)
+
+    def gnu_string_create(self, args, active):
+        c = self.c
+        _,capacity_slot,previous = args
+        i64 = self.typed_source('i64')
+        requested = self.memory_access(capacity_slot,i64,active,alignment=8)
+        poison = c.OR(requested.poison,previous.poison)
+        self.flag('trap.undefined_behavior',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        # The 64-bit char specialization caps size() at PTRDIFF_MAX - 1.
+        maximum = c.const((1<<63)-2,64)
+        invalid = c.lt(maximum,requested.value)
+        failed = c.AND(active,invalid)
+        if failed!=0:
+            self.throw_fixed_message(EH_LENGTH_ERROR,b'basic_string::_M_create\0',failed)
+        active = c.AND(active,c.NOT(invalid))
+        capacity = self.gnu_string_growth(requested.value,previous.value,maximum)
+        changed = c.NOT(c.eq(capacity,requested.value))
+        self.memory_access(capacity_slot,i64,c.AND(active,changed),Scalar(capacity),alignment=8)
+        return self.gnu_string_allocate(c.add(capacity,c.const(1,64)),active)
+
+    def gnu_string_growth(self, requested, previous, maximum):
+        c = self.c
+        doubled = c.add(previous,previous)
+        grow = c.AND(c.lt(previous,requested),c.lt(requested,doubled))
+        rounded = c.mux(c.lt(maximum,doubled),maximum,doubled)
+        return c.mux(grow,rounded,requested)
+
+    def gnu_string_allocate(self, size, active):
+        c = self.c
+        oversized = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+        self.flag('limit.heap_alloc_bytes',oversized,active)
+        self.halted = c.OR(self.halted,c.AND(active,oversized))
+        return self.allocate_cxx_storage(size,c.AND(active,c.NOT(oversized)))
+
+    def gnu_cow_empty_storage(self):
+        if self.gnu_cow_empty is None:
+            value = self.globals.get(GNU_COW_EMPTY)
+            if value is not None and not value.is_declaration:
+                self.gnu_cow_empty = self.global_pointer(GNU_COW_EMPTY)
+            else:
+                self.gnu_cow_empty = self.allocate_bytes(32)
+                self.readonly.add(self.c.known(self.gnu_cow_empty.object))
+        return self.gnu_cow_empty
+
+    def gnu_cow_allocate(self, requested, previous, active):
+        c = self.c
+        maximum = c.const(((1<<64)-2-GNU_COW_HEADER)//4,64)
+        invalid = c.lt(maximum,requested)
+        failed = c.AND(active,invalid)
+        if failed!=0:
+            self.throw_fixed_message(EH_LENGTH_ERROR,b'basic_string::_S_create\0',failed)
+        active = c.AND(active,c.NOT(invalid))
+        capacity = self.gnu_string_growth(requested,previous,maximum)
+        # The classic COW allocator rounds growing allocations including its
+        # representation and malloc headers to a page boundary.
+        page = c.const(4096,64)
+        adjusted = c.add(capacity,c.const(GNU_COW_HEADER+1+32,64))
+        round_page = c.AND(c.lt(page,adjusted),c.lt(previous,capacity))
+        tail = self.resize(Value(adjusted.bits[:12]),64)
+        rounded = c.add(capacity,c.add(page,tail,True))
+        rounded = c.mux(c.lt(maximum,rounded),maximum,rounded)
+        capacity = c.mux(round_page,rounded,capacity)
+        rep = self.gnu_string_allocate(c.add(capacity,c.const(GNU_COW_HEADER+1,64)),active)
+        self.memory_access(self.byte_search_pointer(rep,8),self.typed_source('i64'),self.normal(active),
+                           Scalar(capacity),alignment=8)
+        return rep
+
+    def gnu_cow_owners(self, data):
+        c = self.c
+        base = c.AND(c.NOT(data.poison),c.eq(data.offset,c.const(GNU_COW_HEADER,64)))
+        if base==0: return 0,0
+        empty = c.AND(base,c.eq(data.object,self.gnu_cow_empty.object)) if self.gnu_cow_empty is not None else 0
+        allocated = 0
+        for identity,(array,_,alignment) in self.cxx_allocations.items():
+            if array or alignment is not None: continue
+            hit = c.AND(c.eq(data.object,c.const(identity,32)),self.alive[identity])
+            allocated = c.OR(allocated,hit)
+        allocated = c.AND(base,c.AND(allocated,self.valid_span(data,c.const(1,64))))
+        return empty,allocated
+
+    def change_cow_references(self, data, active, *, release=False):
+        c = self.c
+        empty,allocated = self.gnu_cow_owners(data)
+        enabled = c.AND(active,allocated)
+        if enabled!=0:
+            i32 = self.typed_source('i32')
+            slot = self.byte_search_pointer(data,-8)
+            old = self.memory_access(slot,i32,enabled,alignment=4)
+            delta = c.const(-1 if release else 1,32)
+            self.memory_access(slot,i32,enabled,Scalar(c.add(old.value,delta),old.poison),alignment=4)
+            if release:
+                last = c.OR(old.value.bits[-1],c.NOT(c.nonzero(old.value)))
+                self.cxx_delete(self.byte_search_pointer(data,-GNU_COW_HEADER),c.AND(enabled,last))
+        return c.OR(empty,allocated)
+
+    def gnu_cow_string_call(self, name, args, active):
+        c = self.c
+        ptr = self.typed_source('ptr')
+        if name=='_ZNSs4_Rep9_S_createEmmRKSaIcE':
+            return self.gnu_cow_allocate(args[0].value,args[1].value,active)
+        if name=='_ZNSs4_Rep10_M_destroyERKSaIcE':
+            return self.cxx_delete(args[0],active)
+        string = args[0]
+        data = self.memory_access(string,ptr,active,alignment=8)
+        if name in ('_ZNSsD1Ev','_ZNSsD2Ev'):
+            valid = self.change_cow_references(data,active,release=True)
+            self.flag('trap.undefined_behavior',c.NOT(valid),active)
+            return ()
+        empty,allocated = self.gnu_cow_owners(data)
+        self.flag('trap.undefined_behavior',c.NOT(c.OR(empty,allocated)),active)
+        active = c.AND(active,allocated)
+        i32,i64 = self.typed_source('i32'),self.typed_source('i64')
+        refs = self.memory_access(self.byte_search_pointer(data,-8),i32,active,alignment=4)
+        clone = c.AND(active,c.AND(c.NOT(refs.value.bits[-1]),c.nonzero(refs.value)))
+        if clone!=0:
+            rep = self.byte_search_pointer(data,-GNU_COW_HEADER)
+            length = self.memory_access(rep,i64,clone,alignment=8)
+            previous = self.memory_access(self.byte_search_pointer(rep,8),i64,clone,alignment=8)
+            new_rep = self.gnu_cow_allocate(length.value,previous.value,clone)
+            new_data = self.byte_search_pointer(new_rep,GNU_COW_HEADER)
+            copied = self.normal(clone)
+            size = Scalar(c.add(length.value,c.const(1,64)),length.poison)
+            self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[new_data,data,size,Scalar(c.const(0,1))],copied)
+            self.memory_access(new_rep,i64,copied,length,alignment=8)
+            self.change_cow_references(data,copied,release=True)
+            self.memory_access(string,ptr,copied,new_data,alignment=8)
+            data = self.mux(clone,new_data,data)
+        self.memory_access(self.byte_search_pointer(data,-8),i32,self.normal(active),Scalar(c.const(-1,32)),alignment=4)
+        return ()
 
     def cxx_delete(self, pointer, active, *, array=False, size=None, alignment=None):
         c = self.c
@@ -6564,8 +6748,11 @@ class Lowering:
 
     def exception_empty_message(self):
         if self.empty_exception_message is None:
-            self.empty_exception_message = self.allocate_bytes(1)
-            self.readonly.add(self.c.known(self.empty_exception_message.object))
+            if self.gnu_cow_used:
+                self.empty_exception_message = self.byte_search_pointer(self.gnu_cow_empty_storage(),GNU_COW_HEADER)
+            else:
+                self.empty_exception_message = self.allocate_bytes(1)
+                self.readonly.add(self.c.known(self.empty_exception_message.object))
         return self.empty_exception_message
 
     def snapshot_exception_message(self, source, active):
@@ -6592,7 +6779,12 @@ class Lowering:
         self.flag('trap.invalid_memory',c.NOT(valid),c.AND(active,c.NOT(running)))
         self.halted = c.OR(self.halted,c.AND(active,c.NOT(valid)))
         active = c.AND(active,valid)
-        if active==0: return null,0
+        return self.store_exception_message(bytes_,length,active),active
+
+    def store_exception_message(self, bytes_, length, active):
+        c = self.c
+        null = self.zero(self.typed_source('ptr'))
+        if active==0: return null
         empty = c.eq(length,c.const(1,64)) if not self.apple_exception_rtti else 0
         stored = c.AND(active,c.NOT(empty))
         message = null
@@ -6605,7 +6797,62 @@ class Lowering:
             width = self.exception_reference_width
             self.exception_message_references[identity] = c.mux(stored,c.const(1,width),c.const(0,width))
         if empty!=0: message = self.mux(empty,self.exception_empty_message(),message)
-        return message,active
+        return message
+
+    def snapshot_counted_message(self, source, length, active):
+        c = self.c
+        self.heap_runtime_used = True
+        limit = self.limits.max_heap_alloc_bytes-1
+        too_large = c.lt(c.const(limit,64),length.value)
+        self.flag('trap.undefined_behavior',length.poison,active)
+        self.flag('limit.heap_alloc_bytes',c.AND(too_large,c.NOT(length.poison)),active)
+        readable = c.AND(active,c.NOT(c.OR(length.poison,too_large)))
+        valid = c.AND(c.NOT(source.poison),self.valid_span(source,length.value))
+        self.flag('trap.invalid_memory',c.NOT(valid),readable)
+        success = c.AND(readable,valid)
+        self.halted = c.OR(self.halted,c.AND(active,c.NOT(success)))
+        if success==0: return self.zero(self.typed_source('ptr')),0
+        upper = sum((bit!=0)<<i for i,bit in enumerate(length.value.bits))
+        capacity = min(limit,upper,self.byte_search_capacity(source))
+        bytes_ = []
+        for index in range(capacity):
+            present = c.AND(success,c.lt(c.const(index,64),length.value))
+            value = self.read_search_byte(self.byte_search_pointer(source,index),present)
+            bytes_.append(Scalar(c.mux(present,value,c.const(0,8))))
+        bytes_.append(Scalar(c.const(0,8)))
+        size = c.add(length.value,c.const(1,64))
+        return self.store_exception_message(bytes_,size,success),success
+
+    def snapshot_string_message(self, string, layout, active):
+        c = self.c
+        ptr,i64 = self.typed_source('ptr'),self.typed_source('i64')
+        if layout in ('gnu_string','gnu_cow'):
+            data = self.memory_access(string,ptr,active,alignment=8)
+            length_slot = (self.byte_search_pointer(string,8) if layout=='gnu_string' else
+                           self.byte_search_pointer(data,-GNU_COW_HEADER))
+            length = self.memory_access(length_slot,i64,active,alignment=8)
+            if layout=='gnu_cow':
+                empty,allocated = self.gnu_cow_owners(data)
+                refs = self.memory_access(self.byte_search_pointer(data,-8),self.typed_source('i32'),
+                                          c.AND(active,allocated),alignment=4)
+                share = c.OR(empty,c.AND(allocated,c.NOT(refs.value.bits[-1])))
+                retained = c.AND(active,share)
+                self.change_cow_references(data,retained)
+                message,copied = self.snapshot_counted_message(data,length,c.AND(active,c.NOT(share)))
+                return self.mux(share,data,message),c.OR(retained,copied)
+            return self.snapshot_counted_message(data,length,active)
+        # libc++'s exception constructors initialize their message from c_str().
+        # In the alternate layout the short buffer begins at byte zero and
+        # the long tag is in the highest bit of the last byte.
+        alternate = layout=='libcpp_alternate' or self.va_list_abi=='darwin_arm64'
+        tag_slot = self.byte_search_pointer(string,23 if alternate else 0)
+        tag = self.memory_access(tag_slot,self.typed_source('i8'),active)
+        is_long = tag.value.bits[7 if alternate else 0]
+        long_slot = self.byte_search_pointer(string,0 if alternate else 16)
+        long_data = self.memory_access(long_slot,ptr,c.AND(active,is_long),alignment=8)
+        short_data = self.byte_search_pointer(string,0 if alternate else 1)
+        data = self.add_poison(self.mux(is_long,long_data,short_data),tag.poison)
+        return self.snapshot_exception_message(data,active)
 
     def change_exception_message_references(self, message, active, *, release=False):
         if active==0: return
@@ -6613,7 +6860,9 @@ class Lowering:
         base = c.AND(c.NOT(message.poison),c.NOT(c.nonzero(message.offset)))
         valid = 0
         if self.empty_exception_message is not None:
-            valid = c.AND(base,c.eq(message.object,self.empty_exception_message.object))
+            valid = c.AND(c.NOT(message.poison),self.pointer_equal(message,self.empty_exception_message))
+        if self.gnu_cow_used:
+            valid = c.OR(valid,self.change_cow_references(message,active,release=release))
         for identity,old in self.exception_message_references.items():
             hit = c.AND(base,c.eq(message.object,c.const(identity,32)))
             hit = c.AND(hit,self.alive[identity])
@@ -6648,8 +6897,11 @@ class Lowering:
         if active==0: return self.zero(storage) if returns_pointer else ()
         if has_message:
             slot = self.exception_message_slot(pointer)
-            if action=='message':
-                message,active = self.snapshot_exception_message(args[1],active)
+            if action in EH_STRING_SOURCES.values() or action=='message':
+                if action=='message':
+                    message,active = self.snapshot_exception_message(args[1],active)
+                else:
+                    message,active = self.snapshot_string_message(args[1],action,active)
                 self.memory_access(slot,storage,active,message,alignment=8)
             elif action in ('copy_construct','move_construct','copy_assign','move_assign'):
                 source = self.exception_message_slot(args[1])
@@ -6668,7 +6920,7 @@ class Lowering:
             else:
                 message = self.memory_access(slot,storage,active,alignment=8)
                 self.change_exception_message_references(message,active,release=True)
-        if action in ('construct','message','copy_construct','move_construct') and active!=0:
+        if action in ('construct','message','copy_construct','move_construct',*EH_STRING_SOURCES.values()) and active!=0:
             table = self.standard_exception_address_point(name)
             self.memory_access(pointer,storage,active,table,alignment=8)
         elif action=='destroy' and not self.apple_exception_rtti and name!=EH_STD_EXCEPTION:
@@ -6751,8 +7003,16 @@ class Lowering:
             self.unwinding = self.c.OR(self.unwinding,active)
 
     def throw_message_exception(self, name, source, active):
-        c = self.c
         message,active = self.snapshot_exception_message(source,active)
+        self.raise_message_exception(name,message,active)
+
+    def throw_fixed_message(self, name, text, active):
+        bytes_ = [Scalar(self.c.const(value,8)) for value in text]
+        message = self.store_exception_message(bytes_,self.c.const(len(bytes_),64),active)
+        self.raise_message_exception(name,message,active)
+
+    def raise_message_exception(self, name, message, active):
+        c = self.c
         if active==0: return
         if not self.exception_continuations:
             self.unwinding = c.OR(self.unwinding,active)
@@ -7769,6 +8029,17 @@ class Lowering:
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in CXX_HEAP: return self.cxx_heap(function,args,active)
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
+            if name in GNU_STRING_LIBRARY:
+                args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
+                        for value,parameter in zip(args,function.arguments)]
+                if name==GNU_STRING_CREATE:
+                    result = self.gnu_string_create(args,active)
+                else:
+                    poison = self.any_poison(tuple(args))
+                    self.flag('trap.undefined_behavior',poison,active)
+                    result = self.gnu_cow_string_call(name,args,self.c.AND(active,self.c.NOT(poison)))
+                header = self.function_header(function)
+                return self.call_argument(result,header[:callee_span(header)[0]],self.normal(active))
             if name=='__dynamic_cast': return self.cxx_dynamic_cast(function,args,active)
             if name=='_ZSt9terminatev': return self.terminate_exception(active)
             if name in EH_STANDARD_METHODS:

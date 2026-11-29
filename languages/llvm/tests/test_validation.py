@@ -38,10 +38,19 @@ def test_keyword_string_constants_are_data(tmp_path,word):
         assert machine.invoke()==tuple(word.encode('ascii'))
 
 
-def test_real_volatile_access_is_still_rejected():
-    source='@g=global i8 7\ndefine i8 @f(){%v=load volatile i8,ptr @g\nret i8 %v}'
-    with pytest.raises(LLVMError,match='unsupported instruction modifier'):
-        compile_ir(source)
+@pytest.mark.parametrize('optimize',[False,True])
+def test_volatile_loads_and_stores_execute_in_order(optimize,tmp_path):
+    source='''@g=global i8 7
+define {i8,i8} @f(i8 %value) {
+    %before=load volatile i8,ptr @g
+    store volatile i8 %value,ptr @g
+    %after=load volatile i8,ptr @g
+    %r0=insertvalue {i8,i8} poison,i8 %before,0
+    %r=insertvalue {i8,i8} %r0,i8 %after,1
+    ret {i8,i8} %r
+}'''
+    with font(tmp_path,source,optimize=optimize) as machine:
+        assert machine.invoke(42)==(7,42)
 
 
 @pytest.mark.parametrize('optimize',[False,True])

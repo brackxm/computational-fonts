@@ -242,11 +242,21 @@ def test_under_aligned_atomic_types_are_rejected_before_optimization(op,optimize
 
 
 @pytest.mark.parametrize('op',['load','store','rmw','cas'])
-def test_volatile_atomic_accesses_remain_rejected(op):
+@pytest.mark.parametrize('optimize',[False,True])
+def test_volatile_atomic_accesses_preserve_bounds_and_predication(op,optimize,tmp_path):
     source=memory_source(op)
     for original in ['load atomic','store atomic','atomicrmw','cmpxchg']:
         source=source.replace(original,original+' volatile')
-    with pytest.raises(LLVMError,match='unsupported instruction modifier'): compile_ir(source,function='compute')
+    with font(tmp_path,bitcode(source),function='compute',optimize=optimize) as machine:
+        assert machine.invoke(1,4)==7
+        assert machine.invoke(0,8)==9
+        with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke(1,8)
+
+
+def test_volatile_atomic_rmw_returns_previous_and_stores_new_value(tmp_path):
+    source=rmw_source('add').replace('atomicrmw add','atomicrmw volatile add')
+    with font(tmp_path,bitcode(source),optimize=True) as machine:
+        assert machine.invoke(7,5)==(7,12)
 
 
 def test_atomic_pointer_compare_cannot_inspect_stack_tokens(tmp_path):
