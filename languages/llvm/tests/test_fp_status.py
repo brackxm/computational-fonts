@@ -186,7 +186,7 @@ def test_c_floating_environment_calls_check_the_libc_abi(target, attributes):
       ret i32 %status
     }}
     {attributes}'''
-    with pytest.raises(LLVMError,match='supported RISC-V glibc ABI'):
+    with pytest.raises(LLVMError,match='supported AArch64 or RISC-V glibc ABI'):
         compile_ir(source)
 
 
@@ -244,6 +244,181 @@ def test_riscv_c_environment_restore_controls_dynamic_rounding():
             assert not flags
         else:
             assert flags == {'trap.unsupported_rounding_mode'}
+
+
+@pytest.mark.parametrize('arch', ['aarch64','aarch64_be'])
+@pytest.mark.parametrize('as_bitcode', [False,True])
+@pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
+def test_clang_aarch64_environment_layout_and_restore(arch, as_bitcode, pointer_model, tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    # Use the glibc AArch64 layout without requiring a cross sysroot.
+    source = '''
+    #pragma STDC FENV_ACCESS ON
+    typedef struct { unsigned int control, status; } fenv_t;
+    typedef unsigned int femode_t;
+    extern int fegetenv(fenv_t *);
+    extern int fesetenv(const fenv_t *);
+    extern int feholdexcept(fenv_t *);
+    extern int feupdateenv(const fenv_t *);
+    extern int fegetmode(femode_t *);
+    extern int fesetmode(const femode_t *);
+    extern int fetestexcept(int);
+    extern int fesetexcept(int);
+    unsigned long compute(unsigned int control, unsigned int status, _Bool use_default) {
+        fenv_t input, saved, held, merged;
+        input.control = control;
+        input.status = status;
+        femode_t mode;
+        int failed = fesetenv(&input);
+        failed |= fegetenv(&saved);
+        failed |= fegetmode(&mode);
+        failed |= feholdexcept(&held);
+        failed |= (saved.control != mode) | (saved.control != held.control) |
+            (saved.status != held.status) | fetestexcept(31);
+        failed |= fesetexcept(4);
+        failed |= fesetmode(use_default ? (const femode_t *) -1L : &mode);
+        failed |= fetestexcept(31) != 4;
+        failed |= feupdateenv(use_default ? (const fenv_t *) -1L : &saved);
+        failed |= fegetenv(&merged);
+        return failed ? -1 : ((unsigned long) merged.status << 32) | merged.control;
+    }'''
+    result = subprocess.run([
+        clang,f'--target={arch}-unknown-linux-gnu','-O1' if as_bitcode else '-O0',
+        '-ffp-model=strict','-x','c','-','-emit-llvm','-c' if as_bitcode else '-S','-o','-',
+    ],input=source.encode(),capture_output=True)
+    assert result.returncode==0, result.stderr.decode()
+    with font(tmp_path,result.stdout,optimize=True,pointer_model=pointer_model) as machine:
+        for mode in range(4):
+            control = 0x230000 | (mode<<22)
+            status = 0xa8000089 | mode
+            expected = ((status|4)<<32) | control
+            assert machine.invoke(control|0x80000000,status|0x100,0)==expected
+            default = (((status&0x08000080)|4)<<32) | (control&0x70000)
+            assert machine.invoke(control,status,1)==default
+
+
+@pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
+def test_aarch64_default_and_nomask_environment_results(pointer_model):
+    source = '''target triple = "aarch64-unknown-linux-gnu"
+    @original = constant {i32,i32} {i32 2490368, i32 -1476394855}, align 4
+    declare i32 @fegetenv(ptr)
+    declare i32 @fesetenv(ptr)
+    declare i32 @feupdateenv(ptr)
+    declare void @llvm.reset.fpenv()
+    declare void @llvm.reset.fpmode()
+    define {i32,i32,i32} @compute(i3 %action) {
+      %snapshot = alloca {i32,i32}, align 4
+      call i32 @fesetenv(ptr @original)
+      switch i3 %action, label %reset_mode [
+        i3 0, label %default
+        i3 1, label %nomask
+        i3 2, label %update
+        i3 3, label %reset_env
+      ]
+    default:
+      %a = call i32 @fesetenv(ptr inttoptr (i64 -1 to ptr))
+      br label %read
+    nomask:
+      %b = call i32 @fesetenv(ptr inttoptr (i64 -2 to ptr))
+      br label %read
+    update:
+      %c = call i32 @feupdateenv(ptr inttoptr (i64 -2 to ptr))
+      br label %read
+    reset_env:
+      call void @llvm.reset.fpenv()
+      br label %read
+    reset_mode:
+      call void @llvm.reset.fpmode()
+      br label %read
+    read:
+      %rc = phi i32 [%a,%default], [%b,%nomask], [%c,%update], [0,%reset_env], [0,%reset_mode]
+      call i32 @fegetenv(ptr %snapshot)
+      %env = load {i32,i32}, ptr %snapshot, align 4
+      %control = extractvalue {i32,i32} %env, 0
+      %status = extractvalue {i32,i32} %env, 1
+      %r0 = insertvalue {i32,i32,i32} poison,i32 %rc,0
+      %r1 = insertvalue {i32,i32,i32} %r0,i32 %control,1
+      %r = insertvalue {i32,i32,i32} %r1,i32 %status,2
+      ret {i32,i32,i32} %r
+    }'''
+    program = compile_ir(bitcode(source),optimize=True,pointer_model=pointer_model)
+    control, status = 0x60000,0x08000080
+    assert evaluate(program,(0,)) == ((0,control,status),set())
+    assert evaluate(program,(1,)) == ((0x1f00,control,status),set())
+    assert evaluate(program,(2,)) == ((1,control,status|25),set())
+    assert evaluate(program,(3,)) == ((0,control,status),set())
+    assert evaluate(program,(4,)) == ((0,control,0xa8000099),set())
+
+
+def test_aarch64_restore_checks_control_bits_and_update_can_reraise_old_flags():
+    source = '''target triple = "aarch64-unknown-linux-gnu"
+    @initial = constant {i32,i32} {i32 4194304,i32 8}, align 4
+    declare i32 @fegetenv(ptr)
+    declare i32 @fesetenv(ptr)
+    declare i32 @feupdateenv(ptr)
+    define {i32,i32} @compute(i32 %control) {
+      %new = alloca {i32,i32}, align 4
+      %snapshot = alloca {i32,i32}, align 4
+      %value = insertvalue {i32,i32} zeroinitializer,i32 %control,0
+      store {i32,i32} %value,ptr %new,align 4
+      call i32 @fesetenv(ptr @initial)
+      call i32 @feupdateenv(ptr %new)
+      call i32 @fegetenv(ptr %snapshot)
+      %result = load {i32,i32},ptr %snapshot,align 4
+      ret {i32,i32} %result
+    }'''
+    program = compile_ir(source,optimize=True)
+    assert evaluate(program,(0x800,)) == ((0,0x18),set())
+    assert evaluate(program,(0x100,)) == ((0,8),set())
+    for bit in (0,1,2,13,19,24,25,26):
+        assert evaluate(program,(1<<bit,)) == ((0x400000,8),{'trap.unsupported_fp_control'})
+
+
+def test_aarch64_mode_reads_cannot_serialize_ties_away():
+    source = '''target triple = "aarch64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare i32 @fegetmode(ptr)
+    define i32 @compute(i1 %read) {
+      %mode = alloca i32, align 4
+      store i32 42,ptr %mode,align 4
+      call void @llvm.set.rounding(i32 4)
+      br i1 %read, label %attempt, label %exit
+    attempt:
+      call i32 @fegetmode(ptr %mode)
+      br label %exit
+    exit:
+      %saved = load i32,ptr %mode,align 4
+      ret i32 %saved
+    }'''
+    program = compile_ir(source)
+    assert evaluate(program,(0,)) == ((42,),set())
+    assert evaluate(program,(1,)) == ((42,),{'trap.unsupported_rounding_mode'})
+
+
+def test_aarch64_mode_restore_drives_dynamic_rounding_and_status():
+    source = '''target triple = "aarch64-unknown-linux-gnu"
+    declare i32 @fesetmode(ptr)
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.rint.f16(half,metadata,metadata)
+    define {i16,i32} @compute(i32 %fpcr, i1 %negative) strictfp {
+      %mode = alloca i32,align 4
+      store i32 %fpcr,ptr %mode,align 4
+      call i32 @fesetmode(ptr %mode)
+      %halfway = select i1 %negative, half 0xHB800, half 0xH3800
+      %rounded = call half @llvm.experimental.constrained.rint.f16(half %halfway,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %bits = bitcast half %rounded to i16
+      %flags = call i32 @fetestexcept(i32 31)
+      %r0 = insertvalue {i16,i32} poison,i16 %bits,0
+      %r = insertvalue {i16,i32} %r0,i32 %flags,1
+      ret {i16,i32} %r
+    }'''
+    program = compile_ir(bitcode(source),optimize=True)
+    for mode in range(4):
+        assert evaluate(program,(mode<<22,0)) == ((0x3c00 if mode==1 else 0,16),set())
+        assert evaluate(program,(mode<<22,1)) == ((0xbc00 if mode==2 else 0x8000,16),set())
 
 
 @pytest.mark.parametrize('operation', ['fcmp', 'fcmps'])

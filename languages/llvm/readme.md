@@ -981,6 +981,27 @@ pointer models and require no memory read.
 [glibc RISC-V environment operations](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/rvf/fenv_private.h)
 [glibc RISC-V mode restore](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/rvf/fesetmode.c)
 
+Little- and big-endian GNU AArch64 support the same C calls with separate
+FPCR and FPSR registers. A `fenv_t` snapshot has two consecutive four-byte
+words, with FPCR first.
+A `femode_t` snapshot contains FPCR alone. Mode restores affect rounding
+and retain all FPSR fields. Environment restores also restore the saved
+FPSR status. The model preserves the saved AArch32 context bits, cumulative
+saturation bit and input-denormal status bit. Default restores retain
+the context fields that glibc preserves, and `feupdateenv` retains the
+current IEEE exception flags.
+
+The AArch64 profile models implementations with unimplemented exception enables.
+`fesetenv(FE_NOMASK_ENV)` returns `0x1f00` and
+`feupdateenv(FE_NOMASK_ENV)` returns `1` after installing the corresponding
+default fields. Both pointer models support the `FE_DFL_ENV`, `FE_DFL_MODE`
+and `FE_NOMASK_ENV` sentinel constants. Restore requests for other active
+FPCR controls, including flush-to-zero and default NaN, report
+`unsupported_fp_control`. Ties-away has no FPCR encoding, so a C snapshot
+read in that LLVM rounding mode reports `unsupported_rounding_mode`.
+[glibc AArch64 environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/bits/fenv.h)
+[glibc AArch64 restore and update](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/fpu/feupdateenv.c)
+
 Constrained arithmetic, precision and integer/float casts, comparisons,
 extrema, exponent scaling, integer powers, and integral rounders update these flags
 for `fpexcept.strict` and `fpexcept.maytrap`. Quiet comparisons, extrema, and

@@ -339,6 +339,15 @@ FP_ROUNDING_INTRINSICS = {
 }
 FP_ENVIRONMENT_INTRINSIC = re.compile(r'llvm\.(get|set)\.fp(env|mode)\.i([1-9][0-9]*)')
 RISCV_FP_STATUS_POSITIONS = (4,3,2,1,0)
+# FPCR AArch32 context and FPSR state outside the five C exception flags.
+AARCH64_FPCR_CONTEXT = (3<<20) | (7<<16)
+AARCH64_FPSR_CONTEXT = (0x1f<<27) | (1<<7)
+AARCH64_FPCR_DEFAULT_PRESERVE = AARCH64_FPCR_CONTEXT & 0xfe0fe0f8
+AARCH64_FPSR_DEFAULT_PRESERVE = AARCH64_FPSR_CONTEXT & 0x0fffffe0
+AARCH64_FPCR_EXCEPTION_ENABLES = 0x1f00
+# Alternate half precision, default NaN, flush controls and optional alternate
+# handling, merging and extended BF16 controls affect execution.
+AARCH64_FPCR_UNSUPPORTED = (7<<24) | (1<<19) | (1<<13) | 7
 C_ROUNDING_LIBRARY = {'fegetround':('i32',()), 'fesetround':('i32',('i32',))}
 # C FE_* values in LLVM mode order, followed by the failure return and the
 # getter's representation of ties-away. None means return the rejected input.
@@ -1686,15 +1695,21 @@ class Lowering:
         self.fp_tininess_before_rounding = target.Arch.startswith(('aarch64','arm','thumb'))
         self.fp_fma_invalid_with_quiet_nan = (self.fp_tininess_before_rounding or
                                               target.Arch.startswith(('riscv','loongarch')))
-        self.c_rounding_abi = (LINUX_C_ROUNDING_ABIS.get((target.Arch,target.Env))
+        fenv_arch = 'aarch64' if target.Arch=='aarch64_be' else target.Arch
+        self.c_rounding_abi = (LINUX_C_ROUNDING_ABIS.get((fenv_arch,target.Env))
                                if target.OS=='linux' else None)
         if target.Arch in ('riscv64','loongarch64') and target_abi not in (None,'lp64f','lp64d'):
             self.c_rounding_abi = None
         if target.Arch=='riscv32' and target_abi not in (None,'ilp32f','ilp32d'):
             self.c_rounding_abi = None
-        self.c_fp_status_abi = (GLIBC_FP_STATUS_ABIS.get(target.Arch)
+        self.c_fp_status_abi = (GLIBC_FP_STATUS_ABIS.get(fenv_arch)
                                 if target.Env=='gnu' and self.c_rounding_abi is not None else None)
-        self.c_riscv_fenv = self.riscv_fcsr_width is not None and self.c_fp_status_abi is not None
+        self.c_fenv_abi = None
+        if self.c_fp_status_abi is not None:
+            if self.riscv_fcsr_width is not None: self.c_fenv_abi = 'riscv'
+            elif fenv_arch=='aarch64': self.c_fenv_abi = 'aarch64'
+        self.aarch64_fpcr_context = self.c.const(0,32)
+        self.aarch64_fpsr_context = self.c.const(0,32)
         self.c_fenv_calls = set()
         self.float_exception_ops = set()
         self.fp_status = self.c.const(0,FP_STATUS_WIDTH)
@@ -2128,11 +2143,13 @@ class Lowering:
         cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
             if cast[1]!='trunc' and not self.virtual_pointers:
-                if self.c_riscv_fenv and cast[1]=='inttoptr' and str(typ)=='ptr':
+                if self.c_fenv_abi and cast[1]=='inttoptr' and str(typ)=='ptr':
                     literal = re.fullmatch(r'i([1-9][0-9]*) (-?\d+)',cast[2].strip())
-                    mask = (1<<self.pointer_width)-1
-                    if literal and self.pointer_width<=int(literal[1])<=128 and (int(literal[2]) & mask)==mask:
-                        return self.riscv_default_fenv_pointer()
+                    if literal and self.pointer_width<=int(literal[1])<=128:
+                        mask = (1<<self.pointer_width)-1
+                        value = int(literal[2]) & mask
+                        if value==mask or self.c_fenv_abi=='aarch64' and value==mask-1:
+                            return self.fenv_sentinel_pointer(value)
                 raise LLVMError("constant pointer casts require pointer_model='virtual'")
             value = self.typed_constant(cast[2],alias_path)
             if cast[1]=='trunc':
@@ -5697,8 +5714,14 @@ class Lowering:
             return Scalar(self.resize(state,32))
         if not args:
             self.rounding_state = c.mux(active,c.const(1,3),self.rounding_state)
+            if self.c_fenv_abi=='aarch64':
+                control = c.bitwise('and',self.aarch64_fpcr_context,c.const(AARCH64_FPCR_DEFAULT_PRESERVE,32))
+                self.aarch64_fpcr_context = c.mux(active,control,self.aarch64_fpcr_context)
             if name=='llvm.reset.fpenv':
                 self.fp_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.fp_status)
+                if self.c_fenv_abi=='aarch64':
+                    status = c.bitwise('and',self.aarch64_fpsr_context,c.const(AARCH64_FPSR_DEFAULT_PRESERVE,32))
+                    self.aarch64_fpsr_context = c.mux(active,status,self.aarch64_fpsr_context)
             return ()
         mode, = args
         valid = c.lt(mode.value,c.const(len(IEEE_ROUNDING_MODES),32))
@@ -5730,9 +5753,56 @@ class Lowering:
             if status=='merge': flags = c.bitwise('or',flags,self.fp_status)
             self.fp_status = c.mux(write,flags,self.fp_status)
 
-    def riscv_default_fenv_pointer(self):
-        # FE_DFL_ENV and FE_DFL_MODE use the same non-dereferenceable token.
-        return Pointer(self.c.const(0,32),self.c.const((1<<self.pointer_width)-1,64))
+    def fenv_sentinel_pointer(self, value):
+        return Pointer(self.c.const(0,32),self.c.const(value & ((1<<self.pointer_width)-1),64))
+
+    def read_aarch64_fenv(self, modes_only):
+        c = self.c
+        # Arm uses RNE/RUP/RDN/RTZ for 0–3, one less than the LLVM code modulo four.
+        mode = c.add(self.resize(self.rounding_state,2),c.const(-1,2))
+        rounding = Value((0,)*22+mode.bits+(0,)*8)
+        control = Scalar(c.bitwise('or',self.aarch64_fpcr_context,rounding))
+        if modes_only: return control
+        flags = self.resize(self.fp_status,32)
+        return control,Scalar(c.bitwise('or',self.aarch64_fpsr_context,flags))
+
+    def write_aarch64_fenv(self, saved, active, *, status, sentinel, nomask):
+        c = self.c
+        modes_only = status=='keep'
+        control = saved if modes_only else saved[0]
+        default_control = c.bitwise('and',self.aarch64_fpcr_context,c.const(AARCH64_FPCR_DEFAULT_PRESERVE,32))
+        control = self.mux(sentinel,Scalar(default_control),control)
+        if not modes_only:
+            default_status = c.bitwise('and',self.aarch64_fpsr_context,c.const(AARCH64_FPSR_DEFAULT_PRESERVE,32))
+            fpsr = self.mux(sentinel,Scalar(default_status),saved[1])
+        poison = control.poison if modes_only else c.OR(control.poison,fpsr.poison)
+        self.flag('trap.undefined_behavior',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        unsupported = c.nonzero(c.bitwise('and',control.value,c.const(AARCH64_FPCR_UNSUPPORTED,32)))
+        self.flag('trap.unsupported_fp_control',unsupported,active)
+        write = c.AND(active,c.NOT(unsupported))
+        mode = c.add(Value(control.value.bits[22:24]),c.const(1,2))
+        self.rounding_state = c.mux(write,self.resize(mode,3),self.rounding_state)
+        context = c.bitwise('and',control.value,c.const(AARCH64_FPCR_CONTEXT,32))
+        self.aarch64_fpcr_context = c.mux(write,context,self.aarch64_fpcr_context)
+        if modes_only: return c.const(0,32)
+
+        flags = self.resize(fpsr.value,FP_STATUS_WIDTH)
+        if status=='merge':
+            # For an ordinary snapshot glibc can re-raise the old flags based
+            # on the requested enables, even when the hardware ignores them.
+            enables = Value(control.value.bits[8:13])
+            reraise = c.nonzero(c.bitwise('and',enables,self.fp_status))
+            extra_inexact = c.AND(reraise,c.OR(self.fp_status.bits[FP_OVERFLOW],self.fp_status.bits[FP_UNDERFLOW]))
+            flags = c.bitwise('or',flags,self.fp_status)
+            flags = Value(flags.bits[:FP_INEXACT]+(c.OR(flags.bits[FP_INEXACT],extra_inexact),))
+        self.fp_status = c.mux(write,flags,self.fp_status)
+        context = c.bitwise('and',fpsr.value,c.const(AARCH64_FPSR_CONTEXT,32))
+        self.aarch64_fpsr_context = c.mux(write,context,self.aarch64_fpsr_context)
+        # The modeled hardware reads trap enables as zero. glibc reports the
+        # failed enable after installing the sentinel's other state fields.
+        failure = 1 if status=='merge' else AARCH64_FPCR_EXCEPTION_ENABLES
+        return c.mux(c.AND(write,nomask),c.const(failure,32),c.const(0,32))
 
     def c_fp_environment_library(self, function, args, active):
         c = self.c
@@ -5742,22 +5812,39 @@ class Lowering:
         self.flag('trap.undefined_behavior',pointer.poison,active)
         active = c.AND(active,c.NOT(pointer.poison))
         name = self.symbol_key(function)
-        typ = self.typed_source('i32')
+        aarch64 = self.c_fenv_abi=='aarch64'
+        modes_only = name in ('fegetmode','fesetmode')
+        typ = self.typed_source('{ i32, i32 }' if aarch64 and not modes_only else 'i32')
+        result = c.const(0,32)
         if name in ('fegetenv','fegetmode','feholdexcept'):
             hold = name=='feholdexcept'
-            saved = self.read_riscv_fcsr(32)
+            if aarch64:
+                # The target-independent LLVM rounding API can represent a
+                # ties-away mode that has no FPCR encoding.
+                unencodable = self.rounding_state.bits[2]
+                self.flag('trap.unsupported_rounding_mode',unencodable,active)
+                active = c.AND(active,c.NOT(unencodable))
+                saved = self.read_aarch64_fenv(modes_only)
+            else:
+                saved = self.read_riscv_fcsr(32)
             written = self.memory_access(pointer,typ,active,saved,alignment=4,report_write=hold)
             if hold: self.fp_status = c.mux(written,c.const(0,FP_STATUS_WIDTH),self.fp_status)
         else:
-            default = self.pointer_equal(pointer,self.riscv_default_fenv_pointer())
-            read = c.AND(active,c.NOT(default))
+            default = self.pointer_equal(pointer,self.fenv_sentinel_pointer(-1))
+            nomask = self.pointer_equal(pointer,self.fenv_sentinel_pointer(-2)) if aarch64 and not modes_only else 0
+            sentinel = c.OR(default,nomask)
+            read = c.AND(active,c.NOT(sentinel))
             saved,readable = self.memory_access(pointer,typ,read,alignment=4,probe_load=True)
             self.flag('trap.invalid_memory',c.NOT(readable),read)
-            value = self.mux(default,Scalar(c.const(0,32)),saved)
+            write = c.AND(active,c.OR(sentinel,readable))
             status = {'fesetenv':'replace','fesetmode':'keep','feupdateenv':'merge'}[name]
-            self.write_riscv_fcsr(value,c.AND(active,c.OR(default,readable)),status=status)
+            if aarch64:
+                result = self.write_aarch64_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask)
+            else:
+                value = self.mux(default,Scalar(c.const(0,32)),saved)
+                self.write_riscv_fcsr(value,write,status=status)
         header = self.function_header(function)
-        return self.call_argument(Scalar(c.const(0,32)),header[:callee_span(header)[0]],active)
+        return self.call_argument(Scalar(result),header[:callee_span(header)[0]],active)
 
     def c_rounding_library(self, function, args, active):
         c = self.c
@@ -8443,9 +8530,9 @@ class Lowering:
         elif name in C_FP_ENVIRONMENT_LIBRARY:
             self.check_library_signature(function,inst,'C floating-point environment calls require their standard ccc signatures')
             self.check_builtin_control(inst,function,'C floating-point environment')
-            if not self.c_riscv_fenv:
-                raise LLVMError('C floating-point environment calls require a supported RISC-V glibc ABI')
-            self.riscv_fcsr_written |= name in ('fesetenv','fesetmode','feupdateenv')
+            if self.c_fenv_abi is None:
+                raise LLVMError('C floating-point environment calls require a supported AArch64 or RISC-V glibc ABI')
+            self.riscv_fcsr_written |= self.c_fenv_abi=='riscv' and name in ('fesetenv','fesetmode','feupdateenv')
             self.floating_bits_used = True
             self.c_fenv_calls.add(name)
         elif name=='_ZSt11_Hash_bytesPKvmm':
