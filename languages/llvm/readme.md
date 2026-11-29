@@ -1038,6 +1038,26 @@ little-endian targets and the high word on big-endian targets.
 Register writes use the masked-trap profile described above.
 [LLVM AArch64 environment lowering](https://lists.llvm.org/pipermail/llvm-commits/Week-of-Mon-20240108/1273913.html)
 
+The x86 `llvm.x86.sse.ldmxcsr` and `llvm.x86.sse.stmxcsr` intrinsics transfer
+four bytes between memory and MXCSR. Its rounding field controls constrained
+SSE arithmetic. `llvm.get.rounding` and the supported C `fegetround` calls
+read x87 rounding. `llvm.set.rounding` and `fesetround` set both units.
+The masked SSE profile retains the five IEEE flags and the denormal operand
+flag. Exception-observable binary32 and binary64 add, subtract, multiply,
+divide, square root, and conversions between those formats can set the latter
+flag. Trap enables, DAZ, FTZ, and reserved MXCSR bits report
+`unsupported_fp_control` on a load.
+[Intel MXCSR layout and exception behavior](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
+
+On GNU x86-64, glibc `fegetmode` and `fesetmode` use the same state as LLVM's
+`i64` mode intrinsics. The x87 control word occupies bytes 0–1 and MXCSR
+occupies bytes 4–7. The C getter leaves bytes 2–3 untouched. A mode restore,
+including `FE_DFL_MODE`, preserves exception flags in both units. C exception
+queries combine the x87 and SSE flags, so reloading MXCSR preserves exceptions
+raised in x87 by glibc.
+[glibc x86-64 mode save](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fegetmode.c.html)
+[glibc x86-64 mode restore](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fesetmode.c.html)
+
 Hard-float LoongArch32 and LoongArch64 support
 `llvm.loongarch.movfcsr2gr` and `llvm.loongarch.movgr2fcsr` with constant
 register numbers 0 through 3. FCSR0 contains the whole register. FCSR1 is the

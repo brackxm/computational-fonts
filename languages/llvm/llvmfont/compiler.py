@@ -337,6 +337,13 @@ FP_ROUNDING_INTRINSICS = {
     'llvm.get.rounding':('i32',()), 'llvm.set.rounding':('void',('i32',)),
     'llvm.reset.fpenv':('void',()), 'llvm.reset.fpmode':('void',()),
 }
+X86_MXCSR_INTRINSICS = frozenset(('llvm.x86.sse.ldmxcsr','llvm.x86.sse.stmxcsr'))
+X86_MXCSR_MASKED = 0x1f80
+X86_MXCSR_MODELED_STATUS_ROUNDING = 0x603f
+X86_FP_STATUS_POSITIONS = (0,2,3,4,5)
+X86_X87_DEFAULT_CONTROL = 0x037f
+X86_X87_CONTROL_CONTEXT = 0x1300
+X86_FP_MODE_LIBRARY = frozenset(('fegetmode','fesetmode'))
 LOONGARCH_FCSR_INTRINSICS = {
     'llvm.loongarch.movfcsr2gr':('i32',('i32',)),
     'llvm.loongarch.movgr2fcsr':('void',('i32','i32')),
@@ -399,7 +406,7 @@ C_FP_ENVIRONMENT_LIBRARY = {name:('i32',('ptr',)) for name in
 # Bit positions in invalid, divide-by-zero, overflow, underflow, and inexact
 # order, the width of fexcept_t, and whether feraiseexcept raises extra inexact.
 GLIBC_FP_STATUS_ABIS = {
-    'x86_64':((0,2,3,4,5),16,False),
+    'x86_64':(X86_FP_STATUS_POSITIONS,16,False),
     'aarch64':((0,1,2,3,4),32,True),
     'arm':((0,1,2,3,4),32,True),
     'riscv32':(RISCV_FP_STATUS_POSITIONS,32,False),
@@ -522,6 +529,7 @@ def intrinsic_kind(name):
     if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
     if (name in FP_ROUNDING_INTRINSICS or name in LOONGARCH_FCSR_INTRINSICS or
             name in ARM_FP_REGISTER_INTRINSICS or name in AARCH64_FP_SYSREG_INTRINSICS or
+            name in X86_MXCSR_INTRINSICS or
             FP_ENVIRONMENT_INTRINSIC.fullmatch(name)):
         return 'fp_rounding_state'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
@@ -1723,6 +1731,12 @@ class Lowering:
         self.float_rounding_modes = {}
         self.rounding_state = self.c.const(1,3)
         target = llvm.get_triple_parts(module.triple)
+        self.x86_mxcsr = target.Arch in ('i386','x86_64')
+        self.x86_mxcsr_observed = False
+        self.x86_mxcsr_denormal = 0
+        self.x86_x87_rounding = self.rounding_state
+        self.x86_x87_context = self.c.const(X86_X87_DEFAULT_CONTROL & X86_X87_CONTROL_CONTEXT,16)
+        self.x86_x87_status = self.c.const(0,FP_STATUS_WIDTH)
         self.riscv_fcsr_width = {'riscv32':32,'riscv64':64}.get(target.Arch)
         self.riscv_fcsr_written = False
         self.loongarch_fcsr = (target.Arch in LOONGARCH_ABI_NAMES and target.Env not in ('gnusf','muslsf') and
@@ -1751,7 +1765,7 @@ class Lowering:
         self.c_fenv_abi = None
         if self.c_fp_status_abi is not None:
             if self.riscv_fcsr_width is not None: self.c_fenv_abi = 'riscv'
-            elif fenv_arch in ('aarch64','arm','loongarch64'): self.c_fenv_abi = fenv_arch
+            elif fenv_arch in ('aarch64','arm','loongarch64','x86_64'): self.c_fenv_abi = fenv_arch
         self.aarch64_fpcr_context = self.c.const(0,32)
         self.aarch64_fpsr_context = self.c.const(0,32)
         self.arm_fpscr_context = self.c.const(0,32)
@@ -5181,8 +5195,9 @@ class Lowering:
             i1_upward = 0
             if str(inst.type)=='i1' and status_classes & FLOAT_CLASS_MASKS['psub']:
                 i1_upward = 1 if policy=='ceil' else self.rounding_is(rounding,'upward')
-            inexact_set = 0 if self.loongarch_fcsr_observed else self.fp_status.bits[FP_INEXACT]
-            invalid_set = 0 if self.loongarch_fcsr_observed else self.fp_status.bits[FP_INVALID]
+            sticky = self.fp_status if self.x86_mxcsr_observed else self.c_fp_status()
+            inexact_set = 0 if self.loongarch_fcsr_observed else sticky.bits[FP_INEXACT]
+            invalid_set = 0 if self.loongarch_fcsr_observed else sticky.bits[FP_INVALID]
             for index,lane in enumerate(data if isinstance(data,tuple) else (data,)):
                 result_used = demanded is None or index in demanded
                 sign = lane.value.bits[-1]
@@ -5802,7 +5817,12 @@ class Lowering:
     def check_fp_rounding_state(self, inst, definition, operands, signature):
         name = definition.name
         expected = FP_ROUNDING_INTRINSICS.get(name)
-        if name in LOONGARCH_FCSR_INTRINSICS:
+        if name in X86_MXCSR_INTRINSICS:
+            if not self.x86_mxcsr:
+                raise LLVMError('MXCSR access requires an x86 target')
+            expected = 'void',('ptr',)
+            self.x86_mxcsr_observed |= name.endswith('.stmxcsr')
+        elif name in LOONGARCH_FCSR_INTRINSICS:
             expected = LOONGARCH_FCSR_INTRINSICS[name]
             if not self.loongarch_fcsr:
                 raise LLVMError('LoongArch FCSR access requires a hard-float LoongArch target')
@@ -5836,6 +5856,11 @@ class Lowering:
                 width = 32
             elif self.aarch64_fp_registers and (operation[2]=='mode' or self.c_fenv_abi=='aarch64'):
                 width = 32 if operation[2]=='mode' else 64
+            elif self.c_fenv_abi=='x86_64' and operation[2]=='mode':
+                width = 64
+                self.x86_mxcsr_observed |= operation[1]=='get'
+                if int(operation[3])!=width:
+                    raise LLVMError('x86-64 floating-point mode access requires i64')
             else:
                 raise LLVMError('floating-point environment access requires a RISC-V target or a supported Arm target ABI')
             if int(operation[3])!=width:
@@ -5855,6 +5880,8 @@ class Lowering:
             register = name.rsplit('.',1)[-1]
         if register:
             return self.arm_fp_register(register,args,active)
+        if name in X86_MXCSR_INTRINSICS:
+            return self.x86_mxcsr_transfer(name,args[0],active)
         if name in LOONGARCH_FCSR_INTRINSICS:
             register = c.known(args[0].value)
             self.flag('trap.undefined_behavior',args[0].poison,active)
@@ -5866,18 +5893,34 @@ class Lowering:
             self.write_loongarch_fcsr(args[1],active,register=register)
             return ()
         if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
+            if self.c_fenv_abi=='x86_64':
+                if not args:
+                    control,mxcsr = self.read_x86_fp_mode(active)
+                    return Scalar(Value(control.value.bits+(0,)*16+mxcsr.value.bits))
+                saved, = args
+                control = Scalar(Value(saved.value.bits[:16]),saved.poison)
+                mxcsr = Scalar(Value(saved.value.bits[32:]),saved.poison)
+                self.write_x86_fp_mode(control,mxcsr,active)
+                return ()
             if self.riscv_fcsr_width is None:
                 return self.arm_fp_environment(args,active,modes_only=environment[2]=='mode')
             if environment[1]=='get': return self.read_riscv_fcsr(self.riscv_fcsr_width)
             self.write_riscv_fcsr(args[0],active,status='keep' if environment[2]=='mode' else 'replace')
             return ()
         if name=='llvm.get.rounding':
-            state = self.rounding_state
+            state = self.x86_x87_rounding if self.x86_mxcsr else self.rounding_state
             if self.riscv_fcsr_written:
                 # The RISC-V FLT_ROUNDS lookup maps reserved frm encodings to zero.
                 state = c.mux(self.valid_float_rounding(),state,c.const(0,3))
             return Scalar(self.resize(state,32))
         if not args:
+            if self.x86_mxcsr:
+                self.reset_x86_fp_mode(active)
+                if name=='llvm.reset.fpenv':
+                    self.fp_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.fp_status)
+                    self.x86_x87_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.x86_x87_status)
+                    self.x86_mxcsr_denormal = c.MUX(active,0,self.x86_mxcsr_denormal)
+                return ()
             if self.arm32_fpscr:
                 status = 'replace' if name=='llvm.reset.fpenv' else 'keep'
                 self.write_arm_fenv(Scalar(c.const(0,32)),active,status=status)
@@ -5902,12 +5945,109 @@ class Lowering:
         self.flag('trap.unsupported_rounding_mode',c.NOT(valid),c.AND(active,c.NOT(mode.poison)))
         write = c.AND(active,c.AND(valid,c.NOT(mode.poison)))
         self.rounding_state = c.mux(write,self.resize(mode.value,3),self.rounding_state)
+        if self.x86_mxcsr:
+            self.x86_x87_rounding = c.mux(write,self.resize(mode.value,3),self.x86_x87_rounding)
         return ()
 
     def riscv_rounding_encoding(self, mode):
         # LLVM and RISC-V swap codes 0/1 and 2/3. Codes 4–7 keep their bits.
         low,mid,high = mode.bits
         return Value((self.c.XOR(low,self.c.NOT(high)),mid,high))
+
+    def x86_rounding_encoding(self, mode):
+        # LLVM toward-zero, nearest, upward, downward map to x86 3, 0, 2, 1.
+        c = self.c
+        low,high = mode.bits[:2]
+        return Value((c.NOT(c.XOR(low,high)),c.NOT(low)))
+
+    def decode_x86_rounding(self, bits):
+        low,high = bits
+        return Value((self.c.NOT(high),self.c.XOR(low,high),0))
+
+    def reset_x86_fp_mode(self, active):
+        c = self.c
+        nearest = c.const(1,3)
+        self.rounding_state = c.mux(active,nearest,self.rounding_state)
+        self.x86_x87_rounding = c.mux(active,nearest,self.x86_x87_rounding)
+        context = c.const(X86_X87_DEFAULT_CONTROL & X86_X87_CONTROL_CONTEXT,16)
+        self.x86_x87_context = c.mux(active,context,self.x86_x87_context)
+
+    def read_x86_mxcsr(self, active):
+        self.flag('trap.unsupported_rounding_mode',self.rounding_state.bits[2],active)
+        invalid,divide,overflow,underflow,inexact = self.fp_status.bits
+        status = (invalid,self.x86_mxcsr_denormal,divide,overflow,underflow,inexact)
+        mode = self.x86_rounding_encoding(self.rounding_state)
+        return Scalar(Value(status+(0,)+(1,)*6+mode.bits+(0,)*17))
+
+    def x86_mxcsr_unsupported(self, word):
+        c = self.c
+        controls = c.bitwise('and',word,c.const(~X86_MXCSR_MODELED_STATUS_ROUNDING,32))
+        return c.NOT(c.eq(controls,c.const(X86_MXCSR_MASKED,32)))
+
+    def x86_mxcsr_transfer(self, name, pointer, active):
+        c = self.c
+        typ = self.typed_source('i32')
+        if name.endswith('.stmxcsr'):
+            word = self.read_x86_mxcsr(active)
+            self.memory_access(pointer,typ,c.AND(active,c.NOT(self.rounding_state.bits[2])),word)
+        else:
+            word,readable = self.memory_access(pointer,typ,active,probe_load=True)
+            self.flag('trap.invalid_memory',c.NOT(readable),active)
+            active = c.AND(active,readable)
+            self.flag('trap.undefined_behavior',word.poison,active)
+            active = c.AND(active,c.NOT(word.poison))
+            unsupported = self.x86_mxcsr_unsupported(word.value)
+            self.flag('trap.unsupported_fp_control',unsupported,active)
+            write = c.AND(active,c.NOT(unsupported))
+            bits = word.value.bits
+            self.rounding_state = c.mux(write,self.decode_x86_rounding(bits[13:15]),self.rounding_state)
+            status = Value(tuple(bits[position] for position in X86_FP_STATUS_POSITIONS))
+            self.fp_status = c.mux(write,status,self.fp_status)
+            self.x86_mxcsr_denormal = c.MUX(write,bits[1],self.x86_mxcsr_denormal)
+        return ()
+
+    def read_x86_fp_mode(self, active):
+        c = self.c
+        self.flag('trap.unsupported_rounding_mode',self.x86_x87_rounding.bits[2],active)
+        mode = self.x86_rounding_encoding(self.x86_x87_rounding)
+        control = Value(c.const(0x7f,10).bits+mode.bits+(0,)*4)
+        return Scalar(c.bitwise('or',control,self.x86_x87_context)),self.read_x86_mxcsr(active)
+
+    def write_x86_fp_mode(self, control, mxcsr, active):
+        c = self.c
+        poison = c.OR(control.poison,mxcsr.poison)
+        self.flag('trap.undefined_behavior',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        unmasked = c.NOT(c.eq(self.resize(control.value,6),c.const(-1,6)))
+        unsupported = c.OR(unmasked,self.x86_mxcsr_unsupported(mxcsr.value))
+        self.flag('trap.unsupported_fp_control',unsupported,active)
+        write = c.AND(active,c.NOT(unsupported))
+        x87 = self.decode_x86_rounding(control.value.bits[10:12])
+        sse = self.decode_x86_rounding(mxcsr.value.bits[13:15])
+        self.x86_x87_rounding = c.mux(write,x87,self.x86_x87_rounding)
+        self.rounding_state = c.mux(write,sse,self.rounding_state)
+        context = c.bitwise('and',control.value,c.const(X86_X87_CONTROL_CONTEXT,16))
+        self.x86_x87_context = c.mux(write,context,self.x86_x87_context)
+
+    def c_x86_fp_mode(self, name, pointer, active):
+        c = self.c
+        if name=='fegetmode':
+            control,mxcsr = self.read_x86_fp_mode(active)
+            encodable = c.NOT(c.OR(self.rounding_state.bits[2],self.x86_x87_rounding.bits[2]))
+            active = c.AND(active,encodable)
+            # glibc stores the two register fields and leaves bytes 2–3 alone.
+            self.memory_access(pointer,self.typed_source('i16'),active,control,alignment=4)
+            slot = self.byte_offset(pointer,Scalar(c.const(4,64)))
+            self.memory_access(slot,self.typed_source('i32'),active,mxcsr,alignment=4)
+        else:
+            default = self.pointer_equal(pointer,self.fenv_sentinel_pointer(-1))
+            read = c.AND(active,c.NOT(default))
+            typ = self.typed_source('{ i16, i32 }')
+            (control,mxcsr),readable = self.memory_access(pointer,typ,read,alignment=4,probe_load=True)
+            self.flag('trap.invalid_memory',c.NOT(readable),read)
+            control = self.mux(default,Scalar(c.const(X86_X87_DEFAULT_CONTROL,16)),control)
+            mxcsr = self.mux(default,Scalar(c.const(X86_MXCSR_MASKED,32)),mxcsr)
+            self.write_x86_fp_mode(control,mxcsr,c.AND(active,c.OR(default,readable)))
 
     def read_riscv_fcsr(self, width):
         # Both environment and mode getters read the whole FCSR.
@@ -6132,6 +6272,10 @@ class Lowering:
         self.flag('trap.undefined_behavior',pointer.poison,active)
         active = c.AND(active,c.NOT(pointer.poison))
         name = self.symbol_key(function)
+        if self.c_fenv_abi=='x86_64':
+            self.c_x86_fp_mode(name,pointer,active)
+            header = self.function_header(function)
+            return self.call_argument(Scalar(c.const(0,32)),header[:callee_span(header)[0]],active)
         aarch64 = self.c_fenv_abi=='aarch64'
         arm = self.c_fenv_abi=='arm'
         loongarch = self.c_fenv_abi=='loongarch64'
@@ -6190,8 +6334,9 @@ class Lowering:
                 value = self.resize(self.riscv_rounding_encoding(self.rounding_state),32)
             else:
                 value = c.const(ties_away,32)
+                state = self.x86_x87_rounding if self.x86_mxcsr else self.rounding_state
                 for mode,encoding in enumerate(encodings):
-                    selected = c.eq(self.rounding_state,c.const(mode,3))
+                    selected = c.eq(state,c.const(mode,3))
                     value = c.mux(selected,c.const(encoding,32),value)
             result = Scalar(value)
         else:
@@ -6206,6 +6351,8 @@ class Lowering:
                 encoded = c.mux(matched,c.const(index,3),encoded)
             write = c.AND(active,c.AND(valid,c.NOT(mode.poison)))
             self.rounding_state = c.mux(write,encoded,self.rounding_state)
+            if self.x86_mxcsr:
+                self.x86_x87_rounding = c.mux(write,encoded,self.x86_x87_rounding)
             rejected = (Scalar(mode.value,origins=mode.origins) if failure is None else
                         Scalar(c.const(failure,32)))
             result = self.mux(valid,Scalar(c.const(0,32)),rejected)
@@ -6215,6 +6362,13 @@ class Lowering:
     def raise_fp_status(self, flags, active):
         c = self.c
         self.fp_status = c.mux(active,c.bitwise('or',self.fp_status,flags),self.fp_status)
+
+    def raise_x86_denormal_status(self, active, operands, *, suppressed=0):
+        if self.x86_mxcsr_observed and operands[0].value.width in (32,64):
+            c = self.c
+            subnormal = c.nonzero(Value(tuple(self.floating_is_subnormal(lane.value) for lane in operands)))
+            defined = c.NOT(c.OR(suppressed,self.any_poison(operands)))
+            self.x86_mxcsr_denormal = c.OR(self.x86_mxcsr_denormal,c.AND(active,c.AND(defined,subnormal)))
 
     def begin_loongarch_fp_operation(self, active):
         if self.loongarch_fcsr_observed and active:
@@ -6260,6 +6414,11 @@ class Lowering:
         for bit,position in zip(flags.bits,positions): bits[position] = bit
         return Value(tuple(bits))
 
+    def c_fp_status(self):
+        if self.c_fenv_abi=='x86_64':
+            return self.c.bitwise('or',self.fp_status,self.x86_x87_status)
+        return self.fp_status
+
     def c_fp_status_library(self, function, args, active):
         c = self.c
         active = self.live(active)
@@ -6274,12 +6433,22 @@ class Lowering:
         result = c.const(0,32)
         if name=='feclearexcept':
             self.write_fp_status(c.const(0,FP_STATUS_WIDTH),mask,active)
+            if self.c_fenv_abi=='x86_64':
+                keep = Value(tuple(c.NOT(bit) for bit in mask.bits))
+                flags = c.bitwise('and',self.x86_x87_status,keep)
+                self.x86_x87_status = c.mux(active,flags,self.x86_x87_status)
             if self.loongarch_fcsr_observed:
                 keep = Value(tuple(c.NOT(bit) for bit in mask.bits))
                 causes = c.bitwise('and',self.loongarch_fp_causes,keep)
                 self.loongarch_fp_causes = c.mux(active,causes,self.loongarch_fp_causes)
         elif name=='feraiseexcept' and self.c_fenv_abi=='loongarch64':
             self.raise_loongarch_c_exceptions(mask,active)
+        elif name=='feraiseexcept' and self.c_fenv_abi=='x86_64':
+            # glibc raises invalid and divide-by-zero through SSE, and
+            # writes overflow, underflow and inexact in the x87 status word.
+            self.raise_fp_status(Value(mask.bits[:2]+(0,)*3),active)
+            flags = c.bitwise('or',self.x86_x87_status,Value((0,0)+mask.bits[2:]))
+            self.x86_x87_status = c.mux(active,flags,self.x86_x87_status)
         elif name in ('feraiseexcept','fesetexcept'):
             flags = mask
             if name=='feraiseexcept' and extra_inexact:
@@ -6288,19 +6457,25 @@ class Lowering:
                 flags = Value(tuple(bits))
             self.raise_fp_status(flags,active)
         elif name=='fetestexcept':
-            result = self.encode_fp_status(c.bitwise('and',self.fp_status,mask),positions,32)
+            result = self.encode_fp_status(c.bitwise('and',self.c_fp_status(),mask),positions,32)
         else:
             pointer = args[0]
             typ = self.typed_source(f'i{width}')
             if name=='fegetexceptflag':
-                selected = self.encode_fp_status(c.bitwise('and',self.fp_status,mask),positions,width)
+                selected = self.encode_fp_status(c.bitwise('and',self.c_fp_status(),mask),positions,width)
                 self.memory_access(pointer,typ,active,Scalar(selected),alignment=width//8)
             else:
                 saved = self.memory_access(pointer,typ,active,alignment=width//8)
                 self.flag('trap.undefined_behavior',saved.poison,active)
                 flags = Value(tuple(saved.value.bits[position] for position in positions))
                 if name=='fesetexceptflag':
-                    self.write_fp_status(flags,mask,c.AND(active,c.NOT(saved.poison)))
+                    write = c.AND(active,c.NOT(saved.poison))
+                    self.write_fp_status(flags,mask,write)
+                    if self.c_fenv_abi=='x86_64':
+                        # The x87 word only needs to drop flags cleared by the restore.
+                        keep = Value(tuple(c.OR(new,c.NOT(selected)) for new,selected in zip(flags.bits,mask.bits)))
+                        x87 = c.bitwise('and',self.x86_x87_status,keep)
+                        self.x86_x87_status = c.mux(write,x87,self.x86_x87_status)
                 else:
                     result = self.encode_fp_status(c.bitwise('and',flags,mask),positions,32)
         header = self.function_header(function)
@@ -6465,6 +6640,7 @@ class Lowering:
         if exceptions!=0:
             snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
             # Same-format addition and subtraction produce exact subnormal results.
+            self.raise_x86_denormal_status(exceptions,(left,right),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=c.NOT(c.OR(input_nan,infinite_operand)),
                                          discarded=c.OR(*retained.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
@@ -6534,6 +6710,7 @@ class Lowering:
             nonfinite = c.OR(nan,c.OR(a_inf,b_inf))
             finite_nonzero = c.NOT(c.OR(nonfinite,c.OR(a_zero,b_zero)))
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            self.raise_x86_denormal_status(exceptions,(left,right),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
@@ -6759,9 +6936,11 @@ class Lowering:
             a_finite_nonzero = c.NOT(c.OR(c.OR(a_nan,a_inf),a_zero))
             b_finite_nonzero = c.NOT(c.OR(c.OR(b_nan,b_inf),b_zero))
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            dividebyzero = c.AND(a_finite_nonzero,b_zero)
+            self.raise_x86_denormal_status(exceptions,(left,right),suppressed=c.OR(nan,dividebyzero))
             self.raise_fp_rounded_status(exceptions,poison,finite=c.AND(a_finite_nonzero,b_finite_nonzero),tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
-                                         invalid=c.OR(invalid,snan),dividebyzero=c.AND(a_finite_nonzero,b_zero))
+                                         invalid=c.OR(invalid,snan),dividebyzero=dividebyzero)
         return self.flush_float_subnormal(result,output_mode)
 
     def raise_fp_remainder_status(self, active, left, right):
@@ -7052,6 +7231,7 @@ class Lowering:
             invalid_input = c.OR(snan,c.AND(negative,c.NOT(nan)))
             finite = c.lt(magnitude,infinity)
             inexact = c.AND(c.AND(c.NOT(sign),finite),c.OR(*retained.bits[:2]))
+            self.raise_x86_denormal_status(exceptions,(data,),suppressed=invalid_input)
             self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid_input,inexact=inexact)
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         return self.mux(invalid,Scalar(c.const(preferred_nan,width),data.poison),result)
@@ -7237,6 +7417,7 @@ class Lowering:
         nan = self.floating_is_nan(Value(data.value.bits[:-1]))
         if exceptions!=0:
             snan = self.floating_is_snan(Value(data.value.bits[:-1]),nan)
+            if result_width in (32,64): self.raise_x86_denormal_status(exceptions,(data,))
             self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=snan)
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
@@ -7256,6 +7437,10 @@ class Lowering:
                                                  input_mode=mode) for lane in lanes)
             if input_mode=='dynamic':
                 c = self.c
+                if self.loongarch_fp_events is not None:
+                    status = self.loongarch_fp_events[0]
+                else:
+                    status = self.fp_status if self.x86_mxcsr_observed else self.c_fp_status()
                 for index,lane in enumerate(lanes):
                     # Unused results cannot expose a pointer origin, but
                     # their executing lanes can still raise exceptions.
@@ -7266,9 +7451,8 @@ class Lowering:
                     # IEEE subnormals produce the same zero result. The
                     # flushed conversion must set inexact wherever IEEE
                     # inputs would make a new status or cause observable.
-                    inexact = self.loongarch_fp_events[0] if self.loongarch_fp_events is not None else self.fp_status
                     if exceptions!=0 and not c.conflicting_requirements(
-                            *live_subnormal,(exceptions,1),(inexact.bits[FP_INEXACT],0)):
+                            *live_subnormal,(exceptions,1),(status.bits[FP_INEXACT],0)):
                         raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
                                         'when inexact may depend on subnormal inputs')
                     if origin_used:
@@ -8889,8 +9073,9 @@ class Lowering:
         elif name in C_FP_ENVIRONMENT_LIBRARY:
             self.check_library_signature(function,inst,'C floating-point environment calls require their standard ccc signatures')
             self.check_builtin_control(inst,function,'C floating-point environment')
-            if self.c_fenv_abi is None:
+            if self.c_fenv_abi is None or self.c_fenv_abi=='x86_64' and name not in X86_FP_MODE_LIBRARY:
                 raise LLVMError('C floating-point environment calls require a supported target glibc ABI')
+            self.x86_mxcsr_observed |= self.c_fenv_abi=='x86_64' and name=='fegetmode'
             self.riscv_fcsr_written |= self.c_fenv_abi=='riscv' and name in ('fesetenv','fesetmode','feupdateenv')
             self.loongarch_fcsr_observed |= self.c_fenv_abi=='loongarch64' and name in ('fegetenv','fegetmode','feholdexcept')
             self.floating_bits_used = True
@@ -14396,7 +14581,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'floating_exception_status':'ieee-sticky-masked-v1'}
                        if (lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls or
                            C_FP_ENVIRONMENT_LIBRARY.keys() & lowering.c_fenv_calls or
-                           any(name in LOONGARCH_FCSR_INTRINSICS or name in ARM_FP_REGISTER_INTRINSICS or
+                           any(name in X86_MXCSR_INTRINSICS or name in LOONGARCH_FCSR_INTRINSICS or name in ARM_FP_REGISTER_INTRINSICS or
                                name in AARCH64_FP_SYSREG_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name)
                                for name in lowering.floating_bit_intrinsics))
                        else {}),
