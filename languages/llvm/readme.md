@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 including big endian, Linux RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32 and MIPS ELF, RV32 ELF, LoongArch ELF, and Hexagon ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and Arm AAPCS32 including big endian, Linux RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian MIPS ELF, RV32 ELF, LoongArch ELF, and Hexagon ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1542,7 +1542,7 @@ inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 LP64 and PowerPC64LE, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
-little-endian Arm AAPCS32 and MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, LoongArch ELF, and Hexagon ELF, calling
+Arm AAPCS32, little-endian MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, LoongArch ELF, and Hexagon ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
 Windows ARM64 `sret`, Windows x86 variadic vector, and little-endian MIPS carrier conventions,
 unsupported semantic metadata,
@@ -1934,8 +1934,8 @@ bytes in the circuit. Both little-endian and big-endian layouts support 32-bit
 or 64-bit default-space pointers and index widths from 1 to 64 bits. When a
 recognized big-endian triple omits its layout, the compiler uses the LLVM
 target layout. Big-endian fonts set the manifest's `byte_order` to `"big"`.
-Linux AAPCS64 supports big-endian variadic layouts. The other supported
-platform-specific variadic layouts use little endian.
+Linux AAPCS64 and ELF AAPCS32 support big-endian variadic layouts. The other
+supported platform-specific variadic layouts use little endian.
 [LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
 
 Nonempty accesses through one-past pointers are invalid. Frames release their allocations
@@ -2346,15 +2346,18 @@ Cursor copies advance independently. Backing buffers and aggregate copies
 count toward `max_memory_bytes`. Clang IR using
 `llvm.ptrmask` to align the cursor requires `--pointer-model virtual`.
 
-Little-endian AAPCS32 modules use a four-byte cursor through the remaining
+AAPCS32 modules use a four-byte cursor through the remaining
 core register save slots and the incoming stack. The compiler accounts for
 named arguments and return-storage pointers passed in r0. Carriers that
 require eight-byte alignment start at even register pairs or aligned stack
 addresses. A composite may span the last register slots and the first stack
 slots. Clang's integer-array carriers and inline `byval` copies preserve this
 layout across that boundary.
-The same variadic layout applies on soft-float and hard-float Arm and Thumb
-EABI targets and Windows ARM32. Explicit `arm_aapcscc` and
+Big-endian ELF Arm and Thumb put subword integers and binary16 values in the
+low bits of their slots. Composite payloads start at the slot address. Raw
+multiword LLVM integer carriers advance by the number of 32-bit words they use.
+The base variadic convention applies on soft-float and hard-float Arm and
+Thumb EABI targets and Windows ARM32. Explicit `arm_aapcscc` and
 `arm_aapcs_vfpcc` variadic calls both use the base standard. Clang's
 `llvm.ptrmask` cursor alignment uses `--pointer-model virtual`.
 [Arm AAPCS32](https://github.com/ARM-software/abi-aa/blob/main/aapcs32/aapcs32.rst#65parameter-passing)

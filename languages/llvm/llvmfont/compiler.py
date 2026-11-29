@@ -1216,7 +1216,8 @@ class Lowering:
                 self.va_list_abi = 'mips_n64'
         elif target.Arch=='hexagon' and target.ObjectFormat=='ELF':
             stack32_abi = 'hexagon_musl' if target.Env.startswith('musl') else 'hexagon'
-        elif target.Arch in ('arm','thumb') and (
+        elif (target.Arch in ('arm','thumb') or
+              (target.Arch in ('armeb','thumbeb') and target.ObjectFormat=='ELF')) and (
                 target.OS in ('linux','freebsd','windows') or target.Env in ARM32_AAPCS_ENVS):
             stack32_abi = 'aapcs32'
         default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi in ('riscv64','loongarch64')
@@ -1707,7 +1708,7 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None or (self.big_endian and abi not in ('portable','aapcs64')):
+        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64')):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
                 self.target_abi not in REGISTER_SAVE_ABI_NAMES[abi]):
@@ -10130,10 +10131,12 @@ class Lowering:
         platform = 'Apple arm64' if self.va_list_abi=='darwin_arm64' else 'Linux AArch64'
         raise LLVMError(f'unsupported {platform} variadic ABI argument type: {typ}')
 
-    def aapcs64_slot_padding(self, typ, slot_size):
+    def big_endian_slot_padding(self, typ, slot_size):
         # Big-endian scalar and SIMD carriers occupy the low bits of a slot.
         # Aggregate carriers on the stack start at the slot address.
-        return max(0,slot_size-self.store_size(typ)) if self.big_endian and not typ.is_array else 0
+        if self.big_endian and not (typ.is_array or typ.is_struct):
+            return max(0,slot_size-self.store_size(typ))
+        return 0
 
     def aapcs64_argument_area(self, function, args, variadic_types, parameters, active, owned):
         """Materialize the incoming argument banks and initialize the AAPCS64 cursor."""
@@ -10184,10 +10187,10 @@ class Lowering:
             area = areas[bank]
             if bank=='vr' and typ.is_array:
                 for index,(member,element) in enumerate(zip(value,aggregate_elements(typ))):
-                    address = offset+slot_size*index+self.aapcs64_slot_padding(element,slot_size)
+                    address = offset+slot_size*index+self.big_endian_slot_padding(element,slot_size)
                     self.memory_access(Pointer(area.object,c.const(address,64)),element,active,member)
             else:
-                address = offset+self.aapcs64_slot_padding(typ,slot_size)
+                address = offset+self.big_endian_slot_padding(typ,slot_size)
                 self.memory_access(Pointer(area.object,c.const(address,64)),typ,active,value)
         return (Pointer(areas['stack'].object,c.const(initial['stack'],64)),
                 *(Pointer(areas[bank].object,c.const(tops[bank],64)) for bank in ('gr','vr')),
@@ -10209,17 +10212,17 @@ class Lowering:
         register_address = c.add(top.offset,self.resize(register_offset,64,True))
         stack_offset = c.bitwise('and',c.add(stack.offset,c.const(align-1,64)),c.const(-align,64))
         stack_size = (self.layout.get_abi_size(typ)+7)&-8
-        stack_address = c.add(stack_offset,c.const(self.aapcs64_slot_padding(typ,stack_size),64))
+        stack_address = c.add(stack_offset,c.const(self.big_endian_slot_padding(typ,stack_size),64))
         stack_arg = Pointer(stack.object,stack_address,stack.poison,stack.origins)
         if bank=='vr' and typ.is_array:
             from_stack = self.memory_access(stack_arg,typ,c.AND(active,c.NOT(from_register)))
             from_bank = tuple(self.memory_access(
-                Pointer(top.object,c.add(register_address,c.const(16*i+self.aapcs64_slot_padding(element,16),64)),
+                Pointer(top.object,c.add(register_address,c.const(16*i+self.big_endian_slot_padding(element,16),64)),
                         top.poison,top.origins),element,
                 c.AND(active,from_register)) for i,element in enumerate(aggregate_elements(typ)))
             result = self.mux(from_register,from_bank,from_stack)
         else:
-            bias = self.aapcs64_slot_padding(typ,16 if bank=='vr' else extent)
+            bias = self.big_endian_slot_padding(typ,16 if bank=='vr' else extent)
             register_arg = Pointer(top.object,c.add(register_address,c.const(bias,64)),top.poison,top.origins)
             result = self.memory_access(self.mux(from_register,register_arg,stack_arg),typ,active)
         advanced = Scalar(c.mux(old.bits[-1],next_register,old),cursor.poison)
@@ -10405,8 +10408,9 @@ class Lowering:
             return 8,8
         if re.fullmatch(r'i\d+',spelling):
             width = integer_width(typ)
-            if width<=32: return 4,4
-            return (8 if width<=64 else 16),8
+            # LLVM splits arbitrary integer carriers into 32-bit words.
+            words = (width+31)//32
+            return 4*words,4 if words==1 else 8
         if typ.is_array:
             element = next(iter(typ.elements))
             if str(element) in ('i32','i64'):
@@ -10661,7 +10665,8 @@ class Lowering:
         placed = []
         for typ,value,size,alignment,inline in stores:
             cursor = (cursor+alignment-1)&-alignment
-            placed.append((cursor,typ,value,inline))
+            padding = self.big_endian_slot_padding(typ,size) if abi=='aapcs32' and not inline else 0
+            placed.append((cursor+padding,typ,value,inline))
             cursor += size
         area = self.allocate_bytes(cursor,active)
         owned.append(c.known(area.object))
@@ -10682,10 +10687,14 @@ class Lowering:
         advanced = Pointer(cursor.object,c.add(offset,c.const(size,64)),cursor.poison,cursor.origins)
         return argument,advanced
 
-    def stack_va_arg(self, pointer, typ, active, size, alignment):
+    def stack_va_arg(self, pointer, typ, active, size, alignment, *, padding=0):
         pointer_type = self.typed_source('ptr')
         cursor = self.memory_access(pointer,pointer_type,active,alignment=self.pointer_size)
         argument,advanced = self.stack_slot_pointers(cursor,size,alignment)
+        if padding:
+            offset = self.c.add(argument.offset,self.c.const(padding,64))
+            argument = Pointer(argument.object,offset,argument.poison,argument.origins)
+            alignment = min(alignment,padding & -padding)
         result = self.memory_access(argument,typ,active,alignment=alignment)
         self.memory_access(pointer,pointer_type,active,advanced,alignment=self.pointer_size)
         return result
@@ -10909,7 +10918,8 @@ class Lowering:
         if abi=='hexagon_musl': return self.hexagon_musl_va_arg(pointer,typ,active)
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
-            value = self.stack_va_arg(pointer,carrier,active,size,alignment)
+            padding = self.big_endian_slot_padding(carrier,size) if abi=='aapcs32' else 0
+            value = self.stack_va_arg(pointer,carrier,active,size,alignment,padding=padding)
             return value if carrier==typ else self.memory_access(value,typ,active)
         c = self.c
         storage_type = self.typed_source('i64')
