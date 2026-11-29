@@ -228,6 +228,75 @@ define i1 @compute(<2 x i16> %left, <2 x i16> %right, i1 %lane)
 
 
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
+@pytest.mark.parametrize('return_contract', ['definition', 'call'])
+def test_dynamic_half_comparison_uses_operand_class_contracts(op, behavior, quiet_invalid, return_contract, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v2f16'
+    definition = 'nofpclass(sub) ' if return_contract=='definition' else ''
+    call = 'nofpclass(sub) ' if return_contract=='call' else ''
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <2 x i1> {intrinsic}(<2 x half>, <2 x half>, metadata, metadata)
+    define internal {definition}<2 x half> @from_bits(<2 x i16> %value) {{
+      %result = bitcast <2 x i16> %value to <2 x half>
+      ret <2 x half> %result
+    }}
+    define i8 @compute(<2 x half> nofpclass(sub) %left, <2 x i16> %bits, i1 %lane)
+        strictfp "denormal-fp-math"="dynamic" {{
+      %right = call {call}<2 x half> @from_bits(<2 x i16> %bits)
+      %cmp = call <2 x i1> {intrinsic}(<2 x half> %left, <2 x half> %right,
+          metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
+      %equal = extractelement <2 x i1> %cmp, i1 %lane
+      %result = zext i1 %equal to i8
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 1
+      %output = or i8 %result, %flag
+      ret i8 %output
+    }}
+    '''
+    with font(tmp_path, bitcode(source), function='compute', float_entry=True, optimize=True) as machine:
+        assert machine.invoke(0x0000, 0x3C00, 0x8000, 0x4000, 0) == 1
+        assert machine.invoke(0x0000, 0x3C00, 0x8000, 0x4000, 1) == 0
+        assert machine.invoke(0x3C00, 0x7E01, 0x3C00, 0x0000, 0) == 1 | (quiet_invalid << 1)
+        assert machine.invoke(0x3C00, 0xFC01, 0x3C00, 0x0000, 0) == 3
+        # Neither lane's signaling NaN raises invalid when its partner is poison.
+        assert machine.invoke(0x3C00, 0x7C01, 0x3C00, 0x8001, 0) == 1
+        assert machine.invoke(0x3C00, 0x8001, 0x3C00, 0x7C01, 0) == 1
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3C00, 0x3C00, 0x3C00, 0x0001, 1)
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3C00, 0x0001, 0x3C00, 0x3C00, 1)
+    # The right operand may now be subnormal while the left is zero.
+    dependent = source.replace('nofpclass(sub) <2 x half>', '<2 x half>')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(dependent, function='compute', float_entry=True, optimize=True)
+
+
+def test_dynamic_half_comparison_of_values_produced_from_integers(tmp_path):
+    source = '''
+    declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)
+    declare half @llvm.experimental.constrained.uitofp.f16.i8(i8, metadata, metadata)
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    define i1 @compute(i8 %signed, i8 %unsigned) strictfp "denormal-fp-math"="dynamic" {
+      %left = call half @llvm.experimental.constrained.sitofp.f16.i8(i8 %signed,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %right = call half @llvm.experimental.constrained.uitofp.f16.i8(i8 %unsigned,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %cmp = call i1 @llvm.experimental.constrained.fcmp.f16(half %left, half %right,
+          metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      ret i1 %cmp
+    }
+    '''
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0, 0) == 1
+        assert machine.invoke(127, 127) == 1
+        assert machine.invoke(127, 128) == 0
+        assert machine.invoke(255, 255) == 0
+        assert machine.invoke(128, 0) == 0
+
+
+@pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
 def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.f16'
     source = f'''

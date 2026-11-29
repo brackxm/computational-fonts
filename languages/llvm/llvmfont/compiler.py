@@ -2635,7 +2635,8 @@ class Lowering:
                             self.check_constrained_arithmetic(inst,definition,operands,function,parameters,instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_compare','constrained_fpext'):
-                            self.check_constrained_compare_extend(inst,definition,operands,function,parameters,kind)
+                            self.check_constrained_compare_extend(
+                                inst,definition,operands,function,parameters,kind,instruction_map)
                             if (self.fcmp_modes.get(inst)=='dynamic' and inst in self.float_exception_ops and
                                     self.constrained_fcmp_predicates[inst] not in ('ord','uno')):
                                 if used_results is None:
@@ -3241,7 +3242,8 @@ class Lowering:
             raise LLVMError('strictfp floating conversions are unsupported')
         self.check_float_precision_cast(inst,operands[0].type,function,half_payload=True)
 
-    def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind):
+    def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind,
+                                         instruction_map):
         compare = kind=='constrained_compare'
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
         if compare: target_suffix = source_suffix[:-3]+'i1'
@@ -3271,7 +3273,9 @@ class Lowering:
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
                 allow_dynamic_input=source_suffix.endswith('f16') or predicate[1] in ('ord','uno'))[1]
             if mode=='dynamic' and predicate[1] not in ('ord','uno'):
-                excluded = [nofpclass_mask(syntax_text(parameter)) for parameter in parameters[:2]]
+                excluded = [nofpclass_mask(syntax_text(parameter)) |
+                            self.float_value_class_mask(operand,function,instruction_map)
+                            for parameter,operand in zip(parameters[:2],operands[:2])]
                 subnormal = FLOAT_CLASS_MASKS['sub']
                 tiny = subnormal | FLOAT_CLASS_MASKS['zero']
                 # A forbidden operand class poisons that lane at the call boundary.
