@@ -112,6 +112,7 @@ def integer_width(typ):
 
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
+INTEGER_RANGE_ATTRIBUTE = re.compile(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)')
 CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
 CONSTANT_VALUE_TYPE = rf'(?:<(?:vscale x )?[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
 
@@ -4653,7 +4654,7 @@ class Lowering:
         self.floating_type(floating,'integer/float conversions',allow_half=allow_half)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
-    def exact_integer_to_float_cast(self, operand, target, signed, instruction_map):
+    def exact_integer_to_float_cast(self, operand, target, signed, instruction_map, function, parameter):
         """Prove that every defined source lane converts without rounding or overflow."""
         target_width = bit_width(self.vector_elements(target)[0] if target.is_vector else target)
         precision = FLOAT_FRACTION_WIDTHS[target_width]+1
@@ -4662,6 +4663,29 @@ class Lowering:
                           'constant_aggregate_zero','poison_value')
         constants = {}
         shuffle_masks = {}
+
+        def exact_interval(width, lo, hi, signed):
+            modulus = 1<<width
+            count = (hi-lo)%modulus
+            if not count: return True  # An empty range leaves no defined input.
+            if count==1:
+                sign_bit = 1<<(width-1)
+                magnitude = modulus-lo if signed and lo>=sign_bit else lo
+                bits = magnitude.bit_length()
+                return bits<=max_magnitude_bits and magnitude%(1<<max(0,bits-precision))==0
+            # The consecutive integers through 2**precision are exact.
+            # Compare circular intervals so a signed range can cross zero.
+            limit = min(1<<precision,(1<<max_magnitude_bits)-1)
+            first = max(-limit,-(modulus//2)) if signed else 0
+            last = min(limit,modulus//2-1 if signed else modulus-1)
+            capacity = last-first+1
+            return capacity==modulus or (lo-first)%modulus+count<=capacity
+
+        def exact_range_attribute(attributes, width, signed):
+            bounds = INTEGER_RANGE_ATTRIBUTE.search(syntax_text(attributes))
+            if not bounds or int(bounds[1])!=width: return False
+            mask = (1<<width)-1
+            return exact_interval(width,int(bounds[2])&mask,int(bounds[3])&mask,signed)
 
         def constant_lane(value, lane):
             if value not in constants:
@@ -4678,6 +4702,10 @@ class Lowering:
             # Out-of-bounds choices produce poison and have no defined lane.
             return range(min(count,1<<integer_width(index.type)))
 
+        source = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
+        if exact_range_attribute(parameter,integer_width(source),signed): return True
+
+        arguments = {arg:' '.join(attr.decode() for attr in arg.attributes) for arg in function.arguments}
         lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
         pending = [(operand,lane,signed) for lane in lanes]
         seen = set()
@@ -4692,8 +4720,27 @@ class Lowering:
             # requires one more bit than the positive end of the input range.
             if width-int(signed)<=precision and width<=max_magnitude_bits:
                 continue
+            if value in arguments and exact_range_attribute(arguments[value],width,signed):
+                continue
             producer = instruction_map.get(value)
             opcode = producer.opcode if producer is not None else None
+            if opcode in ('call','invoke'):
+                callee = call_operands(producer)[-1]
+                if callee.value_kind.name=='inline_asm' or callee.name=='llvm.eh.typeid.for.p0':
+                    # These special lowering paths bypass normal call result contracts.
+                    return False
+                if exact_range_attribute(call_parts(producer)[0],width,signed):
+                    continue
+                if callee.value_kind.name=='function':
+                    definition = self.functions[self.symbol_key(callee)]
+                    if not definition.is_declaration:
+                        header = self.function_header(definition)
+                        if exact_range_attribute(header[:callee_span(header)[0]],width,signed):
+                            continue
+            if opcode in ('call','invoke','load'):
+                intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
+                if intervals and all(lo!=hi and exact_interval(width,lo,hi,signed) for lo,hi in intervals):
+                    continue
             if opcode=='zext' or signed and opcode=='sext':
                 pending.append((next(producer.operands),lane,opcode=='sext'))
                 continue
@@ -4775,7 +4822,8 @@ class Lowering:
         # Exact integer-to-float casts have the same bits in all rounding modes
         # and leave the floating-point exception state untouched.
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
-                 self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
+                 self.exact_integer_to_float_cast(
+                     operands[0],inst.type,op=='sitofp',instruction_map,function,parameters[0]))
         if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
@@ -9943,7 +9991,7 @@ class Lowering:
         parameter = syntax_text(parameter)
         if isinstance(data,tuple) and data and all(isinstance(lane,Pointer) for lane in data):
             return tuple(self.call_argument(lane,parameter,active) for lane in data)
-        range_attr = re.search(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)',parameter)
+        range_attr = INTEGER_RANGE_ATTRIBUTE.search(parameter)
         if range_attr:
             if isinstance(data,tuple): return tuple(self.call_argument(lane,parameter,active) for lane in data)
             if not isinstance(data,Scalar) or data.value.width!=int(range_attr[1]): raise LLVMError('unsupported range attribute')

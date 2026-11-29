@@ -257,6 +257,72 @@ def test_constrained_integer_to_half_recognizes_exact_finite_constants():
         assert 'floating_exception_status' in compile_ir(changed, optimize=True).metadata
 
 
+@pytest.mark.parametrize('site', ['parameter', 'operand', 'call_result', 'function_result'])
+@pytest.mark.parametrize('op,bounds,values,outside', [
+    ('sitofp', (-2048, 2049), (-2048, -1, 0, 2048), 2049),
+    ('uitofp', (0, 2049), (0, 1, 2047, 2048), 2049),
+    ('uitofp', (65504, 65505), (65504,), 65505),
+])
+def test_constrained_integer_to_half_proves_exact_range_attributes(site, op, bounds, values, outside):
+    source = cast_ir(op, 32, 16, rounding='dynamic', exceptions='strict')
+    contract = f'range(i32 {bounds[0]}, {bounds[1]})'
+    if site == 'parameter':
+        source = source.replace('compute(i32 %bits)', f'compute(i32 {contract} %bits)').replace(
+            'i32 %value, metadata', 'i32 %bits, metadata')
+    elif site == 'operand':
+        source = source.replace('i32 %value, metadata', f'i32 {contract} %value, metadata')
+    else:
+        return_type = f'{contract} i32' if site == 'function_result' else 'i32'
+        call_type = f'{contract} i32' if site == 'call_result' else 'i32'
+        source = f'define {return_type} @identity(i32 %x) {{ ret i32 %x }}\n' + source.replace(
+            'bitcast i32 %bits to i32', f'call {call_type} @identity(i32 %bits)')
+
+    program = compile_ir(bitcode(source), function='compute', optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for value in values:
+        assert evaluate(program, [value & 0xffffffff]) == ((float_bits(value, 16),), set())
+    assert evaluate(program, [outside])[1] == {'trap.poison_result'}
+
+    inexact = source.replace(contract, f'range(i32 {bounds[0]}, {bounds[1] + 1})')
+    assert 'floating_exception_status' in compile_ir(inexact, function='compute', optimize=True).metadata
+    if op == 'sitofp':
+        unsigned = source.replace('.sitofp.', '.uitofp.')
+        assert 'floating_exception_status' in compile_ir(unsigned, function='compute', optimize=True).metadata
+
+
+def test_constrained_integer_to_half_proves_vector_range_contract_and_lane_poison():
+    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
+    source = source.replace('define <3 x i16> @compute(<3 x i32> %bits)',
+                            'define i16 @compute(<3 x i32> range(i32 -2048, 2049) %bits, i2 %lane)')
+    source = source.replace('<3 x i32> %value, metadata', '<3 x i32> %bits, metadata')
+    source = source.replace('ret <3 x i16> %r', '''
+        %extracted = extractelement <3 x i16> %r, i2 %lane
+        ret i16 %extracted''')
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    values = [2049, 2048, (-2048) & 0xffffffff]
+    assert evaluate(program, values + [0])[1] == {'trap.poison_result'}
+    for lane, value in ((1, 2048), (2, -2048)):
+        assert evaluate(program, values + [lane]) == ((float_bits(value, 16),), set())
+
+
+def test_constrained_integer_to_half_proves_each_range_metadata_interval():
+    source = cast_ir('sitofp', 32, 16, rounding='dynamic', exceptions='maytrap')
+    source = source.replace('%value = bitcast i32 %bits to i32', '''
+        %slot = alloca i32
+        store i32 %bits, ptr %slot
+        %value = load i32, ptr %slot, !range !0''')
+    source += '\n!0 = !{i32 -2048, i32 2049, i32 65504, i32 65505}'
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for value in (-2048, 0, 2048, 65504):
+        assert evaluate(program, [value & 0xffffffff]) == ((float_bits(value, 16),), set())
+    assert evaluate(program, [65505])[1] == {'trap.poison_result'}
+
+    inexact = source.replace('i32 65505', 'i32 65506')
+    assert 'floating_exception_status' in compile_ir(bitcode(inexact), optimize=True).metadata
+
+
 @pytest.mark.parametrize('op,extension,constant', [
     ('sitofp', 'sext', -65504),
     ('uitofp', 'zext', 65504),
