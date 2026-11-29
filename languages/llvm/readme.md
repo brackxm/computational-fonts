@@ -262,7 +262,7 @@ tests and further backend work.
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
 | Nothrow/placement | Nothrow scalar/array and aligned operators with bounded null failure; imported non-allocating placement new/delete; readonly `std::nothrow` tag |
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
-| Atomic memory | Atomic load/store, integer `atomicrmw`, integer/pointer `cmpxchg`, pointer exchange and fences in the closed single-thread-per-shape model |
+| Atomic memory | Scalar atomic load/store and exchange, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
 | Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
@@ -1631,8 +1631,11 @@ in this closed single-thread model. This does not implement communication or
 synchronization between threads or shaping invocations. Manifests identify the
 model with `atomic_memory_model: "single-thread-per-shape"`.
 
-Atomic scalar values are i8/i16/i32/i64/i128 or default-space pointers, with
-specified alignment at least their store size. Runtime addresses must satisfy
+Atomic scalar loads, stores, and exchange support i8/i16/i32/i64/i128,
+default-space pointers, and binary16, binary32, and binary64. Bitwise
+floating atomic loads, stores, and exchange preserve signed zeros and
+NaN payloads. Atomic values require alignment at least their store size.
+Runtime addresses must satisfy
 the stated alignment and ordinary bounds/lifetime checks. Integer RMWs support
 `xchg`, `add/sub`, `and/nand/or/xor`, signed/unsigned `min/max`, `uinc_wrap`,
 `udec_wrap`, `usub_cond` and `usub_sat`; arithmetic wraps at the operand width.
@@ -1645,6 +1648,17 @@ Executed atomic data operands and observed memory values must be non-poison;
 otherwise shaping reports the support diagnostic `unsupported_poison_atomic`.
 Untaken operations do not access memory or report that diagnostic. Atomic-load
 result metadata still uses the existing promise/poison rules.
+
+Floating `atomicrmw fadd`, `fsub`, `fmin`, and `fmax` support binary16,
+binary32, and binary64 scalars and fixed vectors of power-of-two total width.
+Each lane uses the corresponding arithmetic or extrema operation. The entire
+access uses the vector's alignment, and the instruction returns its previous
+raw value. Static denormal handling applies to the computation. In
+`strictfp` functions the update uses the current rounding mode and sets
+sticky masked IEEE flags. Strict extrema quiet signaling NaNs and raise
+invalid. Strict floating updates require IEEE output denormals.
+[LLVM atomic RMW](https://releases.llvm.org/20.1.0/docs/LangRef.html#atomicrmw-instruction)
+[LLVM strict atomic expansion](https://github.com/llvm/llvm-project/blob/main/llvm/lib/CodeGen/AtomicExpandPass.cpp)
 
 Masked vector memory performs one guarded access per enabled lane. Disabled
 lanes do not read or write memory, including outside an allocation, through a
@@ -3116,9 +3130,8 @@ sources are compiled into native shared libraries for comparison. The font
 chooses no spurious weak-CAS failures; its retry loop therefore succeeds on the
 first uncontended attempt. `atomic-dispatch.ll` exchanges function pointers
 atomically and invokes both the original and current callbacks. Numeric pointer
-casts require virtual pointer mode; atomic floating-point/vector values remain
-unsupported. No host atomic operations execute during shaping; all state is
-computed through GSUB using the closed single-thread model.
+casts require virtual pointer mode. The font also executes floating-point
+atomic arithmetic through GSUB using the closed single-thread model.
 
 `llvm.memcpy.element.unordered.atomic`, `llvm.memmove.element.unordered.atomic`
 and `llvm.memset.element.unordered.atomic` use the same model. They accept

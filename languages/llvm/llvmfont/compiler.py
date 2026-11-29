@@ -705,8 +705,10 @@ LIBRARY_SIGNATURES = {
     GLIBCXX_ASSERT_FAIL:('void',('ptr','i32','ptr','ptr')),
 }
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
-ATOMIC_RMW = {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
-              'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
+ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum'}
+ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
+ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
+                                'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
 
 
 def external_exception_pointer_type(suffix):
@@ -2455,7 +2457,7 @@ class Lowering:
                     if flagged_call or inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
-                if is_atomic(inst): self.check_atomic(inst,operands)
+                if is_atomic(inst): self.check_atomic(inst,operands,function)
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(
                         function,operands[0].type,'floating comparisons',allow_half=True)[1]
@@ -2928,7 +2930,7 @@ class Lowering:
             value = operands[0]
         return None
 
-    def check_atomic(self, inst, operands):
+    def check_atomic(self, inst, operands, function):
         text = rhs_text(inst)
         scope = re.search(r'\bsyncscope\(',mask_strings(text))
         if scope:
@@ -2937,14 +2939,28 @@ class Lowering:
                 raise LLVMError('only default and singlethread atomic scopes are supported')
         self.atomic_memory_used = True
         if inst.opcode=='fence': return
-        typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
-        width = 64 if str(typ)=='ptr' else integer_width(typ)
-        alignment = re.search(r'\balign (\d+)',syntax_text(text))
-        if width not in (8,16,32,64,128) or alignment is None or int(alignment[1])<width//8:
-            raise LLVMError('atomics require natural alignment and i8/i16/i32/i64/i128 or pointer values')
+        operation = None
         if inst.opcode=='atomicrmw':
             operation = re.match(r'atomicrmw (?:volatile )?(\w+)',text)[1]
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
+        typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
+        if typ.is_vector:
+            if operation not in ATOMIC_FLOAT_RMW:
+                raise LLVMError('atomic vectors require a floating read-modify-write operation')
+            lanes = vector_elements(typ)
+            width = len(lanes)*bit_width(lanes[0])
+        else:
+            width = 64 if str(typ)=='ptr' else bit_width(typ)
+        alignment = re.search(r'\balign (\d+)',syntax_text(text))
+        if width<8 or (width&(width-1)) or alignment is None or int(alignment[1])<width//8:
+            raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
+        if operation in ATOMIC_FLOAT_RMW:
+            self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,allow_half=True)
+            attributes = self.function_attributes.get(function,'')
+            if re.search(r'\bstrictfp\b',mask_strings(attributes)):
+                if self.float_arithmetic_modes[inst][0]!='ieee':
+                    raise LLVMError('strictfp floating atomics require IEEE output denormals')
+                self.float_exception_ops.add(inst)
 
     def atomic_instruction(self, inst, args, active):
         """Sequential atomic effects in a fresh, closed module instance."""
@@ -2979,7 +2995,17 @@ class Lowering:
             return old,Scalar(Value((equal,)))
         operation = re.match(r'atomicrmw (?:volatile )?(\w+)',rhs_text(inst))[1]
         new = args[1]
-        if operation!='xchg':
+        if operation in ATOMIC_FLOAT_RMW:
+            modes = self.float_arithmetic_modes[inst]
+            strict = inst in self.float_exception_ops
+            exceptions = self.live(active) if strict else 0
+            if operation in ATOMIC_FLOAT_EXTREMA:
+                new = self.floating_minmax(ATOMIC_FLOAT_EXTREMA[operation],(old,new),modes,
+                                           propagate_snan=strict,exceptions=exceptions)
+            else:
+                rounding = self.current_float_rounding('dynamic') if strict else 'tonearest'
+                new = self.floating_binary(operation,old,new,modes,rounding=rounding,exceptions=exceptions)
+        elif operation!='xchg':
             a,b = old.value,new.value
             width = a.width
             if operation in ('add','sub'): value = c.add(a,b,operation=='sub')
