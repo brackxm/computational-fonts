@@ -304,7 +304,8 @@ tests and further backend work.
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
 | Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
 | Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
-| Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, `memset.inline`; nonvolatile, default address space, i32/i64 byte counts |
+| Bulk memory | Nonvolatile `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, and `memset.inline` in the default address space with i1–i128 byte counts |
+| Pattern fills | Nonvolatile `llvm.experimental.memset.pattern` for supported integer, floating, pointer, fixed-vector, and aggregate payloads in default-space storage, with i1–i128 element counts |
 | Atomic bulk memory | Element-wise unordered atomic `memcpy`, `memmove`, `memset`; 1/2/4/8/16-byte elements, explicit alignment and positive i32/i64 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128, pointers, or binary16/binary32/binary64 with no scalar allocation padding in the default address space |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128, default-space pointers, or binary16/binary32/binary64; guarded scalar accesses, including odd integer widths and padded scalar stride |
@@ -2695,6 +2696,16 @@ do not dereference their pointers, while argument attributes still apply.
 Misaligned/nonnull argument promises produce poison, `noundef` checks that
 poison, and dereferenceability requires a valid live span. Invalid or overlong
 copies report an error rather than returning a partially copied result.
+
+`llvm.experimental.memset.pattern` repeats a typed store using the type's
+allocation stride. The last write needs only the type's store size. For example,
+two i24 values can fit in seven bytes with a four-byte stride. Typed stores
+preserve pointer provenance, floating-point payload bits, and independent
+poison in vector lanes. A zero count leaves memory untouched. With a positive
+count, a zero-byte pattern checks the destination as an empty store. LLVM 20
+accepts integer patterns directly, and the compiler adapts newer typed overloads
+from text IR and bitcode before LLVM 20 verification.
+[LLVM patterned memory fills](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-experimental-memset-pattern-intrinsic)
 
 `llvm.objectsize` queries allocation extents without dereferencing pointers,
 including after a stack object's lifetime has ended. Static queries return a

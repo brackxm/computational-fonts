@@ -256,6 +256,8 @@ VP_BINARY = frozenset(('add','sub','mul','and','or','xor','shl','lshr','ashr','u
 VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':1,'ctpop':1,'ctlz':2,'cttz':2,
              'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
+MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
+MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
 FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
 FLOAT_MATH_OPS = FLOAT_BINARY | {'fneg','frem'}
@@ -478,8 +480,9 @@ def intrinsic_kind(name):
     saturation = re.fullmatch(r'llvm\.[su](?:add|sub|shl)\.sat\.i([1-9][0-9]*)',name)
     if saturation and 1<=int(saturation[1])<=128: return 'saturation'
     if re.fullmatch(r'llvm\.(?:fontcircuit\.)?lifetime\.(?:start|end)\.p0',name): return 'lifetime'
-    if re.fullmatch(r'llvm\.(?:memcpy(?:\.inline)?|memmove)\.p0\.p0\.i(?:32|64)',name): return 'memory'
-    if re.fullmatch(r'llvm\.memset(?:\.inline)?\.p0\.i(?:32|64)',name): return 'memory'
+    if re.fullmatch(r'llvm\.(?:memcpy(?:\.inline)?|memmove)\.p0\.p0\.i[1-9][0-9]*',name): return 'memory'
+    if re.fullmatch(r'llvm\.memset(?:\.inline)?\.p0\.i[1-9][0-9]*',name): return 'memory'
+    if name.startswith((MEMSET_PATTERN+'p0.',MEMSET_PATTERN_COMPAT+'p0.')): return 'pattern_memory'
     return None
 
 
@@ -753,6 +756,20 @@ def normalize_sizeless_lifetimes(module):
     return re.sub(rf'(?m)^(declare [^\n]*@(?:{names})\(ptr) immarg\b',r'\1',str(module))
 
 
+def normalize_typed_memset_patterns(module):
+    # LLVM 20 parses the newer declarations but verifies an integer-only
+    # pattern. Use the compiler's typed lowering for the newer signatures.
+    for function in module.functions:
+        if not function.is_declaration or not function.name.startswith(MEMSET_PATTERN+'p0.'):
+            continue
+        parameters = function.global_value_type.get_function_parameters()
+        if len(parameters)!=4: continue
+        pattern = parameters[1]
+        element = next(iter(pattern.elements)) if pattern.is_vector else pattern
+        if element.type_kind.name!='integer':
+            function.name = MEMSET_PATTERN_COMPAT+function.name.removeprefix(MEMSET_PATTERN)
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -772,6 +789,7 @@ def parse(source):
             # A fresh context preserves the original names of identified types.
             context = llvm.create_context()
             module = llvm.parse_assembly(normalized,context=context)
+        if llvm.llvm_version_info[0]<21: normalize_typed_memset_patterns(module)
         module.verify()
         return module
     except (RuntimeError, UnicodeError) as error:
@@ -2992,7 +3010,10 @@ class Lowering:
                             self.fixed_point_used = True
                         if kind=='objectsize' and any(x.value_kind.name!='constant_int' or str(x.type)!='i1' for x in operands[1:4]):
                             raise LLVMError('objectsize flags must be constant i1 values')
-                        if kind=='memory':
+                        if kind=='pattern_memory':
+                            self.check_pattern_memory(inst,operands,definition,parameters)
+                        if kind=='memory': integer_width(operands[2].type)
+                        if kind in ('memory','pattern_memory'):
                             volatile = operands[-2]
                             if volatile.value_kind.name!='constant_int' or volatile.get_constant_value()!=0:
                                 raise LLVMError('volatile memory intrinsics are unsupported')
@@ -8645,6 +8666,66 @@ class Lowering:
             if align is None or int(align[1])<size.get_constant_value():
                 raise LLVMError('atomic memory pointers require explicit alignment at least the element size')
 
+    def check_pattern_memory(self, inst, operands, definition, parameters):
+        if len(operands)!=5 or not definition.is_declaration:
+            raise LLVMError('memset.pattern requires its standard intrinsic signature')
+        signature = definition.global_value_type
+        pattern = operands[1].type
+        count = definition.name.rsplit('.',1)[-1]
+        expected = ('ptr',str(pattern),count,'i1')
+        if (str(inst.type)!='void' or str(signature.get_function_return())!='void' or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(value.type) for value in operands[:-1])!=expected):
+            raise LLVMError('memset.pattern requires its standard intrinsic signature')
+        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',
+                     syntax_text(attributes)):
+            raise LLVMError('unsupported ABI attribute on memset.pattern')
+        integer_width(operands[2].type)
+        self.zero(pattern)
+        self.validate_memory_type(pattern)
+
+    def pattern_memory(self, typ, args, active):
+        c = self.c
+        dest,pattern,count,_ = args
+        self.flag('trap.undefined_behavior',count.poison,active)
+        active = c.AND(active,c.AND(c.NOT(count.poison),c.nonzero(count.value)))
+        if active==0: return ()
+        size = self.store_size(typ)
+        if size==0:
+            # Repeated empty stores access the same address and write no bytes.
+            return self.memory_access(dest,typ,active,pattern)
+
+        self.materialize_runtime_rtti(dest)
+        stride = self.layout.get_abi_size(typ)
+        capacity = max((len(cells) for cells in self.memory.values()),default=0)
+        count_max = (1<<count.value.width)-1
+        limit = min(count_max,max(0,(capacity-size)//stride+1))
+        if limit==0:
+            self.flag('trap.invalid_memory',active)
+            return ()
+        overlong = c.lt(c.const(limit,count.value.width),count.value) if limit<count_max else 0
+        # A fitting count needs only enough bits to address the bounded RAM.
+        # The final pattern touches its store span, excluding any stride padding.
+        bounded = self.resize(count.value,limit.bit_length())
+        span = c.add(c.mul(self.resize(bounded,64),c.const(stride,64)),c.const(stride-size,64),True)
+        invalid = c.OR(dest.poison,c.OR(overlong,c.NOT(self.valid_span(dest,span))))
+        self.flag('trap.invalid_memory',invalid,active)
+        active = c.AND(active,c.NOT(invalid))
+        if active==0: return ()
+
+        known = c.known(count.value)
+        iterations = min(known,limit) if known is not None else limit
+        self.lowered += iterations*size
+        if self.lowered>self.limits.max_lowered_instructions:
+            raise ResourceLimit('max_lowered_instructions exceeded')
+        for index in range(iterations):
+            enabled = c.AND(active,c.lt(c.const(index,bounded.width),bounded))
+            offset = self.indexed_offset(dest,c.const(index*stride,64))
+            pointer = Pointer(dest.object,offset,dest.poison)
+            self.memory_access(pointer,typ,enabled,pattern)
+        return ()
+
     def atomic_memory_intrinsic(self, name, args, active):
         c = self.c
         dest,source,length,element = args
@@ -8663,26 +8744,34 @@ class Lowering:
     def memory_intrinsic(self, name, args, active, *, atomic=False):
         c = self.c
         dest,source,length,_ = args
-        known = c.known(length.value)
+        length_value = length.value
+        known = c.known(length_value)
         if active!=0 and known!=0:
             self.materialize_runtime_rtti(dest)
             if isinstance(source,Pointer): self.materialize_runtime_rtti(source)
         capacity = max((len(cells) for cells in self.memory.values()),default=0)
-        count = min(known,capacity) if known is not None else capacity
+        length_max = (1<<length_value.width)-1
+        count = min(known if known is not None else length_max,capacity)
         self.lowered += count
         if self.lowered > self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
         # A count outside every allocated object is an invalid access, even if
         # only its bounded prefix can be expanded into the circuit.
         self.flag('trap.undefined_behavior',length.poison,active)
-        self.flag('trap.invalid_memory',c.lt(c.const(capacity,length.value.width),length.value),active)
-        nonempty = c.nonzero(length.value)
+        too_long = c.lt(c.const(capacity,length_value.width),length_value) if capacity<length_max else 0
+        self.flag('trap.invalid_memory',too_long,active)
+        if length_value.width>64:
+            # Check every count bit before using the pointer's byte-offset width.
+            active = c.AND(active,c.NOT(too_long))
+            if active==0: return ()
+            length_value = self.resize(length_value,64)
+        nonempty = c.nonzero(length_value)
         access = c.AND(active,nonempty)
         is_set = name.startswith('llvm.memset.')
-        invalid_dest = c.OR(dest.poison,c.NOT(self.valid_span(dest,length.value)))
+        invalid_dest = c.OR(dest.poison,c.NOT(self.valid_span(dest,length_value)))
         self.flag('trap.invalid_memory',invalid_dest,access)
         invalid_source = 0
         if not is_set:
-            invalid_source = c.OR(source.poison,c.NOT(self.valid_span(source,length.value)))
+            invalid_source = c.OR(source.poison,c.NOT(self.valid_span(source,length_value)))
             self.flag('trap.invalid_memory',invalid_source,access)
         if atomic:
             spans_valid = c.NOT(c.OR(invalid_dest,invalid_source))
@@ -8691,7 +8780,7 @@ class Lowering:
         if name.startswith('llvm.memcpy.'):
             same = c.eq(dest.object,source.object)
             start_d,start_s = self.resize(dest.offset,65),self.resize(source.offset,65)
-            size = self.resize(length.value,65)
+            size = self.resize(length_value,65)
             overlap = c.AND(c.lt(start_d,c.add(start_s,size)),c.lt(start_s,c.add(start_d,size)))
             if not atomic and '.inline.' not in name: overlap = c.AND(overlap,c.NOT(c.eq(dest.offset,source.offset)))
             self.flag('trap.memcpy_overlap',c.AND(same,overlap),access)
@@ -8699,7 +8788,7 @@ class Lowering:
         byte_type = self.typed_source('i8')
         copied = []
         for i in range(count):
-            enabled = c.AND(active,c.lt(c.const(i,length.value.width),length.value))
+            enabled = c.AND(active,c.lt(c.const(i,length_value.width),length_value))
             if is_set: value = source
             else:
                 ptr = Pointer(source.object,c.add(source.offset,c.const(i,64)),source.poison)
@@ -9765,7 +9854,7 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
-                                   'vp_memory','matrix_memory','histogram','atomic_memory','annotation','invariant',
+                                   'vp_memory','matrix_memory','histogram','atomic_memory','pattern_memory','annotation','invariant',
                                    'float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_half_conversion','float_matrix','vp_float','vp_structure'):
@@ -9779,6 +9868,8 @@ class Lowering:
                 elif kind=='type_checked_load':
                     result = self.type_checked_load(*args,self.type_checks[inst],active,
                                                     relative=name.endswith('.relative'))
+                elif kind=='pattern_memory':
+                    result = self.pattern_memory(operands[1].type,args,self.live(active))
                 elif kind=='fp_rounding_state':
                     result = self.floating_rounding_state(name,args,self.live(active))
                 elif kind in ('float_minmax','constrained_minmax'):

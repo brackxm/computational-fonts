@@ -232,6 +232,33 @@ def test_dynamic_bulk_memory(kind,tmp_path):
                 with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke(n)
 
 
+@pytest.mark.parametrize('kind,width', [('memcpy',3),('memmove',65),('memset',1),('memset',128)])
+def test_bulk_memory_uses_every_bit_of_nonstandard_length_types(kind,width,tmp_path):
+    source = copy_source(kind).replace('i64',f'i{width}')
+    with llvm.parse_assembly(source) as module:
+        source = module.as_bitcode()
+    with font(tmp_path,source) as machine:
+        zero = (0,) if width<=64 else (0,0)
+        one = (1,) if width<=64 else (1,0)
+        assert machine.invoke(*zero)==(0,0,0,0)
+        assert machine.invoke(*one)==(99 if kind=='memset' else 65,0,0,0)
+        if width>64:
+            assert machine.invoke(8,0)==((99,)*4 if kind=='memset' else (65,66,67,68))
+            for args in ((9,0),(0,1),(1,1)):
+                with pytest.raises(WasmTrap,match='invalid_memory'):
+                    machine.invoke(*args)
+        elif width==3:
+            assert machine.invoke(7)==(65,66,67,68)
+
+
+@pytest.mark.parametrize('kind', ['memcpy', 'memset'])
+def test_inline_bulk_memory_accepts_odd_width_immediate_lengths(kind,tmp_path):
+    source = copy_source(kind,length='i64 3').replace('i64','i7')
+    source = source.replace(f'llvm.{kind}.',f'llvm.{kind}.inline.').replace('@f(i7 %n)','@f()')
+    with font(tmp_path,source,optimize=True) as machine:
+        assert machine.invoke()==((99,99,99,0) if kind=='memset' else (65,66,67,0))
+
+
 def test_overlap_memmove_snapshot_and_memcpy_equal(tmp_path):
     base = '''declare void @llvm.KIND.p0.p0.i64(ptr,ptr,i64,i1 immarg)
 define i64 @f() {
