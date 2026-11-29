@@ -3026,14 +3026,15 @@ class Lowering:
                           else values[step.source_register])
                 value,updated_flags = inline_asm.register_operation(c,step.operation,self.resize(dest.value,step.width),
                                                                    self.resize(source.value,step.width))
-                if updated_flags is not None:
+                if updated_flags is None:
+                    origins = source.origins if step.operation=='mov' else ()
+                    values[step.destination] = Scalar(self.resize(value,dest.value.width),source.poison,origins=origins)
+                else:
                     flags = updated_flags
                     poison = c.OR(dest.poison,source.poison)
-                if step.operation=='mov':
-                    values[step.destination] = Scalar(value,source.poison,origins=source.origins)
-                elif step.operation in ('add','sub'):
-                    origins = self.merge_origins(dest.origins,source.origins)
-                    values[step.destination] = Scalar(value,poison,origins=origins)
+                    if step.operation in ('add','sub'):
+                        origins = self.merge_origins(dest.origins,source.origins)
+                        values[step.destination] = Scalar(self.resize(value,dest.value.width),poison,origins=origins)
             else:
                 tested_poison = 0
                 if isinstance(step,inline_asm.RegisterJump):
@@ -5423,9 +5424,7 @@ class Lowering:
         a = args[0]
         poison = self.any_poison(a)
         if op=='bitreverse': return Scalar(Value(a.value.bits[::-1]),poison)
-        if op=='bswap':
-            width = a.value.width
-            return Scalar(Value(tuple(a.value.bits[width-8-8*(i//8)+i%8] for i in range(width))),poison)
+        if op=='bswap': return Scalar(a.value.reverse_bytes(),poison)
         if op in ('fshl','fshr'):
             b,shift = args[1:]
             width = a.value.width

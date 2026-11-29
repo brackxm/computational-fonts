@@ -55,6 +55,8 @@ WIDTHS = {'b': 8, 'w': 16, 'l': 32, 'q': 64}
 MODIFIER_WIDTHS = {'b': 8, 'w': 16, 'k': 32, 'q': 64}
 OPERAND = re.compile(r'\$(?:([0-9]+)|\{([0-9]+)(?::([a-z]))?\})')
 ARM_IMMEDIATE = re.compile(r'#(0[xX][0-9a-fA-F]+|[0-9]+)')
+BYTE_REVERSES = {'bswap': None, 'rev': None, 'rev16': 16, 'rev32': 32, 'rev64': 64}
+SOURCE_WRITES = frozenset(('mov', *BYTE_REVERSES))
 
 
 def arm_logical_immediate(value, width):
@@ -195,13 +197,13 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
 
     def add_operation(operation, width, dest, source, immediate=0):
         nonlocal has_flags, late_output_written
-        writes = operation in ('mov', 'add', 'sub')
+        writes = operation in SOURCE_WRITES or operation in ('add', 'sub')
         if writes:
-            if dest >= output_count or width != widths[dest]:
+            if dest >= output_count or (width != widths[dest] and (width, widths[dest]) != (32, 64)):
                 raise ValueError('inline asm register writes require a full output register')
-        check_reads(source, None if operation == 'mov' else dest)
+        check_reads(source, None if operation in SOURCE_WRITES else dest)
         steps.append(RegisterOperation(operation, width, dest, source, immediate))
-        has_flags |= operation != 'mov'
+        has_flags |= operation not in SOURCE_WRITES
         if writes:
             written.add(dest)
             late_output_written |= outputs[dest] == '=r'
@@ -213,8 +215,10 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         dest, width = aarch64_register(operands[0])
         if width > widths[dest]:
             raise ValueError(f'inline asm {name} exceeds the defined register width')
+        if name in ('rev32', 'rev64') and width != 64:
+            raise ValueError(f'inline asm {name} requires 64-bit registers')
         literal = ARM_IMMEDIATE.fullmatch(operands[1])
-        if literal and name != 'mov':
+        if literal and name not in SOURCE_WRITES:
             spelling = literal[1]
             value = int(spelling, 16 if 'x' in spelling.lower() else 10)
             if name == 'tst':
@@ -246,7 +250,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             if name == 'nop' and not args:
                 continue
             if arch == 'aarch64':
-                if name in ('mov', 'cmp', 'cmn', 'tst'):
+                if name in ('mov', 'cmp', 'cmn', 'tst', 'rev', 'rev16', 'rev32', 'rev64'):
                     aarch64_operation(name, args)
                 else:
                     jump = aarch64_jump(name, args)
@@ -263,6 +267,17 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
                 source, immediate = operand(operands[0].strip(), width)
                 dest, _ = operand(operands[1].strip(), width, destination=True)
                 add_operation(operation[1], width, dest, source, immediate)
+            elif name in ('bswap', 'bswapl', 'bswapq'):
+                reference = OPERAND.fullmatch(args)
+                index = register_index(reference)
+                if index is None:
+                    raise ValueError('inline asm bswap requires one register operand')
+                width = (WIDTHS[name[-1]] if name != 'bswap'
+                         else MODIFIER_WIDTHS.get(reference[3], widths[index]))
+                if width not in (32, 64):
+                    raise ValueError('inline asm bswap requires a 32- or 64-bit register')
+                dest, _ = operand(args, width, destination=True)
+                add_operation('bswap', width, dest, dest)
             elif name == 'jmp' or name in CONDITIONS:
                 target = label(args)
                 if name != 'jmp' and not has_flags:
@@ -276,6 +291,8 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
 def register_operation(circuit, operation, dest, source):
     if operation == 'mov':
         return source, None
+    if operation in BYTE_REVERSES:
+        return source.reverse_bytes(BYTE_REVERSES[operation]), None
     if operation in ('cmp', 'sub'):
         result = circuit.add(dest, source, True)
         carry = circuit.lt(dest, source)

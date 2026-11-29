@@ -99,7 +99,7 @@ def test_clang_inline_asm_calls_match_native_register_results(tmp_path):
     unsigned long long compute(unsigned seed, unsigned increment) {
         unsigned output;
         asm volatile("" : : : "memory");
-        asm("movl %2, %1\n\tsubl $8, %1\n\taddl %2, %0"
+        asm("movl %2, %1\n\tsubl $8, %1\n\tbswap %1\n\taddl %2, %0"
             : "+r"(seed), "=&r"(output) : "r"(increment) : "cc");
         return ((unsigned long long)seed << 32) | output;
     }
@@ -132,3 +132,78 @@ def test_clang_aarch64_inline_asm_calls(binary, tmp_path):
     with font(tmp_path, clang_aarch64_ir(source, binary), optimize=True) as machine:
         for value in (0, 3, 0xffffffff):
             assert machine.invoke(value) == value ^ 127
+
+
+def test_x86_bswap_preserves_flags_before_an_asm_goto_jump():
+    source = X86 + r'''
+    define i32 @compute(i32 %x) {
+        %out = callbr i32 asm "testl $0, $0; bswapl $0; js ${2:l}", "=r,0,!i,~{flags}"(i32 %x)
+            to label %normal [label %negative]
+    normal:
+        ret i32 %out
+    negative:
+        %tagged = xor i32 %out, 42
+        ret i32 %tagged
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, (0x00000080,)) == ((0x80000000,), set())
+    assert evaluate(program, (0x80000000,)) == ((0x80 ^ 42,), set())
+
+
+def test_inline_asm_and_llvm_bswap_agree_on_64_bit_values():
+    source = X86 + r'''
+    declare i64 @llvm.bswap.i64(i64)
+    define {i64, i64} @compute(i64 %x) {
+        %asm = call i64 asm "bswapq $0", "=r,0"(i64 %x)
+        %ir = call i64 @llvm.bswap.i64(i64 %x)
+        %first = insertvalue {i64, i64} poison, i64 %asm, 0
+        %both = insertvalue {i64, i64} %first, i64 %ir, 1
+        ret {i64, i64} %both
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    for value in (0, 123, 0x0123456789abcdef, 0xffffffffffffffff):
+        swapped = int.from_bytes(value.to_bytes(8, 'little'), 'big')
+        assert evaluate(program, (value,)) == ((swapped, swapped), set())
+
+
+def test_x86_dword_updates_zero_extend_the_written_register():
+    source = X86 + r'''
+    define i64 @compute(i64 %x) {
+        %result = call i64 asm "addl $$1, ${0:k}; bswapl ${0:k}", "=r,0,~{flags}"(i64 %x)
+        ret i64 %result
+    }'''
+    program = compile_ir(source, optimize=True)
+    for value, expected in ((0xffffffff00000000, 0x01000000), (0x12345678ffffffff, 0),
+                            (0x9977000010203040, 0x41302010)):
+        assert evaluate(program, (value,)) == ((expected,), set())
+
+
+@pytest.mark.parametrize('operation,width,group', [
+    ('rev', 32, 4), ('rev', 64, 8), ('rev16', 32, 2), ('rev16', 64, 2),
+    ('rev32', 64, 4), ('rev64', 64, 8),
+])
+def test_clang_aarch64_inline_asm_byte_reversal(operation, width, group, tmp_path):
+    c_type, register = ('unsigned', 'w') if width == 32 else ('unsigned long long', 'x')
+    source = f'''
+    {c_type} compute({c_type} input) {{
+        {c_type} output;
+        asm("{operation} %{register}0, %{register}1" : "=r"(output) : "r"(input));
+        return output;
+    }}
+    '''
+    raw = bytes(range(1, width // 8 + 1))
+    expected = b''.join(raw[start:start + group][::-1] for start in range(0, len(raw), group))
+    with font(tmp_path, clang_aarch64_ir(source, True), optimize=True) as machine:
+        assert machine.invoke(int.from_bytes(raw, 'little')) == int.from_bytes(expected, 'little')
+
+
+def test_clang_aarch64_w_register_write_zero_extends_into_x_register(tmp_path):
+    source = r'''
+    unsigned long long compute(unsigned long long input) {
+        unsigned long long output;
+        asm("rev %w0, %w1" : "=r"(output) : "r"(input));
+        return output;
+    }
+    '''
+    with font(tmp_path, clang_aarch64_ir(source, True), optimize=True) as machine:
+        assert machine.invoke(0xfedcba9812345678) == 0x78563412

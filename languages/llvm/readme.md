@@ -2268,16 +2268,21 @@ lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/
 On x86-64 the supported AT&T instructions are width-qualified `cmp` and
 `test` with register or immediate sources, `jmp`, the sixteen condition codes
 and their aliases, and `nop`. Width-qualified `mov`, `add`, and `sub` can
-update a full output register. An output must use the early-clobber
+update a full output register. `bswap` reverses the bytes of a 32- or 64-bit
+output register without changing the flags. An output must use the early-clobber
 constraint if later instructions read independently allocated inputs.
 [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 
 AArch64 supports 32- and 64-bit register `mov`, `cmp`, `cmn`, and `tst`,
 and conditional branches that use the flags set by those comparisons.
 `cmp` and `cmn` also accept a 12-bit immediate with an optional left shift by
-12. `tst` accepts encodable bitmask immediates. Register tests with `cbz`,
+12. `tst` accepts encodable bitmask immediates. `rev`, `rev16`, `rev32`, and
+`rev64` reverse bytes within the corresponding register or group size.
+Register tests with `cbz`,
 `cbnz`, `tbz`, and `tbnz` remain available alongside `b` and `nop`.
 The supported templates perform only register operations and control flow.
+On both architectures a supported 32-bit write to a 64-bit output
+register clears its upper 32 bits.
 [Arm instruction set reference](https://documentation-service.arm.com/static/6245c734b059dc5ff9a8bdab)
 
 Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases

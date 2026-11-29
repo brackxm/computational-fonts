@@ -41,6 +41,19 @@ class Value:
     def width(self) -> int:
         return len(self.bits)
 
+    def reverse_bytes(self, group_width: int | None = None) -> Value:
+        """Reverse the bytes inside each group without changing their bit order."""
+        if group_width is None:
+            group_width = self.width
+        if group_width < 8 or group_width % 8 or self.width % group_width:
+            raise ValueError('byte reversal requires whole byte groups')
+        return Value(tuple(
+            bit
+            for group in range(0, self.width, group_width)
+            for offset in range(group_width - 8, -1, -8)
+            for bit in self.bits[group + offset : group + offset + 8]
+        ))
+
 
 DEFAULT_MAX_GATES = 24000
 MAX_GATES = 32000
