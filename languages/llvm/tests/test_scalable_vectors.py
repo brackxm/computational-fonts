@@ -164,7 +164,8 @@ define i8 @compute(<vscale x 2 x i8> %input, i32 %count, i32 %limit) vscale_rang
 
 
 @pytest.mark.parametrize('optimize',[False,True])
-def test_scalable_masked_load_and_vp_store_preserve_inactive_memory(optimize,tmp_path):
+@pytest.mark.parametrize('attribute_alignment',[False,True])
+def test_scalable_masked_load_and_vp_store_preserve_inactive_memory(optimize,attribute_alignment,tmp_path):
     source = '''declare <vscale x 2 x i32> @llvm.masked.load.nxv2i32.p0(
     ptr, i32 immarg, <vscale x 2 x i1>, <vscale x 2 x i32>)
 declare void @llvm.vp.store.nxv2i32.p0(<vscale x 2 x i32>, ptr, <vscale x 2 x i1>, i32)
@@ -181,6 +182,8 @@ define <vscale x 2 x i32> @compute(<vscale x 2 x i32> %input, i32 %count, i32 %l
   %output = load <vscale x 2 x i32>, ptr %buffer
   ret <vscale x 2 x i32> %output
 }'''
+    if attribute_alignment:
+        source = source.replace('ptr, i32 immarg,','ptr,').replace('ptr %buffer, i32 4,','ptr align 4 %buffer,')
     values = (15,18,30,44)
     with font(tmp_path,bitcode(source) if optimize else source,optimize=optimize) as machine:
         for count,limit in ((0,1),(3,2),(4,1),(4,4)):

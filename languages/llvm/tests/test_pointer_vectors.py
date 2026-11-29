@@ -238,10 +238,8 @@ def test_opaque_pointer_vector_samesign_poison_is_lane_local(tmp_path):
 
 @pytest.mark.parametrize('op',['gather','scatter'])
 @pytest.mark.parametrize('site',['argument','return'])
-def test_indexed_callsite_noundef_is_checked_even_when_unused(op,site,tmp_path):
-    # Keep the contract visible to the compiler. LLVM 22's legacy auto-upgrade
-    # rewrites the intrinsic and discards the original call attributes.
-    attribute_alignment = llvm.llvm_version_info >= (22,0)
+@pytest.mark.parametrize('attribute_alignment',[False,True])
+def test_indexed_callsite_noundef_is_checked_even_when_unused(op,site,attribute_alignment,tmp_path):
     align_type,align_arg = ('','') if attribute_alignment else (',i32',',i32 1')
     if site=='return' and op=='scatter':
         # Void scatter has no return contract; exercise its stored pointer data.
@@ -296,9 +294,9 @@ def test_indexed_memory_accepts_padded_scalar_stride(op,tmp_path):
 
 
 @pytest.mark.parametrize('op',['gather','scatter'])
-@pytest.mark.parametrize('alignment',[0,3])
-def test_unsupported_indexed_alignment_is_rejected(op,alignment):
-    source=indexed_source(op,32,alignment,attribute_alignment=llvm.llvm_version_info >= (22,0))
+@pytest.mark.parametrize('alignment,attribute_alignment',[(0,True),(3,True),(3,False)])
+def test_unsupported_indexed_alignment_is_rejected(op,alignment,attribute_alignment):
+    source=indexed_source(op,32,alignment,attribute_alignment=attribute_alignment)
     with pytest.raises(LLVMError): compile_ir(source,function='compute')
 
 

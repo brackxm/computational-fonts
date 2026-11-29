@@ -4,7 +4,6 @@
 from itertools import product
 
 import pytest
-from llvmlite import binding as llvm
 
 from test_llvm import LLVMError, WasmTrap, compile_ir, font
 from test_bits_hints import bitcode
@@ -15,10 +14,10 @@ from test_vectors import native_vector
 FAMILIES = ('contiguous', 'indexed', 'packed')
 
 
-@pytest.mark.skipif(llvm.llvm_version_info < (22, 0), reason='masked pointer alignment attributes require LLVM 22')
 @pytest.mark.parametrize('family', ['contiguous', 'indexed'])
 @pytest.mark.parametrize('alignment_source', ['default', 'call'])
-def test_llvm22_masked_pointer_alignment_attributes(family, alignment_source, tmp_path):
+@pytest.mark.parametrize('binary', [False, True])
+def test_masked_pointer_alignment_attributes(family, alignment_source, binary, tmp_path):
     vector, load, store, _, pointer, _ = memory_intrinsics(family, 16, 1)
     call_align = ' align 8' if alignment_source == 'call' else ''
     address = '%base'
@@ -41,7 +40,7 @@ def test_llvm22_masked_pointer_alignment_attributes(family, alignment_source, tm
         %bits = bitcast half %lane to i16
         ret i16 %bits
     }}'''
-    with font(tmp_path, bitcode(source), optimize=True) as machine:
+    with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
         assert machine.invoke(0) == 0x8000
         if alignment_source == 'default':
             assert machine.invoke(1) == 0x3555

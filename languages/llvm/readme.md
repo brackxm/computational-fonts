@@ -18,7 +18,7 @@ A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
 For LLVM 22 text or bitcode using `ptrtoaddr`, directional vector splices,
-masked-memory alignment attributes, fixed-vector atomic loads and stores, or
+fixed-vector atomic loads and stores, or
 `atomicrmw fminimum` and `fmaximum`, create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
@@ -1831,6 +1831,9 @@ memory/gate/block budgets still apply.
 
 LLVM 22 uses a pointer argument's `align` attribute for masked loads, stores,
 gathers, and scatters. With no attribute, the compiler uses one-byte alignment.
+Both supported readers compile the three-argument form in text IR and bitcode.
+With LLVM 20, the compiler removes the `immarg` attribute the reader inserts
+on the mask from the older signature.
 For legacy text IR and string-table bitcode, the compiler preserves the
 original alignment operand before LLVM 22 can upgrade the call. It validates
 the operand and applies it only when a lane is enabled. Call-site contracts

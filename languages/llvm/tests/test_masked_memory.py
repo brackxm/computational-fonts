@@ -165,8 +165,7 @@ def test_legacy_masked_alignment_only_applies_to_enabled_accesses(op,binary,tmp_
             machine.invoke(1,0,0,0,1,*values)
 
 
-@pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='pointer alignment form requires LLVM 22')
-@pytest.mark.parametrize('encoding',['text','bitcode','mixed bitcode'])
+@pytest.mark.parametrize('encoding',['text','bitcode','mixed bitcode','same overload bitcode'])
 def test_current_masked_pointer_alignment_remains_a_call_contract(encoding,tmp_path):
     source = masked_source('load',32,alignment=16)
     source = source.replace('ptr,i32,','ptr,').replace('ptr %p,i32 16,','ptr noundef align 16 %p,')
@@ -176,14 +175,27 @@ def test_current_masked_pointer_alignment_remains_a_call_contract(encoding,tmp_p
         legacy = '@llvm.masked.load.v2i32.p0'
         source += f'\ndeclare <2 x i32> {legacy}(ptr, i32 immarg, <2 x i1>, <2 x i32>)'
         source = legacy_masked_bitcode(source,legacy)
+    elif encoding=='same overload bitcode':
+        source += '\ndeclare <4 x i32> @llvm.fontcircuit.masked.load.v4i32.p0(ptr, i32 immarg, <4 x i1>, <4 x i32>)'
+        source = bitcode(source)
+    if encoding in ('mixed bitcode','same overload bitcode'):
         with parse(source) as module:
-            assert len(module.get_function('llvm.fontcircuit.masked.load.v2i32.p0').global_value_type.get_function_parameters())==4
-            assert len(module.get_function('llvm.masked.load.v4i32.p0').global_value_type.get_function_parameters())==3
+            arities = sorted(len(function.global_value_type.get_function_parameters())
+                             for function in module.functions if function.is_declaration)
+            assert arities==[3,4]
     with font(tmp_path,source,optimize=True) as machine:
         values = (100,200,300,400)
         assert machine.invoke(1,0,0,0,0,*values)==(7,200,300,400)
         with pytest.raises(WasmTrap,match='undefined_behavior'):
             machine.invoke(0,0,0,0,1,*values)
+
+
+@pytest.mark.parametrize('binary',[False,True])
+def test_masked_pointer_alignment_requires_matching_mask_width(binary):
+    source = masked_source('load',32)
+    source = source.replace('ptr,i32,','ptr,').replace('ptr %p,i32 1,','ptr %p,').replace('<4 x i1>','<2 x i1>')
+    with pytest.raises(LLVMError,match='signature|argument type'):
+        compile_ir(bitcode(source) if binary else source)
 
 
 @pytest.mark.parametrize('op',OPS)

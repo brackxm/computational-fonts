@@ -121,7 +121,7 @@ define i8 @f(i1 %change) {
         assert machine.invoke(1)==44
 
 
-@pytest.mark.parametrize('family',['masked','vp'])
+@pytest.mark.parametrize('family',['masked','masked-pointer-alignment','vp'])
 def test_predicated_pointer_vector_memory_uses_four_byte_lanes(tmp_path,family):
     header = LAYOUT+'''@first = constant i8 21
 @second = constant i8 37
@@ -130,6 +130,9 @@ def test_predicated_pointer_vector_memory_uses_four_byte_lanes(tmp_path,family):
     if family=='vp':
         header += 'declare <2 x ptr> @llvm.vp.load.v2p0.p0(ptr, <2 x i1>, i32)\n'
         load = 'call <2 x ptr> @llvm.vp.load.v2p0.p0(ptr align 8 @table, <2 x i1> %mask, i32 2)'
+    elif family=='masked-pointer-alignment':
+        header += 'declare <2 x ptr> @llvm.masked.load.v2p0.p0(ptr, <2 x i1>, <2 x ptr>)\n'
+        load = 'call <2 x ptr> @llvm.masked.load.v2p0.p0(ptr align 8 @table, <2 x i1> %mask, <2 x ptr> poison)'
     else:
         header += 'declare <2 x ptr> @llvm.masked.load.v2p0.p0(ptr, i32, <2 x i1>, <2 x ptr>)\n'
         load = 'call <2 x ptr> @llvm.masked.load.v2p0.p0(ptr @table, i32 8, <2 x i1> %mask, <2 x ptr> poison)'

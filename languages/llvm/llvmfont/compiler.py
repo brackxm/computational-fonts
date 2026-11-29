@@ -292,6 +292,7 @@ INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
 VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
+MASKED_POINTER_ALIGNMENT_SUFFIX = '.align'
 VP_FAULT_FIRST = 'llvm.vp.load.ff.'
 VP_FAULT_FIRST_COMPAT = 'llvm.fontcircuit.vp.load.ff.'
 LOOP_DEPENDENCE_MASK = re.compile(rf'llvm\.(?:fontcircuit\.)?loop\.dependence\.(raw|war)\.mask\.({VECTOR_OVERLOAD}i1)(?:\.(i[1-9][0-9]*))?')
@@ -538,6 +539,7 @@ def intrinsic_kind(name):
         return 'threeway'
     if name.startswith(MASKED_ALIGNMENT_COMPAT):
         original = 'llvm.masked.'+name.removeprefix(MASKED_ALIGNMENT_COMPAT)
+        original = original.removesuffix(MASKED_POINTER_ALIGNMENT_SUFFIX)
         return intrinsic_kind(original) if MASKED_WITH_ALIGNMENT.match(original) else None
     if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'masked_memory'
@@ -851,20 +853,37 @@ def abi_attribute(parameter):
     return ABIAttribute(match[1],pointee,abi_alignment,inreg,swift)
 
 
-def normalize_sizeless_lifetimes(module):
-    # LLVM 20 reads the newer signatures but installs its old immarg
-    # attribute on their pointer. Rename structurally so every use follows
-    # the declaration under the one-argument signature.
+def normalize_newer_intrinsic_signatures(module):
+    # LLVM 20 reads the newer signatures but installs its old immarg on the
+    # lifetime pointer or masked-memory mask. Rename the entire declaration
+    # so LLVM keeps the original operands and call-site attributes.
     renamed = []
     for function in module.functions:
-        if function.name not in LIFETIME_NAMES or not function.is_declaration:
+        if not function.is_declaration: continue
+        original = function.name
+        signature = function.global_value_type
+        if original in LIFETIME_NAMES and str(signature)=='void (ptr)':
+            name = 'llvm.fontcircuit.'+original.removeprefix('llvm.')
+        elif (masked := MASKED_WITH_ALIGNMENT.match(original)) and len(signature.get_function_parameters())==3:
+            name = masked_compat_name(masked[1],signature)
+        else:
             continue
-        if str(function.global_value_type)!='void (ptr)': continue
-        function.name = 'llvm.fontcircuit.'+function.name.removeprefix('llvm.')
-        renamed.append(function.name)
+        function.name = name
+        if function.name!=name: raise LLVMError(f'conflicting intrinsic declarations for @{original}')
+        renamed.append(name)
     if not renamed: return None
+
+    def strip_immarg(declaration):
+        text = declaration[0]
+        pieces,start = [],0
+        for attr in re.finditer(r'\simmarg(?=[\s,)])',mask_strings(text)):
+            pieces.append(text[start:attr.start()])
+            start = attr.end()
+        pieces.append(text[start:])
+        return ''.join(pieces)
+
     names = '|'.join(map(re.escape,renamed))
-    return re.sub(rf'(?m)^(declare [^\n]*@(?:{names})\(ptr) immarg\b',r'\1',str(module))
+    return re.sub(rf'(?m)^declare [^\n]*@(?:{names})\([^\n]*',strip_immarg,str(module))
 
 
 def normalize_typed_memset_patterns(module):
@@ -945,7 +964,7 @@ def normalize_preserved_intrinsics(module, aliases, auxiliary):
         if not function.is_declaration:
             raise LLVMError(f'@{original} requires an intrinsic declaration')
         if masked := MASKED_WITH_ALIGNMENT.match(original):
-            name = legacy_masked_name(masked[1],function.global_value_type)
+            name = masked_compat_name(masked[1],function.global_value_type)
         elif str(function.global_value_type)=='void (ptr)':
             name = original
         else:
@@ -982,10 +1001,11 @@ def normalize_preserved_intrinsics(module, aliases, auxiliary):
     return ''.join(pieces)
 
 
-def legacy_masked_name(op, signature):
+def masked_compat_name(op, signature):
     parameters = signature.get_function_parameters()
-    message = f'legacy masked {op} requires its standard signature'
-    if len(parameters)!=4 or signature.is_function_vararg:
+    message = f'masked {op} requires its standard signature'
+    legacy = len(parameters)==4
+    if len(parameters) not in (3,4) or signature.is_function_vararg:
         raise LLVMError(message)
     result = signature.get_function_return()
     load = op in ('load','gather')
@@ -1001,12 +1021,14 @@ def legacy_masked_name(op, signature):
     indexed = op in ('gather','scatter')
     pointer = prefix+'ptr>' if indexed else 'ptr'
     mask = prefix+'i1>'
-    expected = (pointer,'i32',mask,str(data)) if load else (str(data),pointer,'i32',mask)
+    alignment = ('i32',) if legacy else ()
+    expected = (pointer,*alignment,mask,str(data)) if load else (str(data),pointer,*alignment,mask)
     if tuple(map(str,parameters))!=expected:
         raise LLVMError(message)
     if not re.fullmatch(VECTOR_SHAPE,shape+code):
         raise LLVMError(f'unsupported masked memory payload: {data}')
-    return f'{MASKED_ALIGNMENT_COMPAT}{op}.{shape}{code}.{shape if indexed else ""}p0'
+    name = f'{MASKED_ALIGNMENT_COMPAT}{op}.{shape}{code}.{shape if indexed else ""}p0'
+    return name if legacy else name+MASKED_POINTER_ALIGNMENT_SUFFIX
 
 
 def check_masked_alignment(alignment, *, indexed=False):
@@ -1076,7 +1098,7 @@ def normalize_vector_intrinsic_text(source):
                     signature = function.global_value_type
                     arity = len(signature.get_function_parameters())
                     if arity==4:
-                        compat = legacy_masked_name(masked[name],signature)
+                        compat = masked_compat_name(masked[name],signature)
                         if compat in names or compat in normalized.values():
                             raise LLVMError('conflicting legacy masked memory declarations')
                         normalized[name] = compat
@@ -1134,7 +1156,7 @@ def parse(source):
         if newer_intrinsics:
             normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         else:
-            normalized = normalize_sizeless_lifetimes(module)
+            normalized = normalize_newer_intrinsic_signatures(module)
         if normalized is not None:
             module.close()
             module = None
@@ -7837,9 +7859,9 @@ class Lowering:
         op = name.removeprefix('llvm.').removeprefix('fontcircuit.').split('.')[1]
         if name.startswith(MASKED_ALIGNMENT_COMPAT):
             signature = definition.global_value_type
-            if (legacy_masked_name(op,signature)!=name or signature.get_function_return()!=inst.type or
+            if (masked_compat_name(op,signature)!=name or signature.get_function_return()!=inst.type or
                     signature.get_function_parameters()!=tuple(arg.type for arg in operands[:-1])):
-                raise LLVMError('legacy masked memory requires a matching call signature')
+                raise LLVMError('masked memory requires a matching call signature')
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
