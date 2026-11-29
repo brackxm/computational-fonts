@@ -77,6 +77,49 @@ def test_dynamic_dead_storage_restart_and_poison(mode,pointer_model,tmp_path):
         else:assert machine.invoke(1)==(0 if mode=='restart' else 19 if mode=='end_only' else 42)
 
 
+@pytest.mark.parametrize('pointer_model', ['opaque', 'virtual'])
+@pytest.mark.parametrize('optimize', [False, True])
+def test_sizeless_lifetimes_reset_live_storage_and_poison_dead_loads(pointer_model, optimize):
+    source = '''
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define i8 @compute(i2 %count, i1 %freeze, i1 %test_dead) {
+    %p = alloca i8, i2 %count
+    call void @llvm.lifetime.start.p0(ptr %p)
+    store i8 19, ptr %p
+    call void @llvm.lifetime.end.p0(ptr poison)
+    %live = load i8, ptr %p
+    call void @llvm.lifetime.start.p0(ptr %p)
+    %reset = load i8, ptr %p
+    call void @llvm.lifetime.end.p0(ptr %p)
+    call void @llvm.lifetime.start.p0(ptr poison)
+    %dead = load i8, ptr %p
+    %defined = freeze i8 %dead
+    %dead_result = select i1 %freeze, i8 %defined, i8 %dead
+    %sum = add i8 %live, %reset
+    %result = select i1 %test_dead, i8 %dead_result, i8 %sum
+    ret i8 %result
+}
+'''
+    program = compile_ir(source, pointer_model=pointer_model, optimize=optimize)
+    assert evaluate(program, [2, 0, 0]) == ((19,), set())
+    assert evaluate(program, [2, 1, 1]) == ((0,), set())
+    assert evaluate(program, [2, 0, 1])[1] == {'trap.poison_result'}
+
+
+def test_sizeless_lifetime_rejects_nonalloca_operand():
+    source = '''
+declare void @llvm.lifetime.start.p0(ptr)
+@global = global i8 0
+define i8 @compute() {
+    call void @llvm.lifetime.start.p0(ptr @global)
+    ret i8 0
+}
+'''
+    with pytest.raises(LLVMError, match='require a local alloca'):
+        compile_ir(source)
+
+
 @pytest.mark.parametrize('pointer_model',['opaque','virtual'])
 def test_restart_clears_pointer_payload_and_authority(pointer_model,tmp_path):
     text=MARKERS+'''@g=global i8 7

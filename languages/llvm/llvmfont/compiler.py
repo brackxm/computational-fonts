@@ -441,7 +441,7 @@ def intrinsic_kind(name):
     if overflow and 1<=int(overflow[1])<=128: return 'overflow'
     saturation = re.fullmatch(r'llvm\.[su](?:add|sub|shl)\.sat\.i([1-9][0-9]*)',name)
     if saturation and 1<=int(saturation[1])<=128: return 'saturation'
-    if re.fullmatch(r'llvm\.lifetime\.(?:start|end)\.p0',name): return 'lifetime'
+    if re.fullmatch(r'llvm\.(?:fontcircuit\.)?lifetime\.(?:start|end)\.p0',name): return 'lifetime'
     if re.fullmatch(r'llvm\.(?:memcpy(?:\.inline)?|memmove)\.p0\.p0\.i(?:32|64)',name): return 'memory'
     if re.fullmatch(r'llvm\.memset(?:\.inline)?\.p0\.i(?:32|64)',name): return 'memory'
     return None
@@ -630,6 +630,22 @@ def abi_attribute(parameter):
     return match[1],pointee,byval_alignment,inreg
 
 
+def normalize_sizeless_lifetimes(module):
+    # LLVM 20 reads the newer signatures but installs its old immarg
+    # attribute on their pointer. Rename structurally so every use follows
+    # the declaration under the one-argument signature.
+    renamed = []
+    for function in module.functions:
+        if function.name not in ('llvm.lifetime.start.p0','llvm.lifetime.end.p0') or not function.is_declaration:
+            continue
+        if str(function.global_value_type)!='void (ptr)': continue
+        function.name = 'llvm.fontcircuit.'+function.name.removeprefix('llvm.')
+        renamed.append(function.name)
+    if not renamed: return None
+    names = '|'.join(map(re.escape,renamed))
+    return re.sub(rf'(?m)^(declare [^\n]*@(?:{names})\(ptr) immarg\b',r'\1',str(module))
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -642,6 +658,13 @@ def parse(source):
             module = (llvm.parse_bitcode(source,context=context) if source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
                       else llvm.parse_assembly(source.decode('utf-8'),context=context))
         else: module = llvm.parse_assembly(source,context=context)
+        if llvm.llvm_version_info[0]<22 and (normalized := normalize_sizeless_lifetimes(module)) is not None:
+            module.close()
+            module = None
+            context.close()
+            # A fresh context preserves the original names of identified types.
+            context = llvm.create_context()
+            module = llvm.parse_assembly(normalized,context=context)
         module.verify()
         return module
     except (RuntimeError, UnicodeError) as error:
@@ -911,6 +934,8 @@ class Lowering:
         self.readonly = set()
         self.alive = {}
         self.lifetime_allocas = set()
+        self.sizeless_lifetime_allocas = set()
+        self.sizeless_lifetime_objects = set()
         self.dynamic_lifetime_used = False
         self.alloca_sizes = {}
         self.next_object = 1
@@ -2676,16 +2701,8 @@ class Lowering:
                             self.atomic_memory_intrinsics.add(callee_name)
                             self.atomic_memory_used = True
                         if kind=='lifetime':
-                            root = self.lifetime_root(operands[1],instruction_map)
-                            if root is None: raise LLVMError('lifetime markers require a local alloca base (or all-zero GEP)')
-                            size = operands[0]
-                            count = list(root.operands)[0]
-                            lifetime_sizes = {(1<<64)-1}
-                            if count.value_kind.name=='constant_int': lifetime_sizes.add(self.allocation_size(root))
-                            if size.value_kind.name!='constant_int' or size.get_constant_value() not in lifetime_sizes:
-                                raise LLVMError('lifetime markers require the complete allocation size or -1')
-                            if root not in static_allocas: self.dynamic_lifetime_used = True
-                            if '.start.' in callee_name: self.lifetime_allocas.add(root)
+                            if inst.opcode!='call': raise LLVMError('lifetime markers require ordinary calls')
+                            self.check_lifetime(definition,operands,instruction_map,static_allocas)
                     elif definition.is_declaration and callee_name in LIBRARY_SIGNATURES:
                         self.check_library_call(inst,definition)
                     else:
@@ -2694,6 +2711,33 @@ class Lowering:
                         self.check_function(self.functions[callee_name])
                 if str(inst.type) != 'void': self.zero(inst.type)
         if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
+
+    def check_lifetime(self, definition, operands, instructions, static_allocas):
+        name = definition.name
+        sizeless = len(operands)==2
+        expected = 'void (ptr)' if sizeless else 'void (i64, ptr)'
+        if (not definition.is_declaration or str(definition.global_value_type)!=expected or
+                len(operands) not in (2,3) or str(operands[-2].type)!='ptr' or
+                (name.startswith('llvm.fontcircuit.') and not sizeless)):
+            raise LLVMError('lifetime marker has an unsupported signature')
+        pointer = operands[-2]
+        if sizeless:
+            if pointer.value_kind.name=='poison_value': return
+            root = instructions.get(pointer)
+            if root is None or root.opcode!='alloca':
+                raise LLVMError('one-argument lifetime markers require a local alloca or poison')
+            self.sizeless_lifetime_allocas.add(root)
+        else:
+            root = self.lifetime_root(pointer,instructions)
+            if root is None: raise LLVMError('lifetime markers require a local alloca base (or all-zero GEP)')
+            size = operands[0]
+            count = next(root.operands)
+            lifetime_sizes = {(1<<64)-1}
+            if count.value_kind.name=='constant_int': lifetime_sizes.add(self.allocation_size(root))
+            if size.value_kind.name!='constant_int' or size.get_constant_value() not in lifetime_sizes:
+                raise LLVMError('lifetime markers require the complete allocation size or -1')
+        if root not in static_allocas: self.dynamic_lifetime_used = True
+        if '.start.' in name: self.lifetime_allocas.add(root)
 
     def lifetime_root(self, value, instructions):
         while (inst := instructions.get(value)) is not None:
@@ -5930,7 +5974,7 @@ class Lowering:
         return original_dest
 
     def allocate(self, inst):
-        return self.allocate_bytes(self.allocation_size(inst),int(inst not in self.lifetime_allocas))
+        return self.allocate_stack_bytes(inst,self.allocation_size(inst))
 
     def heap_library(self, function, args, active):
         """Bounded, fresh allocation identities independent of stack frames."""
@@ -6795,6 +6839,12 @@ class Lowering:
         size = self.object_sizes[identity]
         return self.c.const(size,width) if isinstance(size,int) else self.resize(size,width)
 
+    def allocate_stack_bytes(self, inst, capacity, active=1):
+        pointer = self.allocate_bytes(capacity,0 if inst in self.lifetime_allocas else active)
+        if inst in self.sizeless_lifetime_allocas:
+            self.sizeless_lifetime_objects.add(self.c.known(pointer.object))
+        return pointer
+
     def dynamic_allocate(self, inst, count, active):
         c = self.c
         typ = self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0])
@@ -6809,7 +6859,7 @@ class Lowering:
                      if allowed<(1<<count.value.width) else 0)
         self.flag('limit.dynamic_alloca_bytes',too_large,active)
         self.flag('trap.undefined_behavior',count.poison,active)
-        pointer = self.allocate_bytes(capacity,0 if inst in self.lifetime_allocas else active)
+        pointer = self.allocate_stack_bytes(inst,capacity,active)
         identity = c.known(pointer.object)
         self.object_sizes[identity] = c.mul(self.resize(count.value,64),c.const(stride,64))
         self.stack_live[identity] = active
@@ -6977,12 +7027,15 @@ class Lowering:
 
     def lifetime(self, name, args, active):
         c = self.c
-        size,pointer = args
+        pointer = args[-1]
+        sized = len(args)==2
         # A loop/branch can select among the fresh allocation identities
         # produced by bounded unrolling. Validation proves the local alloca
         # root; runtime predicates select its currently reserved instance.
-        poison = c.OR(size.poison,pointer.poison)
-        if poison!=0: self.flag('trap.unsupported_poison_lifetime',poison,active)
+        poison = pointer.poison
+        if sized:
+            poison = c.OR(args[0].poison,poison)
+            if poison!=0: self.flag('trap.unsupported_poison_lifetime',poison,active)
         active = c.AND(active,c.NOT(poison))
         base = c.NOT(c.nonzero(pointer.offset))
         valid = 0
@@ -6994,9 +7047,10 @@ class Lowering:
             enabled = c.AND(active,hit)
             alive = self.alive[identity]
             if '.start.' in name:
-                # LLVM 20: restarting a dead object gives undef bytes;
-                # starting a live object poisons its contents.
-                self.memory[identity] = [self.mux(enabled,Scalar(c.const(0,8),alive),cell)
+                # The legacy form poisons live bytes. The one-argument
+                # form resets the contents to undef on every start.
+                uninitialized = Scalar(c.const(0,8),alive if sized else 0)
+                self.memory[identity] = [self.mux(enabled,uninitialized,cell)
                                          for cell in self.memory[identity]]
                 self.alive[identity] = c.MUX(enabled,1,alive)
             else: self.alive[identity] = c.MUX(enabled,0,alive)
@@ -7127,8 +7181,8 @@ class Lowering:
             self.store_sizes[typ] = size
         return self.store_sizes[typ]
 
-    def memory_locations(self, pointer, size, alignment, active):
-        """Yield possible aligned, live locations with their address predicates."""
+    def memory_locations(self, pointer, size, alignment, active, *, lifetime_load=False):
+        """Yield possible aligned locations with their address predicates."""
         c = self.c
         if active!=0: self.materialize_runtime_rtti(pointer)
         for identity, cells in self.memory.items():
@@ -7141,7 +7195,10 @@ class Lowering:
                 offset = prefix+start
                 if offset % alignment: continue
                 hit = c.AND(same,c.eq(pointer.offset,c.const(offset,64)))
-                hit = c.AND(hit,self.alive.get(identity,1))
+                if lifetime_load and identity in self.sizeless_lifetime_objects:
+                    hit = c.AND(hit,self.stack_live[identity])
+                else:
+                    hit = c.AND(hit,self.alive.get(identity,1))
                 hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(offset+size,64))))
                 if hit != 0: yield identity,start,hit
 
@@ -7200,17 +7257,22 @@ class Lowering:
         # keep the failed check's memory access inactive.
         return self.add_poison(pointer,match.poison),match
 
-    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False):
+    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False, lifetime_load=False):
         """Finite byte-addressed RAM: predicates select each candidate byte."""
         c = self.c
         size = self.store_size(typ)
         if size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
         valid = 0
+        dead = 0
         loaded = [Scalar(c.const(0,8)) for _ in range(size)]
         stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
-        for identity,start,hit in self.memory_locations(pointer,size,alignment,active):
+        for identity,start,hit in self.memory_locations(pointer,size,alignment,active,lifetime_load=lifetime_load):
             valid = c.OR(valid,hit)
             if stored is None:
+                if lifetime_load and identity in self.sizeless_lifetime_objects:
+                    alive = self.alive[identity]
+                    dead = c.OR(dead,c.AND(hit,c.NOT(alive)))
+                    hit = c.AND(hit,alive)
                 cells = self.memory[identity]
                 for i in range(size):
                     loaded[i] = self.mux(hit,cells[start+i],loaded[i])
@@ -7218,7 +7280,8 @@ class Lowering:
                 self.write_memory_location(identity,start,hit,active,stored)
         self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
         if stored is not None: return ()
-        return loaded[0] if raw else self.unpack(loaded,typ,active)
+        value = loaded[0] if raw else self.unpack(loaded,typ,active)
+        return self.add_poison(value,dead) if dead!=0 else value
 
     def pack(self, data, typ):
         c = self.c
@@ -8145,7 +8208,7 @@ class Lowering:
             alignment = re.search(r'\balign (\d+)',syntax_text(str(inst)))
             typ = inst.type if op=='load' else operands[0].type
             align = int(alignment[1]) if alignment else self.layout.get_abi_alignment(typ)
-            result = self.memory_access(pointer,typ,active,None if op=='load' else args[0],align)
+            result = self.memory_access(pointer,typ,active,None if op=='load' else args[0],align,lifetime_load=op=='load')
             return self.result_metadata(inst,result,active) if op=='load' else result
         if op in ('extractvalue','insertvalue'):
             indices = [int(x) for x in split_top(str(inst))[2 if op=='insertvalue' else 1:]
@@ -8535,7 +8598,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
-                            if lowering.type_checks else {'reason':'floating-bit-operations'}
+                            if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
+                            if lowering.sizeless_lifetime_allocas else {'reason':'floating-bit-operations'}
                             if lowering.floating_bits_used else None)
     target = None
     if optimize and optimization_skipped is None:

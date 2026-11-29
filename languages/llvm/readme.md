@@ -2451,7 +2451,7 @@ bodies; the native custom-body test disables optimized library-name rewriting.
 Finite indirect calls to these checked declarations use the supported library-callback profile. This support
 uses the same bounded memory as the heap operations described above.
 
-Lifetime semantics follow **LLVM 20.1**, matching the pinned parser. A local
+Two-argument lifetime markers follow **LLVM 20.1**. A local
 object with a `lifetime.start` marker begins dead. Starting a dead object makes
 it live with uninitialized bytes (refined to zero); starting an already-live
 object poisons its contents. Ending a lifetime makes the object inaccessible;
@@ -2462,6 +2462,14 @@ or `-1`; variable-count allocas require the constant `-1` size. Partial objects,
 pointer parameters/globals, select/phi-derived bases and runtime marker sizes
 remain outside this profile. These rules follow the LLVM 20
 [lifetime markers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-lifetime-start-intrinsic).
+
+The LLVM 22 one-argument markers are accepted in text IR and bitcode read by
+the LLVM 20 backend. They operate on an entire local alloca and treat a poison
+operand as a no-op. Each start resets the contents to uninitialized bytes.
+An ordinary load from a reserved stack object outside its lifetime produces
+poison, and a store there reports `trap.invalid_memory`.
+The optional LLVM 20 pass pipeline is bypassed for objects using these markers.
+[LLVM 22 object lifetimes](https://releases.llvm.org/22.1.0/docs/LangRef.html#object-lifetime)
 
 Variable-count and non-entry allocas use the existing bounded stack banks.
 Each executed loop allocation has a fresh identity. A marker in another block
