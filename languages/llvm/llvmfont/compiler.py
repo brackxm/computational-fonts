@@ -264,7 +264,8 @@ WASM_VA_LIST_ABIS = frozenset(('wasm32','wasm64'))
 MIPS_VA_LIST_ABIS = frozenset(('mips_o32','mips_n32','mips_n64'))
 HEXAGON_VA_LIST_ABIS = frozenset(('hexagon','hexagon_musl'))
 SPARC_VA_LIST_ABIS = frozenset(('sparc32','sparcv9'))
-STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | SPARC_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64'}
+STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | SPARC_VA_LIST_ABIS | {
+    'i386','win32','aapcs32','m68k','ppc64'}
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
@@ -1219,6 +1220,8 @@ class Lowering:
         elif target.Arch in ('powerpc','powerpcle') and target.ObjectFormat=='ELF':
             stack32_abi = 'ppc32'
             self.ppc32_spe = target.SubArch=='spe' or module.triple.split('-')[-1].endswith('spe')
+        elif target.Arch=='m68k' and target.ObjectFormat=='ELF':
+            stack32_abi = 'm68k'
         elif target.Arch=='s390x' and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'systemz'
         elif target.Arch=='sparc' and target.ObjectFormat=='ELF':
@@ -1247,6 +1250,7 @@ class Lowering:
         if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
         if stack32_abi=='ppc32': default_layout = 'e-m:e-p:32:32-Fn32-i64:64-n32'
+        if stack32_abi=='m68k': default_layout = 'E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16'
         if stack32_abi in HEXAGON_VA_LIST_ABIS:
             default_layout = ('e-m:e-p:32:32:32-a:0-n16:32-i64:64:64-i32:32:32-i16:16:16-i1:8:8-'
                               'f32:32:32-f64:64:64-v32:32:32-v64:64:64-v512:512:512-v1024:1024:1024-v2048:2048:2048')
@@ -1263,8 +1267,8 @@ class Lowering:
         if stack32_abi=='aapcs32':
             mangling = 'w' if target.ObjectFormat=='COFF' else 'e'
             default_layout = f'e-m:{mangling}-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64'
-        if not module.data_layout and (target.Arch in BIG_ENDIAN_TARGETS or
-                                       module.triple.split('-',1)[0] in BIG_ENDIAN_TARGETS):
+        if not module.data_layout and stack32_abi!='m68k' and (
+                target.Arch in BIG_ENDIAN_TARGETS or module.triple.split('-',1)[0] in BIG_ENDIAN_TARGETS):
             llvm.initialize_all_targets()
             try:
                 with llvm.Target.from_triple(module.triple).create_target_machine() as machine, machine.target_data as data:
@@ -1746,7 +1750,7 @@ class Lowering:
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
         if abi is None or (self.big_endian and abi not in SPARC_VA_LIST_ABIS
-                           and abi not in ('portable','aapcs32','aapcs64','ppc32','ppc64','systemz')
+                           and abi not in ('portable','aapcs32','aapcs64','m68k','ppc32','ppc64','systemz')
                            and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
@@ -10518,11 +10522,12 @@ class Lowering:
     def pointer_va_list_intrinsic(self, name, args, active):
         if name=='llvm.va_end.p0': return ()
         pointer_type = self.typed_source('ptr')
+        alignment = min(self.pointer_size,self.layout.get_abi_alignment(pointer_type))
         if name=='llvm.va_start.p0':
             cursor = self.variadic_frames[self.variadic_frame_stack[-1]]
         else:
-            cursor = self.memory_access(args[1],pointer_type,active,alignment=self.pointer_size)
-        return self.memory_access(args[0],pointer_type,active,cursor,alignment=self.pointer_size)
+            cursor = self.memory_access(args[1],pointer_type,active,alignment=alignment)
+        return self.memory_access(args[0],pointer_type,active,cursor,alignment=alignment)
 
     def win64_va_arg(self, pointer, typ, active):
         c = self.c
@@ -11009,6 +11014,30 @@ class Lowering:
                 if offset>(128 if str(part) in ('float','double') else 48): return True
         return False
 
+    def m68k_argument_layout(self, typ, attribute=None):
+        if attribute and attribute.kind=='byval':
+            payload = self.abi_type(attribute)
+            size = self.layout.get_abi_size(payload)
+            alignment = attribute.alignment or self.layout.get_abi_alignment(payload)
+            return max(4,(size+3)&-4),max(4,alignment)
+        spelling = str(typ)
+        if spelling in ('ptr','float','double') or re.fullmatch(r'i[0-9]+',spelling):
+            return (self.store_size(typ)+3)&-4,4
+        raise LLVMError(f'unsupported m68k variadic argument carrier: {typ}')
+
+    def m68k_indirect_result(self, typ):
+        data_words = addresses = 0
+        pending = [typ]
+        while pending:
+            part = pending.pop()
+            if part.is_array or part.is_struct or part.is_vector:
+                pending.extend(aggregate_elements(part))
+            elif str(part)=='ptr':
+                addresses += 1
+            elif str(part)!='void':
+                data_words += (bit_width(part)+31)//32
+        return data_words>2 or addresses>1
+
     def stack_slot_layout(self, typ, abi, attribute=None, *, inreg=False):
         """Stack size and alignment for one ABI-lowered carrier."""
         if abi in WASM_VA_LIST_ABIS:
@@ -11021,6 +11050,8 @@ class Lowering:
             return self.mips_argument_layout(typ,abi,attribute)
         if abi in SPARC_VA_LIST_ABIS:
             return self.sparc_argument_layout(typ,abi,inreg)
+        if abi=='m68k':
+            return self.m68k_argument_layout(typ,attribute)
         if attribute and attribute.kind=='byval':
             extent = self.layout.get_abi_size(self.abi_type(attribute))
             return max(4,(extent+3)&-4),max(4,attribute.alignment or 4)
@@ -11048,6 +11079,17 @@ class Lowering:
         return size,alignment
 
     def stack_va_arg_layout(self, typ, abi):
+        if abi=='m68k':
+            alignment = self.layout.get_abi_alignment(typ)
+            if typ.is_struct or typ.is_array:
+                size = self.layout.get_abi_size(typ)
+                return typ,max(4,(size+3)&-4),max(4,alignment)
+            size,_ = self.m68k_argument_layout(typ)
+            if re.fullmatch(r'i[0-9]+',str(typ)) and integer_width(typ)<=16:
+                # LLVM's generic VAARG expansion advances by the legal
+                # result size. Callers still widen narrow arguments to i32.
+                size = self.store_size(typ)
+            return typ,size,alignment
         if abi in SPARC_VA_LIST_ABIS and (typ.is_struct or typ.is_array):
             size = self.layout.get_abi_size(typ)
             if abi=='sparc32' or size>16:
@@ -11120,6 +11162,13 @@ class Lowering:
         elif abi=='sparcv9':
             stack_alignment = max(stack_alignment,16)
             initial = 8 if self.sparcv9_indirect_result(function,result) else 0
+        elif abi=='m68k':
+            # Calls use four-byte word slots, but VAARG may align the cursor
+            # to the result type (for example to eight bytes for double).
+            read_alignment = max(self.layout.get_abi_alignment(t)
+                                 for t in (*types,self.typed_source('double')))
+            stack_alignment = max(stack_alignment,read_alignment)
+            initial = 4 if self.m68k_indirect_result(result) else 0
         elif abi in MIPS_VA_LIST_ABIS:
             word = 4 if abi=='mips_o32' else 8
             stack_alignment = max(stack_alignment,2*word)
@@ -11153,7 +11202,7 @@ class Lowering:
             padding = 0
             if abi=='ppc64':
                 padding = self.ppc64_slot_padding(typ,size,inline=inline)
-            elif sparc:
+            elif not inline and (sparc or abi=='m68k'):
                 padding = self.big_endian_slot_padding(typ,size)
             elif self.big_endian and not inline and (abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS):
                 # LLVM stores spilled N32/N64 f32 values at the stack slot base.
@@ -11187,7 +11236,8 @@ class Lowering:
     def stack_va_arg(self, pointer, typ, active, size, alignment, *, padding=0):
         c = self.c
         pointer_type = self.typed_source('ptr')
-        cursor = self.memory_access(pointer,pointer_type,active,alignment=self.pointer_size)
+        cursor_alignment = min(self.pointer_size,self.layout.get_abi_alignment(pointer_type))
+        cursor = self.memory_access(pointer,pointer_type,active,alignment=cursor_alignment)
         argument,advanced = self.stack_slot_pointers(cursor,size,alignment)
         if padding:
             offset = c.add(argument.offset,c.const(padding,64))
@@ -11202,7 +11252,7 @@ class Lowering:
             argument = Pointer(argument.object,offset,argument.poison,argument.origins)
             alignment = min(alignment,padding & -padding)
         result = self.memory_access(argument,typ,active,alignment=alignment)
-        self.memory_access(pointer,pointer_type,active,advanced,alignment=self.pointer_size)
+        self.memory_access(pointer,pointer_type,active,advanced,alignment=cursor_alignment)
         return result
 
     def hexagon_argument_layout(self, typ, attribute=None, *, split_stack=False):
@@ -11429,7 +11479,7 @@ class Lowering:
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
             if abi=='ppc64': padding = self.ppc64_slot_padding(carrier,size)
-            elif abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS or abi in SPARC_VA_LIST_ABIS:
+            elif abi in ('aapcs32','m68k') or abi in MIPS_VA_LIST_ABIS or abi in SPARC_VA_LIST_ABIS:
                 padding = self.big_endian_slot_padding(carrier,size)
             else: padding = 0
             value = self.stack_va_arg(pointer,carrier,active,size,alignment,padding=padding)
