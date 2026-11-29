@@ -912,7 +912,9 @@ The `constrained-half-arithmetic.ll` demo returns all five binary16 results
 for the chosen operation, including exact remainder.
 Constrained `fcmp` and `fcmps` accept the fourteen ordered and unordered
 comparison predicates for scalar and fixed-vector binary16, binary32, and
-binary64 values. Binary16 uses the generic static input denormal mode. Constrained
+binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
+`uno` predicates also accept a dynamic input mode because denormal flushing
+cannot change whether an operand is NaN. Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp`
 with explicit `fpexcept.ignore`. Their static denormal modes and per-lane

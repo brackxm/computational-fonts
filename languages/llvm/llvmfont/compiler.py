@@ -2583,7 +2583,7 @@ class Lowering:
         return attributes
 
     def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
-                                allow_half=False, half_payload=False):
+                                allow_half=False, half_payload=False, allow_dynamic_input=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
@@ -2599,7 +2599,7 @@ class Lowering:
         output_mode,input_mode = modes_for_type(typ)
         if result_type is not None:
             output_mode = modes_for_type(result_type)[0]
-        if input_mode=='dynamic':
+        if input_mode=='dynamic' and not allow_dynamic_input:
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
         return output_mode,input_mode
 
@@ -2760,8 +2760,10 @@ class Lowering:
             if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
                 raise LLVMError('constrained fcmp/fcmps requires a constant floating comparison metadata string')
             self.constrained_fcmp_predicates[inst] = predicate[1]
+            # These predicates only test whether either operand is NaN.
             self.fcmp_modes[inst] = self.floating_denormal_modes(
-                function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True)[1]
+                function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
+                allow_dynamic_input=predicate[1] in ('ord','uno'))[1]
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 

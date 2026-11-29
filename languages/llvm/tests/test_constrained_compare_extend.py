@@ -105,6 +105,46 @@ define i1 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="ieee,
                     machine.invoke(0x0001, forbidden, 1)
 
 
+@pytest.mark.parametrize('op,binary', [('fcmp', False), ('fcmps', True)])
+@pytest.mark.parametrize('predicate', ['ord', 'uno'])
+def test_constrained_half_nan_predicates_with_dynamic_denormals(op, binary, predicate, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.f16'
+    source = f'''declare i1 {intrinsic}(half, half, metadata, metadata)
+define i1 @compute(i16 %left, i16 %right) strictfp "denormal-fp-math"="ieee,dynamic" {{
+  %a = bitcast i16 %left to half
+  %b = bitcast i16 %right to half
+  %cmp = call i1 {intrinsic}(half %a, half %b, metadata !"{predicate}",
+      metadata !"fpexcept.ignore") strictfp
+  ret i1 %cmp
+}}'''
+    with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
+        for left, right, unordered in (
+            (0x0001, 0x8001, False),
+            (0x03FF, 0xFC00, False),
+            (0x0000, 0x7C01, True),
+            (0xFE01, 0x8000, True),
+        ):
+            assert machine.invoke(left, right) == int(unordered == (predicate == 'uno'))
+
+
+def test_constrained_half_vector_nan_predicate_with_dynamic_denormals_preserves_poison(tmp_path):
+    source = '''declare <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(
+    <2 x half>, <2 x half>, metadata, metadata)
+define i1 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="dynamic" {
+  %a = bitcast <2 x i16> %bits to <2 x half>
+  %cmp = call <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(
+      <2 x half> %a, <2 x half> <half 0.0, half poison>,
+      metadata !"uno", metadata !"fpexcept.ignore") strictfp
+  %result = extractelement <2 x i1> %cmp, i1 %lane
+  ret i1 %result
+}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x8001, 0, 0) == 0
+        assert machine.invoke(0x7C01, 0, 0) == 1
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x8001, 0, 1)
+
+
 def extension_ir(lanes=0, *, attributes='strictfp', behavior='fpexcept.ignore', flags=''):
     source, target, source_bits, target_bits = 'float', 'double', 'i32', 'i64'
     shape = f'v{lanes}' if lanes else ''
