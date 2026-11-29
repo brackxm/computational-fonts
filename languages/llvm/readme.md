@@ -992,11 +992,16 @@ Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 values. Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar
 inputs in the same formats to signed i1–i128 results. The latter four return
 zero for invalid numeric conversions under `fpexcept.ignore` and propagate
-poison operands. For binary16 inputs and destinations i17 and wider, they
-round directly in the integer domain with a 17-bit signed intermediate.
+poison operands. For binary16 inputs, they round directly in the integer
+circuit and extend a 17-bit signed result for destinations wider than i17.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
-modes. In IEEE denormal mode, rounding toward positive or negative infinity
-can turn a subnormal input into `1` or `-1`. The
+modes. They also accept `round.dynamic` for provably integral binary16
+operands. Accepted proofs include finite integral literals and conversions
+from signed i12 or unsigned i11 and narrower integer inputs. The same proof
+allows `fpexcept.strict` and `fpexcept.maytrap` for the integral rounders when
+the rounded result fits its destination. In IEEE denormal mode, rounding
+toward positive or negative infinity can turn a subnormal input into `1` or
+`-1`. The
 `constrained-scaling-rounding.ll` demo selects a minimum, scales it by a
 power of two, and compares several rounding modes.
 The `constrained-math-rounding.ll` demo combines fused multiply-add and square

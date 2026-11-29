@@ -261,6 +261,60 @@ def test_constrained_half_integer_rounding_checks_argument_class(noundef):
         assert evaluate(program, (0x7e00, 1))[1] == {'trap.poison_result'}
 
 
+@pytest.mark.parametrize('exceptions', ['ignore', 'strict', 'maytrap'])
+def test_constrained_half_dynamic_rounding_accepts_integral_vector_literals(exceptions, tmp_path):
+    source = f'''declare <3 x half> @llvm.experimental.constrained.rint.v3f16(<3 x half>, metadata, metadata)
+    define i16 @compute(i32 %lane) strictfp "denormal-fp-math"="dynamic" {{
+        %rounded = call <3 x half> @llvm.experimental.constrained.rint.v3f16(
+            <3 x half> <half 0xH8000, half 0xHFBFF, half poison>,
+            metadata !"round.dynamic", metadata !"fpexcept.{exceptions}") strictfp
+        %value = extractelement <3 x half> %rounded, i32 %lane
+        %bits = bitcast half %value to i16
+        ret i16 %bits
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0) == 0x8000
+        assert machine.invoke(1) == 0xfbff
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(2)
+    for nonintegral in ('0xH0001', '0xHB800', '0xH7C00', '0xH7C01'):
+        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+            compile_ir(source.replace('0xHFBFF', nonintegral))
+
+
+@pytest.mark.parametrize('cast,cast_width', [('sitofp', 12), ('uitofp', 11)])
+def test_constrained_half_dynamic_integer_rounding_checks_cast_range(cast, cast_width, tmp_path):
+    source = f'''declare half @llvm.experimental.constrained.{cast}.f16.i{cast_width}(i{cast_width}, metadata, metadata)
+    declare i12 @llvm.experimental.constrained.lrint.i12.f16(half, metadata, metadata)
+    define i12 @compute(i{cast_width} %input) strictfp "denormal-fp-math"="dynamic" {{
+        %exact = call half @llvm.experimental.constrained.{cast}.f16.i{cast_width}(
+            i{cast_width} %input, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %result = call i12 @llvm.experimental.constrained.lrint.i12.f16(
+            half %exact, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i12 %result
+    }}'''
+    with font(tmp_path, source, optimize=True) as machine:
+        for raw in (0, 1, 1023, 1024, 2047, (1 << cast_width) - 1):
+            signed = raw - (1 << cast_width) if cast == 'sitofp' and raw >= 2048 else raw
+            assert machine.invoke(raw) == signed & 4095
+    with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+        compile_ir(source.replace('i12 @llvm.experimental.constrained.lrint.i12.',
+                                  'i11 @llvm.experimental.constrained.lrint.i11.')
+                         .replace('define i12 @compute', 'define i11 @compute').replace('ret i12', 'ret i11'))
+
+
+def test_constrained_half_integer_rounding_with_strict_exceptions_requires_in_range_result():
+    source = '''declare i1 @llvm.experimental.constrained.lround.i1.f16(half, metadata)
+    define i1 @compute() strictfp {
+        %result = call i1 @llvm.experimental.constrained.lround.i1.f16(
+            half -1.0, metadata !"fpexcept.maytrap") strictfp
+        ret i1 %result
+    }'''
+    assert evaluate(compile_ir(source), ()) == ((1,), set())
+    with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
+        compile_ir(source.replace('half -1.0', 'half 1.0'))
+
+
 @pytest.mark.parametrize('operation,kwargs,error', [
     ('ceil', dict(exceptions='fpexcept.strict'), 'requires fpexcept.ignore'),
     ('rint', dict(rounding='round.dynamic'), 'requires a static IEEE rounding mode'),

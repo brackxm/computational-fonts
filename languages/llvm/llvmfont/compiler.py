@@ -2562,7 +2562,7 @@ class Lowering:
                             self.check_half_conversion(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_round','constrained_integer_round'):
-                            self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
+                            self.check_constrained_rounding(inst,definition,operands,function,parameters,kind,instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_cast','constrained_fptrunc'):
                             self.check_constrained_cast(inst,definition,operands,parameters,function,instruction_map)
@@ -3166,7 +3166,47 @@ class Lowering:
         self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
         self.fptrunc_round_modes[inst] = rounding[1]
 
-    def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind):
+    def is_exact_half_integral_rounding(self, operand, result_width, instruction_map):
+        element = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
+        if str(element)!='half': return False
+        fraction_width = FLOAT_FRACTION_WIDTHS[16]
+        if operand.value_kind.name in ('constant_fp','constant_vector','constant_data_vector',
+                                       'constant_aggregate_zero','poison_value','undef_value'):
+            value = self.operand(operand,{})
+            for lane in value if isinstance(value,tuple) else (value,):
+                bits = self.c.known(lane.value)
+                if bits is None: return False
+                magnitude = bits&0x7fff
+                if not magnitude: continue
+                exponent = (magnitude>>fraction_width)-15
+                if not 0<=exponent<16: return False
+                fraction = magnitude&((1<<fraction_width)-1)
+                significand = (1<<fraction_width)|fraction
+                shift = exponent-fraction_width
+                integral,remainder = divmod(significand<<max(shift,0),1<<max(-shift,0))
+                if remainder: return False
+                if result_width is not None:
+                    signed_value = -integral if bits&0x8000 else integral
+                    bound = 1<<(result_width-1)
+                    if not -bound<=signed_value<bound: return False
+            return True
+
+        cast = instruction_map.get(operand)
+        if cast is None: return False
+        name = cast.opcode
+        if name=='call':
+            *_,callee = call_operands(cast)
+            if callee.value_kind.name!='function' or intrinsic_kind(callee.name)!='constrained_cast':
+                return False
+            name = callee.name.split('.')[3]
+        if name not in ('sitofp','uitofp'): return False
+        integer = next(cast.operands).type
+        width = integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
+        magnitude_width = width-int(name=='sitofp')
+        # The signed minimum is an exact power of two even at full precision.
+        return magnitude_width<=fraction_width+1 and (result_width is None or magnitude_width<result_width)
+
+    def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map):
         parts = definition.name.split('.')
         operation, overload = parts[3],parts[-1]
         source = overloaded_type(overload)
@@ -3179,21 +3219,29 @@ class Lowering:
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(argument.type) for argument in operands[:-1])!=expected):
             raise LLVMError('constrained rounding requires its standard signature')
+        exceptions = str(operands[-2])
+        observable_exceptions = exceptions in ('!"fpexcept.strict"','!"fpexcept.maytrap"')
+        dynamic_rounding = has_rounding_mode and str(operands[1])=='!"round.dynamic"'
+        result_width = integer_width(inst.type) if integer_result else None
+        exact = (dynamic_rounding or observable_exceptions) and self.is_exact_half_integral_rounding(
+            operands[0],result_width,instruction_map)
         policy = 'round' if integer_result else operation
         if has_rounding_mode:
             mode = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
-            if mode is None:
+            if mode is None and not (dynamic_rounding and exact):
                 raise LLVMError('constrained rounding requires a static IEEE rounding mode')
-            policy = INTEGRAL_ROUNDING_POLICIES[mode[1]]
-        if str(operands[-2])!='!"fpexcept.ignore"':
+            if mode:
+                policy = INTEGRAL_ROUNDING_POLICIES[mode[1]]
+        if exceptions!='!"fpexcept.ignore"' and not (observable_exceptions and exact):
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
-        if integer_result:
-            integer_width(inst.type)
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
-        if not integer_result or policy in ('floor','ceil'):
+        if exact:
+            # Finite, integral operands cannot be subnormal and are unchanged by rounding.
+            policy,input_mode = 'trunc','ieee'
+        elif not integer_result or policy in ('floor','ceil'):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
                                                      allow_strictfp=True,allow_half=True)[1]
         else:
