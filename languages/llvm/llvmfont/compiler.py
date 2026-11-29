@@ -254,6 +254,7 @@ def metadata_tags(inst):
 CLOSED_CALLING_CONVENTIONS = {
     'ccc', 'fastcc', 'coldcc', 'ghccc', 'preserve_mostcc', 'preserve_allcc', 'preserve_nonecc',
     'cxx_fast_tlscc', 'swiftcc', 'tailcc', 'swifttailcc', 'x86_64_sysvcc', 'win64cc', 'x86_vectorcallcc', 'x86_regcallcc',
+    'x86_stdcallcc', 'x86_fastcallcc', 'x86_thiscallcc',
     'aarch64_vector_pcs', 'aarch64_sve_vector_pcs',
 }
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
@@ -738,6 +739,9 @@ LIBRARY_SIGNATURES = {
     **{name:('void',()) for name in TERMINATION_LIBRARY},
     GLIBCXX_ASSERT_FAIL:('void',('ptr','i32','ptr','ptr')),
 }
+SIZE_T_LIBRARIES = frozenset((*BYTE_LIBRARY,*HEAP_LIBRARY,*CHECKED_MEMORY,*CHECKED_STRINGS))
+LP64_RUNTIME_LIBRARIES = frozenset((*CXX_HEAP,*CXX_PLACEMENT,*GNU_STRING_LIBRARY,*CXX_EXCEPTIONS,
+                                   *EH_STANDARD_METHODS,*GUARD_LIBRARY,'__dynamic_cast','_ZSt11_Hash_bytesPKvmm'))
 DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
 ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
@@ -1175,16 +1179,28 @@ class Lowering:
         if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
         layout = module.data_layout or default_layout
         if not layout.startswith('e'):
-            raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
-        if re.search(r'(?:^|-)(?:ni:|A[1-9]|G[1-9]|P[1-9])', layout):
+            raise LLVMError('only little-endian data layouts are supported')
+        if re.search(r'(?:^|-)[AGP]0*[1-9]',layout):
             raise LLVMError('non-default/non-integral pointer address spaces are unsupported')
-        pointer_size = self.pointer_index_width = 64
-        for pointer_layout in re.findall(r'(?:^|-)p0*:([0-9:]+)',layout):
-            fields = list(map(int,pointer_layout.split(':')))
-            pointer_size = fields[0]
-            self.pointer_index_width = fields[3] if len(fields)>3 else pointer_size
-        if pointer_size!=64:
-            raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
+        self.pointer_width = self.pointer_index_width = 64
+        for pointer_layout in re.finditer(r'(?:^|-)p([ue]*)0*(?:\([^)]*\))?:([0-9:]+)(?=-|$)',layout):
+            if pointer_layout[1]:
+                raise LLVMError('non-integral default pointer representations are unsupported')
+            fields = list(map(int,pointer_layout[2].split(':')))
+            self.pointer_width = fields[0]
+            self.pointer_index_width = fields[3] if len(fields)>3 else self.pointer_width
+        if self.pointer_width not in (32,64):
+            raise LLVMError('only 32-bit or 64-bit default pointers are supported')
+        self.pointer_size = self.pointer_width//8
+        self.compact_addresses = self.relative_addresses or self.pointer_width==32
+        self.address_identity_bits = RELATIVE_IDENTITY_BITS
+        if self.pointer_width==32:
+            self.va_list_abi = None
+            align = max(map(int,re.findall(r'\balign (\d+)\b',syntax_text(module_text))),default=1)
+            self.address_shift = max(RELATIVE_ADDRESS_SHIFT,align.bit_length()-1)
+            self.address_identity_bits = RELATIVE_ADDRESS_SHIFT+RELATIVE_IDENTITY_BITS-self.address_shift
+            if self.address_identity_bits<1:
+                raise ResourceLimit('32-bit address space cannot accommodate the declared alignment')
         self.max_index_extent = (1<<(self.pointer_index_width-1))-1
         self.heap_allocation_limit = min(limits.max_heap_alloc_bytes,self.max_index_extent)
         self.layout = llvm.create_target_data(layout)
@@ -1282,15 +1298,16 @@ class Lowering:
         return Scalar(data.value,data.poison,data.provenance,self.merge_origins(data.origins,origins))
 
     def address_bank(self, identity):
-        if not self.relative_addresses: return identity
-        bits = identity.bits[:RELATIVE_IDENTITY_BITS]+identity.bits[28:]
+        if not self.compact_addresses: return identity
+        bits = identity.bits[:self.address_identity_bits]+identity.bits[28:]
         return Value(bits+(0,)*(64-self.address_shift-len(bits)))
 
     def pointer_base(self, identity):
         return Value((0,)*self.address_shift+self.address_bank(identity).bits)
 
     def pointer_address(self, pointer):
-        return self.c.add(self.pointer_base(pointer.object),pointer.offset)
+        address = self.c.add(self.pointer_base(pointer.object),pointer.offset)
+        return self.resize(self.resize(address,self.pointer_width),64)
 
     def indexed_offset(self, pointer, displacement):
         """Apply a GEP byte displacement and retain the original object."""
@@ -1302,12 +1319,12 @@ class Lowering:
         low = c.add(self.resize(base,width),step)
         return c.add(Value(low.bits+base.bits[width:]),self.pointer_base(pointer.object),True)
 
-    def check_relative_address_space(self):
+    def check_compact_address_space(self):
         # Each counter represents indices in a distinct logical identity bank.
-        if self.relative_addresses and max(
+        if self.compact_addresses and max(
                 self.next_object-1,len(self.function_ids),len(self.block_ids),len(self.exception_types),
-                len(self.stack_saves)-1,self.next_invariant_token-0x60000000-1)>=1<<RELATIVE_IDENTITY_BITS:
-            raise ResourceLimit('relative virtual address space exceeds its per-bank identity limit')
+                len(self.stack_saves)-1,self.next_invariant_token-0x60000000-1)>=1<<self.address_identity_bits:
+            raise ResourceLimit('compact address space exceeds its per-bank identity limit')
 
     def pointer_equal(self, a, b):
         if self.virtual_pointers: return self.c.eq(self.pointer_address(a),self.pointer_address(b))
@@ -1329,7 +1346,7 @@ class Lowering:
                           origins=self.value_origins(data) if capture_provenance else ())
         if str(typ)!='ptr': raise LLVMError('only default-space pointer casts are supported')
         c = self.c
-        address = self.resize(data.value,64)
+        address = self.resize(self.resize(data.value,self.pointer_width),64)
         origins = self.merge_origins(data.origins)
         self.lowered += len(origins)
         if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
@@ -2255,6 +2272,8 @@ class Lowering:
         except RuntimeError as error: raise LLVMError(f'unsupported memory type {text}: {error}') from None
 
     def check_exception_personality(self, declaration):
+        if self.pointer_width!=64:
+            raise LLVMError('the modeled Itanium exception ABI requires 64-bit pointers')
         personality = self.functions.get('__gxx_personality_v0')
         if (not re.search(r'\bpersonality ptr @__gxx_personality_v0\b',declaration) or
                 personality is None or not personality.is_declaration or
@@ -2270,6 +2289,8 @@ class Lowering:
         return self.exception_type_id(self.symbol_key(operand))
 
     def exception_type_id(self, name, parents=()):
+        if self.pointer_width!=64:
+            raise LLVMError('the modeled Itanium RTTI ABI requires 64-bit pointers')
         if name in parents: raise LLVMError('cyclic Itanium exception RTTI')
         if name in self.exception_types: return self.exception_types[name]
         if len(parents)>=64: raise ResourceLimit('Itanium exception RTTI graph exceeds depth 64')
@@ -3397,10 +3418,10 @@ class Lowering:
             if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
                 raise LLVMError('atomic vectors require a load, store, or floating read-modify-write operation')
             lanes = vector_elements(typ)
-            lane_width = 64 if lanes[0].is_pointer else bit_width(lanes[0])
+            lane_width = self.pointer_width if lanes[0].is_pointer else bit_width(lanes[0])
             width = len(lanes)*lane_width
         else:
-            width = 64 if str(typ)=='ptr' else bit_width(typ)
+            width = self.pointer_width if str(typ)=='ptr' else bit_width(typ)
         alignment = re.search(r'\balign (\d+)',syntax_text(text))
         if width<8 or (width&(width-1)) or alignment is None or int(alignment[1])<width//8:
             raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
@@ -6327,7 +6348,7 @@ class Lowering:
                         bit = self.pointer_equal(a,b)
                         if predicate=='ne': bit = c.NOT(bit)
                     else:
-                        x,y = self.pointer_address(a),self.pointer_address(b)
+                        x,y = (self.resize(self.pointer_address(p),self.pointer_width) for p in (a,b))
                         if predicate[1:] in ('gt','le'): x,y = y,x
                         bit = c.lt(x,y,predicate[0]=='s')
                         if predicate[1:] in ('le','ge'): bit = c.NOT(bit)
@@ -6505,7 +6526,7 @@ class Lowering:
         op,_,strided = vp_memory_parts(name)
         typ = inst.type if op in ('load','gather') else operands[0].type
         element = vector_elements(typ)[0]
-        width = 64 if element.is_pointer else bit_width(element)
+        width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
             raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
@@ -6571,7 +6592,7 @@ class Lowering:
         op = name.split('.')[2]
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = vector_elements(typ)[0]
-        width = 64 if element.is_pointer else bit_width(element)
+        width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.layout.get_abi_size(element)!=width//8):
             raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
@@ -6674,6 +6695,13 @@ class Lowering:
         result,parameters,convention,varargs,abi = self.function_signature(function)
         name = self.symbol_key(function)
         expected_result,expected_parameters = LIBRARY_SIGNATURES[name]
+        if self.pointer_width==32:
+            if name in LP64_RUNTIME_LIBRARIES:
+                raise LLVMError('the modeled C++ runtime call requires 64-bit pointers')
+            if name in SIZE_T_LIBRARIES:
+                if expected_result=='i64': expected_result = 'i32'
+                expected_parameters = tuple('i32' if typ=='i64' else typ for typ in expected_parameters)
+                message = message.replace('size_t64','size_t32')
         if name in EH_STANDARD_METHODS:
             expected_result = self.standard_exception_method_result(EH_STANDARD_METHODS[name][1])
         if self.va_list_abi=='darwin_arm64' and name in EXCEPTION_PTR_METHODS and re.search(r'13exception_ptr[CD][12]E',name):
@@ -6787,10 +6815,17 @@ class Lowering:
         self.check_library_signature(function,inst,'checked memory calls require the plain ccc pointer/size_t64 signature')
         self.check_builtin_control(inst,function,'checked memory')
 
+    def size_t_library_arguments(self, function, args, active):
+        args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
+                for arg,parameter in zip(args,function.arguments)]
+        if self.pointer_width==64: return args
+        _,types = LIBRARY_SIGNATURES[self.symbol_key(function)]
+        return [Scalar(self.resize(arg.value,64),arg.poison,origins=arg.origins) if typ=='i64' else arg
+                for arg,typ in zip(args,types)]
+
     def checked_memory(self, function, args, active):
         c = self.c
-        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
-                for value,parameter in zip(args,function.arguments)]
+        args = self.size_t_library_arguments(function,args,active)
         dest,source,length,bound = args
         self.flag('trap.undefined_behavior',c.OR(length.poison,bound.poison),active)
         overflow = c.lt(bound.value,length.value)
@@ -6803,8 +6838,7 @@ class Lowering:
         return self.call_argument(dest,header[:callee_span(header)[0]],active)
 
     def checked_string(self, function, args, active):
-        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
-                for value,parameter in zip(args,function.arguments)]
+        args = self.size_t_library_arguments(function,args,active)
         result = self.copy_string(CHECKED_STRINGS[self.symbol_key(function)],args[:-1],active,bound=args[-1])
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
@@ -6985,8 +7019,7 @@ class Lowering:
     def byte_library(self, function, args, active):
         c = self.c
         name = self.symbol_key(function)
-        args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
-                for value,parameter in zip(args,function.arguments)]
+        args = self.size_t_library_arguments(function,args,active)
         if name in ('memcpy','memmove','memset'):
             dest,source,length = args
             if name=='memset': source = Scalar(self.resize(source.value,8),source.poison,origins=source.origins)
@@ -7001,6 +7034,8 @@ class Lowering:
             result = self.scan_substring(name,args,active)
         else:
             result = self.scan_bytes(name,args,active)
+        if self.pointer_width==32 and BYTE_LIBRARY[name][0]=='i64':
+            result = Scalar(self.resize(result.value,32),result.poison,origins=result.origins)
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
 
@@ -7341,8 +7376,7 @@ class Lowering:
         """Bounded, fresh allocation identities independent of stack frames."""
         c = self.c
         self.heap_runtime_used = True
-        args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
-                for value,parameter in zip(args,function.arguments)]
+        args = self.size_t_library_arguments(function,args,active)
         self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
         name = self.symbol_key(function)
         null = Pointer(c.const(0,32),c.const(0,64))
@@ -7365,8 +7399,8 @@ class Lowering:
         overflow = 0
         if name=='calloc':
             product = c.mul(self.resize(args[0].value,128),self.resize(size,128))
-            overflow = c.nonzero(Value(product.bits[64:]))
-            size = Value(product.bits[:64])
+            overflow = c.nonzero(Value(product.bits[self.pointer_width:]))
+            size = self.resize(self.resize(product,self.pointer_width),64)
         allowed = self.heap_allocation_limit
         too_large = c.lt(c.const(allowed,64),size)
         self.flag('limit.heap_alloc_bytes',c.AND(c.NOT(overflow),too_large),active)
@@ -9103,11 +9137,11 @@ class Lowering:
         if typ not in self.store_sizes:
             if typ.is_pointer:
                 if str(typ)!='ptr': raise LLVMError('non-default pointer address space')
-                size = 8
+                size = self.pointer_size
             elif typ.is_vector:
                 self.validate_memory_type(typ)
                 lanes = vector_elements(typ)
-                width = 64 if lanes[0].is_pointer else bit_width(lanes[0])
+                width = self.pointer_width if lanes[0].is_pointer else bit_width(lanes[0])
                 size = (len(lanes)*width+7)//8
             elif typ.is_array:
                 size = array_length(typ)*self.layout.get_abi_size(next(iter(typ.elements)))
@@ -9198,7 +9232,7 @@ class Lowering:
         if load_active!=0:
             slot = self.byte_offset(base,index)
             candidate = (self.load_relative_pointer(base,slot,load_active) if relative else
-                         self.memory_access(slot,typ,load_active,alignment=8))
+                         self.memory_access(slot,typ,load_active,alignment=self.layout.get_abi_alignment(typ)))
             pointer = self.mux(load,candidate,pointer)
         # When the check fails the pointer field is undefined. Use null and
         # keep the failed check's memory access inactive.
@@ -9323,13 +9357,13 @@ class Lowering:
                 origins = self.value_origins(data)
                 keep_pointer = self.relative_runtime_vtables and self.exception_message_runtime_used
                 return [Scalar(Value(address.bits[i*8:(i+1)*8]),data.poison,
-                               PointerByte(data,c.const(i,3)) if keep_pointer else None,origins) for i in range(8)]
+                               PointerByte(data,c.const(i,3)) if keep_pointer else None,origins) for i in range(size)]
             # Pointer bytes are opaque payloads: provenance carries the actual
             # allocation and offset. Scalar reinterpretation is diagnosed.
             nonnull = c.OR(c.nonzero(data.object),c.nonzero(data.offset))
-            bits = (nonnull,)+(0,)*63
+            bits = (nonnull,)+(0,)*(self.pointer_width-1)
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
-                           PointerByte(data,c.const(i,3))) for i in range(8)]
+                           PointerByte(data,c.const(i,3))) for i in range(size)]
         if typ.is_vector:
             element = vector_elements(typ)[0]
             if not element.is_pointer and bit_width(element)%8:
@@ -10438,7 +10472,7 @@ class Lowering:
                 opaque = c.OR(self.stack_token(a),self.stack_token(b))
                 if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
                 if self.virtual_pointers or comparison[1]:
-                    x,y = self.pointer_address(a),self.pointer_address(b)
+                    x,y = (self.resize(self.pointer_address(p),self.pointer_width) for p in (a,b))
                 if self.virtual_pointers:
                     if predicate in ('eq','ne'):
                         value = c.eq(x,y)
@@ -10990,7 +11024,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.resolved_ifuncs else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
-                            if lowering.pointer_index_width<64 and llvm.llvm_version_info<(22,) else {'reason':'variadic-calls'}
+                            if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)
+                            else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'inalloca-stack-order'}
                             if lowering.inalloca_calls or lowering.inalloca_allocations else {'reason':'preallocated-arguments'}
                             if lowering.preallocated_setups else {'reason':'exception-handling'}
@@ -11037,7 +11072,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
         result = lowering.memory_access(pointer,typ,lowering.live(1))
     lowering.finish_module()
     lowering.stop_unwinding(1,'uncaught_exception')
-    lowering.check_relative_address_space()
+    lowering.check_compact_address_space()
     lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
     entry_width = bit_width if float_entry else integer_width
@@ -11072,6 +11107,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                    {'language':'llvm','llvm_subset':'bounded-integer-v1','function':function,
                     'parameters':parameter_names,
                     'llvm_version':list(llvm.llvm_version_info), 'optimized':optimized,
+                    **({'pointer_width':lowering.pointer_width} if lowering.pointer_width!=64 else {}),
                     **({'pointer_index_width':lowering.pointer_index_width} if lowering.pointer_index_width<64 else {}),
                     **({'optimization_skipped':optimization_skipped} if optimize and optimization_skipped else {}),
                     'limits':limit_values, 'lowered_instructions':lowering.lowered,
@@ -11091,8 +11127,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.thread_local_globals else {}),
                     **({'pointer_model':'virtual-provenance-v1','virtual_address_shift':lowering.address_shift,
                         'pointer_origin_limit':256} if lowering.virtual_pointers else {}),
-                    **({'virtual_address_region_shift':RELATIVE_ADDRESS_SHIFT+RELATIVE_IDENTITY_BITS}
-                       if lowering.relative_addresses else {}),
+                    **({'virtual_address_region_shift':lowering.address_shift+lowering.address_identity_bits}
+                       if lowering.compact_addresses and lowering.virtual_pointers else {}),
                     **({'type_metadata':'closed-module'} if lowering.type_checks else {}),
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
                        if lowering.pointer_memory_used else {}),

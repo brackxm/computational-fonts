@@ -314,9 +314,9 @@ tests and further backend work.
 | Vector compaction | `llvm.experimental.vector.compress` for fixed integer, pointer, and binary16/binary32/binary64 vectors; lane-ordered packing with passthrough suffixes |
 | Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed integer, default-space pointer, and binary16/binary32/binary64 vectors |
 | Object bounds | `llvm.objectsize.i32.p0`/`i64.p0`; static min/max and unknown sentinels; dynamic allocation extents and offsets |
-| Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and 64-bit `size_t` |
+| Fortified memory | Standard `__memcpy_chk`, `__memmove_chk`, `__memset_chk` declarations with `ccc` and pointer-width `size_t` |
 | Fortified strings | Standard `__strcpy_chk`, `__stpcpy_chk`, `__strncpy_chk`, `__stpncpy_chk`, `__strcat_chk`, `__strncat_chk`; checked destination sizes and guarded writes |
-| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr/memrchr/memmem`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr/strchrnul/strstr`, `strspn/strcspn/strpbrk`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations; bounded glyph-memory operations, `ccc`, 64-bit `size_t` |
+| Byte library | Standard `memcpy/memmove/memset`, `memcmp/bcmp`, `memchr/memrchr/memmem`, `strlen/strnlen`, `strcmp/strncmp`, `strchr/strrchr/strchrnul/strstr`, `strspn/strcspn/strpbrk`, `strcpy/stpcpy/strncpy/stpncpy`, `strcat/strncat` declarations with bounded glyph-memory operations, `ccc`, and pointer-width `size_t` |
 | Lifetimes | `llvm.lifetime.start/end.p0` for proven local alloca bases, including bounded variable counts and non-entry allocations; whole-object sizes |
 | Immutable regions | `llvm.invariant.start/end.p0`; constant sizes or `-1`, opaque direct-use descriptors and matching end validation |
 | Attributes | Integer parameter/return `range`, `noundef`; pointer parameter/return `nonnull`, `align`, `dereferenceable`, `dereferenceable_or_null` |
@@ -1619,11 +1619,13 @@ the count modulo the actual width, including `i33`; counts are not rounded to a
 power of two. Integer widths and wide-register adapters do not change the
 operation-level GSUB execution model.
 GEP indices are truncated or sign-extended to the index width in the data
-layout before scaling. Default-space pointers keep their 64-bit representation
-with index widths from 1 to 64. For `p:64:64:64:32`, GEP updates the low 32
+layout before scaling. Default-space pointers use 32-bit or 64-bit
+representations with index widths from 1 to the pointer width.
+For `p:64:64:64:32`, GEP updates the low 32
 bits and preserves the upper 32 bits. Object sizes must fit the signed index
-range. The manifest records a nondefault `pointer_index_width`. LLVM readers
-older than 22 bypass the optional passes for these layouts to avoid an LLVM 20
+range. The manifest records `pointer_width: 32` for four-byte pointers and a
+nondefault `pointer_index_width`. LLVM readers older than 22 bypass the optional
+passes when the index is narrower than the representation to avoid an LLVM 20
 InstCombine crash. The manifest records `narrow-pointer-indices`.
 [LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
 
@@ -1849,14 +1851,14 @@ See [concatenation](https://man7.org/linux/man-pages/man3/strcat.3.html) and
 [bounded concatenation](https://man7.org/linux/man-pages/man3/strncat.3.html).
 
 The six `__NAME_chk` string variants use the same operations with an additional
-final `i64` destination-size argument. `__strcpy_chk`/`__stpcpy_chk` require
+final `size_t` destination-size argument. `__strcpy_chk`/`__stpcpy_chk` require
 room for the source and its NUL, `__strncpy_chk`/`__stpncpy_chk` check the entire
 padding count, and `__strcat_chk`/`__strncat_chk` include the existing prefix
 and final terminator. Overflow reports `trap.buffer_overflow` and disables
 all writes of that operation; poison size arguments report undefined behavior.
 The supplied size is an additional check: actual allocation bounds still apply.
-Like the existing fortified memory profile, signatures use `ccc` and 64-bit
-`size_t`; builtin controls, declaration contracts, finite indirect dispatch and
+Like the fortified memory profile, signatures use `ccc` and pointer-width
+`size_t`. Builtin controls, declaration contracts, finite indirect dispatch and
 supplied definitions are retained. No host libc call runs during shaping.
 These entry points follow [glibc fortification](https://sourceware.org/glibc/manual/latest/html_node/Source-Fortification.html).
 
@@ -1950,8 +1952,8 @@ is the base of the caller's newest live, unused argument slot and that it has
 room for `T`. A `musttail` thunk forwards its incoming slot as part of the same
 call. The slot's passed bytes become undef when the call returns or unwinds.
 The stack reservation persists until `llvm.stackrestore` or caller return.
-This support uses the compiler's little-endian 64-bit default pointer layout
-profile. The optional LLVM optimization pipeline is bypassed to preserve the
+Clang's Win32 C++ `inalloca` output uses the four-byte pointer layout.
+The optional LLVM optimization pipeline is bypassed to preserve the
 order of outgoing and intervening allocations. See [LLVM's InAlloca design](https://llvm.org/docs/InAlloca.html).
 
 `llvm.call.preallocated.setup` opens a scope of typed caller argument slots.
@@ -2189,6 +2191,7 @@ are recorded separately in [destructors.json](benchmarks/destructors.json).
 Closed fixed-arity calls support `ccc`, `fastcc`, `coldcc`, `ghccc`,
 `preserve_mostcc`, `preserve_allcc`, `preserve_nonecc`, `cxx_fast_tlscc`,
 `swiftcc`, `tailcc`, `swifttailcc`, `x86_64_sysvcc`, `win64cc`, `x86_vectorcallcc`, `x86_regcallcc`,
+`x86_stdcallcc`, `x86_fastcallcc`, `x86_thiscallcc`,
 `aarch64_vector_pcs`, and `aarch64_sve_vector_pcs`. LLVM numeric spellings
 that resolve to these conventions use the same matching rules. Supported
 external library calls and startup callbacks use their existing C signatures.
@@ -2463,8 +2466,8 @@ first with LLVM tooling; the font compiler still accepts one `.ll`/`.bc` input.
 
 ### Bounded heap storage
 
-Standard `ccc` declarations for `malloc(i64)`, `calloc(i64,i64)`,
-`realloc(ptr,i64)` and `free(ptr)` execute inside glyph memory. Both pointer
+Standard `ccc` declarations for `malloc`, `calloc`, `realloc` and `free` execute
+inside glyph memory, with `i32` or `i64` sizes matching the pointer width. Both pointer
 models support direct calls and finite indirect library callbacks. Returned
 storage survives internal function returns and stack restores, including
 allocations created by constructors and released during module cleanup.
@@ -2476,8 +2479,8 @@ this profile.
 `--max-heap-alloc-bytes` (API: `Limits(max_heap_alloc_bytes=...)`) bounds each
 allocation, default 16 bytes, maximum 4096. A nonzero request beyond that bound
 reports `limit.heap_alloc_bytes`; this is a compiler execution limit. Within
-bounds, allocations succeed with distinct identities and alignment up to 2^32.
-A `calloc` size-product overflow returns null without an allocation. Zero-size
+bounds, allocations succeed with distinct identities and the alignment of the
+address slots. A `calloc` product that overflows `size_t` returns null without an allocation. Zero-size
 requests return null; `realloc(p,0)` frees a valid old block and returns null.
 These explicit zero-size choices should not be compared with an arbitrary
 native allocator's choices. The basic operations follow the
@@ -2680,8 +2683,12 @@ python languages/llvm/run.py /tmp/tagged-data.ttf 100 1
 The supported casts and masks follow the
 [LLVM 20 conversion](https://releases.llvm.org/20.1.0/docs/LangRef.html#conversion-operations)
 and [pointer mask](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ptrmask-intrinsic)
-contracts within this finite model. Virtual addresses are 64-bit, little-endian values. The
-default layout uses `(object_identity << 32) + byte_offset` modulo 2^64.
+contracts within this finite model. Virtual addresses use the data layout's
+little-endian pointer representation. The default 64-bit layout uses
+`(object_identity << 32) + byte_offset` modulo 2^64. Four-byte pointers use
+compact address slots with the same region boundary as relative relocations.
+Slot spacing starts at 8 KiB and grows for higher declared alignments, reducing
+the number of identities available per region.
 Null is zero. Defined data objects and function targets have distinct identities. These values are
 chosen by the compiler and do not expose native process addresses. Alignment,
 relative offsets and portable callback behavior can be compared with native
@@ -2690,7 +2697,7 @@ on this model. The entry ABI carries values in integer registers. Ordinary
 pointer entry parameters and results remain unsupported.
 
 Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation or
-zero extension at the 64-bit pointer boundary. All integer-style pointer
+zero extension at the declared pointer width. All integer-style pointer
 `icmp` predicates compare modeled pointer bits. Scalar and fixed-vector
 `llvm.ptrmask` use an integer mask matching the pointer index width and preserve
 bits above that width. Global initializers accept pointer casts and the supported
