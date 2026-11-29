@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Read bitcode module records needed to preserve legacy intrinsic signatures."""
+"""Read bitcode records used to preserve LLVM IR across reader versions."""
 
 from dataclasses import dataclass
 import re
@@ -16,6 +16,9 @@ _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
 # Optional partition string offsets in module v2 records.
 _PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
 _CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
+_FUNCTION_BLOCK, _ATOMICRMW_OLD, _ATOMICRMW = 12,38,59
+# LLVM 22's IEEE extrema and the older opcodes used to carry them through LLVM 20.
+_ATOMIC_EXTREMA = {19:(13,'fmaximum'),20:(14,'fminimum')}
 
 
 def temporary_intrinsic_name(name, occupied):
@@ -45,6 +48,7 @@ class Record:
     code: int
     values: list[int]
     blob: tuple[int,int] | None = None
+    fields: list[tuple[int,int,int,int]] | None = None
 
 
 class Bitstream:
@@ -109,14 +113,22 @@ class Bitstream:
         if kind==4: return _CHAR6[self.bits(6)]
         raise BitcodeError('invalid bitcode scalar operand')
 
-    def abbreviated_record(self,operands):
+    def record_operand(self, kind, width, values, fields):
+        start = self.pos
+        values.append(self.scalar(kind,width))
+        if fields is not None: fields.append((start,self.pos,kind,width))
+
+    def abbreviated_record(self,operands,tracked):
+        if not operands: raise BitcodeError('missing bitcode record code')
+        code = self.scalar(*operands[0])
         values = []
+        fields = [] if code in tracked else None
         blob = None
-        for i,(kind,width) in enumerate(operands):
+        for i,(kind,width) in enumerate(operands[1:],1):
             if kind==3:
                 if i!=len(operands)-2 or operands[i+1][0] not in (1,2,4) or operands[i+1]==(1,0):
                     raise BitcodeError('invalid bitcode array operand')
-                values.extend(self.scalar(*operands[i+1]) for _ in range(self.vbr(6)))
+                for _ in range(self.vbr(6)): self.record_operand(*operands[i+1],values,fields)
                 break
             if kind==5:
                 if i!=len(operands)-1:
@@ -130,12 +142,10 @@ class Bitstream:
                 self.align()
                 blob = start,size
                 break
-            values.append(self.scalar(kind,width))
-        if not values:
-            raise BitcodeError('missing bitcode record code')
-        return Record(values[0],values[1:],blob)
+            self.record_operand(kind,width,values,fields)
+        return Record(code,values,blob,fields)
 
-    def entries(self,width,block_info,code=None):
+    def entries(self,width,block_info,code=None,*,tracked=()):
         abbreviations = list(block_info.get(code,()))
         target = None
         while self.pos<self.end:
@@ -158,9 +168,15 @@ class Bitstream:
                 continue
             if tag==3:
                 record_code = self.vbr(6)
-                record = Record(record_code,[self.vbr(6) for _ in range(self.vbr(6))])
+                count = self.vbr(6)
+                if record_code in tracked:
+                    values,fields = [],[]
+                    for _ in range(count): self.record_operand(2,6,values,fields)
+                    record = Record(record_code,values,fields=fields)
+                else:
+                    record = Record(record_code,[self.vbr(6) for _ in range(count)])
             elif tag-4<len(abbreviations):
-                record = self.abbreviated_record(abbreviations[tag-4])
+                record = self.abbreviated_record(abbreviations[tag-4],tracked)
             else:
                 raise BitcodeError('unknown bitcode abbreviation')
             if code!=_BLOCKINFO:
@@ -200,10 +216,7 @@ def legacy_intrinsic(name, arity):
             arity==4 and MASKED_WITH_ALIGNMENT.match(name))
 
 
-def preserve_legacy_intrinsics(data):
-    """Alias legacy declarations before an LLVM reader can upgrade their calls."""
-    if not any(prefix in data for prefix in _INTRINSIC_PREFIXES):
-        return data,{},set()
+def bitcode_stream(data):
     start,end = 0,len(data)
     if data.startswith(b'\xde\xc0\x17\x0b'):
         if len(data)<20: raise BitcodeError('truncated bitcode wrapper')
@@ -212,7 +225,74 @@ def preserve_legacy_intrinsics(data):
         if start<20 or end>len(data) or data[start:start+4]!=b'BC\xc0\xde':
             raise BitcodeError('invalid bitcode wrapper')
     payload = memoryview(data)[start:end]
-    stream = Bitstream(payload,32,len(payload)*8)
+    return start,Bitstream(payload,32,len(payload)*8)
+
+
+def replace_record_field(output, base, field, value):
+    start,end,kind,width = field
+    size = end-start
+    if kind==2:
+        # Keep the same number of VBR chunks so function block offsets stay valid.
+        encoded = 0
+        continuation = 1<<(width-1)
+        for at in range(0,size,width):
+            chunk = value & (continuation-1)
+            value >>= width-1
+            if at+width<size: chunk |= continuation
+            encoded |= chunk<<at
+        if value: raise BitcodeError('atomic extrema opcode does not fit its bitcode operand')
+    elif kind==1 and value.bit_length()<=size:
+        encoded = value
+    else:
+        raise BitcodeError('unsupported atomic extrema opcode encoding')
+    begin,finish = base+start//8,base+(end+7)//8
+    shift = start%8
+    original = int.from_bytes(output[begin:finish],'little')
+    mask = ((1<<size)-1)<<shift
+    output[begin:finish] = ((original & ~mask) | (encoded<<shift)).to_bytes(finish-begin,'little')
+
+
+def preserve_atomic_extrema(data):
+    """Make LLVM 22 atomic extrema readable and retain their exact operations."""
+    start,stream = bitcode_stream(data)
+    output,operations = None,{}
+    ordinal = 0
+    block_info = {}
+    for module in stream.entries(2,block_info):
+        if not isinstance(module,Block) or module.code!=_MODULE: continue
+        module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
+        version = 0
+        for function in module.stream.entries(module.width,module_info,module.code):
+            if isinstance(function,Record) and function.code==1 and len(function.values)==1:
+                version = function.values[0]
+            if not isinstance(function,Block) or function.code!=_FUNCTION_BLOCK: continue
+            for record in function.stream.entries(function.width,module_info,function.code,tracked=(_ATOMICRMW,)):
+                if not isinstance(record,Record) or record.code not in (_ATOMICRMW,_ATOMICRMW_OLD): continue
+                ordinal += 1
+                if record.code!=_ATOMICRMW or not version: continue
+                # Both operands are relative value IDs. Forward references
+                # also carry a type ID, including a zero delta.
+                slot = 0
+                for _ in range(2):
+                    if slot>=len(record.values) or record.values[slot]>0xffffffff:
+                        raise BitcodeError('invalid atomicrmw value ID')
+                    delta = record.values[slot]
+                    slot += 1 if 0<delta<0x80000000 else 2
+                if len(record.values)-slot not in (4,5):
+                    raise BitcodeError('invalid atomicrmw record')
+                replacement = _ATOMIC_EXTREMA.get(record.values[slot])
+                if replacement is None: continue
+                opcode,operations[ordinal] = replacement
+                if output is None: output = bytearray(data)
+                replace_record_field(output,start,record.fields[slot],opcode)
+    return bytes(output) if output is not None else data,ordinal,operations
+
+
+def preserve_legacy_intrinsics(data):
+    """Alias legacy declarations before an LLVM reader can upgrade their calls."""
+    if not any(prefix in data for prefix in _INTRINSIC_PREFIXES):
+        return data,{},set()
+    start,stream = bitcode_stream(data)
     output,renamed = None,{}
     auxiliary = set()
     block_info = {}

@@ -17,8 +17,8 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr`, directional vector splices, or
-`atomicrmw fminimum` and `fmaximum`, create a separate virtual environment, install the requirements
+For LLVM 22 text or bitcode using `ptrtoaddr` or directional vector splices,
+create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode. With LLVM 22, the compiler preserves legacy lifetime sizes in text
@@ -1809,9 +1809,10 @@ invalid. Strict floating updates require IEEE output denormals.
 [LLVM atomic RMW](https://releases.llvm.org/20.1.0/docs/LangRef.html#atomicrmw-instruction)
 [LLVM strict atomic expansion](https://github.com/llvm/llvm-project/blob/main/llvm/lib/CodeGen/AtomicExpandPass.cpp)
 
-The LLVM 22 reader also accepts `fminimum` and `fmaximum` for the same scalar
-and fixed-vector values. These operations propagate a NaN from either
-operand as a quiet NaN. They order negative zero below positive zero.
+Both readers accept `fminimum` and `fmaximum` for the same scalar and
+fixed-vector values in text IR and bitcode. LLVM 20 carries the exact opcode
+through import with instruction metadata. These operations propagate a NaN
+from either operand as a quiet NaN and order negative zero below positive zero.
 In `strictfp` functions, signaling NaNs raise invalid and quiet NaNs leave
 the existing flags intact.
 [LLVM 22 floating atomic extrema](https://releases.llvm.org/22.1.0/docs/LangRef.html#atomicrmw-instruction)

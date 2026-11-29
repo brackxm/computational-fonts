@@ -20,7 +20,8 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_legacy_intrinsics, temporary_intrinsic_name,
+    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_atomic_extrema, preserve_legacy_intrinsics,
+    temporary_intrinsic_name,
 )
 
 
@@ -803,6 +804,8 @@ SYMBOL_LINKAGES = {'external','internal','private','linkonce','weak','linkonce_o
 # LLVM's C API names the non-ODR weak and linkonce variants with an _any suffix.
 DEFINED_LINKAGES = (SYMBOL_LINKAGES-{'weak','linkonce'}) | {'weak_any','linkonce_any','common'}
 ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
+ATOMIC_EXTREMA_COMPAT = {'fminimum':'fmin','fmaximum':'fmax'}
+ATOMIC_EXTREMA_METADATA = '!fontcircuit.atomic.extrema'
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
@@ -1186,6 +1189,52 @@ def verify_vector_atomic_module(module):
     return True
 
 
+def preserve_atomic_extrema_text(source):
+    if not any(name in source for name in ATOMIC_EXTREMA_COMPAT): return source,0,{}
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    identifier = r'[-a-zA-Z$._0-9]+'
+    token_pattern = rf';[^\n]*|[@%$!](?:{quoted}|{identifier})|{quoted}|{identifier}|\S'
+    tokens = (match for match in re.finditer(token_pattern,source) if not match[0].startswith(';'))
+    ordinal = 0
+    operations = {}
+    chunks = []
+    start = 0
+    for keyword in tokens:
+        if keyword[0]!='atomicrmw': continue
+        operand = next(tokens,None)
+        if operand is not None and operand[0]=='volatile': operand = next(tokens,None)
+        if operand is None or operand[0] not in ATOMIC_RMW: continue
+        operation = operand[0]
+        ordinal += 1
+        if operation not in ATOMIC_EXTREMA_COMPAT: continue
+        operations[ordinal] = operation
+        chunks.extend((source[start:operand.start()],ATOMIC_EXTREMA_COMPAT[operation]))
+        start = operand.end()
+    return ''.join((*chunks,source[start:])),ordinal,operations
+
+
+def attach_atomic_extrema(text, count, operations):
+    # Canonical LLVM text has a single line for each atomicrmw instruction.
+    local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
+    pattern = rf'(?m)^[ \t]+(?:{local} = )?atomicrmw (?:volatile )?(?P<operation>[a-z_]+)\b[^\n]*$'
+    ordinal = 0
+
+    def attach(match):
+        nonlocal ordinal
+        ordinal += 1
+        operation = operations.get(ordinal)
+        if operation is None: return match[0]
+        if match['operation']!=ATOMIC_EXTREMA_COMPAT[operation]:
+            raise LLVMError('could not associate an atomic extrema opcode with its instruction')
+        if ATOMIC_EXTREMA_METADATA+' ' in mask_strings(match[0]):
+            raise LLVMError('conflicting atomic extrema metadata')
+        return match[0]+f', {ATOMIC_EXTREMA_METADATA} !{{!"{operation}"}}'
+
+    text = re.sub(pattern,attach,text)
+    if ordinal!=count: raise LLVMError('could not associate atomic extrema opcodes with their instructions')
+    return text
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -1197,17 +1246,30 @@ def parse(source):
         aliases = {}
         auxiliary = set()
         newer_intrinsics = llvm.llvm_version_info>=(22,)
+        atomic_count,atomic_extrema = 0,{}
         if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
             if newer_intrinsics: source,aliases,auxiliary = preserve_legacy_intrinsics(source)
-            module = llvm.parse_bitcode(source,context=context)
+            try:
+                module = llvm.parse_bitcode(source,context=context)
+            except RuntimeError as error:
+                if newer_intrinsics or 'Invalid record' not in str(error): raise
+                compatible,atomic_count,atomic_extrema = preserve_atomic_extrema(source)
+                if not atomic_extrema: raise
+                context.close()
+                context = llvm.create_context()
+                module = llvm.parse_bitcode(compatible,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
             if newer_intrinsics: text,aliases = preserve_lifetime_text(text)
+            else: text,atomic_count,atomic_extrema = preserve_atomic_extrema_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
         if newer_intrinsics:
             normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         else:
             normalized = normalize_newer_intrinsic_signatures(module)
+        if atomic_extrema:
+            normalized = attach_atomic_extrema(str(module) if normalized is None else normalized,
+                                               atomic_count,atomic_extrema)
         if normalized is not None:
             module.close()
             module = None
@@ -1415,6 +1477,7 @@ class Lowering:
         self.cxx_nothrow_object_used = False
         self.cxx_placement_used = False
         self.atomic_memory_used = False
+        self.atomic_rmw_operations = {}
         self.atomic_memory_intrinsics = set()
         self.cxx_guards_used = False
         self.fixed_point_used = False
@@ -4088,7 +4151,14 @@ class Lowering:
         operation = None
         if inst.opcode=='atomicrmw':
             operation = re.match(r'atomicrmw (?:volatile )?(\w+)',text)[1]
+            if inst in self.metadata_texts and ATOMIC_EXTREMA_METADATA in metadata_tags(inst):
+                fields = self.metadata_values(inst,ATOMIC_EXTREMA_METADATA)
+                exact = next((name for name in ATOMIC_EXTREMA_COMPAT if fields==[f'!"{name}"']),None)
+                if ATOMIC_EXTREMA_COMPAT.get(exact)!=operation:
+                    raise LLVMError('invalid atomic extrema metadata')
+                operation = exact
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
+            self.atomic_rmw_operations[inst] = operation
         typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
         if typ.is_vector:
             if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
@@ -4141,7 +4211,7 @@ class Lowering:
             # Choosing no spurious failures is a valid refinement of weak CAS.
             self.memory_access(pointer,typ,c.AND(active,equal),new,alignment)
             return old,Scalar(Value((equal,)))
-        operation = re.match(r'atomicrmw (?:volatile )?(\w+)',rhs_text(inst))[1]
+        operation = self.atomic_rmw_operations[inst]
         new = args[1]
         if operation in ATOMIC_FLOAT_RMW:
             modes = self.float_arithmetic_modes[inst]

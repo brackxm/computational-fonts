@@ -4,6 +4,7 @@
 
 import ctypes
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -14,23 +15,23 @@ from test_constrained_directed_arithmetic import reference as arithmetic
 from test_floating_integer import FLOATS, float_bits
 from test_floating_minmax import reference as extrema
 from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
+from llvmfont.compiler import parse
 
 
-OPERATIONS = ('xchg', 'fadd', 'fsub', 'fmin', 'fmax')
 EXTREMA = {'fmin': 'minnum', 'fmax': 'maxnum', 'fminimum': 'minimum', 'fmaximum': 'maximum'}
-LLVM22_ATOMICS = pytest.mark.skipif(llvm.llvm_version_info[0] < 22, reason='requires the LLVM 22 reader')
+OPERATIONS = ('xchg', 'fadd', 'fsub', 'fmin', 'fmax')
+
+
+def atomic_bitcode(source):
+    with parse(source) as module:
+        return module.as_bitcode()
 
 
 def atomic_ir(operation, width, *, lanes=0, attributes='', alignment=None):
     floating = FLOATS[width][0]
     integer = f'i{width}'
-    atomic = 'atomic '
-    ordering = ' acquire'
-    release = ' release'
     if lanes:
         floating, integer = f'<{lanes} x {floating}>', f'<{lanes} x {integer}>'
-        if llvm.llvm_version_info[0] < 22:
-            atomic = ordering = release = ''
     paired = f'{{{integer},{integer}}}'
     size = (lanes or 1) * width // 8
     if alignment is None:
@@ -40,9 +41,9 @@ def atomic_ir(operation, width, *, lanes=0, attributes='', alignment=None):
     define {paired} @compute({integer} %left,{integer} %right) {attributes} {{
         %a = bitcast {integer} %left to {floating}
         %b = bitcast {integer} %right to {floating}
-        store {atomic}{floating} %a,ptr @cell{release},align {size}
+        store atomic {floating} %a,ptr @cell release,align {size}
         %old = atomicrmw {operation} ptr @cell,{floating} %b syncscope("singlethread") acq_rel,align {alignment}
-        %now = load {atomic}{floating},ptr @cell{ordering},align {size}
+        %now = load atomic {floating},ptr @cell acquire,align {size}
         %old_bits = bitcast {floating} %old to {integer}
         %now_bits = bitcast {floating} %now to {integer}
         %r0 = insertvalue {paired} poison,{integer} %old_bits,0
@@ -66,13 +67,11 @@ def interesting_words(width):
             float_bits(1.5, width), float_bits(-7.0, width), inf - 1)
 
 
-@pytest.mark.parametrize('operation', (
-    *OPERATIONS, pytest.param('fminimum', marks=LLVM22_ATOMICS), pytest.param('fmaximum', marks=LLVM22_ATOMICS),
-))
+@pytest.mark.parametrize('operation', (*OPERATIONS, 'fminimum', 'fmaximum'))
 @pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation, width):
     source = atomic_ir(operation, width)
-    program = compile_ir(bitcode(source) if width != 32 else source, optimize=True)
+    program = compile_ir(atomic_bitcode(source) if width != 32 else source, optimize=True)
     assert program.metadata['atomic_memory_model'] == 'single-thread-per-shape'
     for left in interesting_words(width):
         for right in interesting_words(width):
@@ -81,17 +80,44 @@ def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation,
 
 @pytest.mark.parametrize('operation,width,lanes', [
     ('fadd', 16, 8), ('fsub', 32, 2), ('fmin', 64, 2), ('fmax', 16, 16),
-    pytest.param('fminimum', 16, 4, marks=LLVM22_ATOMICS),
-    pytest.param('fmaximum', 64, 2, marks=LLVM22_ATOMICS),
+    ('fminimum', 16, 4), ('fmaximum', 64, 2),
 ])
 def test_fixed_vector_atomic_rmw_updates_every_lane(operation, width, lanes):
-    program = compile_ir(bitcode(atomic_ir(operation, width, lanes=lanes)), optimize=True)
+    program = compile_ir(atomic_bitcode(atomic_ir(operation, width, lanes=lanes)), optimize=True)
     values = interesting_words(width)
     for start in range(len(values)):
         left = tuple(values[(start + i) % len(values)] for i in range(lanes))
         right = tuple(values[(start + 3 * i + 1) % len(values)] for i in range(lanes))
         expected = tuple(reference(operation, a, b, width) for a, b in zip(left, right))
         assert evaluate(program, left + right) == (left + expected, set())
+
+
+@pytest.mark.parametrize('as_bitcode', [False, True])
+def test_ordinary_and_ieee_atomic_extrema_are_distinct(as_bitcode):
+    source = '''
+    source_filename = "atomicrmw fmaximum"
+    @ordinary = global half 0xH7E00, align 2
+    @ieee = global half 0xH7E00, align 2
+    define internal void @update(half %value) {
+        %old = atomicrmw fmax ptr @ordinary, half %value monotonic, align 2
+        ret void
+    }
+    define {i16,i16} @compute(i16 %value) {
+        %number = bitcast i16 %value to half
+        call void @update(half %number)
+        %"atomicrmw fminimum" = atomicrmw ; fmaximum in a comment
+            volatile fmaximum ptr @ieee, half %number monotonic, align 2
+        %x = load half, ptr @ordinary, align 2
+        %y = load half, ptr @ieee, align 2
+        %a = bitcast half %x to i16
+        %b = bitcast half %y to i16
+        %first = insertvalue {i16,i16} poison, i16 %a, 0
+        %both = insertvalue {i16,i16} %first, i16 %b, 1
+        ret {i16,i16} %both
+    }
+    '''
+    program = compile_ir(atomic_bitcode(source) if as_bitcode else source, function='compute')
+    assert evaluate(program, (0x3C00,)) == ((0x3C00, 0x7E00), set())
 
 
 def test_atomic_subtraction_preserves_raw_old_value_with_output_denormal_flushing():
@@ -260,8 +286,8 @@ def test_strict_clang_atomic_float_updates_match_native_rounding_and_status(tmp_
                     assert actual_bits == bits, (mode, operation, left, right)
 
 
-@LLVM22_ATOMICS
-def test_strict_ieee_extrema_from_clang22_bitcode(tmp_path):
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_strict_ieee_extrema_from_clang22_bitcode(wrapped, tmp_path):
     clang = shutil.which('clang')
     if clang is None:
         pytest.skip('Clang unavailable')
@@ -276,15 +302,12 @@ def test_strict_ieee_extrema_from_clang22_bitcode(tmp_path):
         %saved = alloca i16,align 2
         call i32 @fegetexceptflag(ptr %saved,i32 61)
         call i32 @feclearexcept(i32 61)
-        %a = bitcast i32 %left to float
-        %b = bitcast i32 %right to float
-        store atomic float %a,ptr @cell release,align 4
-        br i1 %max,label %maximum,label %minimum
+        br label %initialize
     maximum:
-        %old_max = atomicrmw volatile fmaximum ptr @cell,float %b acq_rel,align 4
+        %old_max = atomicrmw volatile fmaximum ptr %pointer,float %b acq_rel,align 4
         br label %read
     minimum:
-        %old_min = atomicrmw volatile fminimum ptr @cell,float %b acq_rel,align 4
+        %old_min = atomicrmw volatile fminimum ptr %pointer,float %b acq_rel,align 4
         br label %read
     read:
         %value = load atomic float,ptr @cell acquire,align 4
@@ -296,6 +319,12 @@ def test_strict_ieee_extrema_from_clang22_bitcode(tmp_path):
         %high = shl i64 %extended,32
         %packed = or i64 %bits,%high
         ret i64 %packed
+    initialize:
+        %a = bitcast i32 %left to float
+        %b = bitcast i32 %right to float
+        %pointer = getelementptr float,ptr @cell,i64 0
+        store atomic float %a,ptr %pointer release,align 4
+        br i1 %max,label %maximum,label %minimum
     }'''
     bitcode_path = tmp_path / 'extrema.bc'
     options = [clang, '--target=x86_64-unknown-linux-gnu', '-x', 'ir', '-']
@@ -304,6 +333,9 @@ def test_strict_ieee_extrema_from_clang22_bitcode(tmp_path):
     if compiled.returncode and 'expected binary operation' in compiled.stderr:
         pytest.skip('Clang LLVM reader lacks the new atomic extrema')
     assert compiled.returncode == 0, compiled.stderr
+    if wrapped:
+        data = bitcode_path.read_bytes()
+        bitcode_path.write_bytes(struct.pack('<IIIII', 0x0B17C0DE, 0, 20, len(data), 0) + data)
 
     native = None
     triple = llvm.get_triple_parts(llvm.get_default_triple())
