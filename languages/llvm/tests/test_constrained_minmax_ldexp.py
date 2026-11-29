@@ -168,8 +168,10 @@ define i32 @compute(i1 %lane) strictfp {{
 
 
 @pytest.mark.parametrize('operation,options,message', [
-    ('ldexp', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
-    ('minnum', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ('ldexp', {'exceptions': 'strict', 'attributes': '"denormal-fp-math"="preserve-sign,ieee"'},
+     'requires IEEE output denormals'),
+    ('minnum', {'exceptions': 'maytrap', 'attributes': '"denormal-fp-math"="positive-zero,ieee"'},
+     'requires IEEE output denormals'),
     ('minimum', {'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ('ldexp', {'attributes': '"denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
     ('minimumnum', {}, 'unsupported (intrinsic|operand)'),

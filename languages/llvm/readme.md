@@ -230,7 +230,7 @@ tests and further backend work.
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
-| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with `fpexcept.ignore` |
+| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, and exponent scaling with masked IEEE exception flags. Integer powers support `fpexcept.ignore`. |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
@@ -930,10 +930,11 @@ resets the rounding mode and retains the flags. On the supported glibc ABIs,
 `feraiseexcept` adds inexact when raising overflow or underflow.
 [glibc floating-point status operations](https://sourceware.org/glibc/manual/latest/html_node/Status-bit-operations.html)
 
-Constrained comparisons, widening, integer/float casts, `sqrt`, and
-supported integral rounders update these flags for `fpexcept.strict` and
-`fpexcept.maytrap`. Quiet comparisons and widening raise invalid on signaling
-NaNs. Signaling comparisons raise invalid on either kind of NaN.
+Constrained arithmetic, precision and integer/float casts, comparisons,
+extrema, exponent scaling, and supported integral rounders update these flags
+for `fpexcept.strict` and `fpexcept.maytrap`. Quiet comparisons, extrema, and
+precision casts raise invalid on signaling NaNs. Signaling comparisons raise
+invalid on either kind of NaN.
 Integer-to-float conversions raise inexact when rounding discards bits and
 also raise overflow when rounding exceeds the destination range.
 Float-to-integer conversions raise invalid on NaN, infinity, or an out-of-range
@@ -944,9 +945,28 @@ requires rounding. The flags accumulate across executed instructions and the
 defined lanes of fixed vectors.
 [LLVM constrained floating-point operations](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
+Rounded arithmetic, narrowing, and exponent scaling raise inexact when
+rounding discards bits, overflow when the rounded exponent exceeds the format,
+and underflow when a tiny result is inexact. Division of a finite nonzero
+value by zero raises divide-by-zero. Remainder is exact when defined and
+raises invalid for numeric operands with an infinite dividend or zero divisor,
+or when an operand is a signaling NaN. Observable binary arithmetic,
+multiply-add, remainder, narrowing, extrema, and scaling require IEEE output
+denormals. Static input flushing still applies to the operands.
+
+Arm uses its default tininess-before-rounding rule. Other targets detect
+tininess after rounding to destination precision with an unbounded exponent.
+Arm, RISC-V, and LoongArch raise invalid for a fused product of zero and
+infinity even with a quiet-NaN addend. The default on other targets follows
+x86-64, where a quiet-NaN addend suppresses invalid for that product.
+[Arm default floating-point model](https://github.com/qemu/qemu/blob/master/target/arm/tcg/vfp_helper.c)
+[RISC-V floating-point specification](https://docs.riscv.org/reference/isa/unpriv/f-st-ext.html)
+[LoongArch floating-point exceptions](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)
+[LoongArch fused operation behavior](https://github.com/qemu/qemu/blob/master/target/loongarch/tcg/fpu_helper.c)
+
 Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept five static rounding modes
-for scalar and fixed-vector binary16, binary32, and binary64 with
-`fpexcept.ignore`. The modes are nearest-even, nearest with ties away from zero,
+and `round.dynamic` for scalar and fixed-vector binary16, binary32, and binary64.
+The static modes are nearest-even, nearest with ties away from zero,
 upward, downward, and toward zero. Downward rounding gives
 negative zero for exact cancellation of opposite signs. Directed overflow
 returns signed infinity or the largest finite value according to the sign and
@@ -1004,9 +1024,9 @@ interpretations of the same i64 payload, including the binary32 midpoint at
 The `constrained-half-integer-casts.ll` demo shows all five rounding modes
 for signed and unsigned inputs at binary16 midpoints and overflow boundaries.
 
-Constrained `fma` and `fmuladd` support all five static rounding modes for
-scalar and fixed-vector binary16, binary32, and binary64. Both round once
-after the multiply-add. The `constrained-directed-fused.ll` and
+Constrained `fma` and `fmuladd` support all five static rounding modes and
+`round.dynamic` for scalar and fixed-vector binary16, binary32, and binary64.
+The font circuit uses one rounding step for both. The `constrained-directed-fused.ll` and
 `constrained-half-fused.ll` demos cover single rounding, exact cancellation,
 and overflow. Constrained `frem` produces an exact remainder independent of
 the rounding mode metadata. [LLVM constrained fused multiply-add](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fma-intrinsic)

@@ -105,9 +105,8 @@ define i{width} @compute(i1 %lane) strictfp {{
 
 @pytest.mark.parametrize('width', [16, 32])
 @pytest.mark.parametrize('operation,options,error', [
-    ('fadd', {'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
-    ('fadd', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
-    ('frem', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
+    ('fadd', {'exceptions': 'fpexcept.strict', 'attributes': 'strictfp "denormal-fp-math"="preserve-sign,ieee"'},
+     'requires IEEE output denormals'),
     ('fadd', {'attributes': 'strictfp "denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ('fadd', {'attributes': 'strictfp "denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
     ('fadd', {'flags': 'fast '}, 'fast-math'),

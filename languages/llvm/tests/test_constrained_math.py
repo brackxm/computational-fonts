@@ -118,9 +118,9 @@ def test_constrained_vector_remainder_keeps_poison_in_its_lane(tmp_path):
 @pytest.mark.parametrize('operation,options,error', [
     ('sqrt', {'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ('fma', {'flags': 'fast '}, 'fast-math'),
-    ('fmuladd', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ('fmuladd', {'exceptions': 'maytrap', 'attributes': '"denormal-fp-math"="positive-zero,ieee"'},
+     'requires IEEE output denormals'),
     ('fmuladd', {'attributes': '"denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),
-    ('frem', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ('frem', {'rounding': 'invalid'}, 'invalid rounding mode argument'),
 ])
 def test_constrained_math_rejects_unsupported_semantics(operation, options, error):

@@ -527,7 +527,8 @@ def test_constrained_narrowing_uses_source_input_and_result_output_denormal_mode
 
 
 @pytest.mark.parametrize('op,options,message', [
-    ('fptrunc', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ('fptrunc', {'exceptions': 'maytrap', 'attributes': '"denormal-fp-math-f32"="preserve-sign,ieee"'},
+     'requires IEEE output denormals'),
     ('fptosi', {'exceptions': 'strict', 'attributes': '"denormal-fp-math"="dynamic"'},
      'dynamic input denormal mode'),
     ('fptoui', {'exceptions': 'maytrap', 'attributes': '"denormal-fp-math"="ieee,dynamic"'},

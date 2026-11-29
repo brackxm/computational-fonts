@@ -172,8 +172,8 @@ def test_directed_fma_in_harfbuzz_and_lane_poison(width, tmp_path):
 
 @pytest.mark.parametrize('operation', ['fma', 'fmuladd'])
 @pytest.mark.parametrize('options,error', [
-    ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
-    ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
+    ({'exceptions': 'strict', 'attributes': '"denormal-fp-math"="positive-zero,ieee"'},
+     'requires IEEE output denormals'),
 ])
 def test_directed_half_fma_rejects_unsupported_modes(operation, options, error):
     source, _ = constrained_ir(operation, 16, **options)
