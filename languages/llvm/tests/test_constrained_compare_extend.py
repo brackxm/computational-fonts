@@ -462,7 +462,7 @@ def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_
 
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
 @pytest.mark.parametrize('flow', ['extract', 'shuffle', 'composed_shuffle', 'insert_and_join',
-                                  'scalar_select', 'vector_select'])
+                                  'scalar_select', 'vector_select', 'integer_casts', 'lane_bitcast'])
 def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_invalid, flow, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.v3f16'
     projections = {
@@ -499,6 +499,20 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
           %poison_lane = extractelement <3 x i1> %selected, i32 2
           %frozen = freeze i1 %poison_lane
           %high = or i1 %known_high, %frozen''',
+        'integer_casts': '''%wide = zext <3 x i1> %cmp to <3 x i32>
+          %narrow = trunc <3 x i32> %wide to <3 x i8>
+          %low_byte = extractelement <3 x i8> %narrow, i32 0
+          %high_byte = extractelement <3 x i8> %narrow, i32 2
+          %low = trunc i8 %low_byte to i1
+          %high = trunc i8 %high_byte to i1''',
+        'lane_bitcast': '''%wide = sext <3 x i1> %cmp to <3 x i16>
+          %payload = bitcast <3 x i16> %wide to <3 x half>
+          %low_half = extractelement <3 x half> %payload, i32 0
+          %high_half = extractelement <3 x half> %payload, i32 2
+          %low_bits = bitcast half %low_half to i16
+          %high_bits = bitcast half %high_half to i16
+          %low = trunc i16 %low_bits to i1
+          %high = trunc i16 %high_bits to i1''',
     }
     observe_subnormal_sensitive_lane = {
         'extract': ('%cmp, i32 2', '%cmp, i32 1'),
@@ -507,6 +521,8 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
         'insert_and_join': ('i1 %copy, i32 1', 'i1 %copy, i32 0'),
         'scalar_select': ('select i1 true', 'select i1 false'),
         'vector_select': ('i1 false, i1 poison>', 'i1 true, i1 poison>'),
+        'integer_casts': ('%narrow, i32 2', '%narrow, i32 1'),
+        'lane_bitcast': ('%payload, i32 2', '%payload, i32 1'),
     }
     source = f'''
     target triple = "x86_64-unknown-linux-gnu"

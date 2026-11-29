@@ -1008,8 +1008,9 @@ binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in each defined lane
 that can be observed. The compiler follows result lanes through extraction,
-insertion, shuffles, `phi`, `select`, and `freeze` to identify which lanes
-are used. All defined lanes can still update exception flags.
+insertion, shuffles, `phi`, `select`, `freeze`, integer width casts, and
+lane-preserving bitcasts to identify which lanes are used.
+All defined lanes can still update exception flags.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
 change the result. For example, `ogt` against zero is mode-independent with
@@ -1042,10 +1043,12 @@ Constrained `fptosi` and `fptoui` truncate toward zero and produce poison when
 the truncated value is unrepresentable. A subnormal raises inexact in IEEE
 input mode and converts exactly after flushing. Flushed inputs lose their
 virtual pointer origin. When a subnormal could affect inexact or pointer
-provenance, dynamic input denormals require a proof that it cannot do so in a
-defined, executing lane. An `llvm.is.fpclass` guard can establish this for a
-scalar or a fixed vector. Two incoming paths can use separate class tests
-when each excludes subnormals before entering the block with the cast.
+provenance, dynamic input denormals require a proof that the change cannot
+be observed. The compiler checks inexact in every defined, executing lane and
+pointer provenance in lanes whose converted values are used.
+An `llvm.is.fpclass` guard can establish this for a scalar or a fixed vector.
+Two incoming paths can use separate class tests when each excludes
+subnormals before entering the block with the cast.
 An `llvm.is.fpclass` test also narrows the possible classes in each `select` arm
 that returns the tested value, including per-lane selection in fixed vectors.
 A `phi` can use the same class information from an immediate conditional
@@ -1131,9 +1134,10 @@ integer raises invalid. A valid fractional conversion raises inexact for
 `lrint` and `llrint`.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
 modes and `round.dynamic`. Known finite integers that fit the destination
-can bypass the rounding state and exception updates. Accepted proofs include
-integral literals and casts from integer types whose full range fits exactly
-in the floating format and destination integer type.
+can bypass the rounding state and exception updates. The proof follows
+integral literals and finite integer-to-float casts through `phi` and
+`select`. It accounts for the cast rounding the largest positive input up
+before checking whether an integer result can represent it.
 With dynamic input denormals, constrained rounding checks whether flushing
 can change the result, exception flags, or pointer origin. The check uses
 class contracts, known sign and exponent bits, control flow, and the current

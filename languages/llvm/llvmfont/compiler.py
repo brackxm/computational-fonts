@@ -1121,6 +1121,7 @@ class Lowering:
         self.float_frexp_modes = {}
         self.float_fma_modes = {}
         self.float_conversion_modes = {}
+        self.float_cast_demanded_lanes = {}
         self.fptrunc_round_modes = {}
         self.float_rounding_modes = {}
         self.rounding_state = self.c.const(1,3)
@@ -3112,6 +3113,9 @@ class Lowering:
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_cast','constrained_fptrunc'):
                             self.check_constrained_cast(inst,definition,operands,parameters,function,instruction_map)
+                            input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
+                            if kind=='constrained_cast' and self.virtual_pointers and input_mode=='dynamic':
+                                self.float_cast_demanded_lanes[inst] = self.demanded_result_lanes(inst,result_use_map())
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_minmax','constrained_ldexp'):
                             self.check_constrained_minmax_ldexp(inst,definition,operands,function,parameters,kind)
@@ -3977,7 +3981,9 @@ class Lowering:
                         if control.poison==1 or (selected is not None and value!=(on_true if selected else on_false)):
                             continue
                     pending.append((user,lane,origin))
-                elif opcode in ('phi','freeze'):
+                elif (opcode in ('phi','freeze','trunc','zext','sext') or
+                      (opcode=='bitcast' and lane_count(value)==lane_count(user))):
+                    # These operations keep each input lane in its original position.
                     pending.append((user,lane,origin))
                 else:
                     demanded.add(origin)
@@ -4005,6 +4011,27 @@ class Lowering:
         self.fptrunc_round_modes[inst] = rounding[1]
 
     def is_exact_integral_rounding(self, operand, result_width, instruction_map):
+        """Prove that every defined choice is finite, integral and in range."""
+        pending = [operand]
+        seen = set()
+        while pending:
+            value = pending.pop()
+            if value in seen: continue
+            seen.add(value)
+            producer = instruction_map.get(value)
+            if producer is not None and producer.opcode=='phi':
+                pending.extend(producer.operands)
+            elif producer is not None and producer.opcode=='select':
+                condition,on_true,on_false = producer.operands
+                if condition.value_kind.name=='constant_int':
+                    pending.append(on_true if condition.get_constant_value() else on_false)
+                elif condition.value_kind.name!='poison_value':
+                    pending.extend((on_true,on_false))
+            elif not self.is_integral_rounding_source(value,result_width,producer):
+                return False
+        return True
+
+    def is_integral_rounding_source(self, operand, result_width, producer):
         element = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         float_width = FLOAT_BIT_WIDTHS.get(str(element))
         if float_width is None: return False
@@ -4032,20 +4059,24 @@ class Lowering:
                     if not -bound<=signed_value<bound: return False
             return True
 
-        cast = instruction_map.get(operand)
-        if cast is None: return False
-        name = cast.opcode
+        if producer is None: return False
+        name = producer.opcode
         if name=='call':
-            *_,callee = call_operands(cast)
+            *_,callee = call_operands(producer)
             if callee.value_kind.name!='function' or intrinsic_kind(callee.name)!='constrained_cast':
                 return False
             name = callee.name.split('.')[3]
         if name not in ('sitofp','uitofp'): return False
-        integer = next(cast.operands).type
+        integer = next(producer.operands).type
         width = integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
         magnitude_width = width-int(name=='sitofp')
-        # The signed minimum is an exact power of two even at full precision.
-        return magnitude_width<=fraction_width+1 and (result_width is None or magnitude_width<result_width)
+        # Even an inexact integer-to-float cast stays integral. The largest
+        # magnitude can round up to a power of two, which must remain finite.
+        if magnitude_width>bias: return False
+        # Account for rounding the largest positive input to the next power
+        # of two. The exact signed minimum already fits at the original width.
+        result_magnitude = magnitude_width+int(magnitude_width>fraction_width+1)
+        return result_width is None or result_magnitude<result_width
 
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map,
                                    *, result_attributes, result_uses):
@@ -5633,7 +5664,7 @@ class Lowering:
         return self.flush_float_subnormal(result,output_mode)
 
     def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0,
-                           input_mode='ieee', active=1):
+                           input_mode='ieee', active=1, demanded=None):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         vector = isinstance(data,tuple)
@@ -5647,8 +5678,11 @@ class Lowering:
                                                  input_mode=mode) for lane in lanes)
             if input_mode=='dynamic':
                 c = self.c
-                for lane in lanes:
-                    if exceptions==0 and not lane.origins: continue
+                for index,lane in enumerate(lanes):
+                    # Unused results cannot expose a pointer origin, but
+                    # their executing lanes can still raise exceptions.
+                    origin_used = lane.origins and (demanded is None or index in demanded)
+                    if exceptions==0 and not origin_used: continue
                     subnormal = self.floating_is_subnormal(lane.value)
                     live_subnormal = (lane.poison,0),(subnormal,1)
                     # IEEE subnormals produce the same zero result. The
@@ -5658,7 +5692,7 @@ class Lowering:
                             *live_subnormal,(exceptions,1),(self.fp_status.bits[FP_INEXACT],0)):
                         raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
                                         'when inexact may depend on subnormal inputs')
-                    if lane.origins:
+                    if origin_used:
                         authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
                         if not c.conflicting_requirements(*live_subnormal,(active,1),(authority,1)):
                             raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
@@ -11156,7 +11190,8 @@ class Lowering:
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
                     input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
                     result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions,
-                                                     input_mode=input_mode,active=self.live(active))
+                                                     input_mode=input_mode,active=self.live(active),
+                                                     demanded=self.float_cast_demanded_lanes.get(inst))
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,

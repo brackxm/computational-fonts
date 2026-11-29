@@ -453,6 +453,60 @@ def test_constrained_half_dynamic_integer_rounding_checks_cast_range(cast, cast_
     assert evaluate(program, (1024,)) == ((0,), set())
 
 
+@pytest.mark.parametrize('cast,cast_width', [('sitofp', 16), ('uitofp', 15)])
+def test_constrained_half_rounding_after_finite_integer_conversion(cast, cast_width, tmp_path):
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare half @llvm.experimental.constrained.{cast}.f16.i{cast_width}(i{cast_width}, metadata, metadata)
+    declare i17 @llvm.experimental.constrained.lrint.i17.f16(half, metadata, metadata)
+    define i17 @compute(i{cast_width} %input, i1 %branch, i1 %choose, i32 %rounding) strictfp
+        "denormal-fp-math"="ieee,dynamic" {{
+    entry:
+        br i1 %branch, label %convert, label %merge
+    convert:
+        %converted = call half @llvm.experimental.constrained.{cast}.f16.i{cast_width}(
+            i{cast_width} %input, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %selected = select i1 %choose, half %converted, half 0xH8000
+        br label %merge
+    merge:
+        %operand = phi half [ %selected, %convert ], [ 0xHC000, %entry ]
+        call void @llvm.set.rounding(i32 %rounding)
+        %result = call i17 @llvm.experimental.constrained.lrint.i17.f16(
+            half %operand, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i17 %result
+    }}'''
+    max_input, output_mask = (1 << 15) - 1, (1 << 17) - 1
+    with font(tmp_path, source, optimize=True) as machine:
+        assert 'floating_exception_status' not in machine.manifest
+        for rounding in range(5):
+            assert machine.invoke(max_input, 1, 1, rounding) == 32768
+            assert machine.invoke(2049, 1, 1, rounding) == 2048
+            assert machine.invoke(max_input, 1, 0, rounding) == 0
+            assert machine.invoke(max_input, 0, 1, rounding) == (-2 & output_mask)
+            if cast == 'sitofp':
+                assert machine.invoke(max_input + 1, 1, 1, rounding) == (-32768 & output_mask)
+
+    # The conversion can round the largest positive input to 32768. In
+    # a signed i16 result that still raises invalid. It never raises inexact.
+    narrow = source.replace('i17', 'i16')
+    narrow = narrow.replace('declare void @llvm.set.rounding(i32)',
+                            'declare void @llvm.set.rounding(i32)\n    declare i32 @fetestexcept(i32)')
+    narrow = narrow.replace('define i16 @compute', 'define {i16, i32} @compute').replace(
+        'ret i16 %result', '''%status = call i32 @fetestexcept(i32 -1)
+        %first = insertvalue {i16, i32} poison, i16 %result, 0
+        %reported = insertvalue {i16, i32} %first, i32 %status, 1
+        ret {i16, i32} %reported''')
+    program = compile_ir(narrow)
+    assert evaluate(program, (max_input, 1, 1, 2)) == ((0, 1), set())
+    assert evaluate(program, (2049, 1, 1, 3)) == ((2048, 0), set())
+
+    # A fractional value on another edge must keep dynamic rounding and inexact.
+    fractional = compile_ir(narrow.replace('0xHC000', '0xHBE00'))
+    assert evaluate(fractional, (0, 0, 1, 0)) == ((65535, 32), set())
+    assert evaluate(fractional, (0, 0, 1, 3)) == ((65534, 32), set())
+
+
 @pytest.mark.parametrize('operation', ['floor', 'ceil', 'trunc', 'round', 'roundeven'])
 @pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
 def test_constrained_half_floating_rounding_reports_invalid_per_lane(operation, exceptions):

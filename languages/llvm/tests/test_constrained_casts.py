@@ -837,6 +837,59 @@ def test_constrained_half_to_integer_pointer_origin_depends_on_input_mode(operat
                 machine.invoke(42, 0)
 
 
+@pytest.mark.parametrize('operation,exception', [
+    ('fptosi', 'strict'), ('fptoui', 'maytrap'), ('fptoui', 'ignore'),
+])
+def test_constrained_half_to_integer_drops_unused_lane_origins(operation, exception, tmp_path):
+    preset = 'call i32 @feraiseexcept(i32 32) strictfp' if exception != 'ignore' else ''
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @feraiseexcept(i32)
+    declare i32 @fetestexcept(i32)
+    declare <2 x i64> @llvm.experimental.constrained.{operation}.v2i64.v2f16(<2 x half>, metadata)
+    define {{i32, i32}} @compute(i32 %stored, i1 %subnormal)
+        strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %base = alloca i32
+        store i32 %stored, ptr %base
+        %low = ptrtoint ptr %base to i16
+        %normal_bits = or i16 %low, 15360
+        %subnormal_bits = or i16 %low, 1
+        %other_bits = select i1 %subnormal, i16 %subnormal_bits, i16 %normal_bits
+        %normal = bitcast i16 %normal_bits to half
+        %other = bitcast i16 %other_bits to half
+        %first = insertelement <2 x half> poison, half %normal, i32 0
+        %inputs = insertelement <2 x half> %first, half %other, i32 1
+        {preset}
+        %converted = call <2 x i64> @llvm.experimental.constrained.{operation}.v2i64.v2f16(
+            <2 x half> %inputs, metadata !"fpexcept.{exception}") strictfp
+        %truncated = trunc <2 x i64> %converted to <2 x i32>
+        %selected = extractelement <2 x i32> %truncated, i32 0
+        %lane = zext i32 %selected to i64
+        %address = add i64 %lane, 4294967295
+        %pointer = inttoptr i64 %address to ptr
+        %loaded = load i32, ptr %pointer
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %value = insertvalue {{i32, i32}} poison, i32 %loaded, 0
+        %result = insertvalue {{i32, i32}} %value, i32 %flags, 1
+        ret {{i32, i32}} %result
+    }}'''
+    with font(tmp_path, bitcode(source), pointer_model='virtual', optimize=True) as machine:
+        for subnormal in (0, 1):
+            expected = 32 if preset else 0
+            assert machine.invoke(42, subnormal) == (42, expected)
+
+    now_used = source.replace('%truncated, i32 0', '%truncated, i32 1').replace(
+        '%address = add i64 %lane, 4294967295',
+        '%offset = select i1 %subnormal, i64 4294967296, i64 4294967295\n'
+        '        %address = add i64 %lane, %offset')
+    with pytest.raises(LLVMError, match='pointer origins may depend on subnormal inputs'):
+        compile_ir(bitcode(now_used), pointer_model='virtual', optimize=True)
+    if preset:
+        # The unused lane still contributes to exception status.
+        no_preset = source.replace(preset, '')
+        with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+            compile_ir(bitcode(no_preset), pointer_model='virtual', optimize=True)
+
+
 @pytest.mark.parametrize('attributes,expected', [
     ('"denormal-fp-math"="ieee"', 0x80000001),
     ('"denormal-fp-math"="ieee,preserve-sign"', 0x80000000),
