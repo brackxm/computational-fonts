@@ -21,8 +21,9 @@ For LLVM 22 text or bitcode using `ptrtoaddr` constant expressions,
 create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
-bitcode. With LLVM 22, the compiler preserves legacy lifetime sizes in text
-IR and string-table bitcode before the reader can upgrade the declarations.
+examples assembled with LLVM 20. With LLVM 22, the compiler preserves legacy
+lifetime sizes in text IR and string-table bitcode before the reader can
+upgrade the declarations.
 [llvmlite LLVM 22 compatibility](https://llvmlite.readthedocs.io/en/v0.49.0/user-guide/llvm22.html)
 [LLVM 22 lifetime auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp)
 
@@ -700,10 +701,19 @@ predicates `true` and `false` return their corresponding bits and also honor any
 attached binary32 or binary64 `nnan` and `ninf` contracts.
 Comparisons respect the function's static input denormal mode. IEEE mode retains
 subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
-`denormal-fp-math-f32` overrides the general mode for binary32 operands.
 The `half-sign-class-compare.ll` demo exercises the three sign operations,
 comparison and classification through a typed binary16 entry.
 See the [LLVM comparison specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fcmp-instruction).
+
+Text IR and bitcode support LLVM 23's function attribute
+`denormal_fpenv(output|input, float: output|input)` alongside the legacy
+`"denormal-fp-math"` and `"denormal-fp-math-f32"` strings. The optional
+`float:` pair overrides the generic mode for binary32 scalars and vectors.
+A single entry applies to both inputs and outputs. With only a `float:`
+override, other formats use IEEE denormals. The `denormal-fpenv.ll` example
+uses a different mode for half and float. Its paired bitcode was assembled
+with LLVM 23.1.7 and is readable with LLVM 20 and 22.
+[LLVM 23 denormal environment attribute](https://releases.llvm.org/23.1.0/docs/LangRef.html#denormal-fpenv)
 
 `llvm.minimum` and `llvm.maximum` return NaN if either operand is NaN.
 `llvm.minnum`, `llvm.maxnum`, `llvm.minimumnum` and `llvm.maximumnum`

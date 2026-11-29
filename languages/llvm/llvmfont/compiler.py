@@ -20,7 +20,8 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, DIRECTIONAL_SPLICE, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_intrinsic_names,
+    BitcodeError, DENORMAL_ATTR_NAMES, DENORMAL_FPENV_KIND, DENORMAL_MODES, DIRECTIONAL_SPLICE, LIFETIME_NAMES,
+    MASKED_WITH_ALIGNMENT, denormal_fpenv_marker, preserve_denormal_fpenv_bitcode, preserve_intrinsic_names,
     preserve_newer_instructions, reject_newer_address_constants, temporary_intrinsic_name,
 )
 
@@ -228,6 +229,95 @@ def nofpclass_mask(attributes):
 def mask_strings(text):
     """Hide string contents while preserving offsets into canonical LLVM text."""
     return re.sub(r'"(?:[^"\\]|\\.)*"',lambda match:' '*len(match[0]),text)
+
+
+DENORMAL_FPENV_ATTR = re.compile(r'(?<![-a-zA-Z0-9$._%@!])denormal_fpenv\s*\(([^()]*)\)',re.ASCII)
+DENORMAL_FPENV_MODES = dict(zip(('ieee','preservesign','positivezero','dynamic'),DENORMAL_MODES))
+DENORMAL_MODE_PAIR = r'(ieee|preservesign|positivezero|dynamic)(?:\s*\|\s*(ieee|preservesign|positivezero|dynamic))?'
+DENORMAL_FPENV_BODY = re.compile(
+    rf'\s*(?:{DENORMAL_MODE_PAIR}\s*(?:,\s*(?:float\s*:\s*{DENORMAL_MODE_PAIR})?)?'
+    rf'|float\s*:\s*{DENORMAL_MODE_PAIR})\s*',re.ASCII)
+
+
+def denormal_fpenv_modes(body):
+    match = DENORMAL_FPENV_BODY.fullmatch(body)
+    if not match: raise LLVMError('invalid denormal_fpenv attribute')
+    output,input_,float_output,float_input,only_output,only_input = match.groups()
+    output = output or 'ieee'
+    generic = (DENORMAL_FPENV_MODES[output],DENORMAL_FPENV_MODES[input_ or output])
+    float_output,float_input = float_output or only_output,float_input or only_input
+    if float_output is None: return generic,generic
+    return generic,(DENORMAL_FPENV_MODES[float_output],DENORMAL_FPENV_MODES[float_input or float_output])
+
+
+def preserve_denormal_fpenv_text(source):
+    """Carry first-class attributes through an LLVM reader predating them."""
+    if 'denormal_fpenv' not in source: return source,None
+    quoted = []
+
+    def hide(match):
+        spelling = match[0]
+        if spelling.startswith(';'): return ' '*len(spelling)
+        quoted.append(spelling[1:-1])
+        # Quotes inside or between attribute tokens are invalid syntax.
+        return '\0'*len(spelling)
+
+    syntax = re.sub(r'"(?:[^"\\]|\\.)*"|;[^\n\r]*',hide,source)
+    matches = list(DENORMAL_FPENV_ATTR.finditer(syntax))
+    if not matches: return source,None
+    occupied = {re.sub(r'\\([a-fA-F0-9]{2})',lambda match: chr(int(match[1],16)),value)
+                for value in quoted}
+    marker = denormal_fpenv_marker(occupied)
+    pieces,position = [],0
+    for match in matches:
+        generic,f32 = denormal_fpenv_modes(match[1])
+        value = ','.join((*generic,*f32))
+        pieces.extend((source[position:match.start()],f'"{marker}"="{value}"'))
+        position = match.end()
+    return ''.join((*pieces,source[position:])),marker
+
+
+def restore_denormal_fpenv_text(module, marker, *, upgrade_legacy=False):
+    """Validate placement and replace placeholders with the reader's supported attributes."""
+    string_attrs = re.compile(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?')
+    groups = set()
+
+    def group(match):
+        strings = dict(string_attrs.findall(match[2]))
+        if marker not in strings: return match[0]
+        groups.add(match[1])
+        modes = strings[marker].split(',')
+        old_keys = (marker,*DENORMAL_ATTR_NAMES)
+        retained = string_attrs.sub(lambda item: '' if item[1] in old_keys else item[0],match[2]).strip()
+        generic,f32 = ','.join(modes[:2]),','.join(modes[2:])
+        if upgrade_legacy:
+            # LLVM 23 upgrades valid legacy strings on bitcode import, even if
+            # the bitcode also contains the new attribute.
+            legacy = []
+            for key in DENORMAL_ATTR_NAMES:
+                if key not in strings:
+                    legacy.append(None)
+                    continue
+                output,_,input_ = strings[key].partition(',')
+                output = DENORMAL_FPENV_MODES.get(output or 'ieee',output)
+                input_ = DENORMAL_FPENV_MODES.get(input_,input_)
+                input_ = input_ or output
+                legacy.append(f'{output},{input_}' if output in DENORMAL_MODES and input_ in DENORMAL_MODES else None)
+            if any(legacy):
+                generic = legacy[0] or 'ieee,ieee'
+                f32 = legacy[1] or generic
+        attrs = [f'"{DENORMAL_ATTR_NAMES[0]}"="{generic}"']
+        if f32!=generic: attrs.append(f'"{DENORMAL_ATTR_NAMES[1]}"="{f32}"')
+        return f'attributes #{match[1]} = {{ {" ".join(filter(None,(retained,*attrs)))} }}'
+
+    text = re.sub(r'^attributes #(\d+) = \{(.*)\}$',group,str(module),flags=re.M)
+    if any(match[1]==marker and match[2] is not None for match in string_attrs.finditer(text)):
+        raise LLVMError('denormal_fpenv requires a function attribute position')
+    for line in text.splitlines():
+        if '#' not in line or line.lstrip().startswith((';','define ','declare ','attributes ')): continue
+        if any(slot in groups for slot in re.findall(r'\s#(\d+)\b',mask_strings(line))):
+            raise LLVMError('denormal_fpenv attribute may only apply to function declarations and definitions')
+    return text
 
 
 def rhs_text(inst):
@@ -1448,12 +1538,25 @@ def parse(source):
         aliases = {}
         auxiliary = set()
         newer_intrinsics = llvm.llvm_version_info>=(22,)
+        denormal_marker = None
         rewrites = {}
-        if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
+        is_bitcode = isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
+        if is_bitcode:
             source,aliases,auxiliary = preserve_intrinsic_names(source,older_reader=not newer_intrinsics)
             if not newer_intrinsics: reject_newer_address_constants(source)
             try:
-                module = llvm.parse_bitcode(source,context=context)
+                try:
+                    module = llvm.parse_bitcode(source,context=context)
+                except RuntimeError as error:
+                    if (llvm.llvm_version_info>=(23,) or
+                            f'Unknown attribute kind ({DENORMAL_FPENV_KIND})' not in str(error)):
+                        raise
+                    compatible,denormal_marker = preserve_denormal_fpenv_bitcode(source)
+                    if denormal_marker is None: raise
+                    source = compatible
+                    context.close()
+                    context = llvm.create_context()
+                    module = llvm.parse_bitcode(source,context=context)
             except RuntimeError as error:
                 if newer_intrinsics or 'Invalid record' not in str(error): raise
                 compatible,rewrites = preserve_newer_instructions(source)
@@ -1463,9 +1566,12 @@ def parse(source):
                 module = llvm.parse_bitcode(compatible,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
+            if llvm.llvm_version_info<(23,): text,denormal_marker = preserve_denormal_fpenv_text(text)
             text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
             if not newer_intrinsics: text,rewrites = preserve_newer_instructions_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
+        if denormal_marker is not None:
+            reparse(restore_denormal_fpenv_text(module,denormal_marker,upgrade_legacy=is_bitcode))
         normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         if not newer_intrinsics:
             if normalized is not None: reparse(normalized)
@@ -4557,11 +4663,17 @@ class Lowering:
                                 aarch64_half_input=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
+        modern = None
+        if 'denormal_fpenv' in attributes:
+            native_denormals = DENORMAL_FPENV_ATTR.search(re.sub(r'"(?:[^"\\]|\\.)*"', '\0',attributes))
+            if native_denormals: modern = denormal_fpenv_modes(native_denormals[1])
 
         def modes_for_type(typ):
-            mode = strings.get('denormal-fp-math','ieee')
-            if not (half_payload and str(typ)=='i16') and self.floating_type(typ,operation,allow_half=allow_half)=='float':
-                mode = strings.get('denormal-fp-math-f32',mode)
+            binary32 = (not (half_payload and str(typ)=='i16') and
+                        self.floating_type(typ,operation,allow_half=allow_half)=='float')
+            if modern is not None: return modern[binary32]
+            mode = strings.get(DENORMAL_ATTR_NAMES[0],'ieee')
+            if binary32: mode = strings.get(DENORMAL_ATTR_NAMES[1],mode)
             # LLVM lets a missing input mode inherit the output mode.
             output,_,input_ = mode.partition(',')
             output = output or 'ieee'

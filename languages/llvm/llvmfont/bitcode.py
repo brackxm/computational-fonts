@@ -4,7 +4,7 @@
 
 from dataclasses import dataclass
 import re
-from struct import unpack_from
+from struct import pack, unpack_from
 
 
 LIFETIME_NAMES = ('llvm.lifetime.start.p0','llvm.lifetime.end.p0')
@@ -14,6 +14,11 @@ _LEGACY_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (
 _DIRECTIONAL_SPLICE_PREFIXES = (b'llvm.vector.splice.left',b'llvm.vector.splice.right')
 _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
 _FUNCTION, _FUNCTION_TYPE = 8,21
+_PARAMATTR_GROUP, _ATTR_GROUP_ENTRY = 10,3
+_VALUE_SYMTAB, _VST_OFFSET, _VST_FNENTRY = 14,13,3
+DENORMAL_FPENV_KIND = 106
+DENORMAL_ATTR_NAMES = ('denormal-fp-math','denormal-fp-math-f32')
+DENORMAL_MODES = ('ieee','preserve-sign','positive-zero','dynamic')
 _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
 # Optional partition string offsets in module v2 records.
 _PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
@@ -57,7 +62,7 @@ class Record:
 
 class Bitstream:
     def __init__(self,data,start,end):
-        self.data,self.pos,self.end = data,start,end
+        self.data,self.start,self.pos,self.end = data,start,start,end
 
     def bits(self,width):
         end = self.pos+width
@@ -262,6 +267,173 @@ def module_records(stream):
         if not isinstance(module,Block) or module.code!=_MODULE: continue
         module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
         yield module.stream.entries(module.width,module_info,module.code),module_info
+
+
+def record_block(width, records):
+    """Write a block length and word-aligned payload of unabbreviated records."""
+    data = bytearray()
+    pending = bits = 0
+
+    def emit(value, size):
+        nonlocal pending,bits
+        pending |= value<<bits
+        bits += size
+        while bits>=8:
+            data.append(pending & 255)
+            pending >>= 8
+            bits -= 8
+
+    def vbr(value):
+        while value>=32:
+            emit((value & 31) | 32,6)
+            value >>= 5
+        emit(value,6)
+
+    for code,values in records:
+        emit(3,width)
+        vbr(code)
+        vbr(len(values))
+        for value in values: vbr(value)
+    emit(0,width)  # END_BLOCK
+    if bits: emit(0,8-bits)
+    data.extend(b'\0'*(-len(data)%4))
+    return pack('<I',len(data)//4)+data
+
+
+def denormal_fpenv_marker(occupied):
+    marker = 'llvmfont.denormal-fpenv'
+    while marker in occupied: marker += '.'
+    return marker
+
+
+def decode_attribute_group(values):
+    """Split a PARAMATTR_GRP_CODE_ENTRY into complete attribute encodings."""
+    if len(values)<2: raise BitcodeError('invalid bitcode attribute group')
+    pos = 2
+    while pos<len(values):
+        begin = pos
+        tag = values[pos]
+        pos += 1
+        name = None
+        if tag in (0,1,5,6):  # Enum, integer, and optional type ID.
+            pos += 2 if tag in (1,6) else 1
+        elif tag in (3,4):  # Null-terminated key and optional value.
+            try: end = values.index(0,pos)
+            except ValueError: raise BitcodeError('unterminated bitcode attribute name') from None
+            name = bytes(byte & 255 for byte in values[pos:end])
+            pos = end+1
+            if tag==4:
+                try: pos = values.index(0,pos)+1
+                except ValueError: raise BitcodeError('unterminated bitcode attribute value') from None
+        elif tag in (7,8):  # Constant range or range list.
+            prefix = 3 if tag==8 else 2
+            if pos+prefix>len(values): raise BitcodeError('truncated bitcode range attribute')
+            count = values[pos+1] if tag==8 else 1
+            bit_width = values[pos+prefix-1]
+            pos += prefix
+            if count>len(values)-pos: raise BitcodeError('truncated bitcode range attribute')
+            for _ in range(count):
+                if pos>=len(values): raise BitcodeError('truncated bitcode range attribute')
+                if bit_width<=64:
+                    pos += 2
+                else:
+                    words = values[pos]
+                    pos += 1+(words & 0xffffffff)+(words>>32)
+        else:
+            raise BitcodeError('invalid bitcode attribute tag')
+        if pos>len(values): raise BitcodeError('truncated bitcode attribute')
+        yield name,values[begin:pos]
+
+
+def preserve_denormal_attribute_group(values, attributes, marker):
+    packed = next((entry[2] for _,entry in reversed(attributes) if entry[:2]==[1,DENORMAL_FPENV_KIND]),None)
+    if packed is None: return values
+    if values[1]!=0xffffffff: raise BitcodeError('denormal_fpenv requires a function attribute position')
+    if packed>255: raise BitcodeError('invalid denormal_fpenv bitcode value')
+    result = values[:2]
+    for _,entry in attributes:
+        if entry[:2]!=[1,DENORMAL_FPENV_KIND]: result.extend(entry)
+    mode = ','.join(DENORMAL_MODES[(packed>>shift) & 3] for shift in (0,2,4,6))
+    result.extend((4,*marker.encode('ascii'),0,*mode.encode('ascii'),0))
+    return result
+
+
+def preserve_denormal_fpenv_bitcode(data):
+    """Downlevel LLVM 23's denormal attribute while keeping lazy-reader offsets valid."""
+    base,stream = bitcode_stream(data)
+    occupied = set()
+    groups = {}
+    for entries,block_info in module_records(stream):
+        for block in entries:
+            if not isinstance(block,Block) or block.code!=_PARAMATTR_GROUP: continue
+            records = []
+            for record in block.stream.entries(block.width,block_info,block.code):
+                if not isinstance(record,Record) or record.code!=_ATTR_GROUP_ENTRY or record.blob is not None:
+                    raise BitcodeError('unsupported bitcode attribute group record')
+                attributes = list(decode_attribute_group(record.values))
+                occupied.update(name.decode('latin1') for name,_ in attributes if name is not None)
+                records.append((record,attributes))
+            groups[block.stream.start] = records
+    marker = denormal_fpenv_marker(occupied)
+    _,stream = bitcode_stream(data)
+    payload = bytearray(stream.data)
+    patches = []
+    block_info = {}
+    for module in stream.entries(2,block_info):
+        if not isinstance(module,Block) or module.code!=_MODULE: continue
+        module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
+        entries = module.stream.entries(module.width,module_info,module.code,tracked=(_VST_OFFSET,))
+        module_patches = []
+        vst = vst_offset = None
+        shift = 0
+        offset_blocks_started = False
+        for entry in entries:
+            if isinstance(entry,Record):
+                if entry.code==_VST_OFFSET: vst_offset = entry
+                continue
+            if entry.code in (_FUNCTION_BLOCK,_VALUE_SYMTAB):
+                offset_blocks_started = True
+                if entry.code==_VALUE_SYMTAB: vst = entry
+            if entry.code!=_PARAMATTR_GROUP: continue
+            records = []
+            changed = False
+            for record,attributes in groups[entry.stream.start]:
+                values = preserve_denormal_attribute_group(record.values,attributes,marker)
+                changed |= values is not record.values
+                records.append((record.code,values))
+            if not changed: continue
+            if offset_blocks_started:
+                raise BitcodeError('denormal_fpenv attribute groups must precede bitcode function bodies')
+            start,end = entry.stream.start//8-4,entry.stream.end//8
+            replacement = record_block(entry.width,records)
+            shift += (len(replacement)-(end-start))//4
+            module_patches.append((start,end,replacement))
+        if not module_patches: continue
+        if shift and vst is not None:
+            records = []
+            for record in vst.stream.entries(vst.width,module_info,vst.code):
+                if not isinstance(record,Record) or record.blob is not None:
+                    raise BitcodeError('unsupported bitcode value symbol table record')
+                values = record.values
+                if record.code==_VST_FNENTRY:
+                    if len(values)<2 or values[1]+shift<=0:
+                        raise BitcodeError('invalid bitcode function offset')
+                    values = [values[0],values[1]+shift,*values[2:]]
+                records.append((record.code,values))
+            module_patches.append((vst.stream.start//8-4,vst.stream.end//8,record_block(vst.width,records)))
+        if shift and vst_offset is not None:
+            if vst is None or len(vst_offset.values)!=1 or vst_offset.fields[0][2:]!=(1,32):
+                raise BitcodeError('unsupported bitcode symbol table offset')
+            replace_record_field(payload,0,vst_offset.fields[0],vst_offset.values[0]+shift)
+        words = (module.stream.end-module.stream.start)//32
+        words += sum((len(chunk)-(end-start))//4 for start,end,chunk in module_patches)
+        length = module.stream.start//8-4
+        patches.extend(((length,length+4,pack('<I',words)),*module_patches))
+    if not patches: return data,None
+    for start,end,chunk in reversed(patches):
+        payload[start:end] = chunk
+    if not base: return bytes(payload),marker
+    return data[:12]+pack('<I',len(payload))+data[16:base]+payload+data[base+stream.end//8:],marker
 
 
 def check_address_constants(block, block_info):
