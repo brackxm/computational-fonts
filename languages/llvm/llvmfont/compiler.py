@@ -304,6 +304,7 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
              'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
+VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
@@ -510,7 +511,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
-    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice(?:\.(?:left|right))?|interleave2|deinterleave2)\.'+shape,name):
+    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8])\.'+shape,name):
         return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
@@ -876,24 +877,41 @@ def global_tokens(source):
         yield token,name
 
 
-def check_vector_splice_text(source):
-    if 'splice' not in source and '\\' not in source: return
+def interleave_wide_type(name, result, parameters):
+    operation, factor = VECTOR_INTERLEAVE.match(name).groups()
+    factor = int(factor)
+    message = f'vector {operation}{factor} requires matching vectors with the specified lane ratio'
+    if operation=='interleave':
+        wide, narrow = result,parameters
+    else:
+        if len(parameters)!=1 or not result.is_struct or result.is_opaque_struct:
+            raise LLVMError(message)
+        wide, narrow = parameters[0],tuple(result.elements)
+    shape = re.fullmatch(r'<(vscale x )?([1-9][0-9]*) x (.+)>',str(wide))
+    if not shape or int(shape[2])%factor: raise LLVMError(message)
+    part = f'<{shape[1] or ""}{int(shape[2])//factor} x {shape[3]}>'
+    if tuple(map(str,narrow))!=(part,)*factor: raise LLVMError(message)
+    return wide
+
+
+def check_vector_intrinsic_text(source):
+    if 'splice' not in source and 'interleave' not in source and '\\' not in source: return
     refs = list(global_tokens(source))
     names = {name for _,name in refs}
     directional = re.compile(r'llvm\.vector\.splice\.(?:left|right)(?:\.|$)')
-    if llvm.llvm_version_info<(22,):
-        if any(directional.match(name) for name in names):
-            raise LLVMError('directional vector splice requires LLVM 22 or newer')
-        return
-    legacy = {name for name in names if re.match(r'llvm\.(?:experimental\.)?vector\.splice',name)
-              and not directional.match(name)}
-    if not legacy: return
+    if llvm.llvm_version_info<(22,) and any(directional.match(name) for name in names):
+        raise LLVMError('directional vector splice requires LLVM 22 or newer')
+    interleaves = {name for name in names if VECTOR_INTERLEAVE.match(name)}
+    legacy = {name for name in names if llvm.llvm_version_info>=(22,) and
+              re.match(r'llvm\.(?:experimental\.)?vector\.splice',name) and not directional.match(name)}
+    checked = interleaves | legacy
+    if not checked: return
 
-    # LLVM 22 upgrades old calls before verifying their immediate. Parse a
-    # temporary copy with ordinary function names to validate those uses first.
-    prefix = '__llvmfont_splice_'
+    # LLVM can inspect intrinsic signatures or upgrade old calls before running
+    # its verifier. Check these uses in a temporary copy with ordinary names.
+    prefix = '__llvmfont_vector_intrinsic_'
     while any(name.startswith(prefix) for name in names): prefix += '_'
-    replacements = {name:f'{prefix}{i}' for i,name in enumerate(sorted(legacy))}
+    replacements = {name:f'{prefix}{i}' for i,name in enumerate(sorted(checked))}
     chunks = []
     start = 0
     for token,name in refs:
@@ -904,22 +922,30 @@ def check_vector_splice_text(source):
     # The probe retains intrinsic-only attributes such as immarg. Verify the
     # actual module after LLVM has upgraded the validated calls.
     with llvm.create_context() as context, llvm.parse_assembly(''.join(chunks),context=context) as probe:
-        tracked = set(replacements.values())
-        uses = Counter(name for _,name in global_tokens(str(probe)) if name in tracked)
+        original = {temporary:name for name,temporary in replacements.items()}
+        uses = Counter(name for _,name in global_tokens(str(probe)) if name in original)
         for function in probe.functions:
-            if function.name in tracked and function.is_declaration:
+            name = original.get(function.name)
+            if name and function.is_declaration:
+                if name in interleaves:
+                    signature = function.global_value_type
+                    if signature.is_function_vararg: raise LLVMError('vector interleave declarations cannot be variadic')
+                    interleave_wide_type(name,signature.get_function_return(),signature.get_function_parameters())
                 uses[function.name] -= 1
             for block in function.blocks:
                 for inst in block.instructions:
                     if inst.opcode!='call': continue
                     *args,callee = inst.operands
-                    if callee.value_kind.name!='function' or callee.name not in tracked: continue
-                    if (len(args)!=3 or not inst.type.is_vector or
+                    if callee.value_kind.name!='function' or callee.name not in original: continue
+                    name = original[callee.name]
+                    if name in interleaves:
+                        interleave_wide_type(name,inst.type,tuple(arg.type for arg in args))
+                    elif (len(args)!=3 or not inst.type.is_vector or
                             args[0].type!=inst.type or args[1].type!=inst.type or
                             str(args[2].type)!='i32' or args[2].value_kind.name!='constant_int'):
                         raise LLVMError('legacy vector splice requires matching vectors and a constant i32 index')
                     uses[callee.name] -= 1
-        if any(uses.values()): raise LLVMError('legacy vector splice requires a direct intrinsic call')
+        if any(uses.values()): raise LLVMError('vector splice and interleave require direct intrinsic calls')
 
 
 def parse(source):
@@ -934,7 +960,7 @@ def parse(source):
             module = llvm.parse_bitcode(source,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
-            check_vector_splice_text(text)
+            check_vector_intrinsic_text(text)
             module = llvm.parse_assembly(text,context=context)
         if llvm.llvm_version_info[0]<22 and (normalized := normalize_sizeless_lifetimes(module)) is not None:
             module.close()
@@ -6373,8 +6399,10 @@ class Lowering:
         if kind=='vector_shape':
             op = name.removeprefix('llvm.vector.').partition('.v')[0]
             if op=='reverse': return args[0][::-1]
-            if op=='interleave2': return tuple(lane for pair in zip(*args) for lane in pair)
-            if op=='deinterleave2': return args[0][::2],args[0][1::2]
+            if op.startswith('interleave'): return tuple(lane for row in zip(*args) for lane in row)
+            if op.startswith('deinterleave'):
+                factor = int(op[-1])
+                return tuple(args[0][offset::factor] for offset in range(factor))
             index = c.known(args[-1].value)
             if op in VECTOR_SPLICES:
                 count = len(args[0])
@@ -7133,6 +7161,17 @@ class Lowering:
             return
         if kind=='active_mask':
             integer_width(operands[0].type)
+            return
+        if VECTOR_INTERLEAVE.match(name):
+            parameters = tuple(arg.type for arg in operands[:-1])
+            wide = interleave_wide_type(name,inst.type,parameters)
+            elements = vector_elements(wide)
+            element = str(elements[0])
+            suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+            signature = self.functions[name].global_value_type
+            if (name.rsplit('.',1)[1]!=f'v{len(elements)}{suffix}' or signature.is_function_vararg or
+                    signature.get_function_return()!=inst.type or signature.get_function_parameters()!=parameters):
+                raise LLVMError('vector interleave requires a matching overload and declaration')
             return
         op = name.removeprefix('llvm.vector.').partition('.v')[0]
         if op not in VECTOR_SPLICES and op not in ('insert','extract'): return

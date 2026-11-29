@@ -287,7 +287,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
-| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8. Fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
@@ -4068,13 +4068,22 @@ eight bundled -O1 fonts use the existing 64-byte bank. All prior demonstration
 fonts and manifests remain unchanged.
 
 Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
-operations. `reverse`, the splice forms, `insert`, `extract`, `interleave2` and
-`deinterleave2` support i1–i128, default-space pointer, and binary16, binary32,
-and binary64 lanes. Floating data move as raw bits, including signaling NaNs
-and signed zeros. Every source, subvector and result must fit the lane limit,
-including doubled interleave results. These operations retain each selected lane's
-poison and pointer provenance; unused poisoned lanes do not taint the result.
+operations. `reverse`, the splice forms, `insert`, `extract`, and the interleave
+and deinterleave forms support i1–i128, default-space pointer, and binary16,
+binary32, and binary64 lanes. Floating data move as raw bits, including
+signaling NaNs and signed zeros. Every source, subvector, and result must fit
+the lane limit. These operations preserve poison and pointer provenance in
+each selected lane.
 There is no input/output enumeration or runtime host-library call.
+
+`interleave2` through `interleave8` take equally sized vectors and group the
+first lane of each input, followed by the second lane of each input, and so
+on. The corresponding `deinterleave` intrinsics split the wide input into
+an aggregate of vectors by taking every Nth lane from each starting position.
+LLVM 22 recognizes all factors, and the compiler also accepts the wider
+forms read as function declarations by LLVM 20. The compiler checks textual
+signatures before LLVM canonicalizes the declarations.
+[LLVM 22 vector interleave](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vector-interleave2-3-4-5-6-7-8-intrinsic)
 
 Legacy `splice` requires a constant i32 immediate in `[-N,N)` and selects `N`
 lanes from the concatenated inputs at the signed immediate modulo `N`. Thus

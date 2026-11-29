@@ -40,16 +40,19 @@ def structure_ir(op, element, count=3, index=1):
     if op in ('splice','splice.left','splice.right'):
         params += [typ]; inputs += [count]
         signature += [typ,'i32']; arguments += [f'{typ} %b',f'i32 {index}']
-    elif op=='interleave2':
-        params += [typ]; inputs += [count]
-        result = f'<{2*count} x {element}>'
-        name = f'llvm.vector.{op}.v{2*count}{suffix}'
-        signature += [typ]; arguments += [f'{typ} %b']
-    elif op=='deinterleave2':
-        wide = f'<{2*count} x {element}>'
-        params = signature = [wide]; inputs = [2*count]
-        arguments = [f'{wide} %a']; result = f'{{{typ},{typ}}}'
-        name = f'llvm.vector.{op}.v{2*count}{suffix}'
+    elif op.startswith('interleave'):
+        factor = int(op[-1])
+        params = signature = [typ]*factor
+        inputs = [count]*factor
+        result = f'<{factor*count} x {element}>'
+        name = f'llvm.vector.{op}.v{factor*count}{suffix}'
+        arguments = [f'{typ} %{arg}' for arg in 'abcdefgh'[:factor]]
+    elif op.startswith('deinterleave'):
+        factor = int(op[-1])
+        wide = f'<{factor*count} x {element}>'
+        params = signature = [wide]; inputs = [factor*count]
+        arguments = [f'{wide} %a']; result = '{'+','.join([typ]*factor)+'}'
+        name = f'llvm.vector.{op}.v{factor*count}{suffix}'
     elif op=='insert':
         wide = f'<{2*count} x {element}>'
         params = [wide,typ]; inputs = [2*count,count]; result = wide
@@ -61,7 +64,7 @@ def structure_ir(op, element, count=3, index=1):
         signature = [wide,'i64']; arguments = [f'{wide} %a',f'i64 {index}']
         name = f'llvm.vector.{op}.{shape}.v{2*count}{suffix}'
     source = (f'declare {result} @{name}('+','.join(signature)+')\n'
-              f'define {result} @compute('+','.join(f'{p} %{arg}' for p,arg in zip(params,'ab'))+') {\n'
+              f'define {result} @compute('+','.join(f'{p} %{arg}' for p,arg in zip(params,'abcdefgh'))+') {\n'
               f'%r=call {result} @{name}('+','.join(arguments)+f')\nret {result} %r\n}}')
     return source, inputs, result
 
@@ -81,6 +84,47 @@ def test_structure_native(op,width,binary,optimize,tmp_path):
                         [x for pair in zip(a,b) for x in pair] if op=='interleave2' else
                         a[::2]+a[1::2] if op=='deinterleave2' else a[:3]+b if op=='insert' else a[3:6])
             assert machine.invoke(*encode(values,width))==native(*encode(values,width))==result(encode(expected,width))
+
+
+@pytest.mark.parametrize('factor', range(3,9))
+@pytest.mark.parametrize('op', ['interleave','deinterleave'])
+@pytest.mark.parametrize('binary', [False,True])
+def test_wider_interleave_lane_order(factor,op,binary,tmp_path):
+    name = f'{op}{factor}'
+    source,_,_ = structure_ir(name,'i17',count=2)
+    values = tuple(0x1ffff-i*0x103 for i in range(2*factor))
+    if op=='interleave':
+        order = [group*2+lane for lane in range(2) for group in range(factor)]
+    else:
+        order = [lane*factor+group for group in range(factor) for lane in range(2)]
+    with font(tmp_path,bitcode(source) if binary else source,optimize=binary) as machine:
+        assert machine.invoke(*values)==tuple(values[i] for i in order)
+        if not binary:
+            assert machine.manifest['vector_structure_intrinsics']==[f'llvm.vector.{name}.v{2*factor}i17']
+
+
+@pytest.mark.parametrize('declaration', [
+    'declare <7 x i8> @llvm.vector.interleave3.v7i8(<2 x i8>, <2 x i8>, <2 x i8>)',
+    'declare <6 x i8> @llvm.vector.interleave3.v6i8(<2 x i8>, <2 x i8>, <2 x i16>)',
+    'declare {<2 x i8>, <2 x i8>} @llvm.vector.deinterleave3.v6i8(<6 x i8>)',
+])
+def test_interleave_rejects_mismatched_vector_shapes(declaration):
+    with pytest.raises(LLVMError, match='requires matching vectors with the specified lane ratio'):
+        compile_ir(declaration+'\ndefine i8 @compute() { ret i8 0 }')
+
+
+def test_interleave3_against_native_shuffles(tmp_path):
+    source,_,_ = structure_ir('interleave3','i8',count=2)
+    reference = '''define <6 x i8> @compute(<2 x i8> %a, <2 x i8> %b, <2 x i8> %c) {
+  %ab = shufflevector <2 x i8> %a, <2 x i8> %b, <6 x i32> <i32 0, i32 2, i32 poison, i32 1, i32 3, i32 poison>
+  %cc = shufflevector <2 x i8> %c, <2 x i8> poison, <6 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison>
+  %out = shufflevector <6 x i8> %ab, <6 x i8> %cc, <6 x i32> <i32 0, i32 1, i32 6, i32 3, i32 4, i32 7>
+  ret <6 x i8> %out
+}'''
+    args = (10,11,20,21,30,31)
+    # The native target cannot lower the wider intrinsic directly.
+    with native_vector(tmp_path,reference,optimize=True) as native, font(tmp_path,source) as machine:
+        assert machine.invoke(*args)==native(*args)
 
 
 @pytest.mark.parametrize('count',[1,3,4,7,16])
@@ -284,6 +328,34 @@ def test_pointer_structure_memory_and_indirect_calls_native(op,optimize,tmp_path
             assert machine.invoke(x,slot)==native(x,slot)==expected
 
 
+@pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
+def test_interleave3_moves_pointer_lanes_through_memory(pointer_model,tmp_path):
+    source = '''declare <6 x ptr> @llvm.vector.interleave3.v6p0(<2 x ptr>, <2 x ptr>, <2 x ptr>)
+declare {<2 x ptr>, <2 x ptr>, <2 x ptr>} @llvm.vector.deinterleave3.v6p0(<6 x ptr>)
+define i32 @compute(i32 %x, i32 %y, i1 %lane) {
+  %a = alloca i32
+  %b = alloca i32
+  store i32 %x, ptr %a
+  store i32 %y, ptr %b
+  %first = insertelement <2 x ptr> poison, ptr %a, i32 0
+  %pair = insertelement <2 x ptr> %first, ptr %b, i32 1
+  %combined = call <6 x ptr> @llvm.vector.interleave3.v6p0(
+      <2 x ptr> %pair, <2 x ptr> poison, <2 x ptr> zeroinitializer)
+  %storage = alloca <6 x ptr>
+  store <6 x ptr> %combined, ptr %storage
+  %loaded = load <6 x ptr>, ptr %storage
+  %groups = call {<2 x ptr>, <2 x ptr>, <2 x ptr>} @llvm.vector.deinterleave3.v6p0(<6 x ptr> %loaded)
+  %kept = extractvalue {<2 x ptr>, <2 x ptr>, <2 x ptr>} %groups, 0
+  %pointer = extractelement <2 x ptr> %kept, i1 %lane
+  %value = load i32, ptr %pointer
+  ret i32 %value
+}
+'''
+    with font(tmp_path,bitcode(source),pointer_model=pointer_model,limits=Limits(max_memory_bytes=128)) as machine:
+        assert machine.invoke(23,91,0)==23
+        assert machine.invoke(23,91,1)==91
+
+
 @pytest.mark.parametrize('operand',['i8 poison,i8 1','i8 0,i8 poison'])
 def test_active_lane_mask_poison_operands(operand,tmp_path):
     source = mask_ir(8)
@@ -318,8 +390,9 @@ ret <4 x i{width}> %r }}'''
 
 
 def test_structure_retains_lane_resource_limits():
-    source,_,_ = structure_ir('interleave2','i8',count=9)
-    with pytest.raises(ResourceLimit,match='16 lanes'): compile_ir(source)
+    for op,count in (('interleave2',9),('interleave7',3),('deinterleave8',3)):
+        source,_,_ = structure_ir(op,'i8',count=count)
+        with pytest.raises(ResourceLimit,match='16 lanes'): compile_ir(source)
     source = mask_ir(32,17)
     with pytest.raises(ResourceLimit,match='16 lanes'): compile_ir(source)
 

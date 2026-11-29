@@ -148,3 +148,31 @@ def test_floating_interleave_respects_result_lane_limit():
     source, _ = floating_structure_ir('interleave2', 32, 9, 0)
     with pytest.raises(ResourceLimit, match='16 lanes'):
         compile_ir(source, function='compute', optimize=True)
+
+
+@pytest.mark.parametrize('width,element', [(16,'half'),(32,'float'),(64,'double')])
+def test_deinterleave3_preserves_float_payloads_and_discarded_poison(width,element,tmp_path):
+    integer = f'i{width}'
+    group = f'<2 x {element}>'
+    groups = '{'+', '.join([group]*3)+'}'
+    narrow = f'<2 x {integer}>'
+    result = f'{{{narrow}, {narrow}}}'
+    name = f'@llvm.vector.deinterleave3.v6f{width}'
+    source = f'''declare {groups} {name}(<6 x {element}>)
+define {result} @compute(<6 x {integer}> %bits) {{
+  %data = bitcast <6 x {integer}> %bits to <6 x {element}>
+  %input = insertelement <6 x {element}> %data, {element} poison, i32 1
+  %groups = call {groups} {name}(<6 x {element}> %input)
+  %first = extractvalue {groups} %groups, 0
+  %last = extractvalue {groups} %groups, 2
+  %a = bitcast {group} %first to {narrow}
+  %b = bitcast {group} %last to {narrow}
+  %pair = insertvalue {result} poison, {narrow} %a, 0
+  %kept = insertvalue {result} %pair, {narrow} %b, 1
+  ret {result} %kept
+}}'''
+    values = payloads(width)
+    snan, qnan = values[7], values[9]
+    bits = (snan, 1, 1<<(width-1), qnan, 2, 1)
+    with font(tmp_path, bitcode(source) if width==16 else source) as machine:
+        assert machine.invoke(*bits)==(bits[0],bits[3],bits[2],bits[5])
