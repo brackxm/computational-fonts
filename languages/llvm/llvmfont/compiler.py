@@ -3240,6 +3240,7 @@ class Lowering:
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
         if exact:
             # Finite, integral operands cannot be subnormal and are unchanged by rounding.
+            self.floating_type(operands[0].type,operation,allow_half=True)
             policy,input_mode = 'trunc','ieee'
         elif not integer_result or policy in ('floor','ceil'):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,

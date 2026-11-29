@@ -273,6 +273,7 @@ def test_constrained_half_dynamic_rounding_accepts_integral_vector_literals(exce
         ret i16 %bits
     }}'''
     with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.manifest['optimization_skipped']['reason'] == 'floating-bit-operations'
         assert machine.invoke(0) == 0x8000
         assert machine.invoke(1) == 0xfbff
         with pytest.raises(WasmTrap, match='poison_result'):
