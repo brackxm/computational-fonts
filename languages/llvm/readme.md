@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Arm AAPCS32 and MIPS ELF including big endian, Linux RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, RV32 ELF, LoongArch ELF, and Hexagon ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Arm AAPCS32, MIPS ELF and Linux PowerPC64 including big endian, Linux RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, RV32 ELF, LoongArch ELF, and Hexagon ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1540,7 +1540,7 @@ cross-thread atomic communication, target-specific synchronization scopes,
 memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
-on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 LP64 and PowerPC64LE, Linux RV64
+on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 LP64 and PowerPC64, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
 Arm AAPCS32, MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, LoongArch ELF, and Hexagon ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
@@ -1934,8 +1934,8 @@ bytes in the circuit. Both little-endian and big-endian layouts support 32-bit
 or 64-bit default-space pointers and index widths from 1 to 64 bits. When a
 recognized big-endian triple omits its layout, the compiler uses the LLVM
 target layout. Big-endian fonts set the manifest's `byte_order` to `"big"`.
-Linux AAPCS64, ELF AAPCS32, and MIPS ELF support big-endian variadic layouts.
-The other supported platform-specific variadic layouts use little endian.
+Linux AAPCS64, ELF AAPCS32, MIPS ELF, and Linux PowerPC64 support big-endian
+variadic layouts. The other supported platform-specific layouts use little endian.
 [LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
 
 Nonempty accesses through one-past pointers are invalid. Frames release their allocations
@@ -2434,18 +2434,22 @@ pointer carriers. Explicit `byval` slots point to caller-owned copies.
 [LoongArch procedure calling standard](https://github.com/loongson/la-abi-specs/blob/release/lapcs.adoc)
 [LLVM LoongArch argument lowering](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/LoongArch/LoongArchISelLowering.cpp)
 
-Linux PowerPC64LE uses the ELFv2 pointer cursor into the parameter save area.
-It starts after the named argument slots, including the slots for named
-floating-point arguments and an implicit return pointer when required.
+Linux PowerPC64 uses a pointer cursor into the parameter save area. The layout
+supports Clang's ABI-lowered ELFv1 and ELFv2 IR on big endian and ELFv2 IR on
+little endian. The cursor starts after the named argument slots, including
+those for named floating-point arguments and an implicit return pointer when required.
 Integer, `float`, `double`, and pointer carriers advance by doublewords.
 Scalar `i128` uses two doublewords at eight-byte alignment. Altivec vectors
 and their homogeneous aggregate carriers align to sixteen bytes. Vectors of
 `double` require VSX. With hard float, arrays of `float` pack their elements
-before rounding the total to a doubleword.
-Explicit `byval` payloads are copied inline. The backing area counts toward
-`max_memory_bytes`. IR that uses `llvm.ptrmask` or inspects the cursor address
+before rounding the total to a doubleword. Clang can mark singleton
+floating-point and vector aggregate carriers `inreg`.
+Explicit `byval` payloads are copied inline. Big-endian scalar carriers and
+small inline aggregates are right-aligned in their slots. The backing area
+counts toward `max_memory_bytes`. IR that uses `llvm.ptrmask` or inspects the cursor address
 requires `--pointer-model virtual`.
 [OpenPOWER ELFv2 ABI](https://openpower.foundation/specifications/64bitelfabi/)
+[PowerPC64 ELFv1 ABI](https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi.pdf)
 [LLVM PowerPC stack slot placement](https://llvm.org/doxygen/PPCISelLowering_8cpp_source.html#l04007)
 
 MIPS ELF supports O32, N32, and N64 in both byte orders. The cursor spans the

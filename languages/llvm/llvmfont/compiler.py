@@ -263,7 +263,7 @@ X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
 WASM_VA_LIST_ABIS = frozenset(('wasm32','wasm64'))
 MIPS_VA_LIST_ABIS = frozenset(('mips_o32','mips_n32','mips_n64'))
 HEXAGON_VA_LIST_ABIS = frozenset(('hexagon','hexagon_musl'))
-STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64le'}
+STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64'}
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
@@ -1206,8 +1206,8 @@ class Lowering:
             stack32_abi = 'loongarch32'
         elif target.Arch=='loongarch64' and target.ObjectFormat=='ELF':
             self.va_list_abi = 'loongarch64'
-        elif target.Arch=='powerpc64le' and target.ObjectFormat=='ELF' and target.OS=='linux':
-            self.va_list_abi = 'ppc64le'
+        elif target.Arch in ('powerpc64','powerpc64le') and target.ObjectFormat=='ELF' and target.OS=='linux':
+            self.va_list_abi = 'ppc64'
         elif target.Arch in ('mips','mipsel','mips64','mips64el') and target.ObjectFormat=='ELF':
             if target.Env.endswith('abin32'):
                 stack32_abi = 'mips_n32'
@@ -1225,7 +1225,7 @@ class Lowering:
                           else 'e-p:64:64-i64:64-n8:16:32:64')
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
         if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
-        if self.va_list_abi=='ppc64le': default_layout = 'e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512'
+        if self.va_list_abi=='ppc64': default_layout = 'e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512'
         if self.va_list_abi=='mips_n64': default_layout = 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
@@ -1701,6 +1701,12 @@ class Lowering:
             str(typ) in ('float','double') or
             (re.fullmatch(r'i\d+',str(typ)) and integer_width(typ)<=bits))) for typ,attrs in parameters)
 
+    def ppc64_inreg_count(self, parameters):
+        # Clang marks singleton floating-point and vector aggregate carriers inreg.
+        return sum(bool(re.search(r'\binreg\b',syntax_text(attrs))) and
+                   (str(typ) in ('float','double') or self.ppc64_vector_carrier(typ))
+                   for typ,attrs in parameters)
+
     def check_wasm_variadic_vector(self, typ, function, abi):
         if typ.is_vector and '+simd128' not in self.target_features(function):
             raise LLVMError(f'{abi} variadic vector carriers require +simd128')
@@ -1708,7 +1714,7 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64')
+        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64','ppc64')
                            and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
@@ -2687,15 +2693,19 @@ class Lowering:
             result_inreg = bool(re.search(r'\binreg\b',syntax_text(prefix)))
             if self.mips_inreg_count(parameters)+result_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
+        if self.va_list_abi=='ppc64' and re.search(r'\binreg\b',header):
+            parameters = ((arg.type,' '.join(a.decode() for a in arg.attributes)) for arg in function.arguments)
+            if self.ppc64_inreg_count(parameters)==len(re.findall(r'\binreg\b',header)):
+                header = re.sub(r'\binreg\b','',header)
         if re.search(r'\b(?:gc|prefix|prologue|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
         if function.global_value_type.is_function_vararg:
             self.check_variadic_convention(definition_cc,va_list_abi)
-            if va_list_abi=='ppc64le':
+            if va_list_abi=='ppc64':
                 for arg in function.arguments:
-                    self.check_ppc64le_variadic_carrier(arg.type,function)
+                    self.check_ppc64_variadic_carrier(arg.type,function)
             self.variadic_ir_used = True
         for arg in function.arguments:
             self.zero(arg.type)
@@ -2910,8 +2920,8 @@ class Lowering:
                     elif va_list_abi in STACK_VA_LIST_ABIS:
                         if va_list_abi in WASM_VA_LIST_ABIS:
                             self.check_wasm_variadic_vector(inst.type,function,va_list_abi)
-                        if va_list_abi=='ppc64le':
-                            self.check_ppc64le_variadic_carrier(inst.type,function)
+                        if va_list_abi=='ppc64':
+                            self.check_ppc64_variadic_carrier(inst.type,function)
                         self.stack_va_arg_layout(inst.type,va_list_abi)
                 if inst.opcode=='getelementptr':
                     gep_source = rhs_text(inst)
@@ -2967,6 +2977,8 @@ class Lowering:
                         elif self.va_list_abi in MIPS_VA_LIST_ABIS:
                             result_inreg = bool(re.search(r'\binreg\b',syntax_text(prefix)))
                             supported = self.mips_inreg_count(parameter_types)+result_inreg
+                        elif self.va_list_abi=='ppc64':
+                            supported = self.ppc64_inreg_count(parameter_types)
                         else: supported = self.win32_variadic_inreg_count(signature[3],parameter_types)
                         if len(inreg)!=supported:
                             raise LLVMError(f'unsupported call attribute: {text.strip()}')
@@ -2984,7 +2996,7 @@ class Lowering:
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             if call_abi in WASM_VA_LIST_ABIS:
                                 self.check_wasm_variadic_vector(typ,function,call_abi)
-                            if call_abi=='ppc64le': self.check_ppc64le_variadic_carrier(typ,function)
+                            if call_abi=='ppc64': self.check_ppc64_variadic_carrier(typ,function)
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
                         self.variadic_ir_used = True
@@ -10448,48 +10460,54 @@ class Lowering:
         carrier = self.typed_source('i32' if size==4 else 'i64')
         return size,max(self.layout.get_abi_alignment(typ),self.layout.get_abi_alignment(carrier))
 
-    def ppc64le_vector_carrier(self, typ):
+    def ppc64_vector_carrier(self, typ):
         return (typ.is_vector and self.store_size(typ)==16 and
                 str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','i128','float','double'))
 
-    def ppc64le_soft_float(self, function):
+    def ppc64_soft_float(self, function):
         return ('-hard-float' in self.target_features(function) or
                 '"use-soft-float"="true"' in self.function_attributes.get(function,''))
 
-    def check_ppc64le_variadic_carrier(self, typ, function):
+    def check_ppc64_variadic_carrier(self, typ, function):
         element = next(iter(typ.elements)) if typ.is_array else typ
         if element.is_vector:
             features = self.target_features(function)
-            if '-altivec' in features or self.ppc64le_soft_float(function):
-                raise LLVMError('PowerPC64LE variadic vector carriers require Altivec')
+            if '-altivec' in features or self.ppc64_soft_float(function):
+                raise LLVMError('PowerPC64 variadic vector carriers require Altivec')
             if str(vector_elements(element)[0])=='double' and '-vsx' in features:
-                raise LLVMError('PowerPC64LE variadic double-vector carriers require VSX')
-        if typ.is_array and str(element)=='float' and self.ppc64le_soft_float(function):
-            raise LLVMError('PowerPC64LE variadic packed float carriers require hard float')
+                raise LLVMError('PowerPC64 variadic double-vector carriers require VSX')
+        if typ.is_array and str(element)=='float' and self.ppc64_soft_float(function):
+            raise LLVMError('PowerPC64 variadic packed float carriers require hard float')
 
-    def ppc64le_argument_layout(self, typ, attribute=None):
+    def ppc64_argument_layout(self, typ, attribute=None):
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
             alignment = max(8,attribute.alignment or self.layout.get_abi_alignment(typ))
             if alignment>16:
-                raise LLVMError('PowerPC64LE variadic byval requires at most sixteen-byte alignment')
+                raise LLVMError('PowerPC64 variadic byval requires at most sixteen-byte alignment')
             return (self.layout.get_abi_size(typ)+7)&-8,alignment
         spelling = str(typ)
         if spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling):
             return (self.store_size(typ)+7)&-8,8
-        if self.ppc64le_vector_carrier(typ):
+        if self.ppc64_vector_carrier(typ):
             return 16,16
         if typ.is_array:
             element = next(iter(typ.elements))
-            if self.ppc64le_vector_carrier(element) or str(element)=='i128':
+            if self.ppc64_vector_carrier(element) or str(element)=='i128':
                 return array_length(typ)*16,16
             if str(element) in ('i64','float','double'):
                 # Array elements pack together before the final doubleword rounding.
                 return (self.store_size(typ)+7)&-8,8
-        raise LLVMError(f'unsupported PowerPC64LE variadic ABI argument type: {typ}')
+        raise LLVMError(f'unsupported PowerPC64 variadic ABI argument type: {typ}')
 
-    def ppc64le_indirect_result(self, function, typ):
-        soft_float = self.ppc64le_soft_float(function)
+    def ppc64_slot_padding(self, typ, size, *, inline=False):
+        if self.big_endian and (inline or typ.is_struct):
+            # Small by-value aggregates occupy the low bytes of a single word.
+            return max(0,8-self.layout.get_abi_size(typ))
+        return self.big_endian_slot_padding(typ,size)
+
+    def ppc64_indirect_result(self, function, typ):
+        soft_float = self.ppc64_soft_float(function)
         gprs = fprs = vectors = 0
         pending = [typ]
         while pending:
@@ -10499,11 +10517,11 @@ class Lowering:
             elif str(part) in FLOAT_BIT_WIDTHS:
                 gprs += int(soft_float)
                 fprs += int(not soft_float)
-            elif self.ppc64le_vector_carrier(part):
-                self.check_ppc64le_variadic_carrier(part,function)
+            elif self.ppc64_vector_carrier(part):
+                self.check_ppc64_variadic_carrier(part,function)
                 vectors += 1
             elif str(part)!='void':
-                size,_ = self.ppc64le_argument_layout(part)
+                size,_ = self.ppc64_argument_layout(part)
                 gprs += size//8
         return gprs>4 or fprs>8 or vectors>8
 
@@ -10558,8 +10576,8 @@ class Lowering:
             return self.wasm_slot_layout(typ,abi)
         if abi=='aapcs32':
             return self.aapcs32_argument_layout(typ,attribute)
-        if abi=='ppc64le':
-            return self.ppc64le_argument_layout(typ,attribute)
+        if abi=='ppc64':
+            return self.ppc64_argument_layout(typ,attribute)
         if abi in MIPS_VA_LIST_ABIS:
             return self.mips_argument_layout(typ,abi,attribute)
         if attribute and attribute.kind=='byval':
@@ -10594,13 +10612,13 @@ class Lowering:
             size = self.layout.get_abi_size(typ)
             alignment = min(2*word,max(word,self.layout.get_abi_alignment(typ)))
             return typ,(size+word-1)&-word,alignment
-        if abi=='ppc64le' and typ.is_struct:
+        if abi=='ppc64' and typ.is_struct:
             size,alignment = self.layout.get_abi_size(typ),self.layout.get_abi_alignment(typ)
             return typ,(size+7)&-8,min(16,max(8,alignment))
         if typ.is_struct or typ.is_array:
             if abi in WASM_VA_LIST_ABIS:
                 typ = self.typed_source('ptr')
-            elif abi!='ppc64le':
+            elif abi!='ppc64':
                 alignment = min(8,max(4,self.layout.get_abi_alignment(typ))) if abi=='aapcs32' else 4
                 return typ,max(4,(self.layout.get_abi_size(typ)+3)&-4),alignment
         size,alignment = self.stack_slot_layout(typ,abi)
@@ -10648,9 +10666,9 @@ class Lowering:
         stack_alignment = max((entry[3] for entry in stores),default=4)
         initial = 0
         registers_end = 0
-        if abi=='ppc64le':
+        if abi=='ppc64':
             stack_alignment = max(stack_alignment,16)
-            initial = 8 if self.ppc64le_indirect_result(function,result) else 0
+            initial = 8 if self.ppc64_indirect_result(function,result) else 0
         elif abi in MIPS_VA_LIST_ABIS:
             word = 4 if abi=='mips_o32' else 8
             stack_alignment = max(stack_alignment,2*word)
@@ -10681,7 +10699,9 @@ class Lowering:
         for typ,value,size,alignment,inline in stores:
             cursor = (cursor+alignment-1)&-alignment
             padding = 0
-            if self.big_endian and not inline and (abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS):
+            if abi=='ppc64':
+                padding = self.ppc64_slot_padding(typ,size,inline=inline)
+            elif self.big_endian and not inline and (abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS):
                 # LLVM stores spilled N32/N64 f32 values at the stack slot base.
                 stack_float = mips_n and str(typ)=='float' and cursor>=registers_end
                 if not stack_float:
@@ -10950,8 +10970,9 @@ class Lowering:
         if abi=='hexagon_musl': return self.hexagon_musl_va_arg(pointer,typ,active)
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
-            padding = (self.big_endian_slot_padding(carrier,size)
-                       if abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS else 0)
+            if abi=='ppc64': padding = self.ppc64_slot_padding(carrier,size)
+            elif abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS: padding = self.big_endian_slot_padding(carrier,size)
+            else: padding = 0
             value = self.stack_va_arg(pointer,carrier,active,size,alignment,padding=padding)
             return value if carrier==typ else self.memory_access(value,typ,active)
         c = self.c
