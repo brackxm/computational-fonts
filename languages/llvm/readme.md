@@ -1006,7 +1006,9 @@ comparison predicates for scalar and fixed-vector binary16, binary32, and
 binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 `uno` predicates also accept a dynamic input mode because denormal flushing
 cannot change whether an operand is NaN. Other binary16 predicates accept a
-dynamic input mode when flushing preserves the result in every defined lane.
+dynamic input mode when flushing preserves the result in each defined lane
+that can be observed. Constant `extractelement` indices and shuffle masks
+identify which result lanes are used. All lanes can still update exception flags.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
 change the result. For example, `ogt` against zero is mode-independent with

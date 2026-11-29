@@ -2606,7 +2606,7 @@ class Lowering:
                 callee = list(inst.operands)[-1]
                 if callee.value_kind.name=='function' and callee.name=='llvm.call.preallocated.setup':
                     self.preallocated_setups[inst] = {}
-        used_results = None
+        result_users = None
         has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
         if has_eh:
             self.check_exception_personality(declaration)
@@ -2935,12 +2935,12 @@ class Lowering:
                                 inst,definition,operands,function,parameters,kind,instruction_map)
                             if (self.fcmp_modes.get(inst)=='dynamic' and
                                     self.constrained_fcmp_predicates[inst] not in ('ord','uno')):
-                                if used_results is None:
-                                    used_results = {operand for user in instruction_map for operand in user.operands
-                                                    if operand in instruction_map}
-                                # Denormal flushing changes neither NaN class nor result poison.
-                                if inst not in used_results:
-                                    self.fcmp_modes[inst] = 'ieee'
+                                if result_users is None:
+                                    result_users = {}
+                                    for user in instruction_map:
+                                        for operand in user.operands:
+                                            if operand in instruction_map: result_users.setdefault(operand,[]).append(user)
+                                self.fcmp_modes[inst] = self.dynamic_compare_modes(inst,result_users.get(inst,()))
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
@@ -3750,6 +3750,27 @@ class Lowering:
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 
+    def dynamic_compare_modes(self, inst, users):
+        # Denormal flushing changes neither NaN class nor result poison.
+        if not users: return 'ieee'
+        if not inst.type.is_vector: return 'dynamic'
+        lane_count = len(vector_elements(inst.type))
+        demanded_lanes = set()
+        for user in users:
+            if user.opcode=='extractelement':
+                _,index = user.operands
+                if index.value_kind.name!='constant_int': return 'dynamic'
+                demanded_lanes.add(index.get_constant_value())
+            elif user.opcode=='shufflevector':
+                sources = tuple(user.operands)
+                for selection in self.shuffle_mask(user):
+                    if selection.poison: continue
+                    source,lane = divmod(self.c.known(selection.value),lane_count)
+                    if sources[source]==inst: demanded_lanes.add(lane)
+            else:
+                return 'dynamic'
+        return tuple('dynamic' if lane in demanded_lanes else 'ieee' for lane in range(lane_count))
+
     def check_fptrunc_round(self, inst, definition, operands, parameters, function):
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
         source,target = overloaded_type(source_suffix),overloaded_type(target_suffix)
@@ -4157,9 +4178,10 @@ class Lowering:
     def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0, exceptions=0, signaling=False,
                          active=1):
         if isinstance(a,tuple):
-            return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask,
+            modes = input_mode if isinstance(input_mode,tuple) else (input_mode,)*len(a)
+            return tuple(self.floating_compare(predicate,left,right,mode,class_mask=class_mask,
                                                exceptions=exceptions,signaling=signaling,active=active)
-                         for left,right in zip(a,b))
+                         for left,right,mode in zip(a,b,modes))
         c = self.c
         constant = predicate in ('true','false')
         poison = 0 if constant else c.OR(a.poison,b.poison)

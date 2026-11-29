@@ -460,6 +460,59 @@ def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_
         assert machine.invoke(0x3C00, 0x0001) == 0
 
 
+@pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
+@pytest.mark.parametrize('shuffle', [False, True])
+def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_invalid, shuffle, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v3f16'
+    projection = (
+        '''%subset = shufflevector <3 x i1> zeroinitializer, <3 x i1> %cmp, <2 x i32> <i32 3, i32 5>
+      %low = extractelement <2 x i1> %subset, i32 0
+      %high = extractelement <2 x i1> %subset, i32 1'''
+        if shuffle else
+        '''%low = extractelement <3 x i1> %cmp, i32 0
+      %high = extractelement <3 x i1> %cmp, i32 2'''
+    )
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <3 x i1> {intrinsic}(<3 x half>, <3 x half>, metadata, metadata)
+    define i8 @compute(<3 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="dynamic" {{
+      %a = bitcast <3 x i16> %bits to <3 x half>
+      %middle = extractelement <3 x half> %a, i32 1
+      %value = select i1 %poison, half poison, half %middle
+      %input = insertelement <3 x half> %a, half %value, i32 1
+      %cmp = call <3 x i1> {intrinsic}(
+          <3 x half> %input, <3 x half> <half 1.0, half 0.0, half 2.0>,
+          metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
+      {projection}
+      %a_bit = zext i1 %low to i8
+      %b_bit = zext i1 %high to i8
+      %high_bit = shl i8 %b_bit, 1
+      %mask = or i8 %a_bit, %high_bit
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 2
+      %output = or i8 %mask, %flag
+      ret i8 %output
+    }}
+    '''
+    with font(tmp_path, bitcode(source) if op == 'fcmps' else source, optimize=True) as machine:
+        assert machine.invoke(0x3C00, 0x0001, 0x4000, 0) == 3
+        assert machine.invoke(0x3C00, 0x8001, 0x3C00, 0) == 1
+        assert machine.invoke(0x4000, 0x7E01, 0x4000, 0) == 2 | (quiet_invalid << 2)
+        assert machine.invoke(0x4000, 0x7C01, 0x4000, 0) == 6
+        assert machine.invoke(0x4000, 0x7C01, 0x4000, 1) == 2
+
+    middle = source.replace('i32 3, i32 5', 'i32 3, i32 4') if shuffle else source.replace('%cmp, i32 2', '%cmp, i32 1')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(middle, optimize=True)
+    if not shuffle:
+        variable = source.replace('i1 %poison)', 'i1 %poison, i32 %index)').replace(
+            '%cmp, i32 2', '%cmp, i32 %index')
+        with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+            compile_ir(variable, optimize=True)
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [
     ('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1), ('fcmp', 'ignore', 0),
 ])
