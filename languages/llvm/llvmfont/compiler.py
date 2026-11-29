@@ -522,6 +522,7 @@ EXCEPTION_PTR_SRET = frozenset(('_ZSt17current_exceptionv',
 EXCEPTION_PTR_RETHROW = frozenset(('_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE',
                                    '_ZSt17rethrow_exceptionSt13exception_ptr'))
 EXCEPTION_INITIALIZERS = frozenset(('__cxa_throw','__cxa_init_primary_exception'))
+EH_STD_EXCEPTION = '_ZTISt9exception'
 EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
 EH_BAD_CAST = '_ZTISt8bad_cast'
 EH_BAD_TYPEID = '_ZTISt10bad_typeid'
@@ -535,8 +536,18 @@ EH_IMPLICIT_THROWS = {
     '_ZSt21__throw_bad_exceptionv':EH_BAD_EXCEPTION,
 }
 EH_WHAT_TARGETS = {name:0x50000001+index for index,name in enumerate(
-    (EH_BAD_EXCEPTION,EH_BAD_CAST,EH_BAD_TYPEID,EH_BAD_ALLOC,EH_BAD_ARRAY_LENGTH))}
-EH_WHAT_METHODS = {'_ZNK'+name[4:]+'4whatEv':name for name in EH_WHAT_TARGETS}
+    (EH_BAD_EXCEPTION,EH_BAD_CAST,EH_BAD_TYPEID,EH_BAD_ALLOC,EH_BAD_ARRAY_LENGTH,EH_STD_EXCEPTION))}
+EH_STANDARD_VTABLES = {'_ZTV'+name[4:]:name for name in EH_WHAT_TARGETS}
+EH_STANDARD_DESTRUCTORS = {f'_ZN{name[4:]}D{variant}Ev':name
+                           for name in EH_WHAT_TARGETS for variant in (1,2)}
+EH_STANDARD_METHODS = {
+    **{f'_ZN{name[4:]}C{variant}E{suffix}':(name,'construct',parameters)
+       for name in EH_WHAT_TARGETS for variant in (1,2)
+       for suffix,parameters in (('v',('ptr',)),('RKS_',('ptr','ptr')))},
+    **{method:(name,'destroy',('ptr',)) for method,name in EH_STANDARD_DESTRUCTORS.items()},
+    **{f'_ZN{name[4:]}D0Ev':(name,'delete',('ptr',)) for name in EH_WHAT_TARGETS},
+    **{f'_ZNK{name[4:]}4whatEv':(name,'what',('ptr',)) for name in EH_WHAT_TARGETS},
+}
 EH_WHAT_MESSAGES = {name:b'std::'+re.sub(r'^St\d+','',name[4:]).encode('ascii')+b'\0' for name in EH_WHAT_TARGETS}
 CXX_EXCEPTIONS = {
     '__cxa_allocate_exception':('ptr',('i64',)), '__cxa_free_exception':('void',('ptr',)),
@@ -552,7 +563,6 @@ CXX_EXCEPTIONS = {
     '__cxa_call_unexpected':('void',('ptr',)), '_ZSt10unexpectedv':('void',()),
     '_ZSt14get_unexpectedv':('ptr',()), '_ZSt14set_unexpectedPFvvE':('ptr',('ptr',)),
     **{name:('void',()) for name in EH_IMPLICIT_THROWS},
-    **{name:('ptr',('ptr',)) for name in EH_WHAT_METHODS},
     **{name:('void',('ptr',)) for name in EXCEPTION_PTR_RETHROW},
     **{name:(result,parameters) for name,(_,result,parameters) in EXCEPTION_PTR_METHODS.items()},
 }
@@ -568,8 +578,8 @@ RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
 # Clang addresses the RTTI runtime vtable past two four-byte header entries.
 RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
                                   r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
-EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception', EH_BAD_CAST:'_ZTISt9exception',
-                      EH_BAD_TYPEID:'_ZTISt9exception', EH_BAD_ALLOC:'_ZTISt9exception', EH_BAD_ARRAY_LENGTH:EH_BAD_ALLOC}
+EH_RUNTIME_CLASSES = {EH_STD_EXCEPTION:None, EH_BAD_EXCEPTION:EH_STD_EXCEPTION, EH_BAD_CAST:EH_STD_EXCEPTION,
+                      EH_BAD_TYPEID:EH_STD_EXCEPTION, EH_BAD_ALLOC:EH_STD_EXCEPTION, EH_BAD_ARRAY_LENGTH:EH_BAD_ALLOC}
 EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
                                 '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
 EH_RTTI_VTABLES = {
@@ -597,6 +607,8 @@ LIBRARY_SIGNATURES = {
     **HEAP_LIBRARY,
     **CXX_PLACEMENT,
     **CXX_EXCEPTIONS,
+    **{name:('ptr' if action=='what' else 'void',parameters)
+       for name,(_,action,parameters) in EH_STANDARD_METHODS.items()},
     '__dynamic_cast':('ptr',('ptr','ptr','ptr','i64')),
     '_ZSt11_Hash_bytesPKvmm':('i64',('ptr','i64','i64')),
     **{name:('ptr' if allocate else 'void',
@@ -696,7 +708,7 @@ class Lowering:
         self.function_attributes = {}
         attribute_groups = {}
         module_text = str(module)
-        relative_vtables = any(name.startswith('_ZTV') and not value.is_declaration and
+        relative_vtables = any(name.startswith('_ZTV') and (not value.is_declaration or name in EH_STANDARD_VTABLES) and
                                RELATIVE_VTABLE_TYPE.fullmatch(str(value.global_value_type))
                                for name,value in self.globals.items())
         relative_load = ('llvm.type.checked.load.relative' in self.functions or
@@ -879,6 +891,7 @@ class Lowering:
                                           self.c.const(0,64))
         self.unexpected_handler = self.default_unexpected
         self.standard_exception_vtables = {}
+        self.standard_exception_virtual_targets = {}
         self.standard_exception_messages = {}
         self.exceptions_used = False
         self.terminators_used = set()
@@ -1708,19 +1721,19 @@ class Lowering:
                     if candidate.is_declaration: self.check_library_call(inst,candidate)
                     else: self.check_function(candidate)
             for arity in sorted(self.destructor_kinds):
-                candidates = [f for name,f in self.functions.items() if name in self.address_taken and not f.is_declaration
-                              and self.destructor_signature(f,arity)]
+                candidates = [f for name,f in self.functions.items() if name in self.address_taken and
+                              (self.standard_destructor(f,arity) if f.is_declaration else self.destructor_signature(f,arity))]
                 if len(candidates)>self.limits.max_indirect_targets:
                     raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
                 self.destructor_targets[arity] = candidates
-                for candidate in candidates: self.check_function(candidate)
+                for candidate in candidates:
+                    if not candidate.is_declaration: self.check_function(candidate)
             if self.dynamic_exception_destructor:
                 for name in sorted(self.address_taken):
                     function = self.functions[name]
-                    if not function.is_declaration and self.destructor_signature(
-                            function,1,returns_this=self.va_list_abi=='darwin_arm64'):
+                    if self.exception_destructor_target(function):
                         self.exception_destructors.add(name)
-                        self.check_function(function)
+                        if not function.is_declaration: self.check_function(function)
                 if len(self.exception_destructors)>self.limits.max_indirect_targets:
                     raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
             if self.exception_unexpected_used:
@@ -1790,6 +1803,18 @@ class Lowering:
                     global_value.linkage.name!='external' or name in self.thread_local_models):
                 raise LLVMError('unsupported Itanium RTTI vtable declaration')
             pointer = self.runtime_rtti_vtable(name)
+            self.global_pointers[name] = pointer
+            return pointer
+        if name in EH_STANDARD_VTABLES and global_value.is_declaration:
+            element = 'i32' if self.relative_runtime_vtables else 'ptr'
+            if (str(global_value.global_value_type) not in (f'{{ [5 x {element}] }}',f'[5 x {element}]') or
+                    global_value.linkage.name!='external' or str(global_value.type)!='ptr' or
+                    re.search(r'\b(?:thread_local|externally_initialized)\b',syntax_text(str(global_value))) or
+                    not re.search(r'\bconstant\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('unsupported Itanium standard exception vtable declaration')
+            address_point = self.standard_exception_address_point(EH_STANDARD_VTABLES[name])
+            pointer = Pointer(address_point.object,self.c.const(0,64))
             self.global_pointers[name] = pointer
             return pointer
         if (global_value.is_declaration and name.startswith('_ZTI') and
@@ -5357,6 +5382,8 @@ class Lowering:
         result,parameters,convention,varargs,abi = self.function_signature(function)
         name = self.symbol_key(function)
         expected_result,expected_parameters = LIBRARY_SIGNATURES[name]
+        if name in EH_STANDARD_METHODS:
+            expected_result = self.standard_exception_method_result(EH_STANDARD_METHODS[name][1])
         if self.va_list_abi=='darwin_arm64' and name in EXCEPTION_PTR_METHODS and re.search(r'13exception_ptr[CD][12]E',name):
             expected_result = 'ptr'  # The constructor/destructor returns this.
         unsupported = re.search(r'\b(?:byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',
@@ -5402,13 +5429,16 @@ class Lowering:
             self.check_library_signature(function,inst,'Itanium dynamic_cast requires the standard ccc signature')
             self.check_builtin_control(inst,function,'Itanium dynamic_cast')
             self.dynamic_cast_used = True
+        elif name in EH_STANDARD_METHODS:
+            self.check_library_signature(function,inst,'standard exception methods require the Itanium ccc signature')
+            self.check_builtin_control(inst,function,'standard exception method')
+            self.exceptions_used = True
         elif name in CXX_EXCEPTIONS:
             self.check_library_signature(function,inst,'Itanium exception calls require the standard ccc signature',
                                          exception_sret=name in EXCEPTION_PTR_SRET)
             self.check_builtin_control(inst,function,'Itanium exception runtime')
             operands = call_operands(inst)
-            if (operands[-1].value_kind.name!='function' and name!='_ZSt9terminatev' and
-                    name not in EH_WHAT_METHODS):
+            if operands[-1].value_kind.name!='function' and name!='_ZSt9terminatev':
                 raise LLVMError('Itanium exception runtime requires direct calls')
             if name in EH_IMPLICIT_THROWS:
                 self.exception_throw_types.add(self.exception_type_id(EH_IMPLICIT_THROWS[name]))
@@ -5421,8 +5451,7 @@ class Lowering:
                 callback = operands[2]
                 if callback.value_kind.name in ('function','global_alias'):
                     target = self.function_symbol(self.symbol_key(callback))
-                    returns_this = self.va_list_abi=='darwin_arm64'
-                    if target.is_declaration or not self.destructor_signature(target,1,returns_this=returns_this):
+                    if not self.exception_destructor_target(target):
                         raise LLVMError('unsupported exception destructor callback signature')
                     self.exception_destructors.add(self.symbol_key(target))
                 elif callback.value_kind.name!='constant_pointer_null':
@@ -5529,6 +5558,15 @@ class Lowering:
                 tuple(map(str,parameters))==('ptr',)*arity and
                 convention=='ccc' and not varargs and not any(abi))
 
+    def standard_destructor(self, function, arity):
+        if arity!=1 or self.symbol_key(function) not in EH_STANDARD_DESTRUCTORS: return False
+        self.check_library_signature(function)
+        return True
+
+    def exception_destructor_target(self, function):
+        if function.is_declaration: return self.standard_destructor(function,1)
+        return self.destructor_signature(function,1,returns_this=self.va_list_abi=='darwin_arm64')
+
     def destructor_library(self, function, args, active, depth):
         c = self.c
         name = self.symbol_key(function)
@@ -5605,7 +5643,7 @@ class Lowering:
                     enabled = self.live(c.AND(hit,chosen))
                     if enabled==0: continue
                     args = [entry['argument']] if entry['arity'] else []
-                    self.invoke(target,args,enabled,depth)
+                    self.call_function(target,args,enabled,depth)
                 # New registrations take precedence over older pending events.
                 # An explicit nested finalize may already have consumed them.
                 drain(self.exit_entries[previous_count:],generation+1)
@@ -6083,15 +6121,18 @@ class Lowering:
                 result = self.mux(success,result,null)
             header = self.function_header(function)
             return self.call_argument(result,header[:callee_span(header)[0]],self.normal(active))
-        pointer = args[0]
+        return self.cxx_delete(args[0],active,array=array,size=args[1].value if sized else None,alignment=alignment)
+
+    def cxx_delete(self, pointer, active, *, array=False, size=None, alignment=None):
+        c = self.c
         valid = self.pointer_is_null(pointer)
         hits = []
         for identity,(old_array,old_size,old_alignment) in sorted(self.cxx_allocations.items()):
-            if array!=old_array or aligned!=(old_alignment is not None): continue
+            if array!=old_array or (alignment is None)!=(old_alignment is None): continue
             hit = c.AND(c.eq(pointer.object,c.const(identity,32)),c.NOT(c.nonzero(pointer.offset)))
             hit = c.AND(hit,self.alive[identity])
-            if sized: hit = c.AND(hit,c.eq(args[1].value,old_size))
-            if aligned: hit = c.AND(hit,c.eq(alignment,old_alignment))
+            if size is not None: hit = c.AND(hit,c.eq(size,old_size))
+            if alignment is not None: hit = c.AND(hit,c.eq(alignment,old_alignment))
             valid = c.OR(valid,hit)
             hits.append((identity,hit))
         self.flag('trap.invalid_delete',c.NOT(valid),active)
@@ -6473,15 +6514,60 @@ class Lowering:
             self.readonly.add(identity)
         return self.standard_exception_messages[name]
 
+    def standard_exception_method_result(self, action):
+        returns_this = self.va_list_abi=='darwin_arm64' and action in ('construct','destroy')
+        return 'ptr' if action=='what' or returns_this else 'void'
+
+    def standard_exception_method(self, method, pointer, active):
+        name,action,_ = EH_STANDARD_METHODS[method]
+        returns_pointer = self.standard_exception_method_result(action)=='ptr'
+        storage = self.typed_source('ptr')
+        if active==0: return self.zero(storage) if returns_pointer else ()
+        if action=='what': return self.exception_message(name)
+        c = self.c
+        valid = c.AND(self.valid_span(pointer,c.const(8,64)),c.NOT(pointer.poison))
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        active = c.AND(active,valid)
+        if action=='construct':
+            table = self.standard_exception_address_point(name)
+            self.memory_access(pointer,storage,active,table,alignment=8)
+        elif action=='destroy' and not self.apple_exception_rtti and name!=EH_STD_EXCEPTION:
+            # The GNU destructors install their class's vptr before calling
+            # the base destructor. std::exception's destructor is empty.
+            final_class = EH_BAD_ALLOC if name==EH_BAD_ARRAY_LENGTH else name
+            table = self.standard_exception_address_point(final_class)
+            self.memory_access(pointer,storage,active,table,alignment=8)
+        if action=='delete':
+            self.heap_runtime_used = self.cxx_heap_used = True
+            return self.cxx_delete(pointer,active,size=None if self.apple_exception_rtti else c.const(8,64))
+        return pointer if returns_pointer else ()
+
+    def standard_exception_slot(self, method, fallback_id):
+        function = self.functions.get(method)
+        if function is not None and function.is_declaration:
+            self.check_library_signature(function)
+            identity = self.function_ids[method]
+        else:
+            identity = fallback_id
+        self.standard_exception_virtual_targets[identity] = method
+        return Pointer(self.c.const(identity,32),self.c.const(0,64))
+
     def standard_exception_address_point(self, name):
         if name not in self.standard_exception_vtables:
             c = self.c
             storage = self.typed_source('ptr')
             rtti = self.runtime_rtti_pointer(name)
-            what = Pointer(c.const(EH_WHAT_TARGETS[name],32),c.const(0,64))
+            what_id = EH_WHAT_TARGETS[name]
+            suffix = name[4:]
+            slots = (
+                rtti,
+                self.standard_exception_slot(f'_ZN{suffix}D1Ev',what_id+0x10),
+                self.standard_exception_slot(f'_ZN{suffix}D0Ev',what_id+0x20),
+                self.standard_exception_slot(f'_ZNK{suffix}4whatEv',what_id),
+            )
             slot_size = 4 if self.relative_runtime_vtables else 8
             table = self.allocate_bytes(5*slot_size)
-            # Offset-to-top, RTTI, two destructor slots, then what().
+            # Offset-to-top is zero. RTTI is followed by D1, D0 and what().
             address_point = Pointer(table.object,c.const(2*slot_size,64))
             if self.relative_runtime_vtables:
                 if not self.relative_addresses:
@@ -6493,9 +6579,9 @@ class Lowering:
                 def relocate(target):
                     delta = c.add(self.pointer_address(target),self.pointer_address(address_point),True)
                     return Scalar(self.resize(delta,32),origins=self.pointer_origins(target))
-                rtti,what = relocate(proxy),relocate(what)
-            self.memory_access(Pointer(table.object,c.const(slot_size,64)),storage,1,rtti,alignment=slot_size)
-            self.memory_access(Pointer(table.object,c.const(4*slot_size,64)),storage,1,what,alignment=slot_size)
+                slots = tuple(relocate(target) for target in (proxy,*slots[1:]))
+            for index,slot in enumerate(slots,1):
+                self.memory_access(Pointer(table.object,c.const(index*slot_size,64)),storage,1,slot,alignment=slot_size)
             self.readonly.add(c.known(table.object))
             self.standard_exception_vtables[name] = address_point
         return self.standard_exception_vtables[name]
@@ -6638,7 +6724,7 @@ class Lowering:
                 matches = c.AND(matches,c.NOT(c.nonzero(record.destructor.offset)))
                 enabled = c.AND(last,matches)
                 if enabled!=0:
-                    self.invoke(self.functions[callback],[primary],enabled,depth+1)
+                    self.call_function(self.functions[callback],[primary],enabled,depth+1)
                     self.stop_unwinding(enabled,'uncaught_exception')
             self.alive[identity] = c.AND(self.alive[identity],c.NOT(last))
         self.flag('trap.undefined_behavior',c.NOT(valid),active)
@@ -6732,7 +6818,6 @@ class Lowering:
         args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
                 for value,parameter in zip(args,function.arguments)]
         if name=='_ZSt9terminatev': return self.terminate_exception(active)
-        if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
         if name in EH_IMPLICIT_THROWS:
             self.throw_standard_exception(EH_IMPLICIT_THROWS[name],active)
             return ()
@@ -7266,6 +7351,8 @@ class Lowering:
         dead = 0
         loaded = [Scalar(c.const(0,8)) for _ in range(size)]
         stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
+        collect = self.relative_runtime_vtables and self.standard_exception_virtual_targets
+        locations = []
         for identity,start,hit in self.memory_locations(pointer,size,alignment,active,lifetime_load=lifetime_load):
             valid = c.OR(valid,hit)
             if stored is None:
@@ -7274,14 +7361,57 @@ class Lowering:
                     dead = c.OR(dead,c.AND(hit,c.NOT(alive)))
                     hit = c.AND(hit,alive)
                 cells = self.memory[identity]
-                for i in range(size):
-                    loaded[i] = self.mux(hit,cells[start+i],loaded[i])
+                if collect:
+                    locations.append((hit,cells[start:start+size]))
+                else:
+                    for i in range(size):
+                        loaded[i] = self.mux(hit,cells[start+i],loaded[i])
             else:
                 self.write_memory_location(identity,start,hit,active,stored)
         self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
         if stored is not None: return ()
+        if len(locations)>16:
+            # Relative exception dispatch follows vtables, RTTI proxies and
+            # name pointers. Its larger loads can select the mutually
+            # exclusive addresses without repeatedly guarding old origins.
+            if typ.is_pointer and not raw:
+                value = self.load_virtual_pointer(locations,typ)
+                return self.add_poison(value,dead) if dead!=0 else value
+            loaded = [self.load_virtual_byte((hit,cells[i]) for hit,cells in locations) for i in range(size)]
+        else:
+            for hit,cells in locations:
+                for i,cell in enumerate(cells):
+                    loaded[i] = self.mux(hit,cell,loaded[i])
         value = loaded[0] if raw else self.unpack(loaded,typ,active)
         return self.add_poison(value,dead) if dead!=0 else value
+
+    def load_virtual_byte(self, choices):
+        c = self.c
+        value = c.const(0,8)
+        poison = 0
+        origins = []
+        for hit,cell in choices:
+            value = c.bitwise('or',value,c.mux(hit,cell.value,c.const(0,8)))
+            poison = c.OR(poison,c.AND(hit,cell.poison))
+            origins.append(self.guard_origins(cell.origins,hit))
+        return Scalar(value,poison,origins=self.merge_origins(*origins))
+
+    def load_virtual_pointer(self, locations, typ):
+        c = self.c
+        identity,offset = c.const(0,32),c.const(0,64)
+        poison = 0
+        origins = []
+        # Recover each pointer while its bytes still have local provenance.
+        # Merging all bytes first would make every stored address a candidate
+        # origin for every other stored address.
+        for hit,cells in locations:
+            if hit==0: continue
+            pointer = self.unpack(cells,typ)
+            identity = c.bitwise('or',identity,c.mux(hit,pointer.object,c.const(0,32)))
+            offset = c.bitwise('or',offset,c.mux(hit,pointer.offset,c.const(0,64)))
+            poison = c.OR(poison,c.AND(hit,pointer.poison))
+            origins.append(self.guard_origins(self.pointer_origins(pointer),hit))
+        return Pointer(identity,offset,poison,self.merge_origins(*origins))
 
     def pack(self, data, typ):
         c = self.c
@@ -7463,7 +7593,12 @@ class Lowering:
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
             if name=='__dynamic_cast': return self.cxx_dynamic_cast(function,args,active)
             if name=='_ZSt9terminatev': return self.terminate_exception(active)
-            if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
+            if name in EH_STANDARD_METHODS:
+                args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
+                        for value,parameter in zip(args,function.arguments)]
+                result = self.standard_exception_method(name,args[0],active)
+                header = self.function_header(function)
+                return self.call_argument(result,header[:callee_span(header)[0]],active)
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth,call_contracts=call_contracts,variadic_types=variadic_types)
@@ -8102,7 +8237,8 @@ class Lowering:
                 callee = self.operand(operands[-1],env)
                 result = self.zero(inst.type)
                 valid = 0
-                for candidate in self.call_targets.get(inst,[]):
+                candidates = self.call_targets.get(inst,[])
+                for candidate in candidates:
                     target = self.symbol_key(candidate)
                     hit = c.AND(c.eq(callee.object,c.const(self.function_ids[target],32)),
                                 c.NOT(c.nonzero(callee.offset)))
@@ -8122,14 +8258,24 @@ class Lowering:
                     self.terminate_exception(c.AND(self.live(active),default))
                     valid = c.OR(valid,default)
                 signature = self.indirect_calls[inst]
-                if (self.standard_exception_vtables and str(signature[0])=='ptr' and
+                if (self.standard_exception_virtual_targets and
                         tuple(map(str,signature[1]))==('ptr',) and signature[2:]==('ccc',False,(None,))):
                     zero_offset = c.NOT(c.OR(callee.poison,c.nonzero(callee.offset)))
-                    for exception in self.standard_exception_vtables:
-                        what = c.AND(c.eq(callee.object,c.const(EH_WHAT_TARGETS[exception],32)),zero_offset)
-                        if what!=0:
-                            result = self.mux(what,self.exception_message(exception),result)
-                            valid = c.OR(valid,what)
+                    candidate_names = {self.symbol_key(candidate) for candidate in candidates}
+                    allowed = self.callee_constraints.get(inst)
+                    count = len(candidates)
+                    for identity,method in list(self.standard_exception_virtual_targets.items()):
+                        if method in candidate_names or allowed is not None and method not in allowed: continue
+                        action = EH_STANDARD_METHODS[method][1]
+                        if str(signature[0])!=self.standard_exception_method_result(action): continue
+                        hit = c.AND(c.eq(callee.object,c.const(identity,32)),zero_offset)
+                        if hit==0: continue
+                        count += 1
+                        if count>self.limits.max_indirect_targets:
+                            raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+                        value = self.standard_exception_method(method,args[0],self.live(c.AND(active,hit)))
+                        result = self.mux(hit,value,result)
+                        valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
             if self.unwinding!=0:
                 attributes = list(inst.attributes)

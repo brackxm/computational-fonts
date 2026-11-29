@@ -3362,6 +3362,17 @@ destructors can return `this` as `ptr(ptr)`. An exception that escapes the
 module reports `uncaught_exception`. Unwinding across a `nounwind` boundary
 reports `undefined_behavior`.
 
+Explicit construction and throwing are supported for `std::exception`,
+`std::bad_exception`, `std::bad_cast`, `std::bad_typeid`, `std::bad_alloc`,
+and `std::bad_array_new_length` in the 64-bit Itanium runtime. Their external
+five-slot vtables use classic pointer entries or relative i32 entries.
+The runtime provides their default and copy constructors, complete and base
+destructors, virtual `what()`, and scalar deleting destructors. It uses the
+Apple arm64 return-this convention for imported constructors and non-deleting
+destructors. Compiler-selected destructor pointers work in `__cxa_throw`,
+exception-pointer ownership, and registered finalization.
+[Itanium C++ virtual table layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#vtable)
+
 `landingpad` filters take constant RTTI arrays and match exceptions outside
 the list. Catch and filter clauses run in source order. A matching filter
 produces a negative selector, including when its list is empty.
