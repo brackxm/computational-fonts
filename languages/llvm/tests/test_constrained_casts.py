@@ -12,7 +12,7 @@ from test_directed_fptrunc import MODES, cases, reference
 from test_floating_bits import payloads
 from test_floating_integer import FLOATS, float_bits
 from test_floating_minmax import number
-from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
+from test_llvm import LLVMError, Limits, WasmTrap, compile_ir, evaluate, font
 from test_masked_memory import encode
 from test_vectors import native_vector
 
@@ -218,6 +218,24 @@ def test_constrained_half_to_integer_truncation_and_poison(op, ints, lanes, tmp_
                 words = encode([int(value) % (1 << ints) for value in values], ints)
                 expected = words[0] if len(words) == 1 else tuple(words)
                 assert machine.invoke(*args) == expected
+
+
+@pytest.mark.parametrize('op', ['fptosi', 'fptoui'])
+def test_constrained_half_to_wide_integer_vector_uses_bounded_magnitudes(op, tmp_path):
+    signed = op == 'fptosi'
+    source = cast_ir(op, 128, 16, lanes=16)
+    finite = [0., -0., 65504., 32768., -0.75, 0.75, 1.75, 2**-24]
+    values = finite + ([-65504., -32768., -1.75, -(2**-24)] if signed else [])
+    values = (values * 2)[:16]
+    bits = [float_bits(value, 16) for value in values]
+    with font(tmp_path, bitcode(source), limits=Limits(max_gates=6000), optimize=True) as machine:
+        assert machine.invoke(*bits) == tuple(encode([int(value) % 2**128 for value in values], 128))
+        invalid = [0x7C00, 0xFC00, 0x7C01, 0xFE01]
+        if not signed:
+            invalid.append(float_bits(-1., 16))
+        for payload in invalid:
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(*bits[:-1], payload)
 
 
 @pytest.mark.parametrize('width', [16, 32])

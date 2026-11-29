@@ -3837,6 +3837,13 @@ class Lowering:
         fraction_width = FLOAT_FRACTION_WIDTHS[data.value.width]
         exponent = Value(bits[fraction_width:-1])
         bias = (1<<(exponent.width-1))-1
+        infinite_exponent = (1<<exponent.width)-1
+        # Every finite value fits in an integer with this many bits after
+        # truncation. Saturation still needs the full destination bounds.
+        finite_width = infinite_exponent-bias+int(signed)
+        if width>finite_width and not saturating:
+            result = self.float_to_integer(data,finite_width,signed=signed,invalid_to_zero=invalid_to_zero)
+            return Scalar(self.resize(result.value,width,signed),result.poison,origins=result.origins)
         sign = bits[-1]
         zero = c.const(0,width)
         below_one = c.lt(exponent,c.const(bias,exponent.width))
@@ -3851,7 +3858,6 @@ class Lowering:
         shifted = self.resize(self.shift('shr_u',significand,distance),width)
         magnitude = c.mux(below_one,zero,shifted)
 
-        infinite_exponent = (1<<exponent.width)-1
         biased_limit = bias+width-int(signed)
         # A wide integer can represent every finite binary16 magnitude.
         limit = c.const(min(biased_limit,infinite_exponent),exponent.width)
