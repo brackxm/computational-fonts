@@ -899,6 +899,98 @@ def test_dynamic_half_comparison_discards_shifted_bits(marker, op, quiet_invalid
             compile_ir(ir(observed), optimize=True)
 
 
+@pytest.mark.parametrize('op,funnel,left,right,safe_lane,kept', [
+    ('fcmp', 'fshl', '0', '%packed', 2, 1),
+    ('fcmps', 'fshr', '%packed', '0', 0, 4),
+    ('fcmps', 'fshl', '%packed', '%packed', 0, 2),
+    ('fcmp', 'fshr', '%packed', '%packed', 2, 2),
+])
+def test_dynamic_half_comparison_tracks_funnel_shift_bits(op, funnel, left, right, safe_lane, kept, tmp_path):
+    pivot = ', '.join('half 1.0' if lane == safe_lane else 'half 0.0' for lane in range(3))
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare i3 @llvm.{funnel}.i3(i3, i3, i3)
+    declare <3 x i1> @llvm.experimental.constrained.{op}.v3f16(<3 x half>, <3 x half>, metadata, metadata)
+    define i8 @compute(<3 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %a = bitcast <3 x i16> %bits to <3 x half>
+      %middle = extractelement <3 x half> %a, i32 1
+      %chosen = select i1 %poison, half poison, half %middle
+      %input = insertelement <3 x half> %a, half %chosen, i32 1
+      %cmp = call <3 x i1> @llvm.experimental.constrained.{op}.v3f16(
+          <3 x half> %input, <3 x half> <{pivot}>, metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      %packed = bitcast <3 x i1> %cmp to i3
+      %shifted = call i3 @llvm.{funnel}.i3(i3 {left}, i3 {right}, i3 4)
+      %masked = and i3 %shifted, {kept}
+      %value = zext i3 %masked to i8
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 3
+      %output = or i8 %value, %flag
+      ret i8 %output
+    }}
+    '''
+
+    def ir(text):
+        return bitcode(text) if op == 'fcmps' else text
+
+    inputs = [1] * 3
+    inputs[safe_lane] = 0x3c00
+    with font(tmp_path, ir(source), optimize=True) as machine:
+        assert machine.invoke(*inputs, 0) == kept
+        inputs[1] = 0x7e01
+        assert machine.invoke(*inputs, 0) == kept | (8 if op == 'fcmps' else 0)
+        inputs[1] = 0x7c01
+        assert machine.invoke(*inputs, 0) == kept | 8
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(*inputs, 1)
+
+    sensitive = source.replace('half 1.0', 'half 0.0')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(ir(sensitive), optimize=True)
+
+    # A range contract can observe comparison bits outside the mask.
+    if left == right:
+        attribute = 'range(i3 0, 2)'
+        for checked in (
+            source.replace(f'call i3 @llvm.{funnel}', f'call {attribute} i3 @llvm.{funnel}'),
+            source.replace(f'.i3(i3 {left},', f'.i3(i3 {attribute} {left},'),
+            source.replace('i3 4)\n', 'i3 4), !range !0\n') + '\n!0 = !{i3 0, i3 2}',
+            source.replace('i3 4)\n', 'i3 %packed)\n'),
+        ):
+            with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+                compile_ir(ir(checked), optimize=True)
+
+
+@pytest.mark.parametrize('marker,safe_lanes,kept', [('e', (1, 3), 9), ('E', (0, 2), 6)])
+def test_dynamic_half_comparison_tracks_funnel_shift_vector_lanes(marker, safe_lanes, kept, tmp_path):
+    pivot = ', '.join('half 1.0' if lane in safe_lanes else 'half 0.0' for lane in range(4))
+    source = f'''
+    target datalayout = "{marker}-p:64:64"
+    declare <2 x i2> @llvm.fshl.v2i2(<2 x i2>, <2 x i2>, <2 x i2>)
+    declare <4 x i1> @llvm.experimental.constrained.fcmp.v4f16(<4 x half>, <4 x half>, metadata, metadata)
+    define i4 @compute(<4 x i16> %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %input = bitcast <4 x i16> %bits to <4 x half>
+      %cmp = call <4 x i1> @llvm.experimental.constrained.fcmp.v4f16(
+          <4 x half> %input, <4 x half> <{pivot}>, metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      %packed = bitcast <4 x i1> %cmp to <2 x i2>
+      %rotated = call <2 x i2> @llvm.fshl.v2i2(<2 x i2> %packed, <2 x i2> %packed, <2 x i2> <i2 3, i2 0>)
+      %masked = and <2 x i2> %rotated, <i2 1, i2 2>
+      %result = bitcast <2 x i2> %masked to i4
+      ret i4 %result
+    }}
+    '''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        inputs = [0x3c00 if lane in safe_lanes else 1 for lane in range(4)]
+        assert machine.invoke(*inputs) == kept
+        inputs[safe_lanes[1]] = 0
+        assert machine.invoke(*inputs) == (1 if marker == 'e' else 4)
+
+    wrong_lane = source.replace('<i2 1, i2 2>', '<i2 2, i2 2>')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(bitcode(wrong_lane), optimize=True)
+
+
 @pytest.mark.parametrize('use,mask', [
     ('zext nneg i1 %cmp to i8', 0),
     ('sext i1 %cmp to i8', 128),

@@ -566,6 +566,54 @@ def test_constrained_half_dynamic_integer_rounding_checks_cast_range(cast, cast_
     assert evaluate(program, (1024,)) == ((0,), set())
 
 
+@pytest.mark.parametrize('producer', ['argument', 'load'])
+@pytest.mark.parametrize('cast,extend,lower,operation', [
+    ('sitofp', 'sext', -4096, 'lrint'), ('uitofp', 'zext', 0, 'llrint'),
+])
+def test_constrained_half_integer_rounding_proves_bounds_from_integer_ranges(
+        producer, cast, extend, lower, operation):
+    name = f'llvm.experimental.constrained.{operation}.i13.f16'
+    if producer == 'argument':
+        argument, code, metadata = f'range(i16 {lower}, 4095) ', '%input', ''
+    else:
+        argument, code, metadata = '', '%loaded', f'!0 = !{{i16 {lower}, i16 4095}}'
+    load = ('%slot = alloca i16\n'
+            '    store i16 %input, ptr %slot\n'
+            '    %loaded = load i16, ptr %slot, !range !0') if producer == 'load' else ''
+    conversion = f'llvm.experimental.constrained.{cast}.f16.i32'
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare half @{conversion}(i32, metadata, metadata)
+    declare i13 @{name}(half, metadata, metadata)
+    define i13 @compute(i16 {argument}%input) strictfp {{
+        {load}
+        %wide = {extend} i16 {code} to i32
+        %value = call half @{conversion}(
+            i32 %wide, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %rounded = call i13 @{name}(
+            half %value, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i13 %rounded
+    }}
+    {metadata}'''
+    program = compile_ir(bitcode(source))
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, (lower & 0xffff,)) == ((lower & 0x1fff,), set())
+    assert evaluate(program, (4094,)) == ((4094,), set())
+
+    # Integer 4095 converts to binary16 4096, which cannot fit signed i13.
+    wider = source.replace('declare i13', 'declare i32 @fetestexcept(i32)\n    declare i13')
+    wider = wider.replace('4095', '4096')
+    wider = wider.replace('define i13 @compute', 'define i32 @compute').replace(
+        'ret i13 %rounded', '%flags = call i32 @fetestexcept(i32 -1)\n        ret i32 %flags',
+    )
+    program = compile_ir(wider)
+    assert evaluate(program, (4094,)) == ((0,), set())
+    assert evaluate(program, (4095,)) == ((1,), set())
+    if cast == 'uitofp':
+        # A range spanning unsigned zero also permits the maximum i16.
+        wrap = wider.replace('range(i16 0,', 'range(i16 -1,').replace('!{i16 0,', '!{i16 -1,')
+        assert evaluate(compile_ir(wrap), (0xffff,)) == ((1,), set())
+
+
 @pytest.mark.parametrize('cast,cast_width', [('sitofp', 16), ('uitofp', 15)])
 def test_constrained_half_rounding_after_finite_integer_conversion(cast, cast_width, tmp_path):
     source = f'''

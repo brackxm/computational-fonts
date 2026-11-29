@@ -4907,6 +4907,12 @@ class Lowering:
                     if 0<=out_bit<width:
                         bits = range(out_bit,width) if opcode=='ashr' and bit==width-1 else (out_bit,)
                         pending.extend((user,lane,origin,path,output) for output in bits)
+                elif bit is not None and opcode=='call':
+                    output_bits = self.comparison_funnel_bits(user,value,lane,bit)
+                    if output_bits is None:
+                        demanded.add(origin)
+                        break
+                    pending.extend((user,lane,origin,path,output) for output in output_bits)
                 elif opcode in ('trunc','zext','sext'):
                     out_bit = bit
                     if bit is not None:
@@ -4926,6 +4932,31 @@ class Lowering:
                     demanded.add(origin)
                     break
         return demanded
+
+    def comparison_funnel_bits(self, call, value, lane, bit):
+        """Project a packed comparison bit through a constant-distance funnel shift."""
+        *args,callee = call_operands(call)
+        if callee.value_kind.name!='function' or len(args)!=3: return None
+        match = re.fullmatch(r'llvm\.(fshl|fshr)\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',callee.name)
+        if not match: return None
+        left,right,amount = args
+        if not amount.is_constant: return None
+        # Input or output range promises can turn a discarded bit into poison.
+        declaration = self.function_header(self.functions[self.symbol_key(callee)])
+        if ('!range' in metadata_tags(call) or
+                re.search(r'\brange\(',syntax_text(str(call)+' '+declaration))):
+            return None
+        data = self.operand(amount,{})
+        data = data[lane] if isinstance(data,tuple) else data
+        if data.poison==1: return ()
+        count = self.c.known(data.value)
+        if count is None: return None
+        width = data.value.width
+        count %= width
+        start = width-count if match[1]=='fshl' else count
+        # The concatenated operands are laid out with the right input in the low bits.
+        return tuple(position-start for argument,position in ((left,width+bit),(right,bit))
+                     if argument==value and start<=position<start+width)
 
     def check_fptrunc_round(self, inst, definition, operands, parameters, function):
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
@@ -5056,7 +5087,7 @@ class Lowering:
         # to infinity also leaves a subsequent floating round exact.
         if result_width is None: return True
         negative,positive = self.integral_rounding_source_magnitudes(
-            next(producer.operands),lane,name=='sitofp',instruction_map,constant_lane)
+            next(producer.operands),lane,name=='sitofp',instruction_map,producer.function,constant_lane)
         finite_limit = ((1<<(fraction_width+1))-1)<<(bias-fraction_width)
         if max(negative,positive)>finite_limit: return False
 
@@ -5067,7 +5098,7 @@ class Lowering:
         bound = 1<<(result_width-1)
         return round_outward(negative)<=bound and round_outward(positive)<bound
 
-    def integral_rounding_source_magnitudes(self, operand, lane, signed, instruction_map, constant_lane):
+    def integral_rounding_source_magnitudes(self, operand, lane, signed, instruction_map, function, constant_lane):
         producer = instruction_map.get(operand)
         # A sign extension preserves a signed range, and a zero extension
         # leaves a nonnegative value even when the cast is signed.
@@ -5077,8 +5108,28 @@ class Lowering:
             producer = instruction_map.get(operand)
         typ = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         width = integer_width(typ)
+        modulus = 1<<width
         sign = 1<<(width-1) if signed else 0
-        full_range = sign,(1<<width)-sign-1
+        full_range = sign,modulus-sign-1
+        intervals = ()
+        if operand.value_kind.name=='argument':
+            argument = next(arg for arg in function.arguments if arg==operand)
+            attributes = ' '.join(attr.decode() for attr in argument.attributes)
+            bounds = INTEGER_RANGE_ATTRIBUTE.search(syntax_text(attributes))
+            if bounds and int(bounds[1])==width:
+                intervals = ((int(bounds[2]),int(bounds[3])),)
+        elif producer is not None and producer.opcode=='load':
+            intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
+        if intervals:
+            negative = positive = 0
+            for lo,hi in intervals:
+                # Rotate into the numeric order used by the cast. A range
+                # crossing that order's boundary reaches both extrema.
+                first,count = (lo-sign)%modulus,(hi-lo)%modulus
+                if not count or first+count>modulus: return full_range
+                negative = max(negative,sign-first)
+                positive = max(positive,first+count-1-sign)
+            return negative,positive
         constants = ('constant_int','constant_vector','constant_data_vector','constant_aggregate_zero')
         masked = producer is not None and producer.opcode=='and'
         if masked:
@@ -5093,7 +5144,7 @@ class Lowering:
         if bits is None: return full_range
         if masked:
             return (sign if bits & sign else 0),bits & ~sign
-        return ((1<<width)-bits,0) if bits & sign else (0,bits)
+        return (modulus-bits,0) if bits & sign else (0,bits)
 
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map,
                                    *, result_attributes, result_uses):
@@ -5597,22 +5648,34 @@ class Lowering:
 
     def float_value_class_mask(self, operand, function, instruction_map, *, source_lane=None):
         """Return classes excluded from the selected lane or from all defined lanes."""
+        def reverse_sign(mask):
+            # NaN class names do not encode the sign.
+            opposite = (1,2,512,256,128,64,32,16,8,4)
+            return sum(class_bit for i,class_bit in enumerate(opposite) if mask & (1<<i))
+
+        def restrict(same, flipped, allowed):
+            return same & allowed,flipped & reverse_sign(allowed) if flipped else 0
+
         excluded = FLOAT_CLASS_MASKS['all']
+        negative = sum(FLOAT_CLASS_MASKS[name] for name in ('ninf','nnorm','nsub','nzero'))
+        positive = excluded & ~negative
+        negative |= FLOAT_CLASS_MASKS['nan']
         lanes = (source_lane,) if source_lane is not None else (
             range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,))
-        pending = [(operand,lane,excluded) for lane in lanes]
+        pending = [(operand,lane,excluded,0) for lane in lanes]
         visited = {}
         branch_guards = {}
         shuffle_masks = {}
-        # Trace each lane to its possible sources. Class tests can narrow
-        # the candidates on a control-flow edge or a select arm.
+        # Track which original classes can reach this lane with the same
+        # or the opposite sign. Class tests filter them in the lane's sign.
         while pending and excluded:
-            source,lane,candidates = pending.pop()
+            source,lane,same,flipped = pending.pop()
             key = source,lane
-            seen = visited.get(key,0)
-            candidates &= excluded & ~seen
-            if not candidates: continue
-            visited[key] = seen | candidates
+            seen_same,seen_flipped = visited.get(key,(0,0))
+            same &= excluded & ~seen_same
+            flipped &= excluded & ~seen_flipped
+            if not (same | flipped): continue
+            visited[key] = seen_same | same,seen_flipped | flipped
             producer = instruction_map.get(source)
             opcode = producer.opcode if producer is not None else None
             if opcode=='phi':
@@ -5627,26 +5690,27 @@ class Lowering:
                                 tested,mask = self.float_class_guard(condition,instruction_map)
                                 branch_guards[predecessor] = tested,mask,if_true
                     guard = branch_guards[predecessor]
-                    classes = candidates
+                    classes = same,flipped
                     if guard is not None:
                         tested,mask,if_true = guard
                         if value==tested:
-                            classes &= mask if producer.block==if_true else ~mask
-                    pending.append((value,lane,classes))
+                            allowed = mask if producer.block==if_true else ~mask
+                            classes = restrict(same,flipped,allowed)
+                    pending.append((value,lane,*classes))
             elif opcode=='select':
                 condition,on_true,on_false = producer.operands
                 tested,mask = self.float_class_guard(condition,instruction_map)
-                true_classes = candidates & mask if on_true==tested else candidates
-                false_classes = candidates & ~mask if on_false==tested else candidates
-                pending.extend(((on_true,lane,true_classes),(on_false,lane,false_classes)))
+                true_classes = restrict(same,flipped,mask) if on_true==tested else (same,flipped)
+                false_classes = restrict(same,flipped,~mask) if on_false==tested else (same,flipped)
+                pending.extend(((on_true,lane,*true_classes),(on_false,lane,*false_classes)))
             elif opcode=='insertelement':
                 vector,value,index = producer.operands
                 if index.value_kind.name=='constant_int':
                     at = index.get_constant_value()
                     if at<len(self.vector_elements(vector.type)):
-                        pending.append((value,0,candidates) if lane==at else (vector,lane,candidates))
+                        pending.append((value,0,same,flipped) if lane==at else (vector,lane,same,flipped))
                 else:
-                    pending.extend(((vector,lane,candidates),(value,0,candidates)))
+                    pending.extend(((vector,lane,same,flipped),(value,0,same,flipped)))
             elif opcode=='shufflevector':
                 if producer not in shuffle_masks:
                     shuffle_masks[producer] = tuple(None if index.poison else self.c.known(index.value)
@@ -5655,14 +5719,34 @@ class Lowering:
                 if index is not None:
                     left,right = producer.operands
                     source_index,source_lane = divmod(index,len(self.vector_elements(left.type)))
-                    pending.append(((left,right)[source_index],source_lane,candidates))
+                    pending.append(((left,right)[source_index],source_lane,same,flipped))
             elif opcode=='extractelement':
                 vector,index = producer.operands
                 count = len(self.vector_elements(vector.type))
                 inputs = (index.get_constant_value(),) if index.value_kind.name=='constant_int' else range(count)
-                pending.extend((vector,input_lane,candidates) for input_lane in inputs if input_lane<count)
+                pending.extend((vector,input_lane,same,flipped) for input_lane in inputs if input_lane<count)
+            elif opcode=='fneg':
+                pending.append((next(producer.operands),lane,flipped,same))
             else:
-                excluded &= ~candidates | self.float_source_class_mask(source,lane,function,producer)
+                known = self.float_source_class_mask(source,lane,function,producer)
+                same,flipped = restrict(same,flipped,~known)
+                if opcode in ('call','invoke'):
+                    *args,callee = call_operands(producer)
+                    if (callee.value_kind.name=='function' and callee.name.startswith(('llvm.fabs.','llvm.copysign.')) and
+                            intrinsic_kind(callee.name)=='float_bits'):
+                        donor_sign = 0 if len(args)==1 else None
+                        if len(args)==2 and args[1].is_constant:
+                            donor = self.operand(args[1],{})
+                            donor = donor[lane] if isinstance(donor,tuple) else donor
+                            if donor.poison==1: continue
+                            if donor.value.bits[-1] in (0,1): donor_sign = donor.value.bits[-1]
+                        if donor_sign is not None:
+                            same,flipped = restrict(same,flipped,negative if donor_sign else positive)
+                        # Magnitude is unchanged. Its source can have either sign.
+                        possible = same | flipped
+                        pending.append((args[0],lane,possible,possible))
+                        continue
+                excluded &= ~(same | flipped)
         return excluded
 
     def float_source_class_mask(self, operand, lane, function, producer):

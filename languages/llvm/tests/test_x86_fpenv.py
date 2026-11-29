@@ -67,6 +67,56 @@ def test_x86_llvm_environment_has_the_complete_i256_layout(as_bitcode,tmp_path):
             assert machine.invoke(*requested,1)==register_chunks(LOADED)
 
 
+def test_constrained_half_operations_use_and_restore_x86_environment():
+    source = GNU_X86 + RAW + '''
+    declare i32 @fegetround()
+    declare i32 @fetestexcept(i32)
+    declare i1 @llvm.experimental.constrained.fcmps.f16(half, half, metadata, metadata)
+    declare half @llvm.experimental.constrained.uitofp.f16.i16(i16, metadata, metadata)
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    define {i16, i16, i16, i1, i32, i32} @compute(i16 %integer, i16 %round_bits,
+        i16 %cast_bits, i16 %compare_bits, i1 %upward) strictfp {
+      %saved = call i256 @llvm.get.fpenv.i256() strictfp
+      ; Change MXCSR.RC to upward while leaving the x87 mode unchanged.
+      %direction = zext i1 %upward to i256
+      %round_control = shl i256 %direction, 238
+      %working = or i256 %saved, %round_control
+      call void @llvm.set.fpenv.i256(i256 %working) strictfp
+      %converted = call half @llvm.experimental.constrained.uitofp.f16.i16(i16 %integer,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %round_input = bitcast i16 %round_bits to half
+      %rounded = call half @llvm.experimental.constrained.rint.f16(half %round_input,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %cast_input = bitcast i16 %cast_bits to half
+      %truncated = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %cast_input,
+          metadata !"fpexcept.strict") strictfp
+      %compare_input = bitcast i16 %compare_bits to half
+      %less = call i1 @llvm.experimental.constrained.fcmps.f16(half %compare_input, half %converted,
+          metadata !"olt", metadata !"fpexcept.strict") strictfp
+      %changed = call i256 @llvm.get.fpenv.i256() strictfp
+      %high = lshr i256 %changed, 224
+      %mxcsr = trunc i256 %high to i32
+      %x87_mode = call i32 @fegetround() strictfp
+      call void @llvm.set.fpenv.i256(i256 %saved) strictfp
+      %flags = call i32 @fetestexcept(i32 61) strictfp
+      %restored = or i32 %x87_mode, %flags
+      %converted_bits = bitcast half %converted to i16
+      %rounded_bits = bitcast half %rounded to i16
+      %r0 = insertvalue {i16, i16, i16, i1, i32, i32} poison, i16 %converted_bits, 0
+      %r1 = insertvalue {i16, i16, i16, i1, i32, i32} %r0, i16 %rounded_bits, 1
+      %r2 = insertvalue {i16, i16, i16, i1, i32, i32} %r1, i16 %truncated, 2
+      %r3 = insertvalue {i16, i16, i16, i1, i32, i32} %r2, i1 %less, 3
+      %r4 = insertvalue {i16, i16, i16, i1, i32, i32} %r3, i32 %mxcsr, 4
+      %result = insertvalue {i16, i16, i16, i1, i32, i32} %r4, i32 %restored, 5
+      ret {i16, i16, i16, i1, i32, i32} %result
+    }'''
+    program = compile_ir(bitcode(source),optimize=True)
+    assert evaluate(program,(2049,0x3800,0x3c00,0x0000,0)) == ((0x6800,0,1,1,0x1fa0,0),set())
+    assert evaluate(program,(2049,0x3800,0x3c00,0x7e00,1)) == ((0x6801,0x3c00,1,0,0x5fa1,0),set())
+    assert evaluate(program,(0,0x4000,0xbe00,0x8000,0)) == ((0,0x4000,0xffff,0,0x1fa0,0),set())
+
+
 @pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
 def test_x86_glibc_environment_restore_preserves_selected_x87_context(pointer_model):
     source = GNU_X86 + RAW + '''

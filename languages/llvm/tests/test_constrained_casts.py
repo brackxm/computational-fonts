@@ -765,6 +765,77 @@ def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_inp
         assert machine.invoke(0x3e00, 0x7e00, 0) == 0
 
 
+@pytest.mark.parametrize('operation,conversion,expected', [
+    ('fneg half %filtered', 'fptosi', 1),
+    ('call half @llvm.fabs.f16(half %filtered)', 'fptoui', 1),
+    ('call half @llvm.copysign.f16(half %filtered, half %donor)', 'fptosi', 65535),
+])
+def test_constrained_half_to_integer_prunes_subnormals_through_sign_operations(operation, conversion, expected):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32)
+    declare half @llvm.fabs.f16(half)
+    declare half @llvm.copysign.f16(half, half)
+    declare i16 @llvm.experimental.constrained.{conversion}.i16.f16(half, metadata)
+    declare i32 @fetestexcept(i32)
+    define {{i16, i32}} @compute(i16 %bits, i16 %sign_bits) strictfp "denormal-fp-math"="dynamic" {{
+        %value = bitcast i16 %bits to half
+        %donor = bitcast i16 %sign_bits to half
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 144)
+        %filtered = select i1 %subnormal, half 0.0, half %value
+        %input = {operation}
+        %integer = call i16 @llvm.experimental.constrained.{conversion}.i16.f16(
+            half %input, metadata !"fpexcept.strict") strictfp
+        %safe = freeze i16 %integer
+        %flags = call i32 @fetestexcept(i32 33)
+        %first = insertvalue {{i16, i32}} poison, i16 %safe, 0
+        %result = insertvalue {{i16, i32}} %first, i32 %flags, 1
+        ret {{i16, i32}} %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    for bits in (1, 0x8001, 0, 0x8000):
+        assert evaluate(program, (bits, 0x8000)) == ((0, 0), set())
+    assert evaluate(program, (0xbe00, 0x8000)) == ((expected, 32), set())
+    for bits in (0x7c00, 0xfc00, 0x7c01, 0xfe00):
+        assert evaluate(program, (bits, 0x8000)) == ((0, 1), set())
+    with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+        compile_ir(source.replace('i32 144)', 'i32 128)'))
+
+
+@pytest.mark.parametrize('operation,guard,contract,expected,unproven', [
+    ('fneg half %filtered', 16, 'nsub', 65535, 'psub'),
+    ('call half @llvm.fabs.f16(half %filtered)', 0, 'psub', 1, 'nsub'),
+    ('call half @llvm.copysign.f16(half %filtered, half -0.0)', 0, 'nsub', 65535, 'psub'),
+])
+def test_constrained_half_to_integer_respects_sign_specific_class_masks(
+    operation, guard, contract, expected, unproven,
+):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32)
+    declare half @llvm.fabs.f16(half)
+    declare half @llvm.copysign.f16(half, half)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    declare i32 @fetestexcept(i32)
+    define {{i16, i32}} @compute(i16 %bits) strictfp "denormal-fp-math"="dynamic" {{
+        %value = bitcast i16 %bits to half
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 {guard})
+        %filtered = select i1 %subnormal, half 0.0, half %value
+        %input = {operation}
+        %integer = call i16 @llvm.experimental.constrained.fptosi.i16.f16(
+            half nofpclass({contract}) %input, metadata !"fpexcept.strict") strictfp
+        %safe = freeze i16 %integer
+        %flags = call i32 @fetestexcept(i32 33)
+        %first = insertvalue {{i16, i32}} poison, i16 %safe, 0
+        %result = insertvalue {{i16, i32}} %first, i32 %flags, 1
+        ret {{i16, i32}} %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, (0x3e00,)) == ((expected, 32), set())
+    for bits in (0, 0x8000, 1, 0x8001):
+        assert evaluate(program, (bits,)) == ((0, 0), set())
+    with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+        compile_ir(source.replace(f'nofpclass({contract})', f'nofpclass({unproven})'))
+
+
 @pytest.mark.parametrize('operation,exception,vector', [
     ('fptosi', 'strict', False), ('fptoui', 'maytrap', True),
 ])

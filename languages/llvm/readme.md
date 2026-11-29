@@ -1163,6 +1163,8 @@ Comparisons, integer conversions, and integral rounders retain these class
 guarantees through `phi`, `select`, and vector lane operations when every
 possible source lane provides the guarantee. Constant lane indices and shuffle
 masks restrict the proof to the lanes that supply the operand.
+The proof also follows `fneg`, `llvm.fabs`, and `llvm.copysign`. It tracks
+class exclusions through sign changes and uses a known sign donor when available.
 For vector comparisons, each result lane uses the class guarantees of its
 own operands.
 The compiler can also prove this for guarded calls. For example, a branch
@@ -1171,9 +1173,10 @@ operand to be subnormal.
 A binary16 comparison with an unused result accepts dynamic input denormals
 because flushing preserves the NaN classes used to update exception flags.
 A scalar comparison used as a `select` condition controls every field of an
-aggregate result. Constant integer masks, unflagged constant shifts, and
-unflagged truncations can discard comparison bits after packing, while
-preserving their poison and exception effects.
+aggregate result. Constant integer masks, unflagged constant shifts,
+constant-distance funnel shifts, and unflagged truncations can discard
+comparison bits after packing while preserving their poison and exception
+effects.
 Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
@@ -1291,7 +1294,8 @@ modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. The proof follows
 integral literals and integer-to-float casts through `phi`, `select`, and
 vector lane operations. It checks only lanes reachable by the index or shuffle
-mask. Integer extensions, constants, and masks can bound the cast input.
+mask. Integer extensions, constants, masks, argument range attributes, and
+load range metadata can bound the cast input.
 The proof accounts for the cast rounding either end of that range outward
 before checking whether the integer result can represent it.
 Floating-result rounding can also bypass rounding state and exception updates
