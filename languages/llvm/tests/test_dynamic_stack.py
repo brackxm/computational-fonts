@@ -182,7 +182,9 @@ define i8 @f(){
  %v=load i8,ptr %a
  ret i8 %v}'''
     with font(tmp_path,source) as machine:
-        with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke()
+        # LLVM 22 upgrades the sized calls to one-argument lifetime markers.
+        diagnostic = 'poison_result' if llvm.llvm_version_info >= (22,) else 'invalid_memory'
+        with pytest.raises(WasmTrap,match=diagnostic): machine.invoke()
 
 
 @pytest.mark.parametrize('target',['null','poison','foreign','popped'])

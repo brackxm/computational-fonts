@@ -116,7 +116,7 @@ define i8 @compute() {
     ret i8 0
 }
 '''
-    with pytest.raises(LLVMError, match='require a local alloca'):
+    with pytest.raises(LLVMError, match='local alloca|alloca or poison'):
         compile_ir(source)
 
 
