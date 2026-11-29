@@ -164,6 +164,55 @@ def test_strict_half_mode_independent_denormals_compose(tmp_path):
 
 
 @pytest.mark.parametrize("as_bitcode", [False, True])
+def test_half_dynamic_denormal_proofs_compose_after_branch_merge(as_bitcode, tmp_path):
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32)
+    declare void @llvm.set.rounding(i32)
+    declare i32 @fetestexcept(i32)
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    declare i16 @llvm.experimental.constrained.lrint.i16.f16(half, metadata, metadata)
+    define {i1, i16, i16, i32} @compute(i16 %bits, i16 %round_bits, i1 %choose)
+        strictfp "denormal-fp-math"="dynamic,dynamic" {
+    entry:
+      %value = bitcast i16 %bits to half
+      br i1 %choose, label %left, label %right
+    left:
+      %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 144)
+      br i1 %subnormal, label %skip, label %join
+    right:
+      %subnormal_or_infinite = call i1 @llvm.is.fpclass.f16(half %value, i32 660)
+      br i1 %subnormal_or_infinite, label %skip, label %join
+    join:
+      %less = call i1 @llvm.experimental.constrained.fcmp.f16(half %value, half 0xH0000,
+          metadata !"olt", metadata !"fpexcept.strict") strictfp
+      %integer = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %value,
+          metadata !"fpexcept.strict") strictfp
+      call void @llvm.set.rounding(i32 0)
+      %round_input = bitcast i16 %round_bits to half
+      %rounded = call i16 @llvm.experimental.constrained.lrint.i16.f16(half %round_input,
+          metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+      %flags = call i32 @fetestexcept(i32 33) strictfp
+      %r0 = insertvalue {i1, i16, i16, i32} poison, i1 %less, 0
+      %r1 = insertvalue {i1, i16, i16, i32} %r0, i16 %integer, 1
+      %r2 = insertvalue {i1, i16, i16, i32} %r1, i16 %rounded, 2
+      %result = insertvalue {i1, i16, i16, i32} %r2, i32 %flags, 3
+      ret {i1, i16, i16, i32} %result
+    skip:
+      ret {i1, i16, i16, i32} {i1 false, i16 0, i16 0, i32 -1}
+    }
+    '''
+    with font(tmp_path, bitcode(source) if as_bitcode else source, optimize=as_bitcode) as machine:
+        for choose in (0, 1):
+            assert machine.invoke(0xBE00, 0x0001, choose) == (1, 0xFFFF, 0, 32)
+            assert machine.invoke(0x3C00, 0x8001, choose) == (0, 1, 0, 0)
+            assert machine.invoke(0x8000, 0xBE00, choose) == (0, 0, 0xFFFF, 0)
+            assert machine.invoke(0x8001, 0x4000, choose) == (0, 0, 0, 0xFFFFFFFF)
+            assert machine.invoke(0x0001, 0x4000, choose) == (0, 0, 0, 0xFFFFFFFF)
+
+
+@pytest.mark.parametrize("as_bitcode", [False, True])
 def test_constrained_half_class_facts_survive_control_flow_and_vector_lanes(as_bitcode, tmp_path):
     source = '''
     target triple = "x86_64-unknown-linux-gnu"
