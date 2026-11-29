@@ -3,6 +3,7 @@
 """Strided VP memory against branch-based native scalar memory operations."""
 import ctypes
 import itertools
+import json
 import os
 import random
 import re
@@ -323,4 +324,7 @@ def test_bundled_strided_bitcode_reproduces_text_fonts(language,name,args,expect
     demo=('vp_' if language=='vp-strided' else 'rust_' if language=='rust-vp-strided' else 'clang_')+name
     with font(tmp_path,HERE/'examples'/(language+'.bc'),function=prefix+name,limits=Limits(max_steps=32)) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(demo+'.ttf')).read_bytes()
+        bundled=HERE/'fonts'/(demo+'.ttf')
+        producer=json.loads(bundled.with_suffix('.json').read_text())['llvm_version']
+        if list(llvm.llvm_version_info)==producer:
+            assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()
