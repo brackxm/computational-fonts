@@ -3034,10 +3034,10 @@ class Lowering:
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
-                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0)
+                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0,0)
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
-                                self.float_rounding[inst] = policy,'ieee',(0,0,0)
+                                self.float_rounding[inst] = policy,'ieee',(0,0,0,0)
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
@@ -3867,7 +3867,7 @@ class Lowering:
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
         integral = exact or (observable_exceptions and integer_result and
                              self.is_exact_integral_rounding(operands[0],None,instruction_map))
-        denormal_classes = 0,0,0
+        denormal_classes = 0,0,0,0
         if integral:
             # Integral operands ignore denormal and rounding modes, even when out of range.
             self.floating_type(operands[0].type,operation,allow_half=True)
@@ -3884,15 +3884,16 @@ class Lowering:
                 # Negative subnormals keep a negative result even when rounded
                 # to zero, except for integer results. A positive result of
                 # one overflows signed i1 and the invalid-result choice is zero.
-                negative = reports_inexact or not integer_result or policy=='floor'
-                positive = reports_inexact or (result_width!=1 and policy=='ceil')
+                negative = not integer_result or policy=='floor'
+                positive = result_width!=1 and policy=='ceil'
                 value_classes = (nsub if negative else 0) | (psub if positive else 0)
                 outward_classes = (nsub | (psub if result_width!=1 else 0)) if policy=='dynamic' else 0
                 # Flushing can discard an origin even when the numeric result and flags match.
                 origin_classes = FLOAT_CLASS_MASKS['sub'] if self.virtual_pointers else 0
-                denormal_classes = (value_classes & ~excluded,
-                                    outward_classes & ~(excluded|value_classes),
-                                    origin_classes & ~(excluded|value_classes))
+                status_classes = FLOAT_CLASS_MASKS['sub'] if reports_inexact else 0
+                checked = excluded|value_classes
+                denormal_classes = (value_classes & ~excluded,outward_classes & ~checked,
+                                    origin_classes & ~checked,status_classes & ~checked)
                 input_mode = 'ieee'
         else:
             # Nearest and toward-zero integer rounding map every subnormal to zero.
@@ -3901,8 +3902,8 @@ class Lowering:
         self.float_rounding[inst] = policy,input_mode,denormal_classes
 
     def integral_rounding_controls(self, inst, data, active):
-        policy,input_mode,(value_classes,outward_classes,origin_classes) = self.float_rounding[inst]
-        if value_classes or outward_classes or origin_classes:
+        policy,input_mode,(value_classes,outward_classes,origin_classes,status_classes) = self.float_rounding[inst]
+        if value_classes or outward_classes or origin_classes or status_classes:
             # The circuit can establish exponent and sign facts about the
             # concrete lanes even when their LLVM operands have no class facts.
             c = self.c
@@ -3916,18 +3917,32 @@ class Lowering:
             rounding = self.current_float_rounding(policy)
             downward = self.rounding_is(rounding,'downward') if outward_classes & FLOAT_CLASS_MASKS['nsub'] else 0
             upward = self.rounding_is(rounding,'upward') if outward_classes & FLOAT_CLASS_MASKS['psub'] else 0
+            # Only upward rounding of a positive subnormal can overflow a
+            # signed i1 result and raise invalid instead of inexact.
+            i1_upward = 0
+            if str(inst.type)=='i1' and status_classes & FLOAT_CLASS_MASKS['psub']:
+                i1_upward = 1 if policy=='ceil' else self.rounding_is(rounding,'upward')
+            inexact_set = self.fp_status.bits[FP_INEXACT]
+            invalid_set = self.fp_status.bits[FP_INVALID]
             for lane in data if isinstance(data,tuple) else (data,):
                 sign = lane.value.bits[-1]
                 sensitive = affected_sign(value_classes,sign)
                 if lane.origins and origin_classes:
                     authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
                     sensitive = c.OR(sensitive,c.AND(authority,affected_sign(origin_classes,sign)))
-                if sensitive==downward==upward==0: continue
+                status_sign = affected_sign(status_classes,sign)
+                if sensitive==downward==upward==status_sign==0: continue
                 subnormal = self.floating_is_subnormal(lane.value)
                 live_subnormal = (active,1),(lane.poison,0),(subnormal,1)
                 # Separate sign and direction requirements let the proof
                 # follow cases where the runtime mode depends on the sign.
-                differences = (((sensitive,1),),((sign,1),(downward,1)),((sign,0),(upward,1)))
+                differences = [((sensitive,1),),((sign,1),(downward,1)),((sign,0),(upward,1))]
+                if status_sign:
+                    # A masked exception has no further effect if its sticky
+                    # flag is already set on this path.
+                    overflow = c.AND(c.NOT(sign),i1_upward)
+                    differences.append(((status_sign,1),(overflow,0),(inexact_set,0)))
+                    differences.append(((overflow,1),(invalid_set,0)))
                 if any(not c.conflicting_requirements(*live_subnormal,*case) for case in differences):
                     raise LLVMError('dynamic input denormal mode is unsupported for constrained rounding '
                                     'unless results, exception flags and origins are provably mode-independent')

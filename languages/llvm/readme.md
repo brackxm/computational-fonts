@@ -1129,7 +1129,9 @@ With dynamic input denormals, constrained rounding checks whether flushing
 can change the result, exception flags, or pointer origin. The check uses
 class contracts, known sign and exponent bits, control flow, and the current
 rounding state. For example, `round.dynamic` can round a subnormal to an
-integer when the runtime mode rounds toward zero and exceptions are ignored.
+integer when rounding toward zero and the inexact flag is already set or
+exceptions are ignored. With masked traps, raising an already-set flag leaves
+the status unchanged.
 In the virtual pointer model, static denormal flushing drops the flushed
 operand's allocation origin even if the rounded integer bits stay the same.
 In IEEE denormal mode, rounding

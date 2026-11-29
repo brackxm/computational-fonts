@@ -582,6 +582,87 @@ def test_constrained_half_lrint_branches_around_dynamic_subnormal_inputs(tmp_pat
                                   'br i1 %subnormal, label %convert, label %done'))
 
 
+@pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
+def test_constrained_half_lrint_dynamic_denormals_with_sticky_inexact(exceptions, tmp_path):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @feraiseexcept(i32)
+    declare i32 @feclearexcept(i32)
+    declare i32 @fetestexcept(i32)
+    declare i1 @llvm.is.fpclass.f16(half, i32)
+    declare i16 @llvm.experimental.constrained.lrint.i16.f16(half, metadata, metadata)
+    define {{i16, i32}} @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %value = bitcast i16 %bits to half
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 144)
+        %preset = select i1 %subnormal, i32 32, i32 0
+        call i32 @feraiseexcept(i32 %preset)
+        %rounded = call i16 @llvm.experimental.constrained.lrint.i16.f16(
+            half %value, metadata !"round.dynamic", metadata !"fpexcept.{exceptions}") strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %result = insertvalue {{i16, i32}} poison, i16 %rounded, 0
+        %out = insertvalue {{i16, i32}} %result, i32 %flags, 1
+        ret {{i16, i32}} %out
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x0001) == (0, 32)
+        assert machine.invoke(0x8001) == (0, 32)
+        assert machine.invoke(0x3c00) == (1, 0)
+        assert machine.invoke(0x3e00) == (2, 32)
+        assert machine.invoke(0x7c00) == (0, 1)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('%rounded = call', 'call i32 @feclearexcept(i32 32)\n        %rounded = call'))
+
+
+@pytest.mark.parametrize('rounding', ['round.upward', 'round.dynamic'])
+def test_constrained_half_upward_i1_respects_sticky_invalid_separately_from_inexact(rounding, tmp_path):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare i32 @feraiseexcept(i32)
+    declare i32 @fetestexcept(i32)
+    declare i1 @llvm.experimental.constrained.lrint.i1.f16(half, metadata, metadata)
+    define {{i1, i32}} @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        call void @llvm.set.rounding(i32 2)
+        call i32 @feraiseexcept(i32 1)
+        %positive = and i16 %bits, 32767
+        %value = bitcast i16 %positive to half
+        %rounded = call i1 @llvm.experimental.constrained.lrint.i1.f16(
+            half %value, metadata !"{rounding}", metadata !"fpexcept.strict") strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %result = insertvalue {{i1, i32}} poison, i1 %rounded, 0
+        %out = insertvalue {{i1, i32}} %result, i32 %flags, 1
+        ret {{i1, i32}} %out
+    }}'''
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0x0001) == (0, 1)
+        assert machine.invoke(0x8001) == (0, 1)
+        assert machine.invoke(0x3800) == (0, 1)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('@feraiseexcept(i32 1)', '@feraiseexcept(i32 32)'))
+
+
+def test_constrained_half_rint_preserves_sticky_inexact_and_independent_invalid(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @feraiseexcept(i32)
+    declare i32 @fetestexcept(i32)
+    declare <2 x half> @llvm.experimental.constrained.rint.v2f16(<2 x half>, metadata, metadata)
+    define {<2 x i16>, i32} @compute(<2 x i16> %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+        call i32 @feraiseexcept(i32 32)
+        %positive = and <2 x i16> %bits, <i16 32767, i16 32767>
+        %value = bitcast <2 x i16> %positive to <2 x half>
+        %rounded = call <2 x half> @llvm.experimental.constrained.rint.v2f16(
+            <2 x half> %value, metadata !"round.tonearest", metadata !"fpexcept.strict") strictfp
+        %encoded = bitcast <2 x half> %rounded to <2 x i16>
+        %flags = call i32 @fetestexcept(i32 -1)
+        %result = insertvalue {<2 x i16>, i32} poison, <2 x i16> %encoded, 0
+        %out = insertvalue {<2 x i16>, i32} %result, i32 %flags, 1
+        ret {<2 x i16>, i32} %out
+    }'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x0001, 0x3e00) == (0, 0x4000, 32)
+        assert machine.invoke(0x8001, 0x7c01) == (0, 0x7e00, 33)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('<i16 32767, i16 32767>', '<i16 -1, i16 32767>'))
+
+
 @pytest.mark.parametrize('operation', ['lrint', 'lround'])
 @pytest.mark.parametrize('mode', ['ieee', 'preserve-sign', 'positive-zero', 'dynamic'])
 def test_constrained_half_integer_rounding_drops_origin_on_input_flush(operation, mode, tmp_path):
