@@ -999,9 +999,10 @@ cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in every defined lane.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
-change the result. For example, the compiler uses `nofpclass` on function
-parameters and producing calls, and knows that integer-to-float casts and
-integral rounders produce values outside the subnormal range.
+change the result. For example, `ogt` against zero is mode-independent with
+`nofpclass(psub)` on the left operand. The compiler uses class contracts on
+function parameters and producing calls, and knows that integer-to-float casts
+and integral rounders produce values outside the subnormal range.
 Comparisons, integer conversions, and integral rounders retain these class
 guarantees through `phi`, `select`, and vector lane operations when every
 possible source provides the guarantee.

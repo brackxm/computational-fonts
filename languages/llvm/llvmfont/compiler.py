@@ -3417,25 +3417,32 @@ class Lowering:
         elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError('constrained comparisons and extensions require a valid exception behavior')
         if compare:
-            predicate = re.fullmatch(r'!"([a-z]+)"',str(operands[2]))
-            if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
+            match = re.fullmatch(r'!"([a-z]+)"',str(operands[2]))
+            if not match or match[1] not in VP_FCMP_PREDICATES:
                 raise LLVMError('constrained fcmp/fcmps requires a constant floating comparison metadata string')
-            self.constrained_fcmp_predicates[inst] = predicate[1]
+            predicate = match[1]
+            self.constrained_fcmp_predicates[inst] = predicate
             # NaN predicates ignore denormal modes. For binary16, lowering can
             # also prove that flushing the actual operands preserves the result.
             mode = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=source_suffix.endswith('f16') or predicate[1] in ('ord','uno'))[1]
-            if mode=='dynamic' and predicate[1] not in ('ord','uno'):
-                excluded = [nofpclass_mask(syntax_text(parameter)) |
-                            self.float_value_class_mask(operand,function,instruction_map)
-                            for parameter,operand in zip(parameters[:2],operands[:2])]
-                subnormal = FLOAT_CLASS_MASKS['sub']
-                tiny = subnormal | FLOAT_CLASS_MASKS['zero']
-                # A forbidden operand class poisons that lane at the call boundary.
-                # Flushing cannot change the order against a normal value or infinity.
-                if (all(mask & subnormal == subnormal for mask in excluded) or
-                        any(mask & tiny == tiny for mask in excluded)):
+                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'))[1]
+            if mode=='dynamic' and predicate not in ('ord','uno'):
+                tiny = FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['zero']
+                left,right = (tiny & ~(nofpclass_mask(syntax_text(parameter)) |
+                                       self.float_value_class_mask(operand,function,instruction_map))
+                              for parameter,operand in zip(parameters[:2],operands[:2]))
+                negative = FLOAT_CLASS_MASKS['nsub']
+                positive = FLOAT_CLASS_MASKS['psub']
+                # Flushing can only replace an inequality between tiny operands
+                # with equality. Negative subnormals precede both zeros, and
+                # positive subnormals follow them. Two subnormals of the same
+                # sign can have either order.
+                can_be_less = (left & negative and right) or (left and right & positive)
+                can_be_greater = (right & negative and left) or (right and left & positive)
+                relation = predicate[1:]
+                if not (can_be_less and relation in ('lt','ge','eq','ne') or
+                        can_be_greater and relation in ('gt','le','eq','ne')):
                     mode = 'ieee'
             self.fcmp_modes[inst] = mode
         else:

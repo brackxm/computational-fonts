@@ -317,6 +317,54 @@ def test_dynamic_half_comparison_uses_defined_literal_lane_classes(tmp_path):
         compile_ir(source.replace('half -0.0', 'half 0xH8001'), float_entry=True, optimize=True)
 
 
+@pytest.mark.parametrize('op,predicate,forbidden,swap,expected', [
+    ('fcmp', 'ogt', 'psub', False, 0),
+    ('fcmps', 'uge', 'nsub', False, 1),
+    ('fcmps', 'ult', 'psub', True, 0),
+    ('fcmp', 'ole', 'nsub', True, 1),
+])
+def test_dynamic_half_comparison_uses_signed_subnormal_contracts(
+    op, predicate, forbidden, swap, expected, tmp_path,
+):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v2f16'
+    behavior = 'strict' if op == 'fcmp' else 'maytrap'
+    argument = f'<2 x half> nofpclass({forbidden}) %a'
+    zero = '<2 x half> <half 0.0, half -0.0>'
+    lhs, rhs = (zero, argument) if swap else (argument, zero)
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <2 x i1> {intrinsic}(<2 x half>, <2 x half>, metadata, metadata)
+    define i8 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="dynamic" {{
+      %a = bitcast <2 x i16> %bits to <2 x half>
+      %cmp = call <2 x i1> {intrinsic}({lhs}, {rhs}, metadata !"{predicate}",
+          metadata !"fpexcept.{behavior}") strictfp
+      %lane_cmp = extractelement <2 x i1> %cmp, i1 %lane
+      %result = zext i1 %lane_cmp to i8
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 1
+      %output = or i8 %result, %flag
+      ret i8 %output
+    }}
+    '''
+    with font(tmp_path, bitcode(source) if swap else source, optimize=True) as machine:
+        allowed = 0x8001 if forbidden == 'psub' else 0x0001
+        excluded = allowed ^ 0x8000
+        nan_result = int(predicate.startswith('u'))
+        assert machine.invoke(allowed, excluded, 0) == expected
+        assert machine.invoke(excluded, allowed, 1) == expected
+        assert machine.invoke(allowed, 0x7E01, 0) == expected | (int(op == 'fcmps') << 1)
+        assert machine.invoke(allowed, 0x7C01, 1) == nan_result | 2
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(allowed, excluded, 1)
+
+    # Allowing the opposite sign makes the relation against zero mode-dependent.
+    opposite = 'nsub' if forbidden == 'psub' else 'psub'
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(source.replace(f'nofpclass({forbidden})', f'nofpclass({opposite})'), optimize=True)
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
 def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.f16'
