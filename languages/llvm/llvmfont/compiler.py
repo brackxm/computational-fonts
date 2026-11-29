@@ -3389,7 +3389,23 @@ class Lowering:
             policy,input_mode = 'trunc','ieee'
         elif not integer_result or policy in ('floor','ceil','dynamic') or (observable_exceptions and has_rounding_mode):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
-                                                     allow_strictfp=True,allow_half=True)[1]
+                                                     allow_strictfp=True,allow_half=True,allow_dynamic_input=True)[1]
+            if input_mode=='dynamic':
+                excluded = self.float_value_class_mask(operands[0],function,instruction_map)
+                excluded |= nofpclass_mask(syntax_text(parameters[0]))
+                reports_inexact = observable_exceptions and parts[3] in ('rint','lrint','llrint')
+                # Positive subnormals can round up to one. Negative subnormals
+                # can round down to minus one, or keep a negative zero that
+                # would have been lost in a positive-zero denormal mode.
+                negative = reports_inexact or not integer_result or policy in ('floor','dynamic')
+                positive = reports_inexact or policy in ('ceil','dynamic')
+                affected = (FLOAT_CLASS_MASKS['nsub'] if negative else 0) | (FLOAT_CLASS_MASKS['psub'] if positive else 0)
+                if self.virtual_pointers:
+                    # Flushing also discards the input's virtual pointer origin.
+                    affected = FLOAT_CLASS_MASKS['sub']
+                if affected & ~excluded:
+                    raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
+                input_mode = 'ieee'
         else:
             # Nearest and toward-zero integer rounding map every subnormal to zero.
             self.floating_type(operands[0].type,operation,allow_half=True)

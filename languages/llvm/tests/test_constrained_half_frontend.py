@@ -57,6 +57,49 @@ def test_clang_constrained_half_comparison_conversion_and_rounding(level, tmp_pa
             assert machine.invoke(float_bits(left, 16), float_bits(right, 16), integer & 0xff) == result
 
 
+@pytest.mark.parametrize("level", [0, 1])
+def test_clang_constrained_half_rint_uses_rounding_state_and_reports_flags(level, tmp_path):
+    clang = shutil.which("clang")
+    if clang is None:
+        pytest.skip("Clang unavailable")
+
+    frontend = subprocess.run(
+        [
+            clang, "--target=x86_64-unknown-linux-gnu", "-mavx512fp16", f"-O{level}",
+            "-fno-math-errno", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-",
+        ],
+        input="""#include <fenv.h>
+        #pragma STDC FENV_ACCESS ON
+        unsigned compute(unsigned short bits, int mode) {
+            feclearexcept(FE_ALL_EXCEPT);
+            fesetround(mode);
+            _Float16 rounded = __builtin_rintf16(__builtin_bit_cast(_Float16, bits));
+            unsigned flags = fetestexcept(FE_ALL_EXCEPT);
+            return (flags << 16) | __builtin_bit_cast(unsigned short, rounded);
+        }""",
+        capture_output=True,
+        text=True,
+    )
+    if frontend.returncode:
+        pytest.skip(f"Clang with binary16 rint and fenv unavailable: {frontend.stderr.strip()}")
+
+    source = frontend.stdout
+    assert 'metadata !"round.dynamic", metadata !"fpexcept.strict"' in source
+    with font(tmp_path, bitcode(source) if level else source, optimize=True) as machine:
+        assert machine.manifest["floating_bit_intrinsics"] == ["llvm.experimental.constrained.rint.f16"]
+        for raw, mode, rounded, flags in (
+            (0x3800, 0x000, 0x0000, 32),  # +0.5 ties to even zero.
+            (0x3800, 0x800, 0x3c00, 32),  # Upward rounds +0.5 to +1.
+            (0xb800, 0xc00, 0x8000, 32),  # Toward zero preserves the sign.
+            (0x8001, 0x400, 0xbc00, 32),  # Downward rounds a tiny negative to -1.
+            (0x8000, 0x800, 0x8000, 0),
+            (0x4000, 0x400, 0x4000, 0),
+            (0x7c01, 0x000, 0x7e00, 1),
+            (0x7e00, 0x000, 0x7e00, 0),
+        ):
+            assert machine.invoke(raw, mode) == (flags << 16) | rounded
+
+
 def test_constrained_half_closed_fp_proofs_compose(tmp_path):
     source = '''
     declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)

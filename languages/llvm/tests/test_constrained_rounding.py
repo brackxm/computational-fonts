@@ -134,6 +134,67 @@ def test_constrained_rounding_uses_static_input_denormal_mode(operation, width, 
         assert machine.invoke(sign) == sign
 
 
+def test_constrained_half_floor_ignores_dynamic_denormals_with_no_negative_subnormals(tmp_path):
+    source = '''declare <2 x half> @llvm.experimental.constrained.floor.v2f16(<2 x half>, metadata)
+    define i16 @compute(<2 x i16> %bits, i1 %index) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %value = bitcast <2 x i16> %bits to <2 x half>
+        %rounded = call <2 x half> @llvm.experimental.constrained.floor.v2f16(
+            <2 x half> nofpclass(nsub) %value, metadata !"fpexcept.strict") strictfp
+        %lane = extractelement <2 x half> %rounded, i1 %index
+        %result = bitcast half %lane to i16
+        ret i16 %result
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x0001, 0x8001, 0) == 0
+        assert machine.invoke(0xbf00, 0x8001, 0) == 0xc000
+        assert machine.invoke(0x0001, 0x8000, 1) == 0x8000
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x0001, 0x8001, 1)
+
+    # Denormal flushing can also affect virtual pointer provenance.
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source, pointer_model='virtual')
+    compile_ir(source.replace('nofpclass(nsub)', 'nofpclass(sub)'), pointer_model='virtual')
+
+
+@pytest.mark.parametrize('operation', ['rint', 'lrint'])
+def test_constrained_half_inexact_rounding_requires_both_subnormal_signs_excluded(operation, tmp_path):
+    source = rounding_ir(operation, 16, integer_width=7 if operation=='lrint' else None,
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"',
+                         rounding='round.upward', exceptions='fpexcept.strict')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('half %value,', 'half nofpclass(psub) %value,'))
+
+    source = source.replace('half %value,', 'half nofpclass(sub) %value,')
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0x3e00) == (2 if operation=='lrint' else 0x4000)
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x8001)
+
+
+def test_constrained_half_lrint_ignores_denormals_after_integer_conversion(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.sitofp.f16.i32(i32, metadata, metadata)
+    declare i12 @llvm.experimental.constrained.lrint.i12.f16(half, metadata, metadata)
+    define i32 @compute(i32 %value) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %half = call half @llvm.experimental.constrained.sitofp.f16.i32(
+            i32 %value, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %integer = call i12 @llvm.experimental.constrained.lrint.i12.f16(
+            half %half, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %high = shl i32 %flags, 16
+        %low = zext i12 %integer to i32
+        %result = or i32 %high, %low
+        ret i32 %result
+    }'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(2047) == 2047
+        assert machine.invoke((-2049) & 0xffffffff) == 2048  # Cast rounds to -2048.
+        assert machine.invoke(2048) == 0x10000
+        assert machine.invoke(100000) == 0x10000  # Cast overflows to infinity.
+
+
 @pytest.mark.parametrize('mode,tie', [('tonearest', 126), ('tonearestaway', 126), ('towardzero', 127)])
 @pytest.mark.parametrize('width', [16, 32])
 def test_constrained_integer_rounding_ignores_irrelevant_denormal_mode(mode, tie, width, tmp_path):
