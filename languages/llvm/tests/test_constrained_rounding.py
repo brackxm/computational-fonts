@@ -951,6 +951,70 @@ def test_constrained_half_rounding_proves_poisoned_denormal_results(
         compile_ir(source.replace(f'nofpclass({classes})', f'nofpclass({insufficient})'))
 
 
+@pytest.mark.parametrize('operation,rounding', [
+    ('nearbyint', 'round.tonearest'),
+    ('nearbyint', 'round.towardzero'),
+    ('nearbyint', 'round.dynamic'),
+    ('trunc', 'round.tonearest'),
+])
+def test_constrained_half_nsz_rounding_ignores_dynamic_denormals(operation, rounding, tmp_path):
+    source = rounding_ir(operation, 16, lanes=2, rounding=rounding, exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('call <2 x half>', 'call nsz <2 x half>')
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x8001, 0x0001) == (0x8000, 0x0000)
+        assert machine.invoke(0xc000, 0x3c00) == (0xc000, 0x3c00)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('call nsz', 'call'))
+
+
+def test_constrained_half_nsz_rounding_checks_live_direction():
+    source = 'declare void @llvm.set.rounding(i32)\n' + rounding_ir(
+        'nearbyint', 16, rounding='round.dynamic', exceptions='fpexcept.strict',
+        attributes='strictfp "denormal-fp-math"="ieee,dynamic"',
+    ).replace('call half', 'call nsz half').replace('%value = bitcast', '''%negative = icmp slt i16 %bits, 0
+        %mode = select i1 %negative, i32 2, i32 3
+        call void @llvm.set.rounding(i32 %mode)
+        %value = bitcast''')
+    program = compile_ir(source)
+    for bits, expected in ((0x0001, 0), (0x8001, 0x8000), (0x3e00, 0x3c00), (0xbe00, 0xbc00)):
+        assert evaluate(program, (bits,)) == ((expected,), set())
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('i32 2, i32 3', 'i32 3, i32 2'))
+
+
+@pytest.mark.parametrize('operation,rounding,result_contract', [
+    ('ceil', 'round.tonearest', ''),
+    ('floor', 'round.tonearest', ''),
+    ('nearbyint', 'round.downward', ''),
+    ('nearbyint', 'round.upward', ''),
+    ('rint', 'round.towardzero', ''),
+    ('nearbyint', 'round.towardzero', 'noundef nofpclass(nzero) '),
+])
+def test_constrained_half_nsz_rounding_checks_observable_denormals(operation, rounding, result_contract):
+    source = rounding_ir(operation, 16, rounding=rounding, exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('call half', f'call nsz {result_contract}half')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source)
+
+
+def test_constrained_half_nsz_rounding_checks_virtual_origins():
+    source = rounding_ir('nearbyint', 16, rounding='round.towardzero', exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('call half', 'call nsz half')
+    program = compile_ir(source, pointer_model='virtual')
+    assert evaluate(program, (0x8001,)) == ((0x8000,), set())
+    source = source.replace('%value = bitcast i16 %bits to half', """
+        %p = alloca i32
+        %address = ptrtoint ptr %p to i16
+        %origin_bits = and i16 %address, 0
+        %subnormal = or i16 %origin_bits, %bits
+        %value = bitcast i16 %subnormal to half""")
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source, pointer_model='virtual')
+
+
 def test_constrained_half_rounding_keeps_poisoned_lanes_independent(tmp_path):
     source = rounding_ir('nearbyint', 16, lanes=2, exceptions='fpexcept.strict',
                          attributes='strictfp "denormal-fp-math"="ieee,dynamic"')

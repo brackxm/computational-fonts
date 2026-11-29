@@ -4808,23 +4808,30 @@ class Lowering:
                 excluded |= nofpclass_mask(syntax_text(parameters[0]))
                 reports_inexact = observable_exceptions and parts[3] in ('rint','lrint','llrint')
                 nsub,psub = FLOAT_CLASS_MASKS['nsub'],FLOAT_CLASS_MASKS['psub']
-                # Negative subnormals keep a negative result even when rounded
-                # to zero, except for integer results. A positive result of
-                # one overflows signed i1 and the invalid-result choice is zero.
-                negative = not integer_result or policy=='floor'
-                positive = result_width!=1 and policy=='ceil'
-                value_classes = (nsub if negative else 0) | (psub if positive else 0)
+                # A positive result of one overflows signed i1 and the
+                # invalid-result choice is zero.
+                value_classes = ((nsub if policy=='floor' else 0) |
+                                 (psub if result_width!=1 and policy=='ceil' else 0))
                 outward_classes = (nsub | (psub if result_width!=1 else 0)) if policy=='dynamic' else 0
                 # Flushing can discard an origin even when the numeric result and flags match.
                 origin_classes = FLOAT_CLASS_MASKS['sub'] if self.virtual_pointers else 0
                 status_classes = FLOAT_CLASS_MASKS['sub'] if reports_inexact else 0
                 if not integer_result:
                     declaration = syntax_text(header[:callee_span(header)[0]])
-                    forbidden = nofpclass_mask(declaration)
-                    # The declaration's class check can trap before the call-site class check.
-                    if not forbidden or not re.search(r'\bnoundef\b',declaration):
-                        forbidden |= nofpclass_mask(syntax_text(result_attributes))
+                    declared_classes = nofpclass_mask(declaration)
+                    result_classes = nofpclass_mask(syntax_text(result_attributes))
                     zeros = FLOAT_CLASS_MASKS['zero']
+                    flags = FAST_MATH_FLAGS.match(rhs_text(inst))
+                    # A negative subnormal rounded inward keeps a negative zero.
+                    # nsz permits either zero sign unless a result contract
+                    # distinguishes the two classes.
+                    if (not flags or 'nsz' not in flags[1].split() or
+                            any((classes & zeros) not in (0,zeros) for classes in (declared_classes,result_classes))):
+                        value_classes |= nsub
+                    # The declaration's class check can trap before the call-site class check.
+                    forbidden = declared_classes
+                    if not forbidden or not re.search(r'\bnoundef\b',declaration):
+                        forbidden |= result_classes
                     if forbidden & zeros == zeros:
                         # Both flushed zeros are poison. An IEEE-mode result is
                         # observable only if it rounds to an allowed +/-1.

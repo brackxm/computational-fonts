@@ -1166,7 +1166,10 @@ class contracts, known sign and exponent bits, control flow, and the current
 rounding state. For example, `round.dynamic` can round a subnormal to an
 integer when rounding toward zero and the inexact flag is already set or
 exceptions are ignored. With masked traps, raising an already-set flag leaves
-the status unchanged.
+the status unchanged. On floating-result calls, `nsz` allows an inward-rounded
+subnormal to keep its IEEE zero sign when the result contracts permit either
+sign. The proof still accounts for outward rounding, exception flags, and
+any pointer origin that flushing could discard.
 In the virtual pointer model, static denormal flushing drops the flushed
 operand's allocation origin even if the rounded integer bits stay the same.
 For unused rounding results and unused vector lanes, the proof checks the
