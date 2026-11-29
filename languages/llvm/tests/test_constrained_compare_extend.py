@@ -287,16 +287,6 @@ define i64 @compute(i1 %lane) strictfp {
             machine.invoke(1)
 
 
-@pytest.mark.parametrize('op,width', [
-    ('fcmp', 16), ('fcmps', 16), ('fcmp', 32), ('fcmps', 32), ('fpext', 32),
-])
-@pytest.mark.parametrize('behavior', ['fpexcept.strict', 'fpexcept.maytrap'])
-def test_constrained_comparisons_and_extension_reject_observable_exceptions(op, width, behavior):
-    source = extension_ir() if op == 'fpext' else constrained_predicate_mask_ir(op, width)
-    with pytest.raises(LLVMError, match='require fpexcept.ignore'):
-        compile_ir(source.replace('fpexcept.ignore', behavior), optimize=True)
-
-
 @pytest.mark.parametrize('op,width', [('fcmp', 16), ('fcmps', 16), ('fcmp', 32), ('fpext', 32)])
 def test_constrained_comparisons_and_extension_reject_denormal_dependent_inputs(op, width):
     source = extension_ir() if op == 'fpext' else constrained_predicate_mask_ir(op, width)

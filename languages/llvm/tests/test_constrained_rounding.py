@@ -279,9 +279,10 @@ def test_constrained_half_dynamic_rounding_accepts_integral_vector_literals(exce
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(2)
     if exceptions != 'ignore':
+        static_denormals = source.replace('"denormal-fp-math"="dynamic"', '"denormal-fp-math"="ieee"')
         for nonintegral in ('0xH0001', '0xHB800', '0xH7C00', '0xH7C01'):
-            with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
-                compile_ir(source.replace('0xHFBFF', nonintegral))
+            program = compile_ir(static_denormals.replace('0xHFBFF', nonintegral))
+            assert 'floating_exception_status' in program.metadata
 
 
 @pytest.mark.parametrize('cast,cast_width', [('sitofp', 12), ('uitofp', 11)])

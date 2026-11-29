@@ -293,6 +293,21 @@ LINUX_C_ROUNDING_ABIS = {
     ('riscv64','gnu'):((1,0,3,2),None,4),
     ('loongarch64','gnu'):((0x100,0,0x200,0x300),1,-1),
 }
+FP_INVALID,FP_OVERFLOW,FP_UNDERFLOW,FP_INEXACT = 0,2,3,4
+FP_STATUS_WIDTH = 5
+FP_OBSERVABLE_EXCEPTIONS = frozenset(('!"fpexcept.strict"','!"fpexcept.maytrap"'))
+C_FP_STATUS_LIBRARY = {
+    **{name:('i32',('i32',)) for name in ('feclearexcept','fetestexcept','feraiseexcept','fesetexcept')},
+    **{name:('i32',('ptr','i32')) for name in ('fegetexceptflag','fesetexceptflag','fetestexceptflag')},
+}
+# Bit positions in invalid, divide-by-zero, overflow, underflow, and inexact
+# order, the width of fexcept_t, and whether feraiseexcept raises extra inexact.
+GLIBC_FP_STATUS_ABIS = {
+    'x86_64':((0,2,3,4,5),16,False),
+    'aarch64':((0,1,2,3,4),32,True),
+    'riscv64':((4,3,2,1,0),32,False),
+    'loongarch64':((20,19,18,17,16),32,True),
+}
 INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
                               'downward':'floor','upward':'ceil','towardzero':'trunc'}
 INTEGRAL_ROUNDING_MODES = {policy:mode for mode,policy in INTEGRAL_ROUNDING_POLICIES.items()}
@@ -670,6 +685,7 @@ EH_POINTER_FUNCTION = 0x60
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **C_ROUNDING_LIBRARY,
+    **C_FP_STATUS_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
     **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
@@ -1002,7 +1018,11 @@ class Lowering:
                                if target.OS=='linux' else None)
         if target.Arch in ('riscv64','loongarch64') and target_abi not in (None,'lp64f','lp64d'):
             self.c_rounding_abi = None
-        self.c_rounding_calls = set()
+        self.c_fp_status_abi = (GLIBC_FP_STATUS_ABIS.get(target.Arch)
+                                if target.Env=='gnu' and self.c_rounding_abi is not None else None)
+        self.c_fenv_calls = set()
+        self.float_exception_ops = set()
+        self.fp_status = self.c.const(0,FP_STATUS_WIDTH)
         self.float_arithmetic_modes = {}
         self.powi_runtime_exponents = {}
         self.remainders_from_binary32 = set()
@@ -3082,7 +3102,10 @@ class Lowering:
             self.check_floating_remainder(inst,operands,instruction_map,allow_half=True)
         else:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],f'constrained {operation}')
-        if str(operands[-2])!='!"fpexcept.ignore"':
+        exceptions = str(operands[-2])
+        if operation=='sqrt' and exceptions in FP_OBSERVABLE_EXCEPTIONS:
+            self.float_exception_ops.add(inst)
+        elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError('constrained arithmetic requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -3164,8 +3187,11 @@ class Lowering:
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained floating comparison or extension')
-        if str(operands[-2])!='!"fpexcept.ignore"':
-            raise LLVMError('constrained floating comparisons and extensions require fpexcept.ignore')
+        exceptions = str(operands[-2])
+        if exceptions in FP_OBSERVABLE_EXCEPTIONS:
+            self.float_exception_ops.add(inst)
+        elif exceptions!='!"fpexcept.ignore"':
+            raise LLVMError('constrained comparisons and extensions require a valid exception behavior')
         if compare:
             predicate = re.fullmatch(r'!"([a-z]+)"',str(operands[2]))
             if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
@@ -3263,7 +3289,7 @@ class Lowering:
                 tuple(str(argument.type) for argument in operands[:-1])!=expected):
             raise LLVMError('constrained rounding requires its standard signature')
         exceptions = str(operands[-2])
-        observable_exceptions = exceptions in ('!"fpexcept.strict"','!"fpexcept.maytrap"')
+        observable_exceptions = exceptions in FP_OBSERVABLE_EXCEPTIONS
         dynamic_rounding = has_rounding_mode and str(operands[1])=='!"round.dynamic"'
         result_width = integer_width(inst.type) if integer_result else None
         exact = (dynamic_rounding or observable_exceptions) and self.is_exact_half_integral_rounding(
@@ -3272,7 +3298,9 @@ class Lowering:
         if has_rounding_mode:
             mode = self.float_rounding_metadata(operands[1],'constrained rounding')
             policy = INTEGRAL_ROUNDING_POLICIES.get(mode,mode)
-        if exceptions!='!"fpexcept.ignore"' and not (observable_exceptions and exact):
+        if observable_exceptions and operation in ('rint','nearbyint'):
+            if not exact: self.float_exception_ops.add(inst)
+        elif exceptions!='!"fpexcept.ignore"' and not (observable_exceptions and exact):
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
@@ -3355,13 +3383,15 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError(f'unsupported ABI attribute on constrained {op}')
         exceptions = str(operands[-2])
-        observes_exceptions = exceptions in ('!"fpexcept.strict"','!"fpexcept.maytrap"')
+        observes_exceptions = exceptions in FP_OBSERVABLE_EXCEPTIONS
         dynamic_rounding = rounding_required and str(operands[1])=='!"round.dynamic"'
         # Exact integer-to-float casts have the same bits in all rounding modes
         # and leave the floating-point exception state untouched.
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
                  self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
-        if exceptions!='!"fpexcept.ignore"' and not (observes_exceptions and exact):
+        if integer_to_float and observes_exceptions:
+            if not exact: self.float_exception_ops.add(inst)
+        elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError(f'constrained {op} requires fpexcept.ignore')
         if op=='fptrunc':
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
@@ -3443,9 +3473,10 @@ class Lowering:
             direction = c.NOT(direction)
         return c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
 
-    def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0):
+    def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0, exceptions=0, signaling=False):
         if isinstance(a,tuple):
-            return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask)
+            return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask,
+                                               exceptions=exceptions,signaling=signaling)
                          for left,right in zip(a,b))
         c = self.c
         constant = predicate in ('true','false')
@@ -3463,7 +3494,12 @@ class Lowering:
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
         fraction_width = FLOAT_FRACTION_WIDTHS[a.value.width]
-        unordered = c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag))
+        a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+        unordered = c.OR(a_nan,b_nan)
+        if exceptions!=0:
+            invalid = unordered if signaling else c.OR(c.AND(a_nan,c.NOT(a_mag.bits[fraction_width-1])),
+                                                        c.AND(b_nan,c.NOT(b_mag.bits[fraction_width-1])))
+            self.raise_fp_arithmetic_status(exceptions,poison,invalid=invalid)
         if predicate in ('ord','uno') or unordered==1:
             result = unordered if predicate.startswith('u') else c.NOT(unordered)
             return Scalar(Value((result,)),poison)
@@ -3548,6 +3584,8 @@ class Lowering:
         if name=='llvm.get.rounding': return Scalar(self.resize(self.rounding_state,32))
         if not args:
             self.rounding_state = c.mux(active,c.const(1,3),self.rounding_state)
+            if name=='llvm.reset.fpenv':
+                self.fp_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.fp_status)
             return ()
         mode, = args
         valid = c.lt(mode.value,c.const(len(IEEE_ROUNDING_MODES),32))
@@ -3584,6 +3622,66 @@ class Lowering:
             result = self.mux(valid,Scalar(c.const(0,32)),rejected)
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
+
+    def raise_fp_status(self, flags, active):
+        c = self.c
+        self.fp_status = c.mux(active,c.bitwise('or',self.fp_status,flags),self.fp_status)
+
+    def raise_fp_arithmetic_status(self, active, poison, *, invalid=0, overflow=0, inexact=0):
+        bits = [0]*FP_STATUS_WIDTH
+        bits[FP_INVALID],bits[FP_OVERFLOW],bits[FP_INEXACT] = invalid,overflow,inexact
+        self.raise_fp_status(Value(tuple(bits)),self.c.AND(active,self.c.NOT(poison)))
+
+    def write_fp_status(self, flags, mask, active):
+        c = self.c
+        updated = Value(tuple(c.MUX(select,new,old) for select,new,old in
+                              zip(mask.bits,flags.bits,self.fp_status.bits)))
+        self.fp_status = c.mux(active,updated,self.fp_status)
+
+    def encode_fp_status(self, flags, positions, width):
+        bits = [0]*width
+        for bit,position in zip(flags.bits,positions): bits[position] = bit
+        return Value(tuple(bits))
+
+    def c_fp_status_library(self, function, args, active):
+        c = self.c
+        active = self.live(active)
+        args = [self.call_argument(value,' '.join(a.decode() for a in arg.attributes),active)
+                for value,arg in zip(args,function.arguments)]
+        poison = self.any_poison(tuple(args))
+        self.flag('trap.undefined_behavior',poison,active)
+        active = c.AND(active,c.NOT(poison))
+        positions,width,extra_inexact = self.c_fp_status_abi
+        mask = Value(tuple(args[-1].value.bits[position] for position in positions))
+        name = self.symbol_key(function)
+        result = c.const(0,32)
+        if name=='feclearexcept':
+            self.write_fp_status(c.const(0,FP_STATUS_WIDTH),mask,active)
+        elif name in ('feraiseexcept','fesetexcept'):
+            flags = mask
+            if name=='feraiseexcept' and extra_inexact:
+                bits = list(mask.bits)
+                bits[FP_INEXACT] = c.OR(bits[FP_INEXACT],c.OR(bits[FP_OVERFLOW],bits[FP_UNDERFLOW]))
+                flags = Value(tuple(bits))
+            self.raise_fp_status(flags,active)
+        elif name=='fetestexcept':
+            result = self.encode_fp_status(c.bitwise('and',self.fp_status,mask),positions,32)
+        else:
+            pointer = args[0]
+            typ = self.typed_source(f'i{width}')
+            if name=='fegetexceptflag':
+                selected = self.encode_fp_status(c.bitwise('and',self.fp_status,mask),positions,width)
+                self.memory_access(pointer,typ,active,Scalar(selected),alignment=width//8)
+            else:
+                saved = self.memory_access(pointer,typ,active,alignment=width//8)
+                self.flag('trap.undefined_behavior',saved.poison,active)
+                flags = Value(tuple(saved.value.bits[position] for position in positions))
+                if name=='fesetexceptflag':
+                    self.write_fp_status(flags,mask,c.AND(active,c.NOT(saved.poison)))
+                else:
+                    result = self.encode_fp_status(c.bitwise('and',flags,mask),positions,32)
+        header = self.function_header(function)
+        return self.call_argument(Scalar(result),header[:callee_span(header)[0]],active)
 
     def current_float_rounding(self, rounding):
         if rounding!='dynamic': return rounding
@@ -4192,9 +4290,9 @@ class Lowering:
         exponent = c.mux(special,c.const(0,32),exponent)
         return self.mux(special,special_fraction,fraction),Scalar(exponent,data.poison)
 
-    def floating_sqrt(self, data, input_mode, *, rounding='tonearest'):
+    def floating_sqrt(self, data, input_mode, *, rounding='tonearest', exceptions=0):
         if isinstance(data,tuple):
-            return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding) for lane in data)
+            return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding,exceptions=exceptions) for lane in data)
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
@@ -4225,16 +4323,25 @@ class Lowering:
         zero = c.NOT(c.nonzero(magnitude))
         infinity = c.const(((1<<exponent_width)-1)<<fraction_width,width-1)
         result = self.mux(c.OR(zero,c.eq(magnitude,infinity)),data,value)
-        invalid = c.OR(c.AND(sign,c.NOT(zero)),self.floating_is_nan(magnitude))
+        negative = c.AND(sign,c.NOT(zero))
+        nan = self.floating_is_nan(magnitude)
+        invalid = c.OR(negative,nan)
+        if exceptions!=0:
+            snan = c.AND(nan,c.NOT(magnitude.bits[fraction_width-1]))
+            invalid_input = c.OR(snan,c.AND(negative,c.NOT(nan)))
+            finite = c.lt(magnitude,infinity)
+            inexact = c.AND(c.AND(c.NOT(sign),finite),c.OR(*retained.bits[:2]))
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid_input,inexact=inexact)
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         return self.mux(invalid,Scalar(c.const(preferred_nan,width),data.poison),result)
 
-    def floating_round(self, operation, data, input_mode):
+    def floating_round(self, operation, data, input_mode, *, exceptions=0, signal_inexact=False):
         if operation=='dynamic':
             rounding = self.current_float_rounding(operation)
             operation = INTEGRAL_ROUNDING_POLICIES.get(rounding,rounding)
         if isinstance(data,tuple):
-            return tuple(self.floating_round(operation,lane,input_mode) for lane in data)
+            return tuple(self.floating_round(operation,lane,input_mode,exceptions=exceptions,
+                                             signal_inexact=signal_inexact) for lane in data)
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         bits = data.value.bits
@@ -4286,7 +4393,16 @@ class Lowering:
         result = c.mux(integral,magnitude,c.mux(below_one,small,rounded))
         value = Scalar(Value(result.bits+(sign,)),data.poison,origins=data.origins)
         preferred_nan = ((1<<(exponent.width+1))-1)<<(fraction_width-1)
-        return self.mux(self.floating_is_nan(magnitude),Scalar(c.const(preferred_nan,width),data.poison),value)
+        nan = self.floating_is_nan(magnitude)
+        if exceptions!=0:
+            invalid = c.AND(nan,c.NOT(fraction.bits[-1]))
+            inexact = 0
+            if signal_inexact:
+                discarded = c.nonzero(c.bitwise('and',fraction,low_mask))
+                nonintegral = c.MUX(below_one,c.nonzero(magnitude),discarded)
+                inexact = c.AND(c.NOT(integral),nonintegral)
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,inexact=inexact)
+        return self.mux(nan,Scalar(c.const(preferred_nan,width),data.poison),value)
 
     def widen_float(self, data, result_width):
         """Exactly widen an IEEE format, leaving NaN selection to the caller."""
@@ -4368,9 +4484,10 @@ class Lowering:
         magnitude = c.mux(overflow,huge,magnitude)
         return Value(magnitude.bits+(sign,))
 
-    def floating_convert(self, data, modes, *, result_width, rounding='tonearest'):
+    def floating_convert(self, data, modes, *, result_width, rounding='tonearest', exceptions=0):
         if isinstance(data,tuple):
-            return tuple(self.floating_convert(lane,modes,result_width=result_width,rounding=rounding) for lane in data)
+            return tuple(self.floating_convert(lane,modes,result_width=result_width,rounding=rounding,
+                                               exceptions=exceptions) for lane in data)
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
         width = data.value.width
@@ -4381,21 +4498,25 @@ class Lowering:
         # All exponent bits and the top fraction (quiet) bit are set.
         preferred_nan = ((1<<(result_width-result_fraction_width))-1)<<(result_fraction_width-1)
         nan = self.floating_is_nan(Value(data.value.bits[:-1]))
+        if exceptions!=0:
+            snan = self.c.AND(nan,self.c.NOT(data.value.bits[FLOAT_FRACTION_WIDTHS[width]-1]))
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=snan)
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest'):
+    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         if op in ('sitofp','uitofp'):
             def convert(lane):
-                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding)
+                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding,
+                                             exceptions=exceptions)
         else:
             def convert(lane):
                 return self.float_to_integer(lane,width,signed=op=='fptosi')
         return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
 
-    def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest'):
+    def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0):
         c = self.c
         source = data.value
         sign = source.bits[-1] if signed else 0
@@ -4406,6 +4527,7 @@ class Lowering:
         infinite_exponent = (1<<exponent_width)-1
         magnitude_width = infinite_exponent-bias
         can_overflow_before_rounding = source.width>magnitude_width
+        overflow = 0
         if can_overflow_before_rounding:
             # Only magnitudes below 2**magnitude_width need normalization.
             # For a negative input the upper bits must be all ones, and the
@@ -4442,11 +4564,18 @@ class Lowering:
         # for an unsigned i128 near the binary32 overflow boundary.
         packed = c.add(packed,Value((increment,)+(0,)*(width-2)))
         packed = c.mux(c.nonzero(magnitude),packed,c.const(0,width-1))
+        if exceptions!=0:
+            infinity = c.const(infinite_exponent<<fraction_width,width-1)
+            overflowed = c.OR(overflow,c.eq(packed,infinity))
         if can_overflow_before_rounding:
             infinity = c.const(infinite_exponent<<fraction_width,width-1)
             huge = self.floating_overflow_magnitude(infinity,rounding,self.floating_round_away(rounding,sign))
             packed = c.mux(overflow,huge,packed)
         poison = c.OR(data.poison,data.value.bits[-1]) if nneg else data.poison
+        if exceptions!=0:
+            discarded_bits = c.OR(guard,sticky) if discarded>0 else 0
+            self.raise_fp_arithmetic_status(exceptions,poison,overflow=overflowed,
+                                            inexact=c.OR(discarded_bits,overflowed))
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False):
@@ -5735,7 +5864,14 @@ class Lowering:
             if self.c_rounding_abi is None:
                 raise LLVMError('C rounding calls require a supported target libc ABI')
             self.floating_bits_used = True
-            self.c_rounding_calls.add(name)
+            self.c_fenv_calls.add(name)
+        elif name in C_FP_STATUS_LIBRARY:
+            self.check_library_signature(function,inst,'C exception status calls require their standard ccc signatures')
+            self.check_builtin_control(inst,function,'C exception status')
+            if self.c_fp_status_abi is None:
+                raise LLVMError('C exception status calls require a supported target libc ABI')
+            self.floating_bits_used = True
+            self.c_fenv_calls.add(name)
         elif name=='_ZSt11_Hash_bytesPKvmm':
             self.check_library_signature(function,inst,'libstdc++ byte hashing requires the standard size_t64 signature')
             self.check_builtin_control(inst,function,'libstdc++ byte hashing')
@@ -8290,6 +8426,7 @@ class Lowering:
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in C_ROUNDING_LIBRARY: return self.c_rounding_library(function,args,active)
+            if name in C_FP_STATUS_LIBRARY: return self.c_fp_status_library(function,args,active)
             if name=='_ZSt11_Hash_bytesPKvmm': return self.hash_bytes(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
@@ -8854,6 +8991,7 @@ class Lowering:
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
+                exceptions = self.live(active) if inst in self.float_exception_ops else 0
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
@@ -8878,12 +9016,13 @@ class Lowering:
                                                   propagate_snan=kind=='constrained_minmax')
                 elif kind in ('float_round','constrained_round'):
                     policy,input_mode = self.float_rounding[inst]
-                    result = self.floating_round(policy,args[0],input_mode)
+                    result = self.floating_round(policy,args[0],input_mode,exceptions=exceptions,
+                                                  signal_inexact=name.startswith('llvm.experimental.constrained.rint.'))
                 elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     rounding = self.current_float_rounding(self.fptrunc_round_modes.get(inst,'tonearest'))
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
-                                                   result_width=bit_width(element),rounding=rounding)
+                                                   result_width=bit_width(element),rounding=rounding,exceptions=exceptions)
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     policy,input_mode = self.float_rounding[inst]
@@ -8921,7 +9060,8 @@ class Lowering:
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
                     if operation=='sqrt':
-                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding)
+                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding,
+                                                    exceptions=exceptions)
                     elif operation in FLOAT_FUSED:
                         result = self.floating_fma(*args,self.float_arithmetic_modes[inst],rounding=rounding)
                     elif operation=='frem':
@@ -8930,11 +9070,12 @@ class Lowering:
                     else:
                         result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding)
                 elif kind=='constrained_compare':
-                    result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst])
+                    result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
+                                                   exceptions=exceptions,signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
-                    result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding)
+                    result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,
@@ -9586,7 +9727,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'floating_bits_model':'ieee-binary32-64-integer-entry-v1',
                         'floating_bit_intrinsics':sorted(lowering.floating_bit_intrinsics)}
                        if lowering.floating_bits_used else {}),
-                    **({'fenv_library_calls':sorted(lowering.c_rounding_calls)} if lowering.c_rounding_calls else {}),
+                    **({'fenv_library_calls':sorted(lowering.c_fenv_calls)} if lowering.c_fenv_calls else {}),
+                    **({'floating_exception_status':'ieee-sticky-masked-v1'}
+                       if lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
                         'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
                        if lowering.invariant_intrinsics else {}),

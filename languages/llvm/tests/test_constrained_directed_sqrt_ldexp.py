@@ -113,8 +113,6 @@ define i16 @compute(i1 %lane) strictfp {
 
 
 @pytest.mark.parametrize('options,error', [
-    ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
-    ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ({'attributes': '"denormal-fp-math"="ieee,dynamic" "denormal-fp-math-f32"="ieee"'},
      'dynamic input denormal mode'),
     ({'flags': 'nnan '}, 'fast-math'),
