@@ -222,15 +222,15 @@ tests and further backend work.
 | Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary16/binary32/binary64 to signed i1–i128 |
 | Floating arithmetic | Scalar and fixed-vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
-| Floating integer powers | Scalar and fixed-vector binary16/binary32/binary64 `llvm.powi` with a scalar signed i32 literal or an exponent directly extended from a narrower integer |
-| Floating decomposition and scaling | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i32 exponents and matching lane counts |
+| Floating integer powers | Scalar and fixed-vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
+| Floating decomposition and scaling | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
 | Floating canonicalization | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and fixed-vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained forms. VP forms support the binary32 and binary64 profiles. |
 | Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
-| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, and exponent scaling with masked IEEE exception flags. Integer powers support `fpexcept.ignore`. |
+| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
@@ -817,7 +817,7 @@ dynamic vectors.
 See the [LLVM ordered reduction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-reduce-fadd-intrinsic).
 
 `llvm.ldexp` scales a binary16, binary32, or binary64 value by an integer power of two.
-Each lane takes a signed i32 exponent. The compiler rounds tiny results to
+Each lane takes a signed i1–i128 exponent. The compiler rounds tiny results to
 nearest with ties to even and preserves gradual underflow in IEEE mode.
 Overflow produces signed infinity, and underflow to zero preserves the sign.
 NaNs retain their sign, payload, and quiet or signaling bit. Infinities and
@@ -826,9 +826,12 @@ Poison propagates independently per lane. The `half-ldexp.ll` demo scales the
 smallest normal binary16 value into the subnormal range.
 See the [LLVM scaling rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ldexp-intrinsic).
 
-`llvm.frexp` returns a floating fraction and signed i32 exponent. For a finite
-nonzero value `x`, the absolute fraction lies in [0.5, 1) and scaling it by
-2 raised to the returned exponent recovers `x` in IEEE mode. Fixed-vector
+`llvm.frexp` returns a floating fraction and signed integer exponent. It
+encodes the exponent in the requested integer width, including truncation to
+a narrow result as LLVM's constant folder does. For a finite
+nonzero value `x`, the absolute fraction lies in [0.5, 1). When the exponent
+fits the result type, scaling the fraction by that power of two recovers
+`x` in IEEE mode. Fixed-vector
 results are a pair of vectors with corresponding lanes. Input subnormal
 handling follows the function's static input denormal mode. Signed zeros and
 infinities keep their bits. NaNs keep their sign and payload and become quiet.
@@ -931,7 +934,7 @@ resets the rounding mode and retains the flags. On the supported glibc ABIs,
 [glibc floating-point status operations](https://sourceware.org/glibc/manual/latest/html_node/Status-bit-operations.html)
 
 Constrained arithmetic, precision and integer/float casts, comparisons,
-extrema, exponent scaling, and supported integral rounders update these flags
+extrema, exponent scaling, integer powers, and integral rounders update these flags
 for `fpexcept.strict` and `fpexcept.maytrap`. Quiet comparisons, extrema, and
 precision casts raise invalid on signaling NaNs. Signaling comparisons raise
 invalid on either kind of NaN.
@@ -951,8 +954,8 @@ and underflow when a tiny result is inexact. Division of a finite nonzero
 value by zero raises divide-by-zero. Remainder is exact when defined and
 raises invalid for numeric operands with an infinite dividend or zero divisor,
 or when an operand is a signaling NaN. Observable binary arithmetic,
-multiply-add, remainder, narrowing, extrema, and scaling require IEEE output
-denormals. Static input flushing still applies to the operands.
+multiply-add, remainder, narrowing, extrema, scaling, and integer powers require
+IEEE output denormals. Static input flushing still applies to the operands.
 
 Arm uses its default tininess-before-rounding rule. Other targets detect
 tininess after rounding to destination precision with an unbounded exponent.
@@ -1033,8 +1036,8 @@ the rounding mode metadata. [LLVM constrained fused multiply-add](https://releas
 
 Constrained `sqrt` accepts all five static rounding modes for binary16,
 binary32, and binary64. The `constrained-half-square-root.ll` demo returns all
-five binary16 results. Constrained `ldexp` accepts the same modes for binary32
-and binary64.
+five binary16 results. Constrained `ldexp` accepts the same modes for all three
+formats.
 In IEEE denormal mode, directed scaling can return a finite value at overflow
 or retain the smallest subnormal at underflow. The `constrained-directed-math.ll`
 demo compares the neighboring square roots of two and shows how scaling
@@ -1042,21 +1045,30 @@ toward zero or toward positive infinity changes the result. [LLVM constrained ma
 
 Constrained `minnum`, `maxnum`, `minimum`, `maximum`, and `ldexp` support
 scalar and fixed-vector binary16, binary32, and binary64. `ldexp` takes matching
-signed i32 exponents and accepts all five static rounding modes. Constrained
+signed i1–i128 exponents and accepts all five static rounding modes. Constrained
 `minnum` and `maxnum` return a quiet NaN for
 a signaling-NaN operand, including when the other operand is numeric.
 Constrained `ldexp` quiets signaling NaNs while
 preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
 
 `llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or fixed-vector
-binary16, binary32, and binary64 values to a shared scalar i32 exponent. The exponent can
-be a literal or the result of a direct `zext` or `sext` from a narrower integer.
-For example, `zext i2` covers 0 through 3 and `sext i2` covers −2 through 1.
-The circuit uses exponentiation by squaring and takes the reciprocal after
-multiplication for negative exponents. The gate and glyph budgets apply to
-each program. The constrained form accepts all five static rounding modes
-and `round.dynamic` with `fpexcept.ignore`. `floating-powi.ll` cubes a binary32 input and
-`floating-powi-runtime.ll` takes a runtime exponent. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
+binary16, binary32, and binary64 values to a shared signed scalar exponent.
+The ordinary form overloads the exponent type from i1 through i128. The
+constrained form uses i32 and supports all five static rounding modes and
+`round.dynamic`. Both forms accept literals and runtime exponent expressions.
+The compiler uses known exponent bits to reduce the circuit size, including
+bits fixed by extensions and integer masks. The gate and glyph budgets apply
+to each program.
+
+The circuit uses the compiler-rt order, squaring the base and taking the
+reciprocal after multiplication for negative exponents. With observable
+exceptions, flags accumulate only from the multiplications, squarings, and
+reciprocal used for the selected exponent. Exponent one multiplies by one
+and raises invalid for a signaling NaN, which is quieted. LLVM permits
+other sequences of rounding operations. `floating-powi.ll` cubes a binary32
+input and `floating-powi-runtime.ll` takes a runtime exponent.
+[LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
+[Compiler-rt integer powers](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/powidf2.c)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 `nearbyint` return scalar or fixed-vector binary16, binary32, and binary64
@@ -1066,15 +1078,15 @@ Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar inputs
 in the same formats to signed i1–i128 results and propagate poison operands.
 The compiler chooses zero for invalid conversions. For binary16 inputs,
 these intrinsics round directly in the integer circuit and extend a 17-bit
-signed result for destinations wider than i17. They support observable
-exceptions for binary16 inputs. A NaN, infinity, or out-of-range rounded
+signed result for destinations wider than i17. All three input formats
+support observable exceptions. A NaN, infinity, or out-of-range rounded
 integer raises invalid. A valid fractional conversion raises inexact for
 `lrint` and `llrint`.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
-modes and `round.dynamic`. Known finite binary16 integers that fit the
-destination can bypass the rounding state and exception updates.
-Accepted proofs include finite integral literals and conversions from
-signed i12 or unsigned i11 and narrower integer inputs.
+modes and `round.dynamic`. Known finite integers that fit the destination
+can bypass the rounding state and exception updates. Accepted proofs include
+integral literals and casts from integer types whose full range fits exactly
+in the floating format and destination integer type.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

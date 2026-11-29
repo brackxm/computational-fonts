@@ -3,6 +3,7 @@
 """Power-of-two scaling for binary16, binary32, and binary64."""
 
 import json
+import math
 import random
 import shutil
 import subprocess
@@ -22,14 +23,14 @@ I32_MAX = (1 << 31) - 1
 I32_MASK = (1 << 32) - 1
 
 
-def ldexp_ir(width, *, lanes=0, attributes='', flags='', call_attributes=''):
+def ldexp_ir(width, *, lanes=0, exponent_width=32, attributes='', flags='', call_attributes=''):
     floating = FLOATS[width][0]
     integer = f'i{width}'
-    exponent = 'i32'
-    suffix = f'f{width}.i32'
+    exponent = f'i{exponent_width}'
+    suffix = f'f{width}.{exponent}'
     if lanes:
+        suffix = f'v{lanes}f{width}.v{lanes}{exponent}'
         floating, integer, exponent = (f'<{lanes} x {typ}>' for typ in (floating, integer, exponent))
-        suffix = f'v{lanes}f{width}.v{lanes}i32'
     intrinsic = f'@llvm.ldexp.{suffix}'
     return f'''declare {floating} {intrinsic}({floating}, {exponent})
     define {integer} @compute({integer} %bits, {exponent} %exponent) {attributes} {{
@@ -215,16 +216,19 @@ def test_ldexp_rejects_unsupported_modes(width, attributes, flags, call_attribut
         compile_ir(source, optimize=True)
 
 
-def test_ldexp_rejects_wider_exponents():
-    source = '''declare double @llvm.ldexp.f64.i64(double, i64)
-    define i64 @compute(i64 %bits, i64 %exponent) {
-        %value = bitcast i64 %bits to double
-        %scaled = call double @llvm.ldexp.f64.i64(double %value, i64 %exponent)
-        %result = bitcast double %scaled to i64
-        ret i64 %result
-    }'''
-    with pytest.raises(LLVMError, match=r'unsupported intrinsic: @llvm\.ldexp\.f64\.i64'):
-        compile_ir(source, optimize=True)
+@pytest.mark.parametrize('width', [1, 8, 16, 64, 128])
+def test_ldexp_accepts_signed_exponent_overloads(width):
+    program = compile_ir(bitcode(ldexp_ir(64, exponent_width=width)), optimize=True)
+    for exponent in (-(1 << (width - 1)), -1, 0, (1 << (width - 1)) - 1):
+        encoded = exponent & ((1 << width) - 1)
+        arguments = (encoded,) if width <= 64 else (encoded & ((1 << 64) - 1), encoded >> 64)
+        if exponent > 1023:
+            value = -math.inf
+        elif exponent < -1075:
+            value = -0.0
+        else:
+            value = math.ldexp(-1.5, exponent)
+        assert evaluate(program, (float_bits(-1.5, 64), *arguments)) == ((float_bits(value, 64),), set())
 
 
 def test_actual_clang_ldexp_bits(tmp_path):

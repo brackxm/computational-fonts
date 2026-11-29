@@ -12,10 +12,11 @@ from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
 from test_vectors import native_vector
 
 
-def constrained_ir(operation, width, lanes=0, *, rounding='tonearest', exceptions='ignore', attributes=''):
+def constrained_ir(operation, width, lanes=0, *, rounding='tonearest', exceptions='ignore', attributes='',
+                   exponent_width=32):
     floating = FLOATS[width][0]
     integer = f'i{width}'
-    exponent = 'i32'
+    exponent = f'i{exponent_width}'
     shape = f'v{lanes}' if lanes else ''
     if lanes:
         floating, integer, exponent = (f'<{lanes} x {typ}>' for typ in (floating, integer, exponent))
@@ -26,7 +27,7 @@ def constrained_ir(operation, width, lanes=0, *, rounding='tonearest', exception
     right_cast = f'%right = bitcast {integer} %b to {floating}'
     right = '%right'
     if operation == 'ldexp':
-        name += f'.{shape}i32'
+        name += f'.{shape}i{exponent_width}'
         second = right_argument = exponent
         rounding_type = ', metadata'
         rounding_operand = f', metadata !"round.{rounding}"'
@@ -119,6 +120,18 @@ def test_constrained_vector_ldexp_uses_independent_exponents(width, fraction, tm
         assert machine.invoke(value, value, signaling_nan, 2, 0x80000000, 4) == (
             float_bits(-6.0, width), sign, quiet_nan,
         )
+
+
+def test_constrained_ldexp_with_narrow_lane_exponents_reports_flags():
+    source, _ = constrained_ir('ldexp', 16, lanes=3, exceptions='strict', exponent_width=8)
+    source = source.replace('define <3 x i16>', 'define {<3 x i16>,i32}')
+    source = source.replace('ret <3 x i16> %bits', '''%flags = call i32 @fetestexcept(i32 -1)
+      %values = insertvalue {<3 x i16>,i32} poison,<3 x i16> %bits,0
+      %out = insertvalue {<3 x i16>,i32} %values,i32 %flags,1
+      ret {<3 x i16>,i32} %out''')
+    source = 'target triple = "x86_64-unknown-linux-gnu"\ndeclare i32 @fetestexcept(i32)\n' + source
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, (0x3c00, 0xbc00, 0x3c00, 127, 128, 255)) == ((0x7c00, 0x8000, 0x3800, 56), set())
 
 
 @pytest.mark.parametrize('operation,mode,value,other,expected', [

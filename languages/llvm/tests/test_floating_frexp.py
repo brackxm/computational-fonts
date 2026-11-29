@@ -108,6 +108,25 @@ def test_fixed_vector_frexp_returns_matching_vectors(width, tmp_path):
         assert machine.invoke(*args) == expected
 
 
+@pytest.mark.parametrize('width,exponent_width', [(16, 1), (64, 8), (64, 16), (32, 64), (16, 128)])
+def test_frexp_encodes_the_exponent_in_the_overloaded_result_type(width, exponent_width):
+    program = compile_ir(bitcode(frexp_ir(width, exponent_width=exponent_width)), optimize=True)
+    mask = (1 << exponent_width) - 1
+    for bits in (0, 1, float_bits(-7.0, width), float_bits(-0.0, width),
+                 float_bits(float('inf'), width) - 1, float_bits(float('inf'), width)):
+        fraction, encoded = reference(bits, width)
+        exponent = (encoded if encoded < 1 << 31 else encoded - (1 << 32)) & mask
+        parts = (exponent,) if exponent_width <= 64 else (exponent & ((1 << 64) - 1), exponent >> 64)
+        assert evaluate(program, (bits,)) == ((fraction, *parts), set())
+
+
+def test_frexp_ldexp_roundtrip_with_narrow_vector_exponents(tmp_path):
+    source = frexp_ir(64, lanes=2, exponent_width=16, roundtrip=True)
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(1, 0x7fefffffffffffff) == (1, 0x7fefffffffffffff)
+        assert machine.invoke(0xc018000000000000, 0x8000000000000000) == (0xc018000000000000, 0x8000000000000000)
+
+
 @pytest.mark.parametrize('width', [16, 32, 64])
 @pytest.mark.parametrize('mode,zero_sign', [
     ('dynamic,ieee', None),
@@ -231,12 +250,11 @@ def test_half_frexp_preserves_origin_only_on_fraction(tmp_path):
 
 @pytest.mark.parametrize('width', [16, 64])
 @pytest.mark.parametrize('options,message', [
-    ({'exponent_width': 64}, 'unsupported intrinsic'),
     ({'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ({'attributes': 'strictfp'}, 'strictfp'),
     ({'call': 'strictfp'}, 'strictfp'),
 ])
-def test_frexp_rejects_unsupported_overloads_and_modes(options, message, width):
+def test_frexp_rejects_unsupported_modes(options, message, width):
     with pytest.raises(LLVMError, match=message):
         compile_ir(frexp_ir(width, **options), optimize=True)
 

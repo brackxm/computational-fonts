@@ -363,11 +363,11 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_fma'
-    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)\.i32',name): return 'float_powi'
+    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_powi'
-    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_ldexp'
-    if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name): return 'float_frexp'
+    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name): return 'float_ldexp'
+    if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name)
@@ -375,7 +375,7 @@ def intrinsic_kind(name):
         return 'constrained_arithmetic'
     if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i32',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'float_round'
@@ -2667,7 +2667,7 @@ class Lowering:
                                 if definition.name.split('.')[3] in ('fadd','fmul'):
                                     expected = scalar_float,floating
                             if with_exponent:
-                                exponent_type = f'<{lanes} x i32>' if lanes else 'i32'
+                                exponent_type = overloaded_type(definition.name.rsplit('.',1)[-1])
                                 if kind=='float_ldexp':
                                     expected = floating,exponent_type
                                 else:
@@ -3074,31 +3074,40 @@ class Lowering:
             raise LLVMError('binary64 remainder requires literal divisors or two binary32 extensions')
 
     def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
-        overload = definition.name.split('.')[-1 if constrained else -2]
+        parts = definition.name.split('.')
+        overload = parts[-1 if constrained else -2]
         floating = overloaded_type(overload)
-        expected = (floating,'i32')+('metadata','metadata')*constrained
+        exponent_type = 'i32' if constrained else parts[-1]
+        expected = (floating,exponent_type)+('metadata','metadata')*constrained
         signature = definition.global_value_type
         if (str(inst.type)!=floating or str(signature.get_function_return())!=floating or signature.is_function_vararg or
                 tuple(map(str,signature.get_function_parameters()))!=expected or
                 tuple(str(value.type) for value in operands[:-1])!=expected):
-            raise LLVMError('powi requires its standard floating type and scalar i32 exponent signature')
+            raise LLVMError('powi requires its standard floating type and scalar integer exponent signature')
         power = operands[1]
+        exponent_width = integer_width(power.type)
         if power.value_kind.name not in ('constant_int','undef_value','poison_value'):
             extension = instruction_map.get(power)
-            if extension is None or extension.opcode not in ('zext','sext'):
-                raise LLVMError('powi requires a constant i32 exponent or a direct zext/sext to i32')
-            source = next(extension.operands)
-            self.powi_runtime_exponents[inst] = integer_width(source.type),extension.opcode=='sext'
+            if extension is not None and extension.opcode in ('zext','sext'):
+                source = next(extension.operands)
+                self.powi_runtime_exponents[inst] = integer_width(source.type),extension.opcode=='sext'
+            else:
+                self.powi_runtime_exponents[inst] = exponent_width,True
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on powi')
         if constrained:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[2],'constrained powi')
-            if str(operands[3])!='!"fpexcept.ignore"':
-                raise LLVMError('constrained powi requires fpexcept.ignore')
+            exceptions = str(operands[3])
+            if exceptions in FP_OBSERVABLE_EXCEPTIONS:
+                self.float_exception_ops.add(inst)
+            elif exceptions!='!"fpexcept.ignore"':
+                raise LLVMError('constrained powi requires a valid exception behavior')
         elif any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
             raise LLVMError('strictfp powi is unsupported')
         self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained,allow_half=True)
+        if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0]!='ieee':
+            raise LLVMError('constrained powi with observable exceptions requires IEEE output denormals')
 
     def check_constrained_arithmetic(self, inst, definition, operands, function, parameters, instruction_map):
         operation,overload = definition.name.split('.')[3:]
@@ -3133,10 +3142,10 @@ class Lowering:
 
     def check_constrained_minmax_ldexp(self, inst, definition, operands, function, parameters, kind):
         scaling = kind=='constrained_ldexp'
-        overload = definition.name.rsplit('.',2)[-2 if scaling else -1]
-        floating = overloaded_type(overload)
-        exponent = overloaded_type(overload[:-3]+'i32')
-        expected = (floating,exponent,'metadata','metadata') if scaling else (floating,floating,'metadata')
+        parts = definition.name.rsplit('.',2)
+        floating = overloaded_type(parts[-2 if scaling else -1])
+        expected = ((floating,overloaded_type(parts[-1]),'metadata','metadata') if scaling
+                    else (floating,floating,'metadata'))
         operation = 'constrained ldexp' if scaling else 'constrained min/max'
         signature = definition.global_value_type
         if (str(inst.type)!=floating or str(signature.get_function_return())!=floating or signature.is_function_vararg or
@@ -3254,27 +3263,30 @@ class Lowering:
         self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
         self.fptrunc_round_modes[inst] = rounding[1]
 
-    def is_exact_half_integral_rounding(self, operand, result_width, instruction_map):
+    def is_exact_integral_rounding(self, operand, result_width, instruction_map):
         element = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
-        if str(element)!='half': return False
-        fraction_width = FLOAT_FRACTION_WIDTHS[16]
+        float_width = FLOAT_BIT_WIDTHS.get(str(element))
+        if float_width is None: return False
+        fraction_width = FLOAT_FRACTION_WIDTHS[float_width]
+        sign_bit = 1<<(float_width-1)
+        bias = (1<<(float_width-fraction_width-2))-1
         if operand.value_kind.name in ('constant_fp','constant_vector','constant_data_vector',
                                        'constant_aggregate_zero','poison_value','undef_value'):
             value = self.operand(operand,{})
             for lane in value if isinstance(value,tuple) else (value,):
                 bits = self.c.known(lane.value)
                 if bits is None: return False
-                magnitude = bits&0x7fff
+                magnitude = bits&(sign_bit-1)
                 if not magnitude: continue
-                exponent = (magnitude>>fraction_width)-15
-                if not 0<=exponent<16: return False
+                exponent = (magnitude>>fraction_width)-bias
+                if not 0<=exponent<=bias: return False
                 fraction = magnitude&((1<<fraction_width)-1)
                 significand = (1<<fraction_width)|fraction
                 shift = exponent-fraction_width
                 integral,remainder = divmod(significand<<max(shift,0),1<<max(-shift,0))
                 if remainder: return False
                 if result_width is not None:
-                    signed_value = -integral if bits&0x8000 else integral
+                    signed_value = -integral if bits&sign_bit else integral
                     bound = 1<<(result_width-1)
                     if not -bound<=signed_value<bound: return False
             return True
@@ -3311,22 +3323,22 @@ class Lowering:
         observable_exceptions = exceptions in FP_OBSERVABLE_EXCEPTIONS
         dynamic_rounding = has_rounding_mode and str(operands[1])=='!"round.dynamic"'
         result_width = integer_width(inst.type) if integer_result else None
-        exact = (dynamic_rounding or observable_exceptions) and self.is_exact_half_integral_rounding(
+        exact = (dynamic_rounding or observable_exceptions) and self.is_exact_integral_rounding(
             operands[0],result_width,instruction_map)
         policy = 'round' if integer_result else operation
         if has_rounding_mode:
             mode = self.float_rounding_metadata(operands[1],'constrained rounding')
             policy = INTEGRAL_ROUNDING_POLICIES.get(mode,mode)
-        if observable_exceptions and (not integer_result or overload=='f16'):
+        if observable_exceptions:
             if not exact: self.float_exception_ops.add(inst)
         elif exceptions!='!"fpexcept.ignore"':
-            raise LLVMError('constrained rounding requires fpexcept.ignore')
+            raise LLVMError('constrained rounding requires a valid exception behavior')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
         integral = exact or (observable_exceptions and integer_result and
-                             self.is_exact_half_integral_rounding(operands[0],None,instruction_map))
+                             self.is_exact_integral_rounding(operands[0],None,instruction_map))
         if integral:
             # Integral operands ignore denormal and rounding modes, even when out of range.
             self.floating_type(operands[0].type,operation,allow_half=True)
@@ -3953,32 +3965,41 @@ class Lowering:
                                          invalid=c.OR(invalid,snan))
         return self.flush_float_subnormal(result,output_mode)
 
-    def floating_powi(self, base, exponent, modes, *, rounding='tonearest'):
+    def floating_powi(self, base, exponent, modes, *, rounding='tonearest', exceptions=0):
         if isinstance(base,tuple):
-            return tuple(self.floating_powi(value,exponent,modes,rounding=rounding) for value in base)
+            return tuple(self.floating_powi(value,exponent,modes,rounding=rounding,exceptions=exceptions)
+                         for value in base)
         width = base.value.width
         one = Scalar(self.c.const(FLOAT_ONE_BITS[width],width))
         result,power = one,abs(exponent)
         # Use the compiler-rt order, including a final reciprocal for negative powers.
         while power:
             if power & 1:
-                result = self.floating_multiply(result,base,modes,rounding=rounding)
+                result = self.floating_multiply(result,base,modes,rounding=rounding,exceptions=exceptions)
             power >>= 1
             if power:
-                base = self.floating_multiply(base,base,modes,rounding=rounding)
-        return self.floating_divide(one,result,modes,rounding=rounding) if exponent<0 else result
+                base = self.floating_multiply(base,base,modes,rounding=rounding,exceptions=exceptions)
+        if exponent<0:
+            return self.floating_divide(one,result,modes,rounding=rounding,exceptions=exceptions)
+        return result
 
-    def floating_runtime_powi(self, base, power, modes, exponent_width, signed, *, rounding='tonearest'):
+    def floating_runtime_powi(self, base, power, modes, exponent_width, signed, *, rounding='tonearest', exceptions=0):
         if isinstance(base,tuple):
-            return tuple(self.floating_runtime_powi(lane,power,modes,exponent_width,signed,rounding=rounding)
-                         for lane in base)
+            return tuple(self.floating_runtime_powi(lane,power,modes,exponent_width,signed,rounding=rounding,
+                                                    exceptions=exceptions) for lane in base)
         c = self.c
         width = base.value.width
         one = Scalar(c.const(FLOAT_ONE_BITS[width],width))
+        # A computed exponent can already have repeated sign bits, even
+        # without a sext instruction at the call site.
+        if signed:
+            bits = power.value.bits
+            while exponent_width>1 and bits[exponent_width-1]==bits[exponent_width-2]:
+                exponent_width -= 1
         exponent = Value(power.value.bits[:exponent_width])
         negative = exponent.bits[-1] if signed else 0
         magnitude = c.add_subtract(c.const(0,exponent_width),exponent,negative) if signed else exponent
-        # Nested extensions can leave the upper magnitude bits known zero.
+        # Extensions and other integer operations can leave upper bits known zero.
         bits = magnitude.bits
         used = len(bits)
         while used and bits[used-1]==0:
@@ -3991,11 +4012,18 @@ class Lowering:
                 # Only the most negative signed exponent needs the high bit
                 # of the magnitude. Its lower bits cannot contribute a product.
                 accumulator = one if signed and index+1==exponent_width else result
-                result = self.mux(bit,self.floating_multiply(accumulator,base,modes,rounding=rounding),result)
+                product = self.floating_multiply(accumulator,base,modes,rounding=rounding,
+                                                 exceptions=c.AND(exceptions,bit))
+                result = self.mux(bit,product,result)
             if index+1<used:
-                base = self.floating_multiply(base,base,modes,rounding=rounding)
+                square_active = 0
+                if exceptions!=0:
+                    # The literal algorithm exits once no exponent bits remain.
+                    square_active = c.AND(exceptions,c.nonzero(Value(bits[index+1:used])))
+                base = self.floating_multiply(base,base,modes,rounding=rounding,exceptions=square_active)
         if negative!=0:
-            result = self.mux(negative,self.floating_divide(one,result,modes,rounding=rounding),result)
+            reciprocal = self.floating_divide(one,result,modes,rounding=rounding,exceptions=c.AND(exceptions,negative))
+            result = self.mux(negative,reciprocal,result)
         return result
 
     def floating_fma(self, left, right, addend, modes, *, rounding='tonearest', exceptions=0):
@@ -4328,9 +4356,8 @@ class Lowering:
         base_width = exponent_width+1
         base = c.add(self.resize(input_exponent,base_width),self.resize(distance,base_width),True)
 
-        # Adding the effective exponent can take INT_MIN/INT_MAX scales
-        # beyond signed i32. Keep both the sum and the underflow shift wide.
-        exponent_bits = scale.value.width+1
+        # Leave room for the sum of two signed exponents and the underflow shift.
+        exponent_bits = max(base_width,scale.value.width)+1
         exponent = c.add(self.resize(base,exponent_bits,signed=True),
                          self.resize(scale.value,exponent_bits,signed=True))
         one = c.const(1,exponent_bits)
@@ -4380,9 +4407,9 @@ class Lowering:
         data = self.flush_float_subnormal(data,input_mode)
         return self.flush_float_subnormal(self.quiet_float_nan(data),output_mode)
 
-    def floating_frexp(self, data, input_mode):
+    def floating_frexp(self, data, input_mode, exponent_result_width):
         if isinstance(data,tuple):
-            fractions,exponents = zip(*(self.floating_frexp(lane,input_mode) for lane in data))
+            fractions,exponents = zip(*(self.floating_frexp(lane,input_mode,exponent_result_width) for lane in data))
             return fractions,exponents
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
@@ -4402,12 +4429,12 @@ class Lowering:
         exponent_bits = exponent_width+1
         base = c.add(self.resize(biased,exponent_bits),self.resize(distance,exponent_bits),True)
         exponent = c.add(base,c.const(1-bias,exponent_bits))
-        exponent = self.resize(exponent,32,signed=True)
+        exponent = self.resize(exponent,exponent_result_width,signed=True)
         nonfinite = c.eq(Value(magnitude.bits[fraction_width:]),c.const(-1,exponent_width))
         special = c.OR(nonfinite,c.NOT(significand.bits[-1]))
         special_fraction = self.quiet_float_nan(data)
         # Zero is required for zero inputs and is a valid choice for nonfinite inputs.
-        exponent = c.mux(special,c.const(0,32),exponent)
+        exponent = c.mux(special,c.const(0,exponent_result_width),exponent)
         return self.mux(special,special_fraction,fraction),Scalar(exponent,data.poison)
 
     def floating_sqrt(self, data, input_mode, *, rounding='tonearest', exceptions=0):
@@ -4709,7 +4736,7 @@ class Lowering:
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
-                         exceptions=0, input_mode='ieee'):
+                         exceptions=0, input_mode='ieee', discarded_fraction=None):
         c = self.c
         bits = data.value.bits
         fraction_width = FLOAT_FRACTION_WIDTHS[data.value.width]
@@ -4721,7 +4748,8 @@ class Lowering:
         finite_width = infinite_exponent-bias+int(signed)
         if width>finite_width and not saturating:
             result = self.float_to_integer(data,finite_width,signed=signed,invalid_to_zero=invalid_to_zero,
-                                           exceptions=exceptions,input_mode=input_mode)
+                                           exceptions=exceptions,input_mode=input_mode,
+                                           discarded_fraction=discarded_fraction)
             return Scalar(self.resize(result.value,width,signed),result.poison,origins=result.origins)
         sign = bits[-1]
         zero = c.const(0,width)
@@ -4734,7 +4762,7 @@ class Lowering:
         count_width = (work_width-1).bit_length()
         significand = Value((0,)*(work_width-fraction_width-1)+bits[:fraction_width]+(1,))
         distance = c.add(c.const(bias+work_width-1,count_width),self.resize(exponent,count_width),True)
-        if exceptions!=0:
+        if exceptions!=0 and discarded_fraction is None:
             jammed = self.shift_right_jam(Value((0,)+significand.bits),distance)
             discarded = jammed.bits[0]
             shifted = self.resize(Value(jammed.bits[1:]),width)
@@ -4758,12 +4786,13 @@ class Lowering:
             invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
             result = magnitude
         if exceptions!=0:
-            # A nonzero magnitude below one truncates to zero. A flushed
-            # subnormal also produces zero, with no fractional bits to lose.
-            nonzero = c.nonzero(Value(bits[:-1]) if input_mode=='ieee' else exponent)
-            fractional = c.MUX(below_one,nonzero,discarded)
+            if discarded_fraction is None:
+                # A nonzero magnitude below one truncates to zero. A flushed
+                # subnormal also produces zero, with no fractional bits to lose.
+                nonzero = c.nonzero(Value(bits[:-1]) if input_mode=='ieee' else exponent)
+                discarded_fraction = c.MUX(below_one,nonzero,discarded)
             self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,
-                                            inexact=c.AND(c.NOT(invalid),fractional))
+                                            inexact=c.AND(c.NOT(invalid),discarded_fraction))
         # NaN and infinity exponents exceed both finite range limits.
         if invalid_to_zero:
             return self.mux(invalid,Scalar(zero,data.poison),Scalar(result,data.poison,origins=data.origins))
@@ -4821,7 +4850,12 @@ class Lowering:
                 return self.half_round_to_integer(policy,value,width,input_mode,exceptions=exceptions,
                                                   signal_inexact=signal_inexact)
             rounded = self.floating_round(policy,value,input_mode)
-            return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
+            discarded = 0
+            if exceptions!=0 and signal_inexact:
+                original = self.flush_float_subnormal(value,input_mode)
+                discarded = self.c.NOT(self.c.eq(rounded.value,original.value))
+            return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True,
+                                         exceptions=exceptions,discarded_fraction=discarded)
 
         return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)
 
@@ -9192,21 +9226,27 @@ class Lowering:
                 elif kind in ('float_powi','constrained_powi'):
                     modes = self.float_arithmetic_modes[inst]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
+                    if exceptions!=0:
+                        exceptions = c.AND(exceptions,c.NOT(args[1].poison))
                     if inst in self.powi_runtime_exponents:
                         result = self.floating_runtime_powi(args[0],args[1],modes,*self.powi_runtime_exponents[inst],
-                                                            rounding=rounding)
+                                                            rounding=rounding,exceptions=exceptions)
                     else:
                         power = operands[1]
                         exponent = power.get_constant_value() if power.value_kind.name=='constant_int' else 0
-                        if exponent & (1<<31): exponent -= 1<<32
-                        result = self.floating_powi(args[0],exponent,modes,rounding=rounding)
+                        width = integer_width(power.type)
+                        if exponent & (1<<(width-1)):
+                            exponent -= 1<<width
+                        result = self.floating_powi(args[0],exponent,modes,rounding=rounding,exceptions=exceptions)
                     result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
                     result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
                                                  quiet_nan=kind=='constrained_ldexp',rounding=rounding,exceptions=exceptions)
                 elif kind=='float_frexp':
-                    result = self.floating_frexp(args[0],self.float_frexp_modes[inst])
+                    exponent_type = list(inst.type.elements)[1]
+                    element = vector_elements(exponent_type)[0] if exponent_type.is_vector else exponent_type
+                    result = self.floating_frexp(args[0],self.float_frexp_modes[inst],integer_width(element))
                 elif kind=='float_canonicalize':
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst])
                 elif kind=='float_reduce':

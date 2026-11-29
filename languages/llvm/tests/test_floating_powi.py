@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check ordinary and constrained integer powers in the font runtime."""
 
+import shutil
+import subprocess
+
 import pytest
+from llvmlite import binding as llvm
 
 from test_bits_hints import bitcode
 from test_constrained_arithmetic import canonical_nan
@@ -132,9 +136,8 @@ def test_powi_applies_static_denormal_modes(mode, expected):
 
 
 @pytest.mark.parametrize('exponent,options,message', [
-    ('%exponent', {}, 'constant i32 exponent'),
-    ('%exponent', {'constrained': True}, 'constant i32 exponent'),
-    (2, {'constrained': True, 'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
+    (2, {'constrained': True, 'exceptions': 'fpexcept.strict',
+         'attributes': '"denormal-fp-math"="preserve-sign,ieee"'}, 'requires IEEE output denormals'),
     (2, {'attributes': 'strictfp'}, 'strictfp powi'),
     (2, {'call_attributes': 'strictfp'}, 'strictfp powi'),
     (2, {'constrained': True, 'attributes': '"denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal'),
@@ -221,3 +224,134 @@ def test_runtime_exponent_obeys_the_existing_gate_budget():
     source = powi_ir(64, '%exponent', extension=('sext', 3))
     with pytest.raises(ResourceLimit, match='max_gates=24000'):
         compile_ir(source)
+
+
+def powi_status_ir(exponent, *, behavior='strict', **options):
+    source = powi_ir(16, exponent, constrained=True, exceptions=f'fpexcept.{behavior}', **options)
+    source = source.replace('define i16 @compute', 'define {i16,i32} @compute')
+    source = source.replace('ret i16 %result_bits', '''%flags = call i32 @fetestexcept(i32 -1)
+        %bits_pair = insertvalue {i16,i32} poison,i16 %result_bits,0
+        %pair = insertvalue {i16,i32} %bits_pair,i32 %flags,1
+        ret {i16,i32} %pair''')
+    return 'target triple = "x86_64-unknown-linux-gnu"\ndeclare i32 @fetestexcept(i32)\n' + source
+
+
+@pytest.mark.parametrize('behavior', ['strict', 'maytrap', 'ignore'])
+def test_observable_runtime_power_raises_only_flags_from_selected_arithmetic(behavior):
+    source = powi_status_ir('%exponent', extension=('sext', 3), behavior=behavior)
+    program = compile_ir(bitcode(source), optimize=True)
+    for base, exponent, result, flags in (
+        (0x7c01, 0, 0x3c00, 0),
+        (0x5c00, 1, 0x5c00, 0),             # The unused square of 256 would overflow.
+        (0x5c00, 2, 0x7c00, 40),
+        (0x5c00, -2, 0, 40),                # Reciprocal of the overflowing square.
+        (0x8000, -1, 0xfc00, 4),
+        (0x0001, -2, 0x7c00, 52),           # Underflow, inexact, then division by zero.
+        (0x4200, -1, 0x3555, 32),
+        (0x7c01, 1, 0x7e00, 1),
+        (0x4000, -4, 0x2c00, 0),
+    ):
+        expected = result, flags if behavior != 'ignore' else 0
+        assert evaluate(program, (base, exponent & 7)) == (expected, set())
+        literal = compile_ir(powi_status_ir(exponent, behavior=behavior))
+        assert evaluate(literal, (base,)) == (expected, set())
+
+
+def test_power_flags_are_suppressed_by_a_poison_exponent():
+    source = powi_status_ir('%exponent', extension=('zext', 2))
+    source = source.replace('zext i2 %power', 'zext nneg i2 %power')
+    source = source.replace('define {i16,i32}', 'define i32').replace('ret {i16,i32} %pair', 'ret i32 %flags')
+    program = compile_ir(bitcode(source))
+    assert evaluate(program, (0x7c01, 1)) == ((1,), set())
+    assert evaluate(program, (0x7c01, 2)) == ((0,), set())
+
+
+def test_general_signed_i32_exponent_with_constant_base():
+    source = powi_status_ir('%exponent', base='2.0')
+    program = compile_ir(bitcode(source), optimize=True)
+    for power, value, flags in ((0, 0x3c00, 0), (3, 0x4800, 0), (-3, 0x3000, 0),
+                                (-(1 << 31), 0, 40), ((1 << 31) - 1, 0x7c00, 40)):
+        assert evaluate(program, (0, power & 0xffffffff)) == ((value, flags), set())
+
+
+@pytest.mark.parametrize('constrained', [False, True])
+@pytest.mark.parametrize('signed', [False, True])
+def test_integer_operations_can_bound_the_runtime_exponent(constrained, signed):
+    source = powi_ir(32, '%exponent', constrained=constrained)
+    if signed:
+        bound = '  %shifted = shl i32 %exponent, 30\n  %bounded = ashr i32 %shifted, 30\n'
+        cases = (1., -2., 0.25, -0.5)
+    else:
+        bound = '  %bounded = and i32 %exponent, 3\n'
+        cases = (1., -2., 4., -8.)
+    source = source.replace('  %result =', bound + '  %result =')
+    source = source.replace('float %base, i32 %exponent', 'float %base, i32 %bounded')
+    program = compile_ir(bitcode(source), optimize=True)
+    for power in (0, 1, 234, 0xffffffff):
+        expected = float_bits(cases[power & 3], 32)
+        assert evaluate(program, (float_bits(-2., 32), power)) == ((expected,), set())
+
+
+@pytest.mark.parametrize('width,exponent,expected', [(1, -1, 0x3800), (16, -3, 0x3000),
+                                                   (64, -3, 0x3000), (128, -(1 << 100), 0)])
+def test_ordinary_powi_overloads_the_signed_exponent_width(width, exponent, expected):
+    source = powi_ir(16, exponent, base='2.0').replace('.i32', f'.i{width}').replace(', i32', f', i{width}')
+    assert evaluate(compile_ir(bitcode(source)), (0,)) == ((expected,), set())
+
+
+def test_observable_runtime_division_tracks_dynamic_rounding():
+    source = powi_status_ir('%exponent', extension=('sext', 2), rounding='round.dynamic')
+    source = source.replace('i2 %power)', 'i2 %power,i32 %mode)')
+    source = source.replace('  %base =', '  call void @llvm.set.rounding(i32 %mode)\n  %base =')
+    source += '\ndeclare void @llvm.set.rounding(i32)'
+    program = compile_ir(bitcode(source), optimize=True)
+    for mode in range(5):
+        expected = (0x3556 if mode == 2 else 0x3555), 32
+        assert evaluate(program, (0x4200, 3, mode)) == (expected, set())
+
+
+def test_clang_strict_runtime_power_matches_native_flags(tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    source = '''
+    #include <fenv.h>
+    #pragma STDC FENV_ACCESS ON
+    unsigned long long compute(unsigned input, unsigned power, int rounding) {
+        int mode = fegetround();
+        fexcept_t saved;
+        fegetexceptflag(&saved, FE_ALL_EXCEPT);
+        fesetround(rounding);
+        feclearexcept(FE_ALL_EXCEPT);
+        int exponent = (int)(power << 29) >> 29;
+        float result = __builtin_powif(__builtin_bit_cast(float, input), exponent);
+        unsigned flags = fetestexcept(FE_ALL_EXCEPT);
+        fesetround(mode);
+        fesetexceptflag(&saved, FE_ALL_EXCEPT);
+        return ((unsigned long long)flags << 32) | __builtin_bit_cast(unsigned, result);
+    }
+    '''
+    frontend = subprocess.run([clang, '-O1', '-fno-math-errno', '-emit-llvm', '-S', '-x', 'c', '-', '-o', '-'],
+                              input=source, text=True, capture_output=True)
+    if frontend.returncode and ('file not found' in frontend.stderr or 'FENV_ACCESS' in frontend.stderr):
+        pytest.skip('Clang strict floating-point environment unavailable')
+    assert frontend.returncode == 0, frontend.stderr
+    ir = frontend.stdout
+    with llvm.parse_assembly(ir) as module:
+        target = llvm.get_triple_parts(module.triple)
+    if (target.Arch, target.OS, target.Env) != ('x86_64', 'linux', 'gnu'):
+        pytest.skip('native GNU x86-64 status ABI required')
+    with native_vector(tmp_path, ir, link_flags=('-lm',)) as native, font(
+        tmp_path, bitcode(ir), optimize=True,
+    ) as machine:
+        assert machine.manifest['floating_bit_intrinsics'] == ['llvm.experimental.constrained.powi.f32']
+        # Native libgcc may return its input directly for exponent one, including a signaling NaN.
+        cases = ((0, 7), (0x80000000, 7), (1, 6), (0x00800000, 2), (0x3f800000, 4), (0x40400000, 7),
+                 (0x5f800000, 1), (0x5f800000, 2), (0xff800000, 3), (0x7fc00001, 2),
+                 (0x7f800001, 0), (0x7f800001, 2))
+        for mode in (0, 0x400, 0x800, 0xc00):
+            for payload, power in cases:
+                expected = native(payload, power, mode)
+                flags, bits = expected >> 32, expected & 0xffffffff
+                normalized = (flags << 32) | canonical_nan(bits, 32)
+                assert machine.invoke(payload, power, mode) == normalized, (mode, power, hex(payload))
