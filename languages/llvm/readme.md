@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, Apple arm64, Linux i386, Windows x86, wasm32, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1535,7 +1535,7 @@ memory-mapped device I/O, exception handling outside the Itanium C++ profile bel
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
-LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32,
+LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
 little-endian Arm AAPCS32, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
 Windows ARM64 `sret` and Windows x86 variadic vector conventions,
@@ -2315,18 +2315,20 @@ argument's explicit stack alignment when present. Named arguments and
 implicit wide integer result pointers affect where the cursor starts.
 [LLVM x86 calling conventions](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/Target/X86/X86CallingConv.td#L684-L794)
 
-Wasm32 uses a four-byte cursor into a separate unnamed-argument buffer,
-with a null cursor when the caller supplies no unnamed arguments. The
-supported carriers include integers through 64 bits, split `i128`, `float`,
-`double`, pointers, and 128-bit vectors with `+simd128`. Aggregate `byval`
-arguments use slots that point to hidden copies. Clang may lower
-single-field aggregates to their scalar carrier directly.
+WebAssembly uses a separate unnamed-argument buffer. The cursor and pointer
+slots are four bytes on wasm32 and eight on wasm64. The cursor is null when
+the caller supplies no unnamed arguments. Integers from `i1` through `i128`
+use one four-byte slot, one eight-byte slot, or two eight-byte pieces.
+`float` uses four bytes and `double` uses eight on both targets. The buffer
+also accepts 128-bit vector carriers with `+simd128`. Aggregate `byval`
+arguments use slots that point to hidden copies. Clang may lower single-field
+aggregates to their scalar carrier directly.
 [Clang WebAssembly ABI](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/clang/lib/CodeGen/Targets/WebAssembly.cpp#L89-L152)
 [LLVM WebAssembly argument lowering](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp#L1241-L1347)
 
-All three targets use their 32-bit layout when the module specifies only a
-target triple. Raw `va_arg` advances by the ABI slot size and reads aggregate
-`byval` payloads through each target's inline or indirect layout.
+The compiler uses the target's default pointer layout when the module
+specifies only a target triple. Raw `va_arg` advances by the ABI slot size and
+reads aggregate `byval` payloads through each target's inline or indirect layout.
 Cursor copies advance independently. Backing buffers and aggregate copies
 count toward `max_memory_bytes`. Clang IR using
 `llvm.ptrmask` to align the cursor requires `--pointer-model virtual`.
