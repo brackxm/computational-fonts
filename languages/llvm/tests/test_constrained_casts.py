@@ -172,6 +172,91 @@ def test_constrained_wide_vector_integer_to_half_under_default_gate_limit(mode, 
         assert evaluate(program, args) == (expected, set())
 
 
+@pytest.mark.parametrize('op,ints', [('sitofp', 12), ('uitofp', 11)])
+@pytest.mark.parametrize('lanes,rounding,exceptions', [
+    (0, 'dynamic', 'ignore'), (0, 'downward', 'strict'),
+    (3, 'dynamic', 'strict'), (3, 'dynamic', 'maytrap'),
+])
+def test_constrained_integer_to_half_accepts_exact_input_ranges(op, ints, lanes, rounding, exceptions):
+    source = cast_ir(op, ints, 16, lanes=lanes, rounding=rounding, exceptions=exceptions)
+    program = compile_ir(bitcode(source) if lanes else source, optimize=True)
+    minimum = -(1 << (ints - 1)) if op == 'sitofp' else 0
+    maximum = (1 << (ints - int(op == 'sitofp'))) - 1
+    values = (minimum, minimum + 1, 0, 1, maximum - 1, maximum)
+    group_size = lanes or 1
+    for start in range(0, len(values), group_size):
+        group = values[start:start + group_size]
+        expected = tuple(float_bits(value, 16) for value in group)
+        assert evaluate(program, [value % (1 << ints) for value in group]) == (expected, set())
+    with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+        compile_ir(cast_ir(op, ints + 1, 16, lanes=lanes, rounding='dynamic'))
+
+
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('op,extension,ints,values', [
+    ('sitofp', 'sext', 12, [-2048, -1, 2047]),
+    ('sitofp', 'zext', 11, [0, 1024, 2047]),
+    ('uitofp', 'zext', 11, [0, 1024, 2047]),
+    ('uitofp', 'sext', 12, None),
+])
+def test_constrained_integer_to_half_checks_extended_input_ranges(op, extension, ints, values, nested):
+    source = cast_ir(op, 32, 16, lanes=3, rounding='dynamic')
+    source = source.replace('(<3 x i32> %bits)', f'(<3 x i{ints}> %bits)')
+    if nested:
+        outer = 'sext' if op == 'sitofp' else 'zext'
+        extended = (f'{extension} <3 x i{ints}> %bits to <3 x i16>\n'
+                    f'        %value = {outer} <3 x i16> %narrow')
+        source = source.replace('%value = bitcast <3 x i32> %bits', '%narrow = ' + extended)
+    else:
+        source = source.replace('bitcast <3 x i32> %bits', f'{extension} <3 x i{ints}> %bits')
+    if values is None:
+        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+            compile_ir(source)
+    else:
+        program = compile_ir(bitcode(source), optimize=True)
+        expected = tuple(float_bits(value, 16) for value in values)
+        assert evaluate(program, [value % (1 << ints) for value in values]) == (expected, set())
+
+
+@pytest.mark.parametrize('op,mask,inexact', [
+    ('sitofp', -16, -8),
+    ('uitofp', -32, -16),
+])
+def test_constrained_integer_to_half_checks_signed_or_unsigned_alignment(op, mask, inexact):
+    source = cast_ir(op, 16, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('bitcast i16 %bits to i16', f'and i16 {mask}, %bits')
+    program = compile_ir(source, optimize=True)
+    for bits in (0, 31, 2051, 32767, 32768, 65535):
+        masked = mask & bits
+        value = masked - 65536 if op == 'sitofp' and masked >= 32768 else masked
+        assert evaluate(program, [bits]) == ((float_bits(value, 16),), set())
+    rejected = source.replace(f'and i16 {mask}', f'and i16 {inexact}')
+    with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
+        compile_ir(rejected)
+
+
+def test_constrained_integer_to_half_bounds_each_masked_lane():
+    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic')
+    source = source.replace('bitcast <3 x i32> %bits to <3 x i32>',
+                            'and <3 x i32> %bits, <i32 2047, i32 65504, i32 0>')
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, [0xffffffff] * 3) == ((0x67ff, 0x7bff, 0), set())
+    for inexact in (65520, 65536):
+        rejected = source.replace('i32 65504', f'i32 {inexact}')
+        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+            compile_ir(rejected)
+
+
+def test_constrained_integer_to_half_accepts_only_exact_finite_constants():
+    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
+    source = source.replace('<3 x i32> %value, metadata', '<3 x i32> <i32 -65504, i32 32768, i32 2048>, metadata')
+    program = compile_ir(source, optimize=True)
+    assert evaluate(program, [0] * 3) == ((0xfbff, 0x7800, 0x6800), set())
+    for invalid in (2049, 65536):
+        with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
+            compile_ir(source.replace('i32 2048', f'i32 {invalid}'), optimize=True)
+
+
 @pytest.mark.parametrize('ints,floats,operand,expected', [
     (16, 16, 2049, 0x6801), (32, 32, 16777217, 0x4b800001),
 ])

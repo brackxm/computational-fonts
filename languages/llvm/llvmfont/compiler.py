@@ -2565,7 +2565,7 @@ class Lowering:
                             self.check_constrained_rounding(inst,definition,operands,function,parameters,kind)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_cast','constrained_fptrunc'):
-                            self.check_constrained_cast(inst,definition,operands,parameters,function)
+                            self.check_constrained_cast(inst,definition,operands,parameters,function,instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_minmax','constrained_ldexp'):
                             self.check_constrained_minmax_ldexp(inst,definition,operands,function,parameters,kind)
@@ -3197,10 +3197,54 @@ class Lowering:
         self.floating_type(floating,'integer/float conversions',allow_half=allow_half)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
-    def check_constrained_cast(self, inst, definition, operands, parameters, function):
+    def exact_integer_to_float_cast(self, operand, target, signed, instruction_map):
+        instruction = instruction_map.get(operand)
+        while instruction is not None and (instruction.opcode=='zext' or signed and instruction.opcode=='sext'):
+            signed = instruction.opcode=='sext'
+            operand = next(instruction.operands)
+            instruction = instruction_map.get(operand)
+        source = operand.type
+        width = integer_width(vector_elements(source)[0] if source.is_vector else source)
+        target_width = bit_width(vector_elements(target)[0] if target.is_vector else target)
+        precision = FLOAT_FRACTION_WIDTHS[target_width]+1
+        max_magnitude_bits = 1<<(target_width-precision-1)
+        # The signed minimum is a power of two, even if its magnitude
+        # requires one more bit than the positive end of the input range.
+        if width-int(signed)<=precision and width<=max_magnitude_bits:
+            return True
+
+        constant_kinds = ('constant_int','constant_vector','constant_data_vector','constant_aggregate_zero')
+        masked = instruction is not None and instruction.opcode=='and'
+        if masked:
+            operand = next((arg for arg in instruction.operands if arg.value_kind.name in constant_kinds),None)
+            if operand is None: return False
+        if operand.value_kind.name not in constant_kinds:
+            return False
+        value = self.operand(operand,{})
+        sign_bit = 1<<(width-1) if signed else 0
+        for lane in value if isinstance(value,tuple) else (value,):
+            bits = self.c.known(lane.value)
+            if bits is None:
+                return False
+            negative = bool(bits&sign_bit)
+            magnitude = (1<<width)-bits if negative and not masked else bits
+            bit_count = magnitude.bit_length()
+            if bit_count>max_magnitude_bits:
+                return False
+            # A mask bounds the magnitude and guarantees zeros in its
+            # trailing bit positions, including for signed magnitudes.
+            # Treat the signed minimum separately as an exact power of two.
+            significant_bits = bit_count-int(masked and negative)
+            discarded = max(0,significant_bits-precision)
+            if magnitude%(1<<discarded):
+                return False
+        return True
+
+    def check_constrained_cast(self, inst, definition, operands, parameters, function, instruction_map):
         _,op,target,source = definition.name.rsplit('.',3)
         target,source = overloaded_type(target),overloaded_type(source)
-        rounding_required = op in ('fptrunc','sitofp','uitofp')
+        integer_to_float = op in ('sitofp','uitofp')
+        rounding_required = op=='fptrunc' or integer_to_float
         expected = (source,'metadata','metadata') if rounding_required else (source,'metadata')
         signature = definition.global_value_type
         if (str(inst.type)!=target or str(signature.get_function_return())!=target or signature.is_function_vararg or
@@ -3210,7 +3254,14 @@ class Lowering:
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError(f'unsupported ABI attribute on constrained {op}')
-        if str(operands[-2])!='!"fpexcept.ignore"':
+        exceptions = str(operands[-2])
+        observes_exceptions = exceptions in ('!"fpexcept.strict"','!"fpexcept.maytrap"')
+        dynamic_rounding = rounding_required and str(operands[1])=='!"round.dynamic"'
+        # Exact integer-to-float casts have the same bits in all rounding modes
+        # and leave the floating-point exception state untouched.
+        exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
+                 self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
+        if exceptions!='!"fpexcept.ignore"' and not (observes_exceptions and exact):
             raise LLVMError(f'constrained {op} requires fpexcept.ignore')
         if op=='fptrunc':
             rounding = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
@@ -3219,7 +3270,7 @@ class Lowering:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
             self.fptrunc_round_modes[inst] = rounding[1]
         else:
-            if rounding_required:
+            if rounding_required and not (dynamic_rounding and exact):
                 self.check_static_float_rounding(inst,operands[1],f'constrained {op}')
             # Integer inputs cannot produce subnormals, and subnormal floating
             # inputs always truncate to zero in the integer format.

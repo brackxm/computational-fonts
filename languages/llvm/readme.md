@@ -929,8 +929,12 @@ Constrained `fptrunc` supports the same format pairs and five static modes as
 input in two directions and widens the upward-rounded half to binary32.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
 out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
-rounding modes. At the upper binary32 boundary, unsigned i128 values can round
-to the largest finite value or positive infinity, depending on the mode.
+rounding modes. When every possible input converts exactly to a finite value,
+those casts also accept `round.dynamic`, `fpexcept.strict`, and
+`fpexcept.maytrap`. The compiler checks the full input type range, constants,
+integer extensions, and constant bit masks. At the upper binary32 boundary,
+unsigned i128 values can round to the largest finite value or positive
+infinity, depending on the mode.
 These casts support scalars and fixed vectors. The integer conversions pair
 binary16, binary32, or binary64 with integer widths from i1 through i128.
 Integer-to-binary16 casts check high input bits for overflow before normalizing
