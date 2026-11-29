@@ -932,8 +932,12 @@ out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
 rounding modes. At the upper binary32 boundary, unsigned i128 values can round
 to the largest finite value or positive infinity, depending on the mode.
 These casts support scalars and fixed vectors. The integer conversions pair
-binary16, binary32, or binary64 with integer widths from i1 through i128. The
-`constrained-casts.ll` demo rounds upward before converting to integers and
+binary16, binary32, or binary64 with integer widths from i1 through i128.
+Integer-to-binary16 casts check high input bits for overflow before normalizing
+the low bits, so a 16-lane vector of i128 values fits the default gate budget.
+Binary16-to-integer casts can truncate into a compact intermediate and extend
+it to a wider destination.
+The `constrained-casts.ll` demo rounds upward before converting to integers and
 interprets the same i32 input as signed and unsigned. [LLVM constrained casts](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-fptrunc-intrinsic)
 The `constrained-directed-integer-to-float.ll` demo compares signed and unsigned
 interpretations of the same i64 payload, including the binary32 midpoint at

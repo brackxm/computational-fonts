@@ -3793,17 +3793,32 @@ class Lowering:
         c = self.c
         source = data.value
         sign = source.bits[-1] if signed else 0
-        magnitude = c.add_subtract(c.const(0,source.width),source,sign) if signed else source
         fraction_width = FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
+        infinite_exponent = (1<<exponent_width)-1
+        magnitude_width = infinite_exponent-bias
+        can_overflow_before_rounding = source.width>magnitude_width
+        if can_overflow_before_rounding:
+            # Only magnitudes below 2**magnitude_width need normalization.
+            # For a negative input the upper bits must be all ones, and the
+            # low bits must be nonzero to exclude exactly -2**magnitude_width.
+            high = Value(source.bits[magnitude_width:])
+            source = Value(source.bits[:magnitude_width])
+            if signed:
+                extension = Value((sign,)*high.width)
+                wrong_extension = c.NOT(c.eq(high,extension))
+                negative_limit = c.AND(sign,c.NOT(c.nonzero(source)))
+                overflow = c.OR(wrong_extension,negative_limit)
+            else:
+                overflow = c.nonzero(high,fan_in=4)
+        magnitude = c.add_subtract(c.const(0,source.width),source,sign) if signed else source
         largest_exponent = bias+source.width-1
-        exponent_bits = max(exponent_width,largest_exponent.bit_length())
 
         normalized,distance = self.normalize_unsigned(magnitude)
-        exponent = c.add(c.const(largest_exponent,exponent_bits),
-                         self.resize(distance,exponent_bits),True)
+        exponent = c.add(c.const(largest_exponent,exponent_width),
+                         self.resize(distance,exponent_width),True)
 
         discarded = source.width-precision
         if discarded>0:
@@ -3816,19 +3831,16 @@ class Lowering:
         else:
             fraction = (0,)*(-discarded)+normalized.bits[:-1]
             increment = 0
-        packed = Value(fraction+exponent.bits[:exponent_width])
+        packed = Value(fraction+exponent.bits)
         # A rounding carry may increase the exponent, including to infinity
         # for an unsigned i128 near the binary32 overflow boundary.
         packed = c.add(packed,Value((increment,)+(0,)*(width-2)))
-        infinite_exponent = (1<<exponent_width)-1
-        if largest_exponent>=infinite_exponent:
-            # Large integers may exceed the binary16 exponent field before rounding.
-            overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits)))
+        packed = c.mux(c.nonzero(magnitude),packed,c.const(0,width-1))
+        if can_overflow_before_rounding:
             infinity = c.const(infinite_exponent<<fraction_width,width-1)
             huge = self.floating_overflow_magnitude(infinity,rounding,self.floating_round_away(rounding,sign))
             packed = c.mux(overflow,huge,packed)
-        packed = c.mux(c.nonzero(magnitude),packed,c.const(0,width-1))
-        poison = c.OR(data.poison,source.bits[-1]) if nneg else data.poison
+        poison = c.OR(data.poison,data.value.bits[-1]) if nneg else data.poison
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False):

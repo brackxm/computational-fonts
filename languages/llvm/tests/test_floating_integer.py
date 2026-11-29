@@ -174,6 +174,8 @@ def test_fixed_vector_half_cast_roundtrip(signed, tmp_path):
 @pytest.mark.parametrize('operation,result,expected', [
     pytest.param('uitofp nneg <2 x i8> <i8 127, i8 -1> to <2 x float>', 'float', 0x42fe0000, id='nneg'),
     pytest.param('uitofp nneg <2 x i8> <i8 127, i8 -1> to <2 x half>', 'half', 0x57f0, id='half-nneg'),
+    pytest.param('uitofp nneg <2 x i128> <i128 32768, i128 -65536> to <2 x half>',
+                 'half', 0x7800, id='wide-half-nneg'),
     pytest.param('sitofp <2 x i8> <i8 -1, i8 poison> to <2 x half>', 'half', 0xbc00, id='half-signed'),
     pytest.param('fptosi <2 x double> <double -128.75, double 128.0> to <2 x i8>', 'i8', 128, id='range'),
     pytest.param('fptosi <2 x half> <half 0xHD806, half 0xH5800> to <2 x i8>', 'i8', 128, id='half-range'),

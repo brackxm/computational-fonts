@@ -153,6 +153,25 @@ def test_constrained_integer_to_float_rounding_modes(mode, op, ints, floats, lan
         assert (actual, traps) == (expected, set()), (op, ints, floats, mode, group)
 
 
+@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('op', ['sitofp', 'uitofp'])
+def test_constrained_wide_vector_integer_to_half_under_default_gate_limit(mode, op):
+    lanes = 16
+    program = compile_ir(bitcode(cast_ir(op, 128, 16, lanes=lanes, rounding=mode)))
+    values = [0, 1, 2049, 32768, 65504, 65505, 65519, 65520, 65521,
+              65535, 65536, 65537, 2**64, 2**64 + 1, 2**96 + 65504]
+    if op == 'sitofp':
+        values.extend(-value for value in values[1:])
+        values.extend((-(2**127), 2**127 - 1))
+    else:
+        values.extend((2**127, 2**128 - 1))
+    for start in range(0, len(values), lanes):
+        group = [values[(start + lane) % len(values)] for lane in range(lanes)]
+        args = encode([value % (2**128) for value in group], 128)
+        expected = tuple(integer_to_float_reference(value, 16, mode) for value in group)
+        assert evaluate(program, args) == (expected, set())
+
+
 @pytest.mark.parametrize('ints,floats,operand,expected', [
     (16, 16, 2049, 0x6801), (32, 32, 16777217, 0x4b800001),
 ])
