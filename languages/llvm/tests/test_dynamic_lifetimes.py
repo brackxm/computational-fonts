@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-object lifetimes for bounded dynamic and non-entry stack allocations."""
 import ctypes
+import json
 import random
 import shutil
+import struct
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
 from test_vectors import native_vector
 from test_masked_memory import encode
 from llvmfont import compile_ir, LLVMError, Limits
+from llvmfont.compiler import parse
 from fontcircuit.runtime import WasmTrap, ExecutionBoundExceeded
 from fontcircuit.gsub.circuit import ResourceLimit
 from build_examples import DEMOS, demo_options
@@ -21,6 +25,20 @@ from build_examples import DEMOS, demo_options
 MARKERS='''declare void @llvm.lifetime.start.p0(i64 immarg,ptr nocapture)
 declare void @llvm.lifetime.end.p0(i64 immarg,ptr nocapture)
 '''
+
+
+def legacy_bitcode(source):
+    if llvm.llvm_version_info < (22,):
+        return bitcode(source)
+    # Assemble under temporary names so LLVM 22 writes the original size.
+    fixtures = {f'fixture.lifetime.{kind}': f'llvm.lifetime.{kind}.p0' for kind in ('start', 'end')}
+    for fixture, name in fixtures.items():
+        source = source.replace(f'@{name}(', f'@{fixture}(')
+    with llvm.parse_assembly(source) as module:
+        for function in module.functions:
+            if function.name in fixtures:
+                function.name = fixtures[function.name]
+        return module.as_bitcode()
 
 
 def dynamic_source(body,typ='i8'):
@@ -40,7 +58,7 @@ store i{width} %value,ptr %q
 %r=load i{width},ptr %q
 call void @llvm.lifetime.end.p0(i64 -1,ptr %p)
 ret i{width} %r}}'''
-    with native_vector(tmp_path,text,optimize=optimize) as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
+    with native_vector(tmp_path,text,optimize=optimize) as native,font(tmp_path,legacy_bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         for count in [1] if width==128 else [1,2]:
             for value in [0,(1<<width)-1,1<<(width-1)]:
                 args=(count,*encode([value],width))
@@ -52,7 +70,7 @@ ret i{width} %r}}'''
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
 def test_branch_loop_and_vla_lifetimes_native(name,count,pointer_model,binary,optimize,tmp_path):
     text=(HERE/'examples/dynamic-lifetimes.ll').read_text();rng=random.Random(615)
-    with native_vector(tmp_path,text,function=name,optimize=optimize) as native,font(tmp_path,bitcode(text) if binary else text,function=name,pointer_model=pointer_model,optimize=optimize,limits=Limits(max_steps=6)) as machine:
+    with native_vector(tmp_path,text,function=name,optimize=optimize) as native,font(tmp_path,legacy_bitcode(text) if binary else text,function=name,pointer_model=pointer_model,optimize=optimize,limits=Limits(max_steps=6)) as machine:
         for _ in range(10):
             args=(rng.getrandbits(32),rng.getrandbits(1 if name=='branch_lifetime' else 32))
             assert machine.invoke(*args)==native(*args)
@@ -79,7 +97,8 @@ def test_dynamic_dead_storage_restart_and_poison(mode,pointer_model,tmp_path):
 
 @pytest.mark.parametrize('pointer_model', ['opaque', 'virtual'])
 @pytest.mark.parametrize('optimize', [False, True])
-def test_sizeless_lifetimes_reset_live_storage_and_poison_dead_loads(pointer_model, optimize):
+@pytest.mark.parametrize('binary', [False, True])
+def test_sizeless_lifetimes_reset_live_storage_and_poison_dead_loads(pointer_model, optimize, binary):
     source = '''
 declare void @llvm.lifetime.start.p0(ptr)
 declare void @llvm.lifetime.end.p0(ptr)
@@ -101,7 +120,7 @@ define i8 @compute(i2 %count, i1 %freeze, i1 %test_dead) {
     ret i8 %result
 }
 '''
-    program = compile_ir(source, pointer_model=pointer_model, optimize=optimize)
+    program = compile_ir(bitcode(source) if binary else source, pointer_model=pointer_model, optimize=optimize)
     assert evaluate(program, [2, 0, 0]) == ((19,), set())
     assert evaluate(program, [2, 1, 1]) == ((0,), set())
     assert evaluate(program, [2, 0, 1])[1] == {'trap.poison_result'}
@@ -170,7 +189,7 @@ def test_poisoned_marker_size_preserves_storage(marker,binary,optimize,tmp_path)
         %result = load i8, ptr %p
         ret i8 %result
     }}'''
-    source = bitcode(source) if binary else source
+    source = legacy_bitcode(source) if binary else source
     program = compile_ir(source,optimize=optimize)
     assert evaluate(program,(1,0)) == ((42,),set())
     assert evaluate(program,(1,1)) == ((42,),{'trap.unsupported_poison_lifetime'})
@@ -201,17 +220,73 @@ def test_loop_lifetimes_preserve_step_and_bank_budgets(tmp_path):
     with pytest.raises(ResourceLimit):compile_ir(text,function='loop_lifetime_sum',limits=Limits(max_steps=6,max_memory_bytes=8))
 
 
-@pytest.mark.parametrize('invalid',['variable_size','partial','nonentry_partial','nonzero','select','global','argument'])
+@pytest.mark.parametrize('invalid',['variable_size','runtime_size','partial','nonentry_partial','nonzero','select','global','argument'])
 @pytest.mark.parametrize('optimize',[False,True])
-def test_lifetime_profiles_keep_proven_base_and_whole_object_rules(invalid,optimize):
+@pytest.mark.parametrize('binary',[False,True])
+def test_lifetime_profiles_keep_proven_base_and_whole_object_rules(invalid,optimize,binary):
     if invalid=='variable_size':text=dynamic_source('call void @llvm.lifetime.start.p0(i64 1,ptr %p)\nret i8 7')
+    elif invalid=='runtime_size':text=MARKERS+'define i8 @compute(i64 %size){%p=alloca i8\ncall void @llvm.lifetime.start.p0(i64 %size,ptr %p)\nret i8 7}'
     elif invalid=='partial':text=MARKERS+'define i8 @compute(){%p=alloca i32\ncall void @llvm.lifetime.start.p0(i64 2,ptr %p)\nret i8 7}'
     elif invalid=='nonentry_partial':text=MARKERS+'define i8 @compute(){br label %other\nother:%p=alloca i32\ncall void @llvm.lifetime.start.p0(i64 2,ptr %p)\nret i8 7}'
     elif invalid=='nonzero':text=dynamic_source('%q=getelementptr i8,ptr %p,i32 1\ncall void @llvm.lifetime.start.p0(i64 -1,ptr %q)\nret i8 7')
     elif invalid=='select':text=dynamic_source('%q=select i1 true,ptr %p,ptr %p\ncall void @llvm.lifetime.start.p0(i64 -1,ptr %q)\nret i8 7')
     elif invalid=='global':text=MARKERS+'@g=global i8 7\ndefine i8 @compute(){call void @llvm.lifetime.start.p0(i64 1,ptr @g)\nret i8 7}'
     else:text=MARKERS+'define i8 @compute(ptr %p){call void @llvm.lifetime.start.p0(i64 -1,ptr %p)\nret i8 7}'
-    with pytest.raises(LLVMError):compile_ir(text,function='compute',optimize=optimize)
+    with pytest.raises(LLVMError):compile_ir(legacy_bitcode(text) if binary else text,function='compute',optimize=optimize)
+
+
+@pytest.mark.parametrize('encoding', ['text', 'bitcode', 'wrapper', 'padded_wrapper'])
+def test_lifetime_import_preserves_shared_names_and_literals(encoding):
+    token = 'llvm.lifetime.start.p0'
+    text = MARKERS + f'''
+        ${token} = comdat any
+        @shared = linkonce_odr global i8 6, comdat(${token}), partition "{token}"
+        @llvm.lifemark.start.p0 = private constant i8 7
+        @{token}.suffix = private constant i8 8
+        @payload = private constant [23 x i8] c"${token}"
+        define i8 @compute() {{
+            %p = alloca i8
+            call void @{token}(i64 1, ptr %p)
+            store i8 42, ptr %p
+            %value = load i8, ptr %p
+            ret i8 %value
+        }}
+    '''
+    if encoding=='text':
+        source = text.replace(f'@{token}(', r'@"llvm.\6cifetime.start.p0"(')
+    else:
+        source = legacy_bitcode(text)
+        if encoding in ('wrapper','padded_wrapper'):
+            padding = b'' if encoding=='wrapper' else b'\0'*3
+            source = struct.pack('<IIIII',0x0B17C0DE,0,20+len(padding),len(source),0)+padding+source
+            source += b'\0'*(-len(source)%4)
+
+    with parse(source) as module:
+        markers = [function for function in module.functions if function.name.endswith('.lifetime.start.p0')]
+        assert len(markers)==1 and str(markers[0].global_value_type)=='void (i64, ptr)'
+        assert f'${token} = comdat any' in str(module)
+        globals_by_name = {value.name:str(value) for value in module.global_variables}
+        assert f'comdat(${token})' in globals_by_name['shared']
+        assert f'partition "{token}"' in globals_by_name['shared']
+        assert f'c"${token}"' in globals_by_name['payload']
+        assert 'constant i8 7' in globals_by_name['llvm.lifemark.start.p0']
+        assert 'constant i8 8' in globals_by_name[token+'.suffix']
+    assert evaluate(compile_ir(source), []) == ((42,), set())
+
+
+def test_lifetime_import_preserves_global_and_alias_with_intrinsic_names():
+    source = '''
+        @llvm.lifetime.start.p0 = global i8 42
+        @llvm.lifetime.end.p0 = alias i8, ptr @llvm.lifetime.start.p0
+        define i8 @compute() {
+            %value = load i8, ptr @llvm.lifetime.end.p0
+            ret i8 %value
+        }
+    '''
+    with parse(source) as module:
+        assert 'global i8 42' in str(module.get_global_variable('llvm.lifetime.start.p0'))
+        assert '@llvm.lifetime.end.p0 = alias i8, ptr @llvm.lifetime.start.p0' in str(module)
+    assert evaluate(compile_ir(source), []) == ((42,), set())
 
 
 @pytest.mark.parametrize('level',[0,1])
@@ -238,4 +313,7 @@ def test_dynamic_lifetime_bitcode_reproduces_bundled_fonts(name,path,function,ar
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
         assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        manifest = json.loads((HERE/'fonts'/(name+'.json')).read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
+        if manifest['llvm_version']==list(llvm.llvm_version_info):
+            assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()

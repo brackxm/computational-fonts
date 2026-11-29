@@ -167,7 +167,8 @@ define i8 @f(i1 %keep,i8 %count){
         with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke(0,4)
 
 
-def test_stack_restore_does_not_restore_lifetime_ended_contents(tmp_path):
+@pytest.mark.parametrize('sized,diagnostic', [(True,'invalid_memory'), (False,'poison_result')])
+def test_stack_restore_does_not_restore_lifetime_ended_contents(sized,diagnostic,tmp_path):
     source = '''declare ptr @llvm.stacksave.p0()
 declare void @llvm.stackrestore.p0(ptr)
 declare void @llvm.lifetime.start.p0(i64,ptr)
@@ -181,9 +182,9 @@ define i8 @f(){
  call void @llvm.stackrestore.p0(ptr %s)
  %v=load i8,ptr %a
  ret i8 %v}'''
+    if not sized:
+        source = source.replace('(i64,ptr)','(ptr)').replace('(i64 1,ptr','(ptr')
     with font(tmp_path,source) as machine:
-        # LLVM 22 upgrades the sized calls to one-argument lifetime markers.
-        diagnostic = 'poison_result' if llvm.llvm_version_info >= (22,) else 'invalid_memory'
         with pytest.raises(WasmTrap,match=diagnostic): machine.invoke()
 
 

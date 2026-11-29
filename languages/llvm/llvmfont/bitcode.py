@@ -1,0 +1,247 @@
+# Copyright 2026 Michael Brackx
+# SPDX-License-Identifier: Apache-2.0
+"""Read bitcode module records needed to preserve legacy lifetime signatures."""
+
+from dataclasses import dataclass
+from struct import unpack_from
+
+
+LIFETIME_NAMES = ('llvm.lifetime.start.p0','llvm.lifetime.end.p0')
+_ENCODED_NAMES = {name.encode():name for name in LIFETIME_NAMES}
+_BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
+_FUNCTION, _FUNCTION_TYPE = 8,21
+_GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
+# Optional partition string offsets in module v2 records.
+_PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
+_CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
+
+
+def lifetime_alias(name, occupied):
+    # Keep the encoded length and choose a name absent from the source.
+    prefix = 'llvm.lifemark.'
+    alias = name.replace('.lifetime.','.lifemark.')
+    serial = 0
+    while occupied(alias):
+        suffix = format(serial,'x').zfill(len(name)-len(prefix))
+        alias = prefix+suffix
+        serial += 1
+    return alias
+
+
+class BitcodeError(ValueError):
+    pass
+
+
+@dataclass
+class Block:
+    code: int
+    width: int
+    stream: 'Bitstream'
+
+
+@dataclass
+class Record:
+    code: int
+    values: list[int]
+    blob: tuple[int,int] | None = None
+
+
+class Bitstream:
+    def __init__(self,data,start,end):
+        self.data,self.pos,self.end = data,start,end
+
+    def bits(self,width):
+        end = self.pos+width
+        if end>self.end:
+            raise BitcodeError('truncated bitcode record')
+        first = self.pos//8
+        value = int.from_bytes(self.data[first:(end+7)//8],'little')>>(self.pos%8)
+        self.pos = end
+        return value & ((1<<width)-1)
+
+    def vbr(self,width):
+        value = 0
+        more = 1<<(width-1)
+        for shift in range(0,64,width-1):
+            chunk = self.bits(width)
+            value |= (chunk & (more-1))<<shift
+            if not chunk & more:
+                if value.bit_length()<=64: return value
+                break
+        raise BitcodeError('oversized bitcode VBR')
+
+    def align(self):
+        self.bits(-self.pos%32)
+
+    def block(self):
+        code,width = self.vbr(8),self.vbr(4)
+        if not 2<=width<=32:
+            raise BitcodeError('invalid bitcode abbreviation width')
+        self.align()
+        size = self.bits(32)*32
+        end = self.pos+size
+        if end>self.end:
+            raise BitcodeError('truncated bitcode block')
+        stream = Bitstream(self.data,self.pos,end)
+        self.pos = end
+        return Block(code,width,stream)
+
+    def abbreviation(self):
+        values = []
+        for _ in range(self.vbr(5)):
+            if self.bits(1):
+                values.append((0,self.vbr(8)))
+                continue
+            kind = self.bits(3)
+            if not 1<=kind<=5:
+                raise BitcodeError('invalid bitcode abbreviation operand')
+            width = self.vbr(5) if kind in (1,2) else 0
+            if (kind==1 and width>64) or (kind==2 and not 2<=width<=32):
+                raise BitcodeError('invalid bitcode operand width')
+            values.append((kind,width))
+        return values
+
+    def scalar(self,kind,width):
+        if kind==0: return width
+        if kind==1: return self.bits(width)
+        if kind==2: return self.vbr(width)
+        if kind==4: return _CHAR6[self.bits(6)]
+        raise BitcodeError('invalid bitcode scalar operand')
+
+    def abbreviated_record(self,operands):
+        values = []
+        blob = None
+        for i,(kind,width) in enumerate(operands):
+            if kind==3:
+                if i!=len(operands)-2 or operands[i+1][0] not in (1,2,4) or operands[i+1]==(1,0):
+                    raise BitcodeError('invalid bitcode array operand')
+                values.extend(self.scalar(*operands[i+1]) for _ in range(self.vbr(6)))
+                break
+            if kind==5:
+                if i!=len(operands)-1:
+                    raise BitcodeError('invalid bitcode blob operand')
+                size = self.vbr(6)
+                self.align()
+                start = self.pos//8
+                if size*8>self.end-self.pos:
+                    raise BitcodeError('truncated bitcode blob')
+                self.pos += size*8
+                self.align()
+                blob = start,size
+                break
+            values.append(self.scalar(kind,width))
+        if not values:
+            raise BitcodeError('missing bitcode record code')
+        return Record(values[0],values[1:],blob)
+
+    def entries(self,width,block_info,code=None):
+        abbreviations = list(block_info.get(code,()))
+        target = None
+        while self.pos<self.end:
+            tag = self.bits(width)
+            if tag==0: return  # END_BLOCK
+            if tag==1:
+                if code==_BLOCKINFO: raise BitcodeError('nested block in bitcode BLOCKINFO')
+                block = self.block()
+                if block.code==_BLOCKINFO:
+                    for _ in block.stream.entries(block.width,block_info,block.code): pass
+                else:
+                    yield block
+                continue
+            if tag==2:
+                if code==_BLOCKINFO:
+                    if target is None: raise BitcodeError('missing bitcode block ID')
+                    block_info.setdefault(target,[]).append(self.abbreviation())
+                else:
+                    abbreviations.append(self.abbreviation())
+                continue
+            if tag==3:
+                record_code = self.vbr(6)
+                record = Record(record_code,[self.vbr(6) for _ in range(self.vbr(6))])
+            elif tag-4<len(abbreviations):
+                record = self.abbreviated_record(abbreviations[tag-4])
+            else:
+                raise BitcodeError('unknown bitcode abbreviation')
+            if code!=_BLOCKINFO:
+                yield record
+            elif record.code==1:  # SETBID
+                if len(record.values)!=1: raise BitcodeError('invalid bitcode block ID')
+                target = record.values[0]
+
+
+def module_names(block, block_info):
+    version = 0
+    type_codes = []
+    for entry in block.stream.entries(block.width,block_info,block.code):
+        if isinstance(entry,Block):
+            if entry.code==_TYPES:
+                type_codes = [record for record in entry.stream.entries(entry.width,block_info,entry.code)
+                              if isinstance(record,Record) and record.code not in (1,19)]
+        elif entry.code==1:  # MODULE_CODE_VERSION
+            if len(entry.values)!=1: raise BitcodeError('invalid bitcode module version')
+            version = entry.values[0]
+        elif version>=2 and (entry.code in _PARTITION_FIELDS or entry.code==_COMDAT):
+            values = entry.values
+            if len(values)<2: raise BitcodeError('missing bitcode name reference')
+            role = 'auxiliary' if entry.code==_COMDAT else 'symbol'
+            if entry.code==_FUNCTION and len(values)>=5 and values[4] and values[2]<len(type_codes):
+                typ = type_codes[values[2]]
+                if typ.code==_FUNCTION_TYPE and len(typ.values)>=4:
+                    role = 'sized'
+            yield values[0],values[1],role
+            field = _PARTITION_FIELDS.get(entry.code)
+            if field is not None and len(values)>=field+2:
+                yield values[field],values[field+1],'auxiliary'
+
+
+def preserve_legacy_lifetimes(data):
+    """Alias two-argument declarations before an LLVM reader can upgrade them."""
+    if not any(name in data for name in _ENCODED_NAMES):
+        return data,{},set()
+    start,end = 0,len(data)
+    if data.startswith(b'\xde\xc0\x17\x0b'):
+        if len(data)<20: raise BitcodeError('truncated bitcode wrapper')
+        start,size = unpack_from('<II',data,8)
+        end = start+size
+        if start<20 or end>len(data) or data[start:start+4]!=b'BC\xc0\xde':
+            raise BitcodeError('invalid bitcode wrapper')
+    payload = memoryview(data)[start:end]
+    stream = Bitstream(payload,32,len(payload)*8)
+    output,renamed = None,{}
+    auxiliary = set()
+    block_info = {}
+    references = []
+    for block in stream.entries(2,block_info):
+        if not isinstance(block,Block): continue
+        if block.code==_MODULE:
+            module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
+            references.extend(module_names(block,module_info))
+        if block.code!=_STRTAB: continue
+        entries = list(block.stream.entries(block.width,block_info,block.code))
+        if len(entries)!=1 or not isinstance(entries[0],Record) or entries[0].code!=1 or not entries[0].blob:
+            raise BitcodeError('invalid bitcode string table')
+        begin,length = entries[0].blob
+        begin += start
+        table = data[begin:begin+length]
+        patches,other_ranges = {},set()
+        for offset,size,role in references:
+            if not size: continue
+            if offset+size>length: raise BitcodeError('invalid bitcode name reference')
+            name = table[offset:offset+size]
+            if role=='sized' and name in _ENCODED_NAMES:
+                patches[offset] = _ENCODED_NAMES[name]
+            else:
+                other_ranges.add((offset,offset+size,role))
+        references.clear()
+        for offset,name in patches.items():
+            name_end = offset+len(name)
+            shared = {(a,b,role) for a,b,role in other_ranges if a<name_end and offset<b}
+            if shared-{(offset,name_end,'auxiliary')}:
+                raise BitcodeError('overlapping legacy lifetime name in bitcode')
+            replacement = lifetime_alias(name,lambda alias: alias.encode() in table or alias in renamed)
+            if output is None: output = bytearray(data)
+            output[begin+offset:begin+name_end] = replacement.encode()
+            renamed[replacement] = name
+            if shared:
+                auxiliary.add(replacement)
+    return bytes(output) if output is not None else data,renamed,auxiliary

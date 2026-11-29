@@ -22,8 +22,8 @@ masked-memory alignment attributes, fixed-vector atomic loads and stores, or
 `atomicrmw fminimum` and `fmaximum`, create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
-bitcode and preserves the original size operands of legacy lifetime markers.
-LLVM 22 auto-upgrades those markers to its current lifetime model.
+bitcode. With LLVM 22, the compiler preserves legacy lifetime sizes in text
+IR and string-table bitcode before the reader can upgrade the declarations.
 [llvmlite LLVM 22 compatibility](https://llvmlite.readthedocs.io/en/v0.49.0/user-guide/llvm22.html)
 [LLVM 22 lifetime auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp)
 
@@ -3098,12 +3098,13 @@ pointer parameters/globals, select/phi-derived bases and runtime marker sizes
 remain outside this profile. These rules follow the LLVM 20
 [lifetime markers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-lifetime-start-intrinsic).
 
-The LLVM 22 one-argument markers are accepted in text IR and bitcode read by
-the LLVM 20 backend. They operate on an entire local alloca and treat a poison
+Both readers accept the LLVM 22 one-argument markers in text IR and bitcode.
+They operate on an entire local alloca and treat a poison
 operand as a no-op. Each start resets the contents to uninitialized bytes.
 An ordinary load from a reserved stack object outside its lifetime produces
 poison, and a store there reports `trap.invalid_memory`.
-The optional LLVM 20 pass pipeline is bypassed for objects using these markers.
+The compiler bypasses the optional LLVM pass pipeline for objects that use
+one-argument markers.
 [LLVM 22 object lifetimes](https://releases.llvm.org/22.1.0/docs/LangRef.html#object-lifetime)
 
 Variable-count and non-entry allocas use the existing bounded stack banks.

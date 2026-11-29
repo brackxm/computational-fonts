@@ -19,6 +19,7 @@ from llvmlite import binding as llvm
 from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
+from .bitcode import BitcodeError, LIFETIME_NAMES, lifetime_alias, preserve_legacy_lifetimes
 
 
 class LLVMError(ValueError):
@@ -855,7 +856,7 @@ def normalize_sizeless_lifetimes(module):
     # the declaration under the one-argument signature.
     renamed = []
     for function in module.functions:
-        if function.name not in ('llvm.lifetime.start.p0','llvm.lifetime.end.p0') or not function.is_declaration:
+        if function.name not in LIFETIME_NAMES or not function.is_declaration:
             continue
         if str(function.global_value_type)!='void (ptr)': continue
         function.name = 'llvm.fontcircuit.'+function.name.removeprefix('llvm.')
@@ -894,14 +895,24 @@ def normalize_vector_memory_overloads(module):
             if function.name!=temporary: raise LLVMError(f'conflicting intrinsic declarations for @{name}')
 
 
-def global_tokens(source):
-    pattern = r';[^\n]*|(?P<global>@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))|"(?:[^"\\]|\\.)*"'
+def ir_name_tokens(source):
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    pattern = (rf';[^\n]*|(?P<symbol>[@%$!](?:{quoted}|[-a-zA-Z$._0-9]+))|'
+               rf'(?P<partition>\bpartition\s+)(?P<name>{quoted})|{quoted}')
     for token in re.finditer(pattern,source):
-        if token['global'] is None: continue
-        name = token[0][1:]
+        if token['symbol'] is not None:
+            namespace,name = token[0][0],token[0][1:]
+        elif token['partition'] is not None:
+            namespace,name = 'partition',token['name']
+        else:
+            continue
         if name.startswith('"'):
             name = re.sub(r'\\([0-9a-fA-F]{2})',lambda m:chr(int(m[1],16)),name[1:-1])
-        yield token,name
+        yield token,namespace,name
+
+
+def global_tokens(source):
+    return ((token,name) for token,namespace,name in ir_name_tokens(source) if namespace=='@')
 
 
 def rename_global_tokens(source, tokens, replacements):
@@ -913,6 +924,59 @@ def rename_global_tokens(source, tokens, replacements):
         start = token.end()
     chunks.append(source[start:])
     return ''.join(chunks)
+
+
+def preserve_lifetime_text(source):
+    if 'lifetime' not in source and '\\' not in source: return source,{}
+    tokens = list(global_tokens(source))
+    names = {name for _,name in tokens}
+    replacements = {name:lifetime_alias(name,names.__contains__) for name in LIFETIME_NAMES if name in names}
+    text = rename_global_tokens(source,tokens,replacements) if replacements else source
+    return text,{alias:name for name,alias in replacements.items()}
+
+
+def normalize_preserved_lifetimes(module, aliases, auxiliary):
+    sized = set()
+    leftovers = aliases.copy()
+    for function in module.functions:
+        original = leftovers.pop(function.name,None)
+        if original is None: continue
+        if not function.is_declaration:
+            raise LLVMError('lifetime markers require intrinsic declarations')
+        if str(function.global_value_type)=='void (ptr)':
+            name = original
+        else:
+            name = 'llvm.fontcircuit.'+original.removeprefix('llvm.')
+            sized.add(name)
+        function.name = name
+        if function.name!=name: raise LLVMError('conflicting lifetime declarations')
+    if not (sized or leftovers or auxiliary): return None
+
+    # LLVM 22 checks an immarg/range conflict in the verifier. The legacy
+    # lowering validates the immediate and applies its range as runtime poison.
+    text = str(module)
+    first_argument = re.compile(r'\(i64\b((?:[^(),\n]|\([^()\n]*\))*)')
+    pieces,start = [],0
+    for token,namespace,name in ir_name_tokens(text):
+        if namespace=='@' and name in leftovers:
+            # The same spelling can belong to a global, alias or ifunc.
+            pieces.extend((text[start:token.start()],'@'+leftovers[name]))
+            start = token.end()
+        elif namespace in ('$','partition') and name in auxiliary:
+            # The bitcode writer may share the intrinsic's exact string-table entry.
+            begin = token.start() if namespace=='$' else token.start('name')
+            replacement = '$'+aliases[name] if namespace=='$' else '"'+aliases[name]+'"'
+            pieces.extend((text[start:begin],replacement))
+            start = token.end()
+        elif namespace=='@' and name in sized:
+            match = first_argument.match(text,token.end())
+            if match is None: continue
+            for attr in re.finditer(r'(?<=\s)immarg(?=\s|$)',syntax_text(match[1])):
+                pieces.append(text[start:match.start(1)+attr.start()])
+                start = match.start(1)+attr.end()
+    if not pieces: return None
+    pieces.append(text[start:])
+    return ''.join(pieces)
 
 
 def legacy_masked_name(op, signature):
@@ -1054,12 +1118,21 @@ def parse(source):
     context = llvm.create_context()  # Keep named types stable across builds.
     module = None
     try:
+        aliases = {}
+        auxiliary = set()
+        newer_lifetimes = llvm.llvm_version_info>=(22,)
         if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
+            if newer_lifetimes: source,aliases,auxiliary = preserve_legacy_lifetimes(source)
             module = llvm.parse_bitcode(source,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
+            if newer_lifetimes: text,aliases = preserve_lifetime_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
-        if llvm.llvm_version_info[0]<22 and (normalized := normalize_sizeless_lifetimes(module)) is not None:
+        if newer_lifetimes:
+            normalized = normalize_preserved_lifetimes(module,aliases,auxiliary) if aliases else None
+        else:
+            normalized = normalize_sizeless_lifetimes(module)
+        if normalized is not None:
             module.close()
             module = None
             context.close()
@@ -1070,7 +1143,7 @@ def parse(source):
         if llvm.llvm_version_info<(21,): normalize_typed_memset_patterns(module)
         module.verify()
         return module
-    except (RuntimeError, UnicodeError, LLVMError) as error:
+    except (RuntimeError, UnicodeError, LLVMError, BitcodeError) as error:
         if module is not None: module.close()
         context.close()
         if isinstance(error, LLVMError): raise
@@ -3904,8 +3977,7 @@ class Lowering:
         sizeless = len(operands)==2
         expected = 'void (ptr)' if sizeless else 'void (i64, ptr)'
         if (not definition.is_declaration or str(definition.global_value_type)!=expected or
-                len(operands) not in (2,3) or str(operands[-2].type)!='ptr' or
-                (name.startswith('llvm.fontcircuit.') and not sizeless)):
+                len(operands) not in (2,3) or str(operands[-2].type)!='ptr'):
             raise LLVMError('lifetime marker has an unsupported signature')
         pointer = operands[-2]
         if sizeless:
