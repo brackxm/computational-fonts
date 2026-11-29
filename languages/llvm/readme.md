@@ -908,6 +908,19 @@ the corresponding static rounding modes are supported. The rounding state
 is local to the font's modeled execution and is independent of the host.
 [LLVM floating-point environment intrinsics](https://releases.llvm.org/20.1.0/docs/LangRef.html#floating-point-environment-manipulation-intrinsics)
 
+The C `fegetround` and `fesetround` library calls use the same state. Their
+`FE_*` values and failure returns follow the target libc ABI. The compiler
+supports glibc on Linux x86-64, AArch64, hard-float RV64, and hard-float
+LoongArch64, and musl on Linux x86-64. GNU RV64 and LoongArch64 triples
+without an explicit `target-abi` use the default hard-float profile.
+An invalid `fesetround` request returns the libc error value and preserves
+the current mode. If an LLVM
+intrinsic sets ties-away, `fegetround` returns the hardware code 4 on RV64
+and -1 on the other supported profiles. On targets where Clang supports
+dynamic rounding, it emits these calls from `<fenv.h>` alongside constrained
+arithmetic with `-frounding-math -ffp-exception-behavior=ignore`.
+[glibc rounding functions](https://sourceware.org/glibc/manual/latest/html_node/Rounding.html)
+
 Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept five static rounding modes
 for scalar and fixed-vector binary16, binary32, and binary64 with
 `fpexcept.ignore`. The modes are nearest-even, nearest with ties away from zero,

@@ -283,6 +283,16 @@ FP_ROUNDING_INTRINSICS = {
     'llvm.get.rounding':('i32',()), 'llvm.set.rounding':('void',('i32',)),
     'llvm.reset.fpenv':('void',()), 'llvm.reset.fpmode':('void',()),
 }
+C_ROUNDING_LIBRARY = {'fegetround':('i32',()), 'fesetround':('i32',('i32',))}
+# C FE_* values in LLVM mode order, followed by the failure return and the
+# getter's representation of ties-away. None means return the rejected input.
+LINUX_C_ROUNDING_ABIS = {
+    ('x86_64','gnu'):((0xc00,0,0x800,0x400),1,-1),
+    ('x86_64','musl'):((0xc00,0,0x800,0x400),-1,-1),
+    ('aarch64','gnu'):((0xc00000,0,0x400000,0x800000),1,-1),
+    ('riscv64','gnu'):((1,0,3,2),None,4),
+    ('loongarch64','gnu'):((0x100,0,0x200,0x300),1,-1),
+}
 INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
                               'downward':'floor','upward':'ceil','towardzero':'trunc'}
 INTEGRAL_ROUNDING_MODES = {policy:mode for mode,policy in INTEGRAL_ROUNDING_POLICIES.items()}
@@ -659,6 +669,7 @@ EH_POINTER_INCOMPLETE = 0x18
 EH_POINTER_FUNCTION = 0x60
 LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
+    **C_ROUNDING_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
     **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
@@ -864,15 +875,18 @@ class Lowering:
         elif triple[0] in ('arm64','aarch64','arm64e') and any(
                 re.fullmatch(r'(?:darwin|macosx?|ios|tvos|watchos|xros)[\d.]*',part) for part in triple[1:]):
             self.va_list_abi = 'darwin_arm64'
-        self.riscv64_abi = None
-        if triple[0]=='riscv64' and 'linux' in triple and not any('ilp32' in part for part in triple):
-            self.va_list_abi = 'riscv64'
+        target_abi = None
+        if triple[0] in ('riscv64','loongarch64') and 'linux' in triple:
             flags = re.search(r'^!llvm\.module\.flags = !\{([^}]*)\}$',module_text,re.M)
             for slot in re.findall(r'!(\d+)',flags[1] if flags else ''):
                 node = self.metadata_nodes.get(slot,())
                 if len(node)==3 and node[1]=='!"target-abi"':
-                    self.riscv64_abi = node[2].removeprefix('!"').removesuffix('"')
+                    target_abi = node[2].removeprefix('!"').removesuffix('"')
                     break
+        self.riscv64_abi = None
+        if triple[0]=='riscv64' and 'linux' in triple and not any('ilp32' in part for part in triple):
+            self.va_list_abi = 'riscv64'
+            self.riscv64_abi = target_abi
         self.abi_va_start_functions = set()
         self.address_taken = set()
         self.indirect_calls = {}
@@ -983,6 +997,12 @@ class Lowering:
         self.fptrunc_round_modes = {}
         self.float_rounding_modes = {}
         self.rounding_state = self.c.const(1,3)
+        target = llvm.get_triple_parts(module.triple)
+        self.c_rounding_abi = (LINUX_C_ROUNDING_ABIS.get((target.Arch,target.Env))
+                               if target.OS=='linux' else None)
+        if target.Arch in ('riscv64','loongarch64') and target_abi not in (None,'lp64f','lp64d'):
+            self.c_rounding_abi = None
+        self.c_rounding_calls = set()
         self.float_arithmetic_modes = {}
         self.powi_runtime_exponents = {}
         self.remainders_from_binary32 = set()
@@ -3537,6 +3557,34 @@ class Lowering:
         self.rounding_state = c.mux(write,self.resize(mode.value,3),self.rounding_state)
         return ()
 
+    def c_rounding_library(self, function, args, active):
+        c = self.c
+        active = self.live(active)
+        encodings,failure,ties_away = self.c_rounding_abi
+        if self.symbol_key(function)=='fegetround':
+            value = c.const(ties_away,32)
+            for mode,encoding in enumerate(encodings):
+                selected = c.eq(self.rounding_state,c.const(mode,3))
+                value = c.mux(selected,c.const(encoding,32),value)
+            result = Scalar(value)
+        else:
+            argument, = function.arguments
+            mode = self.call_argument(args[0],' '.join(a.decode() for a in argument.attributes),active)
+            self.flag('trap.undefined_behavior',mode.poison,active)
+            valid = 0
+            encoded = c.const(0,3)
+            for index,encoding in enumerate(encodings):
+                matched = c.eq(mode.value,c.const(encoding,32))
+                valid = c.OR(valid,matched)
+                encoded = c.mux(matched,c.const(index,3),encoded)
+            write = c.AND(active,c.AND(valid,c.NOT(mode.poison)))
+            self.rounding_state = c.mux(write,encoded,self.rounding_state)
+            rejected = (Scalar(mode.value,origins=mode.origins) if failure is None else
+                        Scalar(c.const(failure,32)))
+            result = self.mux(valid,Scalar(c.const(0,32)),rejected)
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
+
     def current_float_rounding(self, rounding):
         if rounding!='dynamic': return rounding
         code = self.c.known(self.rounding_state)
@@ -5681,6 +5729,13 @@ class Lowering:
             self.check_library_signature(function,inst,'checked string calls require the standard ccc signature with size_t64')
             self.check_builtin_control(inst,function,'checked string')
         elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
+        elif name in C_ROUNDING_LIBRARY:
+            self.check_library_signature(function,inst,'C rounding calls require their standard ccc signatures')
+            self.check_builtin_control(inst,function,'C rounding')
+            if self.c_rounding_abi is None:
+                raise LLVMError('C rounding calls require a supported target libc ABI')
+            self.floating_bits_used = True
+            self.c_rounding_calls.add(name)
         elif name=='_ZSt11_Hash_bytesPKvmm':
             self.check_library_signature(function,inst,'libstdc++ byte hashing requires the standard size_t64 signature')
             self.check_builtin_control(inst,function,'libstdc++ byte hashing')
@@ -8234,6 +8289,7 @@ class Lowering:
             if name in CHECKED_MEMORY: return self.checked_memory(function,args,active)
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
+            if name in C_ROUNDING_LIBRARY: return self.c_rounding_library(function,args,active)
             if name=='_ZSt11_Hash_bytesPKvmm': return self.hash_bytes(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
@@ -9530,6 +9586,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'floating_bits_model':'ieee-binary32-64-integer-entry-v1',
                         'floating_bit_intrinsics':sorted(lowering.floating_bit_intrinsics)}
                        if lowering.floating_bits_used else {}),
+                    **({'fenv_library_calls':sorted(lowering.c_rounding_calls)} if lowering.c_rounding_calls else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
                         'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
                        if lowering.invariant_intrinsics else {}),
