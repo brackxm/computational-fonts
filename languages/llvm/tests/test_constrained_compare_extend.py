@@ -145,6 +145,86 @@ define i1 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="dynam
             machine.invoke(0x8001, 0, 1)
 
 
+@pytest.mark.parametrize('op,binary', [('fcmp', False), ('fcmps', True)])
+@pytest.mark.parametrize('same_operand', [False, True])
+def test_constrained_half_dynamic_denormals_with_invariant_operands(op, binary, same_operand, tmp_path):
+    source = constrained_predicate_mask_ir(op, 16).replace('strictfp {', 'strictfp "denormal-fp-math"="dynamic" {')
+    if same_operand:
+        source = source.replace('half %right, metadata', 'half %left, metadata')
+    else:
+        # The right operand can still be a subnormal when the left cannot.
+        source = source.replace('%left = bitcast i16 %a to half',
+                                '%a.bits = or i16 %a, 1024\n%left = bitcast i16 %a.bits to half')
+    with native_vector(tmp_path, predicate_mask_ir(16)) as native, font(
+        tmp_path, bitcode(source) if binary else source, optimize=True
+    ) as machine:
+        for left, right in product(payloads(16), repeat=2):
+            expected = native(left, left) if same_operand else native(left | 1024, right)
+            assert machine.invoke(left, right) == (expected & 0x7ffe) >> 1
+
+
+@pytest.mark.parametrize('mode', ['dynamic', 'preserve-sign', 'positive-zero', 'ieee'])
+def test_constrained_half_vector_comparison_with_invariant_subnormal(mode, tmp_path):
+    source = f'''declare <3 x i1> @llvm.experimental.constrained.fcmps.v3f16(
+    <3 x half>, <3 x half>, metadata, metadata)
+define i1 @compute(i16 %bits, i2 %lane) strictfp "denormal-fp-math"="ieee,{mode}" {{
+  %input = bitcast i16 %bits to half
+  %a = insertelement <3 x half> <half 0xH8001, half poison, half undef>, half %input, i32 2
+  %cmp = call <3 x i1> @llvm.experimental.constrained.fcmps.v3f16(
+      <3 x half> %a, <3 x half> <half 0xH83FF, half 0xH0001, half 0xH7C01>,
+      metadata !"oge", metadata !"fpexcept.ignore") strictfp
+  %result = extractelement <3 x i1> %cmp, i2 %lane
+  ret i1 %result
+}}'''
+    with font(tmp_path, source, optimize=True) as machine:
+        assert machine.invoke(0x8001, 0) == 1
+        assert machine.invoke(0x8001, 2) == 0
+        assert machine.invoke(0xFE01, 2) == 0
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x8001, 1)
+    if mode == 'dynamic':
+        # The two negative subnormals are ordered before flushing but equal after it.
+        with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+            compile_ir(source.replace('!"oge"', '!"ogt"'), optimize=True)
+
+
+@pytest.mark.parametrize('op,left_attrs,right_attrs,right_subnormal_allowed', [
+    ('fcmp', 'nofpclass(sub)', 'nofpclass(sub)', False),
+    ('fcmps', 'nofpclass(sub zero)', '', True),
+])
+def test_constrained_half_dynamic_denormals_use_call_class_contracts(
+    op, left_attrs, right_attrs, right_subnormal_allowed, tmp_path,
+):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v2f16'
+    source = f'''declare <2 x i1> {intrinsic}(<2 x half>, <2 x half>, metadata, metadata)
+define i1 @compute(<2 x i16> %left, <2 x i16> %right, i1 %lane)
+    strictfp "denormal-fp-math"="ieee,dynamic" {{
+  %a = bitcast <2 x i16> %left to <2 x half>
+  %b = bitcast <2 x i16> %right to <2 x half>
+  %cmp = call <2 x i1> {intrinsic}(<2 x half> {left_attrs} %a, <2 x half> {right_attrs} %b,
+      metadata !"ugt", metadata !"fpexcept.ignore") strictfp
+  %result = extractelement <2 x i1> %cmp, i1 %lane
+  ret i1 %result
+}}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x3C00, 0x7C01, 0x4000, 0x3C00, 0) == 0
+        assert machine.invoke(0x3C00, 0x7C01, 0x4000, 0x3C00, 1) == 1
+        assert machine.invoke(0x3C00, 0x8001, 0x0000, 0x4000, 0) == 1
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3C00, 0x8001, 0x0000, 0x4000, 1)
+        if right_subnormal_allowed:
+            assert machine.invoke(0x3C00, 0xC000, 0x0001, 0x4000, 0) == 1
+        else:
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(0x3C00, 0xC000, 0x0001, 0x4000, 0)
+    # One operand may now be subnormal and the other may be zero.
+    denormal_dependent = source.replace('nofpclass(sub zero)', 'nofpclass(sub)')
+    if not right_subnormal_allowed:
+        denormal_dependent = source.replace('nofpclass(sub) %b', '%b')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(denormal_dependent, optimize=True)
+
+
 def extension_ir(lanes=0, *, attributes='strictfp', behavior='fpexcept.ignore', flags=''):
     source, target, source_bits, target_bits = 'float', 'double', 'i32', 'i64'
     shape = f'v{lanes}' if lanes else ''
@@ -218,7 +298,7 @@ def test_constrained_comparisons_and_extension_reject_observable_exceptions(op, 
 
 
 @pytest.mark.parametrize('op,width', [('fcmp', 16), ('fcmps', 16), ('fcmp', 32), ('fpext', 32)])
-def test_constrained_comparisons_and_extension_require_static_input_denormals(op, width):
+def test_constrained_comparisons_and_extension_reject_denormal_dependent_inputs(op, width):
     source = extension_ir() if op == 'fpext' else constrained_predicate_mask_ir(op, width)
     source = source.replace('strictfp {', 'strictfp "denormal-fp-math"="ieee,dynamic" {')
     with pytest.raises(LLVMError, match='dynamic input denormal mode'):

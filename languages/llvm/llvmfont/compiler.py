@@ -3128,10 +3128,21 @@ class Lowering:
             if not predicate or predicate[1] not in VP_FCMP_PREDICATES:
                 raise LLVMError('constrained fcmp/fcmps requires a constant floating comparison metadata string')
             self.constrained_fcmp_predicates[inst] = predicate[1]
-            # These predicates only test whether either operand is NaN.
-            self.fcmp_modes[inst] = self.floating_denormal_modes(
+            # NaN predicates ignore denormal modes. For binary16, lowering can
+            # also prove that flushing the actual operands preserves the result.
+            mode = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=predicate[1] in ('ord','uno'))[1]
+                allow_dynamic_input=source_suffix.endswith('f16') or predicate[1] in ('ord','uno'))[1]
+            if mode=='dynamic' and predicate[1] not in ('ord','uno'):
+                excluded = [nofpclass_mask(syntax_text(parameter)) for parameter in parameters[:2]]
+                subnormal = FLOAT_CLASS_MASKS['sub']
+                tiny = subnormal | FLOAT_CLASS_MASKS['zero']
+                # A forbidden operand class poisons that lane at the call boundary.
+                # Flushing cannot change the order against a normal value or infinity.
+                if (all(mask & subnormal == subnormal for mask in excluded) or
+                        any(mask & tiny == tiny for mask in excluded)):
+                    mode = 'ieee'
+            self.fcmp_modes[inst] = mode
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 
@@ -3334,6 +3345,18 @@ class Lowering:
         # Magnitude order reverses within the negative values. Identical bits may pick either input.
         return c.MUX(c.XOR(a_sign,b_sign),a_sign,c.XOR(a_sign,c.lt(a_mag,b_mag)))
 
+    def floating_numeric_compare(self, relation, a_sign, b_sign, a_mag, b_mag):
+        c = self.c
+        signs_differ = c.XOR(a_sign,b_sign)
+        same_sign_or_zero = c.OR(c.NOT(signs_differ),c.NOT(c.nonzero(a_mag)))
+        equal = c.AND(c.eq(a_mag,b_mag),same_sign_or_zero)
+        if relation=='eq': return equal
+        if relation=='ne': return c.NOT(equal)
+        direction = self.floating_order(a_sign,b_sign,a_mag,b_mag)
+        if relation.startswith('g'):
+            direction = c.NOT(direction)
+        return c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
+
     def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0):
         if isinstance(a,tuple):
             return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask)
@@ -3355,32 +3378,35 @@ class Lowering:
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
         fraction_width = FLOAT_FRACTION_WIDTHS[a.value.width]
         unordered = c.OR(self.floating_is_nan(a_mag),self.floating_is_nan(b_mag))
-        if predicate in ('ord','uno'):
-            result = unordered if predicate=='uno' else c.NOT(unordered)
+        if predicate in ('ord','uno') or unordered==1:
+            result = unordered if predicate.startswith('u') else c.NOT(unordered)
             return Scalar(Value((result,)),poison)
 
-        if input_mode in ('preserve-sign','positive-zero'):
+        relation = predicate[1:]
+        if input_mode=='dynamic':
+            if poison==1:
+                return Scalar(c.const(0,1),poison)
+            # Identical operands stay equal. Flushing a subnormal also cannot
+            # change its relation to a number with a nonzero exponent.
+            if (a.value==b.value or
+                    1 in a_mag.bits[fraction_width:] or 1 in b_mag.bits[fraction_width:]):
+                input_mode = 'ieee'
+        original = a_mag,b_mag
+        if input_mode in ('preserve-sign','positive-zero','dynamic'):
             def flush(magnitude):
                 exponent = magnitude.bits[fraction_width:]
                 has_exponent = c.nonzero(Value(exponent))
                 fraction = tuple(c.AND(has_exponent,bit) for bit in magnitude.bits[:fraction_width])
                 return Value(fraction+exponent)
-            # Either sign of a flushed zero compares identically.
+            # Preserve-sign and positive-zero give the same comparison.
             a_mag,b_mag = flush(a_mag),flush(b_mag)
 
-        signs_differ = c.XOR(a_sign,b_sign)
-        same_sign_or_zero = c.OR(c.NOT(signs_differ),c.NOT(c.nonzero(a_mag)))
-        equal = c.AND(c.eq(a_mag,b_mag),same_sign_or_zero)
-        relation = predicate[1:]
-        if relation=='eq':
-            numeric = equal
-        elif relation=='ne':
-            numeric = c.NOT(equal)
-        else:
-            direction = self.floating_order(a_sign,b_sign,a_mag,b_mag)
-            if relation.startswith('g'):
-                direction = c.NOT(direction)
-            numeric = c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
+        numeric = self.floating_numeric_compare(relation,a_sign,b_sign,a_mag,b_mag)
+        if input_mode=='dynamic' and (a_mag,b_mag)!=original:
+            ieee = self.floating_numeric_compare(relation,a_sign,b_sign,*original)
+            if c.AND(c.XOR(ieee,numeric),c.NOT(c.OR(unordered,poison)))!=0:
+                raise LLVMError('dynamic input denormal mode is unsupported for constrained comparisons '
+                                'unless the result is provably mode-independent')
         result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
         return Scalar(Value((result,)),poison)
 

@@ -914,7 +914,11 @@ Constrained `fcmp` and `fcmps` accept the fourteen ordered and unordered
 comparison predicates for scalar and fixed-vector binary16, binary32, and
 binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 `uno` predicates also accept a dynamic input mode because denormal flushing
-cannot change whether an operand is NaN. Constrained
+cannot change whether an operand is NaN. Other binary16 predicates accept a
+dynamic input mode when flushing preserves the result in every defined lane.
+This includes comparisons of identical operands, comparisons against a known
+normal value, and calls whose `nofpclass` contracts exclude classes that could
+change the result. Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp`
 with explicit `fpexcept.ignore`. Their static denormal modes and per-lane
