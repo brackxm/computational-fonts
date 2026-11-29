@@ -12,7 +12,8 @@ from llvmfont import LLVMError, compile_ir
 
 
 @pytest.mark.parametrize('as_bitcode,optimize', [(False, False), (True, True)])
-def test_pattern_scalar_stride_and_short_final_span_match_native(as_bitcode, optimize, tmp_path):
+@pytest.mark.parametrize('volatile', [False, True])
+def test_pattern_scalar_stride_and_short_final_span_match_native(as_bitcode, optimize, volatile, tmp_path):
     source = r'''
     declare void @llvm.experimental.memset.pattern.p0.i24.i64(ptr, i24, i64, i1)
     define i64 @f(i64 %count, i32 %bits) {
@@ -24,6 +25,8 @@ def test_pattern_scalar_stride_and_short_final_span_match_native(as_bitcode, opt
       %result = zext i56 %mem to i64
       ret i64 %result
     }'''
+    if volatile:
+        source = source.replace('i1 false)', 'i1 true)')
     rng = random.Random(24)
     with native(source, 64, [64, 32]) as reference, font(
             tmp_path, bitcode(source) if as_bitcode else source, optimize=optimize) as machine:
@@ -174,13 +177,13 @@ def test_pattern_supports_zero_byte_types(tmp_path):
             machine.invoke(1, 1)
 
 
-def test_pattern_rejects_volatile_calls_before_optimization():
+def test_pattern_rejects_a_nonconstant_volatile_flag_before_optimization():
     source = '''
-    declare void @llvm.experimental.memset.pattern.p0.i16.i64(ptr, i16, i64, i1)
-    define void @f() {
-      %buf = alloca i16
-      call void @llvm.experimental.memset.pattern.p0.i16.i64(ptr %buf, i16 0, i64 1, i1 true)
+    declare void @llvm.experimental.memset.pattern.p0.f16.i64(ptr, half, i64, i1)
+    define void @f(i1 %volatile) {
+      %buf = alloca half
+      call void @llvm.experimental.memset.pattern.p0.f16.i64(ptr %buf, half 0xH0000, i64 1, i1 %volatile)
       ret void
     }'''
-    with pytest.raises(LLVMError, match='volatile memory intrinsics'):
+    with pytest.raises(LLVMError, match='immarg|constant i1 volatile flag'):
         compile_ir(source, optimize=True)

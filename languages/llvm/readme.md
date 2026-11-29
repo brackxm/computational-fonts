@@ -289,7 +289,7 @@ tests and further backend work.
 | Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
-| Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and nonvolatile column-major load/store; checked shapes, padded columns, runtime strides and per-output poison |
+| Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
@@ -304,9 +304,9 @@ tests and further backend work.
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
 | Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
 | Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
-| Bulk memory | Nonvolatile `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, and `memset.inline` in the default address space with i1–i128 byte counts |
-| Pattern fills | Nonvolatile `llvm.experimental.memset.pattern` for supported integer, floating, pointer, fixed-vector, and aggregate payloads in default-space storage, with i1–i128 element counts |
-| Atomic bulk memory | Element-wise unordered atomic `memcpy`, `memmove`, `memset`; 1/2/4/8/16-byte elements, explicit alignment and positive i32/i64 byte counts |
+| Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, and `memset.inline` in the default address space with i1–i128 byte counts and volatile flags |
+| Pattern fills | `llvm.experimental.memset.pattern` for supported integer, floating, pointer, fixed-vector, and aggregate payloads in default-space storage, with i1–i128 element counts and volatile flags |
+| Atomic bulk memory | Element-wise unordered atomic `memcpy`, `memmove`, and `memset` with power-of-two element sizes, explicit alignment, and positive i1–i128 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128, pointers, or binary16/binary32/binary64 with no scalar allocation padding in the default address space |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128, default-space pointers, or binary16/binary32/binary64; guarded scalar accesses, including odd integer widths and padded scalar stride |
 | Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
@@ -384,8 +384,8 @@ factors that contribute to each output. Reinterpreting pointer bytes still
 requires virtual-pointer mode.
 
 `llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
-i1–i128 or binary16, binary32, and binary64 with nonvolatile
-accesses in the default pointer address space. Floating memory preserves the
+i1–i128 or binary16, binary32, and binary64 with either constant volatile flag
+in the default pointer address space. Floating memory preserves the
 stored payload bits. These intrinsics read/write packed vectors of R rows, with
 each column starting `stride` scalar allocation units from the preceding column. This
 distinction matters for padded integer types. An i24 scalar occupies four
@@ -397,8 +397,8 @@ applies to the base, with weaker derived alignment for subsequent columns.
 
 Strides may be constant or runtime integers through i128 and must be at least
 R when interpreted as unsigned. The column index multiplication wraps at the
-stride width; LLVM GEP then sign-extends or truncates that index to 64 bits
-before scaling by the element allocation size. This follows LLVM's
+stride width. LLVM GEP then sign-extends or truncates that index to the
+pointer index width before scaling by the element allocation size. This follows LLVM's
 [matrix lowering implementation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Transforms/Scalar/LowerMatrixIntrinsics.cpp),
 including runtime strides, despite the LLVM 20 LangRef's constant-stride
 wording. Invalid constant strides are rejected before optimization; executed
@@ -1516,7 +1516,7 @@ dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 cross-thread atomic communication, target-specific synchronization scopes,
-volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below,
+memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
@@ -1525,7 +1525,7 @@ other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
-partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
+partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
 within a vector requires byte-addressable lanes. Unlisted intrinsics and
 target-specific SIMD intrinsics remain unsupported. Unlisted floating arithmetic, other
@@ -2697,6 +2697,11 @@ Misaligned/nonnull argument promises produce poison, `noundef` checks that
 poison, and dereferenceability requires a valid live span. Invalid or overlong
 copies report an error rather than returning a partially copied result.
 
+A constant `true` volatile flag is supported for bulk copies, fills, patterned
+fills, and column-major loads and stores. These accesses run in program order
+over modeled stack, global, and heap storage within a shape.
+[LLVM volatile memory accesses](https://releases.llvm.org/22.1.0/docs/LangRef.html#volatile-memory-accesses)
+
 `llvm.experimental.memset.pattern` repeats a typed store using the type's
 allocation stride. The last write needs only the type's store size. For example,
 two i24 values can fit in seven bytes with a four-byte stride. Typed stores
@@ -3306,8 +3311,8 @@ atomic arithmetic through GSUB using the closed single-thread model.
 
 `llvm.memcpy.element.unordered.atomic`, `llvm.memmove.element.unordered.atomic`
 and `llvm.memset.element.unordered.atomic` use the same model. They accept
-default-space pointers, i32/i64 byte counts and a constant i32 element size of
-1, 2, 4, 8 or 16 bytes. Every pointer needs an explicit call-site `align`
+default-space pointers, i1–i128 byte counts, and a constant i32 element size
+that is a positive power of two. Every pointer needs an explicit call-site `align`
 attribute at least as large as the element. These contracts are checked before
 optional optimization.
 
@@ -3321,7 +3326,8 @@ Atomic `memcpy` rejects all overlap, including identical nonempty pointers;
 LLVM's [element-wise atomic memory contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#element-wise-atomic-memory-intrinsics).
 
 Copies preserve typed pointer payloads in opaque and virtual modes, including
-whole 16-byte elements. As with scalar atomics, copied/fill poison bytes are
+within elements larger than 16 bytes when the allocation fits the memory budget.
+As with scalar atomics, copied/fill poison bytes are
 outside this profile: `unsupported_poison_atomic` reports them before writes.
 No concurrent invocation can observe intermediate bytes because each shape
 owns fresh memory. The font executes no host atomic calls. Retained operations

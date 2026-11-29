@@ -78,6 +78,18 @@ def test_matrix_memory_native_padded_columns(op,width,rows,binary,optimize,tmp_p
 
 
 @pytest.mark.parametrize('op',['load','store'])
+@pytest.mark.parametrize('optimize',[False,True])
+def test_volatile_matrix_memory_matches_native(op,optimize,tmp_path):
+    source = memory_source(op,16,size=16,bounded=True).replace('i1 false,','i1 true,')
+    values = [0x8811,0x3172,0x5521,0xfeaa]
+    data = bitcode(source) if optimize else source
+    with native_matrix(tmp_path,source) as native,font(tmp_path,data,optimize=optimize) as machine:
+        for stride,offset in [(2,0),(3,1)]:
+            args = values+[stride,offset]
+            assert machine.invoke(*args)==native(*args)==expected_memory(op,16,2,2,stride,offset,16,values)
+
+
+@pytest.mark.parametrize('op',['load','store'])
 @pytest.mark.parametrize('width',[8,24,40,128])
 def test_constant_stride_alignment_and_scalar_gep_layout(op,width,tmp_path):
     source=memory_source(op,width,constant=3,alignment='align 16',size=96,bounded=True)
@@ -140,10 +152,9 @@ def test_matrix_memory_pointer_bytes_and_opaque_views(binary,optimize,tmp_path):
 
 @pytest.mark.parametrize('op',['load','store'])
 @pytest.mark.parametrize('optimize',[False,True])
-@pytest.mark.parametrize('invalid',['stride','volatile','dynamic_volatile','zero','shape','dynamic','abi'])
+@pytest.mark.parametrize('invalid',['stride','dynamic_volatile','zero','shape','dynamic','abi'])
 def test_malformed_matrix_memory_rejected_before_optimization(op,optimize,invalid):
     source=memory_source(op,constant=1 if invalid=='stride' else 2,size=16)
-    if invalid=='volatile':source=source.replace('i1 false','i1 true')
     if invalid=='dynamic_volatile':source=source.replace('i1 false','i1 %flag').replace('i32 %offset){','i32 %offset,i1 %flag){')
     if invalid=='zero':source=source.replace('i32 2,i32 2','i32 0,i32 2')
     if invalid=='shape':source=source.replace('i32 2,i32 2','i32 1,i32 2')

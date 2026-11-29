@@ -409,8 +409,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
-    if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i(?:32|64)',name): return 'atomic_memory'
-    if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i(?:32|64)',name): return 'atomic_memory'
+    if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
+    if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
     matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
@@ -3015,8 +3015,8 @@ class Lowering:
                         if kind=='memory': integer_width(operands[2].type)
                         if kind in ('memory','pattern_memory'):
                             volatile = operands[-2]
-                            if volatile.value_kind.name!='constant_int' or volatile.get_constant_value()!=0:
-                                raise LLVMError('volatile memory intrinsics are unsupported')
+                            if str(volatile.type)!='i1' or volatile.value_kind.name!='constant_int':
+                                raise LLVMError('memory intrinsics require a constant i1 volatile flag')
                         if kind=='atomic_memory':
                             self.check_atomic_memory(inst,callee_name,operands,definition)
                             self.atomic_memory_intrinsics.add(callee_name)
@@ -5751,8 +5751,8 @@ class Lowering:
         if stride.value_kind.name=='constant_int' and stride.get_constant_value()<rows:
             raise LLVMError('matrix column stride must be at least the row count')
         volatile = operands[-4]
-        if str(volatile.type)!='i1' or volatile.value_kind.name!='constant_int' or volatile.get_constant_value():
-            raise LLVMError('volatile matrix memory is unsupported')
+        if str(volatile.type)!='i1' or volatile.value_kind.name!='constant_int':
+            raise LLVMError('matrix memory requires a constant i1 volatile flag')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -8654,16 +8654,18 @@ class Lowering:
         return ()
 
     def check_atomic_memory(self, inst, name, operands, definition):
-        size = operands[3]
-        if str(size.type)!='i32' or size.value_kind.name!='constant_int' or size.get_constant_value() not in (1,2,4,8,16):
-            raise LLVMError('atomic memory element size must be a constant i32 in 1,2,4,8,16')
+        integer_width(operands[2].type)
+        operand = operands[3]
+        size = operand.get_constant_value() if str(operand.type)=='i32' and operand.value_kind.name=='constant_int' else 0
+        if not size or size & (size-1):
+            raise LLVMError('atomic memory element size must be a constant i32 positive power of two')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on atomic memory intrinsic')
         for i in range(1 if name.startswith('llvm.memset.') else 2):
             align = re.search(r'\balign (\d+)\b',syntax_text(parameters[i]))
-            if align is None or int(align[1])<size.get_constant_value():
+            if align is None or int(align[1])<size:
                 raise LLVMError('atomic memory pointers require explicit alignment at least the element size')
 
     def check_pattern_memory(self, inst, operands, definition, parameters):
@@ -8687,9 +8689,10 @@ class Lowering:
 
     def pattern_memory(self, typ, args, active):
         c = self.c
-        dest,pattern,count,_ = args
-        self.flag('trap.undefined_behavior',count.poison,active)
-        active = c.AND(active,c.AND(c.NOT(count.poison),c.nonzero(count.value)))
+        dest,pattern,count,volatile = args
+        poison = c.OR(count.poison,volatile.poison)
+        self.flag('trap.undefined_behavior',poison,active)
+        active = c.AND(active,c.AND(c.NOT(poison),c.nonzero(count.value)))
         if active==0: return ()
         size = self.store_size(typ)
         if size==0:
@@ -8743,7 +8746,11 @@ class Lowering:
 
     def memory_intrinsic(self, name, args, active, *, atomic=False):
         c = self.c
-        dest,source,length,_ = args
+        dest,source,length,control = args
+        if not atomic and control.poison:
+            self.flag('trap.undefined_behavior',control.poison,active)
+            active = c.AND(active,c.NOT(control.poison))
+            if active==0: return ()
         length_value = length.value
         known = c.known(length_value)
         if active!=0 and known!=0:
@@ -9854,7 +9861,7 @@ class Lowering:
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
-                                   'vp_memory','matrix_memory','histogram','atomic_memory','pattern_memory','annotation','invariant',
+                                   'vp_memory','matrix_memory','histogram','memory','atomic_memory','pattern_memory','annotation','invariant',
                                    'float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_half_conversion','float_matrix','vp_float','vp_structure'):

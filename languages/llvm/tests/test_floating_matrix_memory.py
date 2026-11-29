@@ -4,7 +4,7 @@
 
 import pytest
 
-from test_llvm import LLVMError, WasmTrap, compile_ir, font
+from test_llvm import WasmTrap, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
 from test_floating_matrix_arithmetic import float_type
@@ -121,7 +121,13 @@ def test_floating_matrix_memory_preserves_selected_virtual_origins(tmp_path):
 
 @pytest.mark.parametrize('op', ['load', 'store'])
 @pytest.mark.parametrize('width', [16, 32])
-def test_floating_matrix_memory_rejects_volatile_access(op, width):
+def test_volatile_floating_matrix_memory_preserves_bits(op, width, tmp_path):
     source = matrix_memory_ir(op, width, 64).replace('i1 false', 'i1 true')
-    with pytest.raises(LLVMError, match='volatile matrix memory'):
-        compile_ir(source, optimize=True)
+    sign = 1 << (width - 1)
+    snan = payloads(width)[7]
+    initial = (snan, sign, 1, sign | snan, sign | 1, 0)
+    values = (sign | snan, 1, snan, sign)
+    with native_matrix(tmp_path, source) as native, font(tmp_path, bitcode(source), optimize=True) as machine:
+        for stride, offset in ((2, 0), (3, 1)):
+            args = (*initial, *values, stride, offset * (width // 8))
+            assert machine.invoke(*args) == native(*args) == expected_memory(op, initial, values, stride, offset)

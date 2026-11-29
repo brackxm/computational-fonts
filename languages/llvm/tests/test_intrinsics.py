@@ -196,8 +196,10 @@ define {{i8,i8,i8,i8}} @f(i64 %n) {{
 
 
 @pytest.mark.parametrize('kind',['memcpy','memmove','memset'])
-def test_dynamic_bulk_memory(kind,tmp_path):
+@pytest.mark.parametrize('volatile,optimize',[(False,False),(True,False),(True,True)])
+def test_dynamic_bulk_memory(kind,volatile,optimize,tmp_path):
     source = copy_source(kind)
+    if volatile: source = source.replace('i1 false)', 'i1 true)')
     native_source = source+'''\ndefine i32 @oracle(i64 %n) {
  %r = call {i8,i8,i8,i8} @f(i64 %n)
  %a = extractvalue {i8,i8,i8,i8} %r,0
@@ -223,13 +225,14 @@ def test_dynamic_bulk_memory(kind,tmp_path):
     with llvm.create_mcjit_compiler(module,target.create_target_machine()) as engine:
         engine.finalize_object()
         native = ctypes.CFUNCTYPE(ctypes.c_uint32,ctypes.c_uint64)(engine.get_function_address('oracle'))
-        with font(tmp_path,source) as machine:
+        with font(tmp_path,source,optimize=optimize) as machine:
             for n in range(9):
                 expected = tuple((99 if kind=='memset' else 65+i) if i<n else 0 for i in range(4))
                 assert machine.invoke(n)==expected
                 assert machine.invoke(n)==tuple(native(n)>>(i*8)&255 for i in range(4))
-            for n in [9,1<<32,(1<<64)-1]:
-                with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke(n)
+            if not optimize:
+                for n in [9,1<<32,(1<<64)-1]:
+                    with pytest.raises(WasmTrap,match='invalid_memory'): machine.invoke(n)
 
 
 @pytest.mark.parametrize('kind,width', [('memcpy',3),('memmove',65),('memset',1),('memset',128)])
@@ -252,14 +255,17 @@ def test_bulk_memory_uses_every_bit_of_nonstandard_length_types(kind,width,tmp_p
 
 
 @pytest.mark.parametrize('kind', ['memcpy', 'memset'])
-def test_inline_bulk_memory_accepts_odd_width_immediate_lengths(kind,tmp_path):
+@pytest.mark.parametrize('volatile',[False,True])
+def test_inline_bulk_memory_accepts_odd_width_immediate_lengths(kind,volatile,tmp_path):
     source = copy_source(kind,length='i64 3').replace('i64','i7')
     source = source.replace(f'llvm.{kind}.',f'llvm.{kind}.inline.').replace('@f(i7 %n)','@f()')
+    if volatile: source = source.replace('i1 false)', 'i1 true)')
     with font(tmp_path,source,optimize=True) as machine:
         assert machine.invoke()==((99,99,99,0) if kind=='memset' else (65,66,67,0))
 
 
-def test_overlap_memmove_snapshot_and_memcpy_equal(tmp_path):
+@pytest.mark.parametrize('volatile',[False,True])
+def test_overlap_memmove_snapshot_and_memcpy_equal(volatile,tmp_path):
     base = '''declare void @llvm.KIND.p0.p0.i64(ptr,ptr,i64,i1 immarg)
 define i64 @f() {
  %p = alloca i64,align 8
@@ -269,12 +275,67 @@ define i64 @f() {
  %r = load i64,ptr %p,align 8
  ret i64 %r
 }'''
+    if volatile: base = base.replace('i1 false)', 'i1 true)')
     with font(tmp_path,base.replace('KIND','memmove')) as machine:
         assert machine.invoke()==int.from_bytes(bytes([1,1,2,3,4,5,6,7]),'little')
     with font(tmp_path,base.replace('KIND','memcpy')) as machine:
         with pytest.raises(WasmTrap,match='memcpy_overlap'): machine.invoke()
     with font(tmp_path,base.replace('KIND','memcpy').replace('ptr %q,ptr %p','ptr %p,ptr %p')) as machine:
         assert machine.invoke()==578437695752307201
+
+
+@pytest.mark.parametrize('pointer_model',['opaque','virtual'])
+def test_volatile_copy_keeps_pointer_payload_in_program_order(pointer_model,tmp_path):
+    source = '''
+    @a = global i8 13
+    @b = global i8 49
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+    define i8 @f(i1 %choose, i8 %new) {
+      %src = alloca ptr
+      %dest = alloca ptr
+      %ptr = select i1 %choose, ptr @a, ptr @b
+      store volatile ptr %ptr, ptr %src
+      call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %src, i64 8, i1 true)
+      store volatile ptr @b, ptr %src
+      store volatile i8 %new, ptr @b
+      %chosen = load volatile ptr, ptr %dest
+      %value = load volatile i8, ptr %chosen
+      ret i8 %value
+    }'''
+    with font(tmp_path,source,pointer_model=pointer_model,optimize=True) as machine:
+        assert machine.invoke(1,73)==13
+        assert machine.invoke(0,73)==73
+        assert machine.invoke(0,39)==39
+
+
+@pytest.mark.parametrize('pattern',[False,True])
+def test_poisoned_volatile_flag_suppresses_the_fill(pattern,tmp_path):
+    name = 'llvm.experimental.memset.pattern.p0.i16.i64' if pattern else 'llvm.memset.p0.i64'
+    payload, count = ('i16 24930',1) if pattern else ('i8 99',2)
+    source = f'''
+    declare void @{name}(ptr, {payload.split()[0]}, i64, i1 immarg)
+    define i16 @f(i1 %run) {{
+      %p = alloca i16
+      store i16 513, ptr %p
+      br i1 %run, label %fill, label %done
+    fill:
+      call void @{name}(ptr %p, {payload}, i64 {count}, i1 range(i1 0, 1) true)
+      br label %done
+    done:
+      %result = load i16, ptr %p
+      ret i16 %result
+    }}'''
+    if llvm.llvm_version_info >= (21,):
+        with pytest.raises(LLVMError,match=r'immarg value .* out of range'):
+            compile_ir(source)
+        return
+    program = compile_ir(source)
+    assert evaluate(program,[0])==((513,),set())
+    assert evaluate(program,[1])==((513,),{'trap.undefined_behavior'})
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(0)==513
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(1)
 
 
 def test_copy_poison_zero_lengths_attributes_and_immutable_dest(tmp_path):
@@ -411,8 +472,10 @@ exit: ret i8 %added
 
 
 def test_bulk_memory_and_lifetime_rejections():
-    with pytest.raises(LLVMError,match='volatile'):
-        compile_ir(copy_source().replace('i1 false','i1 true'))
+    dynamic_volatile = copy_source().replace('i1 false)','i1 %volatile)').replace(
+        '@f(i64 %n)','@f(i64 %n,i1 %volatile)')
+    with pytest.raises(LLVMError,match='immarg|constant i1 volatile flag'):
+        compile_ir(dynamic_volatile)
     with pytest.raises(ResourceLimit,match='max_memory_bytes'):
         compile_ir('@g = constant [128 x i8] zeroinitializer\ndefine i8 @f(){ %v = load i8,ptr @g\nret i8 %v }')
     with pytest.raises(LLVMError,match='absolute-address'):

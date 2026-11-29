@@ -107,13 +107,75 @@ def test_atomic_bulk_native_bytes_alignment_bounds_and_counts(op,element,bits,bi
         assert program.metadata.get('atomic_memory_intrinsics') or optimize
 
 
+@pytest.mark.parametrize('op,bits,element',[('memcpy',3,2),('memmove',65,2),('memset',1,1),('memset',128,2)])
+def test_atomic_bulk_uses_the_full_count_width(op,bits,element,tmp_path):
+    source = memory_source(op,element,bits,full=False)
+    with font(tmp_path,bitcode(source),function='compute',optimize=True) as machine:
+        def invoke(low,high=0):
+            count = (low,high) if bits>64 else (low,)
+            return machine.invoke(0,16,*count,0xa5)
+        original = tuple(range(16))
+        payload = (0xa5,)*element if op=='memset' else tuple(range(16,16+element))
+        assert invoke(element)==payload+original[element:]
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            invoke(0)
+        if element>1:
+            with pytest.raises(WasmTrap,match='undefined_behavior'):
+                invoke(1)
+        if bits>64:
+            for low in (0,element):
+                with pytest.raises(WasmTrap,match='invalid_memory'):
+                    invoke(low,1)
+
+
+@pytest.mark.parametrize('op',['memcpy','memmove','memset'])
+@pytest.mark.parametrize('element,pointer_model',[(32,'opaque'),(64,'virtual')])
+def test_atomic_bulk_handles_larger_power_of_two_elements(op,element,pointer_model,tmp_path):
+    suffix = '.p0.i16' if op=='memset' else '.p0.p0.i16'
+    name = f'llvm.{op}.element.unordered.atomic'+suffix
+    source_type = 'i8' if op=='memset' else 'ptr'
+    source_arg = 'i8 %fill' if op=='memset' else f'ptr align {element} %buf'
+    destination = '%p2' if op=='memcpy' else '%p1'
+    source = f'''
+    declare void @{name}(ptr, {source_type}, i16, i32 immarg)
+    define {{i8,i8,i8,i8}} @compute(i8 %fill) {{
+      %buf = alloca [{4*element} x i8], align {element}
+      %p1 = getelementptr i8, ptr %buf, i64 {element}
+      %p2 = getelementptr i8, ptr %buf, i64 {2*element}
+      %p3 = getelementptr i8, ptr %buf, i64 {3*element}
+      store i8 19, ptr %buf
+      store i8 33, ptr %p1
+      store i8 51, ptr %p2
+      store i8 87, ptr %p3
+      call void @{name}(ptr align {element} {destination}, {source_arg}, i16 {2*element}, i32 {element})
+      %a = load i8, ptr %buf
+      %b = load i8, ptr %p1
+      %c = load i8, ptr %p2
+      %d = load i8, ptr %p3
+      %r0 = insertvalue {{i8,i8,i8,i8}} poison, i8 %a, 0
+      %r1 = insertvalue {{i8,i8,i8,i8}} %r0, i8 %b, 1
+      %r2 = insertvalue {{i8,i8,i8,i8}} %r1, i8 %c, 2
+      %result = insertvalue {{i8,i8,i8,i8}} %r2, i8 %d, 3
+      ret {{i8,i8,i8,i8}} %result
+    }}'''
+    with font(tmp_path,source,optimize=True,pointer_model=pointer_model,
+              limits=Limits(max_memory_bytes=4*element)) as machine:
+        if op=='memcpy':
+            assert machine.invoke(73)==(19,33,19,33)
+        elif op=='memmove':
+            assert machine.invoke(73)==(19,19,33,87)
+        else:
+            for fill in (0,73,255):
+                assert machine.invoke(fill)==(19,fill,fill,87)
+
+
 @pytest.mark.parametrize('op',['memcpy','memmove','memset'])
 @pytest.mark.parametrize('optimize',[False,True])
-@pytest.mark.parametrize('invalid',['size_zero','size_nonpower','size_large','size_dynamic','no_align','small_align','abi'])
+@pytest.mark.parametrize('invalid',['size_zero','size_nonpower','size_dynamic','no_align','small_align','abi'])
 def test_atomic_bulk_malformed_contracts_reject_before_optimization(op,optimize,invalid):
     source=memory_source(op,4)
     if invalid.startswith('size_'):
-        number={'size_zero':'0','size_nonpower':'3','size_large':'32','size_dynamic':'%dest'}[invalid]
+        number={'size_zero':'0','size_nonpower':'3','size_dynamic':'%dest'}[invalid]
         source=source.replace('i32 4)',f'i32 {number})')
     if invalid=='no_align':source=source.replace('ptr align 4','ptr')
     if invalid=='small_align':source=source.replace('ptr align 4','ptr align 2')
