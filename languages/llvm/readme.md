@@ -17,8 +17,8 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr` constant expressions or
-directional vector splices, create a separate virtual environment, install the requirements
+For LLVM 22 text or bitcode using `ptrtoaddr` constant expressions,
+create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode. With LLVM 22, the compiler preserves legacy lifetime sizes in text
@@ -4162,13 +4162,14 @@ signatures before LLVM canonicalizes the declarations.
 
 Legacy `splice` requires a constant i32 immediate in `[-N,N)` and selects `N`
 lanes from the concatenated inputs at the signed immediate modulo `N`. Thus
-`-N` and zero both select the first input. With LLVM 22, `splice.left` starts at
+`-N` and zero both select the first input. `splice.left` starts at
 the unsigned i32 immediate in `[0,N)`. `splice.right` starts at `N` minus its
 unsigned i32 immediate in `[0,N]`, so zero selects the second input. LLVM 22
-also upgrades legacy splices when reading existing IR and bitcode. Use the
-LLVM 22 reader for directional bitcode, since earlier readers can reinterpret
-its splice intrinsics as the legacy form. The compiler checks legacy text
-before the upgrade so invalid immediate operands produce diagnostics.
+also upgrades legacy splices when reading existing IR and bitcode. Both
+readers support directional splices in text IR and bitcode. With LLVM 20,
+the compiler preserves the directional declarations before the reader can
+reinterpret them as legacy splices. It checks legacy text before the LLVM 22
+upgrade so invalid immediate operands produce diagnostics.
 [LLVM 22 directional splices](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vector-splice-left-intrinsic)
 
 Subvector insert/extract require constant i64 indices that are multiples of

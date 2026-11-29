@@ -9,7 +9,9 @@ from struct import unpack_from
 
 LIFETIME_NAMES = ('llvm.lifetime.start.p0','llvm.lifetime.end.p0')
 MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
-_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (b'llvm.masked.',)
+DIRECTIONAL_SPLICE = re.compile(r'llvm\.vector\.splice\.(left|right)(?:\.|$)')
+_LEGACY_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (b'llvm.masked.',)
+_DIRECTIONAL_SPLICE_PREFIXES = (b'llvm.vector.splice.left',b'llvm.vector.splice.right')
 _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
 _FUNCTION, _FUNCTION_TYPE = 8,21
 _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
@@ -330,9 +332,10 @@ def preserve_newer_instructions(data):
     return bytes(output) if output is not None else data,rewrites
 
 
-def preserve_legacy_intrinsics(data):
-    """Alias legacy declarations before an LLVM reader can upgrade their calls."""
-    if not any(prefix in data for prefix in _INTRINSIC_PREFIXES):
+def preserve_intrinsic_names(data, *, older_reader):
+    """Alias declarations whose meaning would change during LLVM import."""
+    prefixes = _DIRECTIONAL_SPLICE_PREFIXES if older_reader else _LEGACY_INTRINSIC_PREFIXES
+    if not any(prefix in data for prefix in prefixes):
         return data,{},set()
     start,stream = bitcode_stream(data)
     output,renamed = None,{}
@@ -356,9 +359,10 @@ def preserve_legacy_intrinsics(data):
             if not size: continue
             if offset+size>length: raise BitcodeError('invalid bitcode name reference')
             name = table[offset:offset+size]
-            if arity is not None and name.startswith(_INTRINSIC_PREFIXES) and name.isascii():
+            if arity is not None and name.startswith(prefixes) and name.isascii():
                 spelling = name.decode('ascii')
-                if legacy_intrinsic(spelling,arity):
+                preserve = DIRECTIONAL_SPLICE.match(spelling) if older_reader else legacy_intrinsic(spelling,arity)
+                if preserve:
                     patches[offset] = spelling
                     continue
             other_ranges.add((offset,offset+size,auxiliary_name))
@@ -367,7 +371,7 @@ def preserve_legacy_intrinsics(data):
             name_end = offset+len(name)
             shared = {(a,b,aux) for a,b,aux in other_ranges if a<name_end and offset<b}
             if shared-{(offset,name_end,True)}:
-                raise BitcodeError('overlapping legacy intrinsic name in bitcode')
+                raise BitcodeError('overlapping preserved intrinsic name in bitcode')
             replacement = temporary_intrinsic_name(name,lambda alias: alias.encode() in table or alias in renamed)
             if output is None: output = bytearray(data)
             output[begin+offset:begin+name_end] = replacement.encode()

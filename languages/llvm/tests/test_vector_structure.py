@@ -7,6 +7,7 @@ import json
 import os
 import random
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -17,6 +18,7 @@ from test_bits_hints import bitcode
 from test_masked_memory import encode
 from test_vectors import native_vector
 from llvmfont import compile_ir, LLVMError, Limits
+from llvmfont.compiler import parse
 from fontcircuit.gsub.circuit import ResourceLimit
 from fontcircuit.runtime import WasmTrap
 
@@ -24,6 +26,11 @@ from fontcircuit.runtime import WasmTrap
 def result(values):
     values = tuple(values)
     return values[0] if len(values)==1 else values
+
+
+def directional_bitcode(source):
+    with parse(source) as module:
+        return module.as_bitcode()
 
 
 def structure_ir(op, element, count=3, index=1):
@@ -139,7 +146,6 @@ def test_splice_every_positive_and_negative_index(count,tmp_path):
             assert machine.invoke(*values)==native(*values)==result(values[start:start+count])
 
 
-@pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='directional splice requires LLVM 22')
 @pytest.mark.parametrize('op,index,start',[
     ('splice.left',0,0),('splice.left',3,3),
     ('splice.right',0,4),('splice.right',1,3),('splice.right',4,0),
@@ -148,17 +154,89 @@ def test_splice_every_positive_and_negative_index(count,tmp_path):
 def test_directional_splice_fixed_boundaries(tmp_path,op,index,start,binary):
     source,_,_ = structure_ir(op,'i8',count=4,index=index)
     values = (10,11,12,13,20,21,22,23)
-    with native_vector(tmp_path,source,optimize=True) as native, font(
-            tmp_path,bitcode(source) if binary else source,function='compute') as machine:
-        assert machine.invoke(*values)==native(*values)==values[start:start+4]
+    with font(tmp_path,directional_bitcode(source) if binary else source,function='compute',
+              optimize=binary) as machine:
+        assert machine.invoke(*values)==values[start:start+4]
         assert machine.manifest['vector_structure_intrinsics']==[f'llvm.vector.{op}.v4i8']
 
 
-@pytest.mark.skipif(llvm.llvm_version_info>=(22,),reason='older reader remangles directional splice')
-def test_directional_splice_text_requires_a_reader_that_keeps_its_meaning():
+@pytest.mark.parametrize('spelling', ['llvm.vector.splice.right', 'llvm.vector.splice.right.v2i8',
+                                     r'"llvm.vector.\73plice.right.v4i8"'])
+def test_directional_splice_canonicalizes_its_overload(spelling,tmp_path):
     source,_,_ = structure_ir('splice.right','i8',count=4,index=0)
-    with pytest.raises(LLVMError,match='directional vector splice requires LLVM 22'):
-        compile_ir(source,function='compute')
+    source = source.replace('llvm.vector.splice.right.v4i8',spelling)
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(10,11,12,13,20,21,22,23)==(20,21,22,23)
+        assert machine.manifest['vector_structure_intrinsics']==['llvm.vector.splice.right.v4i8']
+
+
+def test_directional_splice_declarations_can_share_an_overload(tmp_path):
+    source = '''
+    declare <4 x i8> @llvm.vector.splice.right(<4 x i8>, <4 x i8>, i32)
+    declare <4 x i8> @llvm.vector.splice.right.v4i8(<4 x i8>, <4 x i8>, i32)
+    define <4 x i8> @compute(<4 x i8> %a, <4 x i8> %b) {
+      %x = call <4 x i8> @llvm.vector.splice.right(<4 x i8> %a, <4 x i8> %b, i32 1)
+      %y = call <4 x i8> @llvm.vector.splice.right.v4i8(<4 x i8> %a, <4 x i8> %x, i32 0)
+      ret <4 x i8> %y
+    }'''
+    with font(tmp_path,directional_bitcode(source),optimize=True) as machine:
+        assert machine.invoke(10,11,12,13,20,21,22,23)==(13,20,21,22)
+        assert machine.manifest['vector_structure_intrinsics']==['llvm.vector.splice.right.v4i8']
+
+
+@pytest.mark.parametrize('operation,index', [('splice.left','4'), ('splice.right','5'),
+                                             ('splice.left','-1'), ('splice.right','-1')])
+def test_directional_splice_checks_its_unsigned_index(operation,index):
+    source,_,_ = structure_ir(operation,'i8',count=4,index=index)
+    with pytest.raises(LLVMError,match=r'vector splice\.(?:left|right) index must be in|splice index exceeds the range'):
+        compile_ir(source)
+
+
+def test_directional_splice_requires_an_immediate():
+    source,_,_ = structure_ir('splice.right','i8',count=4,index='%index')
+    source = source.replace('%b) {','%b, i32 %index) {')
+    with pytest.raises(LLVMError,match='constant i32 index|immarg'):
+        compile_ir(source)
+
+
+def test_directional_splice_cannot_be_used_as_a_callback():
+    source,_,_ = structure_ir('splice.right','i8',count=4,index=0)
+    source += '\n@callback = global ptr @llvm.vector.splice.right.v4i8'
+    with pytest.raises(LLVMError,match='direct intrinsic calls|Invalid user of intrinsic'):
+        compile_ir(source)
+
+
+@pytest.mark.parametrize('wrapped',[False,True])
+def test_directional_splices_from_bitcode_keep_both_directions(wrapped,tmp_path):
+    source = '''
+    $llvm.vector.splice.right.v4f16 = comdat any
+    @shared = linkonce_odr global i8 42, comdat($llvm.vector.splice.right.v4f16),
+        partition "llvm.vector.splice.right.v4f16"
+    declare <4 x half> @fixture.splice.left.v4f16(<4 x half>, <4 x half>, i32 immarg)
+    declare <4 x half> @fixture.splice.right.v4f16(<4 x half>, <4 x half>, i32 immarg)
+    define <4 x i16> @compute(<4 x i16> %a, <4 x i16> %b) {
+      %left = bitcast <4 x i16> %a to <4 x half>
+      %right = bitcast <4 x i16> %b to <4 x half>
+      %first = call <4 x half> @fixture.splice.right.v4f16(<4 x half> %left, <4 x half> %right, i32 0)
+      %window = call <4 x half> @fixture.splice.left.v4f16(<4 x half> %first, <4 x half> %left, i32 1)
+      %out = bitcast <4 x half> %window to <4 x i16>
+      ret <4 x i16> %out
+    }'''
+    # Write the intrinsic names into bitcode without invoking the reader's auto-upgrade.
+    with llvm.parse_assembly(source) as module:
+        for direction in ('left','right'):
+            module.get_function(f'fixture.splice.{direction}.v4f16').name = f'llvm.vector.splice.{direction}.v4f16'
+        data = module.as_bitcode()
+    if wrapped:
+        data = struct.pack('<IIIII',0x0B17C0DE,0,20,len(data),0)+data
+    with parse(data) as module:
+        assert '$llvm.vector.splice.right.v4f16 = comdat any' in str(module)
+        assert 'partition "llvm.vector.splice.right.v4f16"' in str(module.get_global_variable('shared'))
+    with font(tmp_path,data,optimize=True) as machine:
+        assert machine.invoke(0x8000,1,0x7e01,0x3c00,0x7c00,0xfc00,0x7c01,0x7e02)==(
+            0xfc00,0x7c01,0x7e02,0x8000)
+        assert machine.manifest['vector_structure_intrinsics']==[
+            'llvm.vector.splice.left.v4f16','llvm.vector.splice.right.v4f16']
 
 
 def test_legacy_splice_quoted_symbol_and_unrelated_text(tmp_path):

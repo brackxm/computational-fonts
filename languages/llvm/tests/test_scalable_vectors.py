@@ -5,11 +5,10 @@
 import re
 
 import pytest
-from llvmlite import binding as llvm
 
 from test_bits_hints import bitcode
 from test_llvm import LLVMError, Limits, ResourceLimit, WasmTrap, compile_ir, font
-from test_vector_structure import structure_ir
+from test_vector_structure import directional_bitcode, structure_ir
 
 
 @pytest.mark.parametrize('scale',[1,2,4])
@@ -113,15 +112,30 @@ def test_scalable_vector_wiring(op,tmp_path):
         assert machine.invoke(*values)==expected
 
 
-@pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='directional splice requires LLVM 22')
 @pytest.mark.parametrize('op,index,start',[('splice.left',3,3),('splice.right',1,3),('splice.right',0,4)])
 def test_scalable_directional_splice_uses_lane_immediates(op,index,start,tmp_path):
     source,_,_ = structure_ir(op,'i8',count=2,index=index)
     source = source.replace('<2 x i8>','<vscale x 2 x i8>').replace('.v2i8','.nxv2i8')
     source = source.replace(') {',') vscale_range(2) {')
     values = (10,11,12,13,20,21,22,23)
-    with font(tmp_path,bitcode(source)) as machine:
+    with font(tmp_path,directional_bitcode(source)) as machine:
         assert machine.invoke(*values)==values[start:start+4]
+
+
+def test_scalable_directional_splice_uses_its_own_functions_minimum_scale():
+    source = '''declare <vscale x 2 x i8> @llvm.vector.splice.left.nxv2i8(
+        <vscale x 2 x i8>, <vscale x 2 x i8>, i32)
+    define <vscale x 2 x i8> @helper(<vscale x 2 x i8> %a, <vscale x 2 x i8> %b) {
+        %r = call <vscale x 2 x i8> @llvm.vector.splice.left.nxv2i8(
+            <vscale x 2 x i8> %a, <vscale x 2 x i8> %b, i32 3)
+        ret <vscale x 2 x i8> %r
+    }
+    define <vscale x 2 x i8> @compute(<vscale x 2 x i8> %a, <vscale x 2 x i8> %b) vscale_range(2) {
+        %r = call <vscale x 2 x i8> @helper(<vscale x 2 x i8> %a, <vscale x 2 x i8> %b)
+        ret <vscale x 2 x i8> %r
+    }'''
+    with pytest.raises(LLVMError,match=r'vector splice\.left index must be in|splice index exceeds the range'):
+        compile_ir(source,function='compute')
 
 
 @pytest.mark.parametrize('scale',[2,4])

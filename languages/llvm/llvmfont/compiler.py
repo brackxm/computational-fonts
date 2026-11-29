@@ -20,7 +20,7 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_legacy_intrinsics,
+    BitcodeError, DIRECTIONAL_SPLICE, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_intrinsic_names,
     preserve_newer_instructions, reject_newer_address_constants, temporary_intrinsic_name,
 )
 
@@ -292,6 +292,7 @@ VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
 VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
+DIRECTIONAL_SPLICE_COMPAT = 'llvm.fontcircuit.vector.splice.'
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
 MASKED_POINTER_ALIGNMENT_SUFFIX = '.align'
 VP_FAULT_FIRST = 'llvm.vp.load.ff.'
@@ -415,6 +416,12 @@ PREALLOCATED_INTRINSICS = {
 }
 
 
+def vector_wiring_name(name):
+    if not name.startswith(DIRECTIONAL_SPLICE_COMPAT): return name
+    suffix = re.sub(r'\.[1-9][0-9]*$', '',name.removeprefix(DIRECTIONAL_SPLICE_COMPAT))
+    return 'llvm.vector.splice.'+suffix
+
+
 def intrinsic_kind(name):
     if name in PREALLOCATED_INTRINSICS: return 'preallocated'
     if name=='llvm.swift.async.context.addr': return 'swift_async_context'
@@ -521,10 +528,11 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.inttoptr\.(?:nx)?v[1-9][0-9]*p0\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     shape = VECTOR_SHAPE
     if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
-    wiring = VECTOR_WIRING.match(name)
+    wiring_name = vector_wiring_name(name)
+    wiring = VECTOR_WIRING.match(wiring_name)
     if wiring:
         types = shape+r'\.'+shape if wiring[1] in ('insert','extract') else shape
-        if re.fullmatch(types,name[wiring.end():]): return 'vector_shape'
+        if re.fullmatch(types,wiring_name[wiring.end():]): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
     if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.(?:nx)?v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
     if LOOP_DEPENDENCE_MASK.fullmatch(name): return 'dependence_mask'
@@ -950,37 +958,108 @@ def rename_global_tokens(source, tokens, replacements):
     return ''.join(chunks)
 
 
-def preserve_lifetime_text(source):
-    if 'lifetime' not in source and '\\' not in source: return source,{}
+def preserve_intrinsic_text(source, *, older_reader):
+    if ('splice' if older_reader else 'lifetime') not in source and '\\' not in source: return source,{}
     tokens = list(global_tokens(source))
     names = {name for _,name in tokens}
-    replacements = {name:temporary_intrinsic_name(name,names.__contains__) for name in LIFETIME_NAMES if name in names}
-    text = rename_global_tokens(source,tokens,replacements) if replacements else source
-    return text,{alias:name for name,alias in replacements.items()}
+    preserved = sorted(name for name in names if DIRECTIONAL_SPLICE.match(name)) if older_reader else (
+        name for name in LIFETIME_NAMES if name in names)
+    replacements,aliases = {},{}
+    for name in preserved:
+        alias = temporary_intrinsic_name(name,lambda candidate: candidate in names or candidate in aliases)
+        replacements[name],aliases[alias] = alias,name
+    return rename_global_tokens(source,tokens,replacements) if replacements else source,aliases
+
+
+def directional_splice_overload(name, signature):
+    result = signature.get_function_return()
+    parameters = signature.get_function_parameters()
+    message = f'@{name} requires a matching vector overload and an i32 index'
+    if (not result.is_vector or signature.is_function_vararg or len(parameters)!=3 or
+            parameters[:2]!=(result,result) or str(parameters[2])!='i32'):
+        raise LLVMError(message)
+    element = str(next(iter(result.elements)))
+    suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+    scalable = 'nx' if result.type_kind.name=='scalable_vector' else ''
+    overload = f'{scalable}v{result.element_count}{suffix}'
+    if not re.fullmatch(VECTOR_SHAPE,overload): raise LLVMError(message)
+    return overload
+
+
+def vscale_bounds(attributes):
+    match = re.search(r'\bvscale_range\((\d+)(?:,\s*(\d+))?\)',mask_strings(attributes))
+    if not match: return 1,None
+    return int(match[1]),int(match[2] or match[1]) or None
+
+
+def check_directional_splice_call(inst, args, signature, direction):
+    if (inst.type!=signature.get_function_return() or
+            tuple(arg.type for arg in args)!=signature.get_function_parameters()):
+        raise LLVMError('directional vector splice requires a matching call signature')
+    if args[-1].value_kind.name!='constant_int':
+        raise LLVMError('directional vector splice requires a constant i32 index')
+    count = inst.type.element_count
+    if inst.type.type_kind.name=='scalable_vector':
+        attributes = ' '.join(attr.decode() for attr in inst.function.attributes)
+        count *= vscale_bounds(attributes)[0]
+    index = args[-1].get_constant_value()
+    if direction=='left' and index>=count:
+        raise LLVMError('vector splice.left index must be in [0,N)')
+    if direction=='right' and index>count:
+        raise LLVMError('vector splice.right index must be in [0,N]')
+
+
+def verify_preserved_splice_uses(module, text, splices):
+    uses = Counter(name for _,name in global_tokens(text) if name in splices)
+    for name in splices: uses[name] -= 1  # Declaration.
+    for function in module.functions:
+        for block in function.blocks:
+            for inst in block.instructions:
+                if inst.opcode!='call': continue
+                *args,callee = call_operands(inst)
+                if callee.value_kind.name!='function' or callee.name not in splices: continue
+                signature,direction = splices[callee.name]
+                check_directional_splice_call(inst,args,signature,direction)
+                uses[callee.name] -= 1
+    if any(uses.values()): raise LLVMError('directional vector splice requires direct intrinsic calls')
 
 
 def normalize_preserved_intrinsics(module, aliases, auxiliary):
     sized = set()
+    splices = {}
     leftovers = aliases.copy()
     for function in module.functions:
         original = leftovers.pop(function.name,None)
         if original is None: continue
         if not function.is_declaration:
             raise LLVMError(f'@{original} requires an intrinsic declaration')
+        directional = DIRECTIONAL_SPLICE.match(original)
         if masked := MASKED_WITH_ALIGNMENT.match(original):
             name = masked_compat_name(masked[1],function.global_value_type)
+        elif directional:
+            overload = directional_splice_overload(original,function.global_value_type)
+            name = f'{DIRECTIONAL_SPLICE_COMPAT}{directional[1]}.{overload}'
         elif str(function.global_value_type)=='void (ptr)':
             name = original
         else:
             name = 'llvm.fontcircuit.'+original.removeprefix('llvm.')
             sized.add(name)
         function.name = name
-        if function.name!=name: raise LLVMError(f'conflicting intrinsic declarations for @{original}')
-    if not (sized or leftovers or auxiliary): return None
+        if directional:
+            # Distinct declarations can remangle to the same overload. LLVM
+            # gives the compatibility declarations unique symbol suffixes.
+            if vector_wiring_name(function.name)!=vector_wiring_name(name):
+                raise LLVMError(f'conflicting intrinsic declarations for @{original}')
+            splices[function.name] = function.global_value_type,directional[1]
+        elif function.name!=name:
+            raise LLVMError(f'conflicting intrinsic declarations for @{original}')
+    if not (sized or leftovers or auxiliary or splices): return None
 
     # LLVM 22 checks an immarg/range conflict in the verifier. The legacy
     # lowering validates the immediate and applies its range as runtime poison.
     text = str(module)
+    if splices: verify_preserved_splice_uses(module,text,splices)
+    if not (sized or leftovers or auxiliary): return None
     first_argument = re.compile(r'\(i64\b((?:[^(),\n]|\([^()\n]*\))*)')
     pieces,start = [],0
     for token,namespace,name in ir_name_tokens(text):
@@ -1068,12 +1147,9 @@ def normalize_vector_intrinsic_text(source):
         return source
     refs = list(global_tokens(source))
     names = {name for _,name in refs}
-    directional = re.compile(r'llvm\.vector\.splice\.(?:left|right)(?:\.|$)')
-    if not llvm22 and any(directional.match(name) for name in names):
-        raise LLVMError('directional vector splice requires LLVM 22 or newer')
     interleaves = {name for name in names if VECTOR_INTERLEAVE.match(name)}
     legacy = {name for name in names if llvm22 and
-              re.match(r'llvm\.(?:experimental\.)?vector\.splice',name) and not directional.match(name)}
+              re.match(r'llvm\.(?:experimental\.)?vector\.splice',name) and not DIRECTIONAL_SPLICE.match(name)}
     masked = {name:match[1] for name in names if llvm22 and (match := MASKED_WITH_ALIGNMENT.match(name))}
     checked = interleaves | legacy | masked.keys()
     if not checked: return source
@@ -1275,14 +1351,24 @@ def parse(source):
         raise LLVMError('source exceeds 1 MiB')
     context = llvm.create_context()  # Keep named types stable across builds.
     module = None
+
+    def reparse(text):
+        nonlocal context,module
+        module.close()
+        module = None
+        context.close()
+        # A fresh context preserves the original names of identified types.
+        context = llvm.create_context()
+        module = llvm.parse_assembly(text,context=context)
+
     try:
         aliases = {}
         auxiliary = set()
         newer_intrinsics = llvm.llvm_version_info>=(22,)
         rewrites = {}
         if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
-            if newer_intrinsics: source,aliases,auxiliary = preserve_legacy_intrinsics(source)
-            else: reject_newer_address_constants(source)
+            source,aliases,auxiliary = preserve_intrinsic_names(source,older_reader=not newer_intrinsics)
+            if not newer_intrinsics: reject_newer_address_constants(source)
             try:
                 module = llvm.parse_bitcode(source,context=context)
             except RuntimeError as error:
@@ -1294,22 +1380,17 @@ def parse(source):
                 module = llvm.parse_bitcode(compatible,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
-            if newer_intrinsics: text,aliases = preserve_lifetime_text(text)
-            else: text,rewrites = preserve_newer_instructions_text(text)
+            text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
+            if not newer_intrinsics: text,rewrites = preserve_newer_instructions_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
-        if newer_intrinsics:
-            normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
-        else:
+        normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
+        if not newer_intrinsics:
+            if normalized is not None: reparse(normalized)
             normalized = normalize_newer_intrinsic_signatures(module)
         if rewrites:
             normalized = attach_instruction_compatibility(str(module) if normalized is None else normalized,rewrites)
         if normalized is not None:
-            module.close()
-            module = None
-            context.close()
-            # A fresh context preserves the original names of identified types.
-            context = llvm.create_context()
-            module = llvm.parse_assembly(normalized,context=context)
+            reparse(normalized)
         normalize_vector_memory_overloads(module)
         if llvm.llvm_version_info<(21,): normalize_typed_memset_patterns(module)
         try:
@@ -3961,7 +4042,7 @@ class Lowering:
                             self.vector_structure_intrinsics.add(callee_name)
                         if kind in ('vector_shape','stepvector','active_mask'):
                             self.check_vector_structure(inst,callee_name,operands)
-                            self.vector_structure_intrinsics.add(callee_name)
+                            self.vector_structure_intrinsics.add(vector_wiring_name(callee_name))
                         if kind=='dependence_mask':
                             self.check_dependence_mask(inst,definition,operands)
                             self.vector_structure_intrinsics.add(callee_name.replace('llvm.fontcircuit.','llvm.',1))
@@ -7029,7 +7110,7 @@ class Lowering:
         if kind=='vp_memory': return self.vp_memory(name,args,active)
         if kind=='dependence_mask': return self.dependence_mask(name,args,active)
         if kind=='vector_shape':
-            op = VECTOR_WIRING.match(name)[1]
+            op = VECTOR_WIRING.match(vector_wiring_name(name))[1]
             if op=='reverse': return args[0][::-1]
             if op.startswith('interleave'): return tuple(lane for row in zip(*args) for lane in row)
             if op.startswith('deinterleave'):
@@ -7829,9 +7910,7 @@ class Lowering:
         return tuple(result)
 
     def function_vscale_bounds(self, function):
-        attributes = self.function_attributes.get(function,'')
-        scale = re.search(r'\bvscale_range\((\d+),(\d+)\)',mask_strings(attributes))
-        return (int(scale[1]),int(scale[2]) or None) if scale else (1,None)
+        return vscale_bounds(self.function_attributes.get(function,''))
 
     def vector_scale_bounds(self, function):
         # LLVM vscale is constant throughout execution, so both contracts apply.
@@ -7887,8 +7966,16 @@ class Lowering:
                     signature.get_function_return()!=inst.type or signature.get_function_parameters()!=parameters):
                 raise LLVMError('vector interleave requires a matching overload and declaration')
             return
-        op = VECTOR_WIRING.match(name)[1]
+        canonical = vector_wiring_name(name)
+        op = VECTOR_WIRING.match(canonical)[1]
         if op not in VECTOR_SPLICES and op not in ('insert','extract'): return
+        if op in ('splice.left','splice.right'):
+            signature = self.functions[name].global_value_type
+            if canonical.rsplit('.',1)[1]!=directional_splice_overload(name,signature):
+                raise LLVMError('directional vector splice requires a matching overload')
+            check_directional_splice_call(inst,operands[:-1],signature,op.rsplit('.',1)[1])
+            self.vector_elements(inst.type)
+            return
         index = operands[-2]
         bits = 32 if op in VECTOR_SPLICES else 64
         if str(index.type)!=f'i{bits}' or index.value_kind.name!='constant_int':
@@ -7898,10 +7985,6 @@ class Lowering:
         if op=='splice':
             signed = number-(1<<32) if number>>31 else number
             if not -count<=signed<count: raise LLVMError('vector splice index must be in [-N,N)')
-        elif op=='splice.left':
-            if number>=count: raise LLVMError('vector splice.left index must be in [0,N)')
-        elif op=='splice.right':
-            if number>count: raise LLVMError('vector splice.right index must be in [0,N]')
         else:
             subvector = operands[1].type if op=='insert' else inst.type
             subcount = len(self.vector_elements(subvector))
