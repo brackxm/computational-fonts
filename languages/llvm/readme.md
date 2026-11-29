@@ -1012,7 +1012,8 @@ cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in each defined lane
 that can be observed. The compiler follows result lanes through extraction,
 insertion, shuffles, `phi`, `select`, `freeze`, integer width casts, and
-bitcasts, including those that regroup vector lanes.
+bitcasts, including those that regroup vector lanes. It also follows values
+through aggregate insertion and extraction, including nested fields.
 All defined lanes can still update exception flags.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
@@ -1063,7 +1064,8 @@ Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
-constant bit masks through `phi` and `select` merges. Poison lanes can be
+constant bit masks through `phi` and `select` merges. It follows the source
+lanes of vector insertions, extractions, and shuffles. Poison lanes can be
 excluded from the exactness proof. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.
@@ -1143,6 +1145,10 @@ integral literals and finite integer-to-float casts through `phi` and
 `select`. Integer extensions, constants, and masks can bound the cast input.
 The proof accounts for the cast rounding either end of that range outward
 before checking whether the integer result can represent it.
+Floating-result rounding can also bypass rounding state and exception updates
+for infinities, quiet NaNs, and results of earlier constrained integral
+rounding. Signaling NaN inputs still raise invalid when exceptions are
+observable.
 With dynamic input denormals, constrained rounding checks whether flushing
 can change the result, exception flags, or pointer origin. The check uses
 class contracts, known sign and exponent bits, control flow, and the current

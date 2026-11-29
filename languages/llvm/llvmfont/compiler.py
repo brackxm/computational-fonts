@@ -250,6 +250,11 @@ def rhs_text(inst):
     return re.sub(r'^\s*%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(inst)).strip()
 
 
+def aggregate_indices(inst):
+    first_index = 2 if inst.opcode=='insertvalue' else 1
+    return tuple(int(part) for part in split_top(rhs_text(inst))[first_index:] if not part.startswith('!'))
+
+
 def integer_flags(inst):
     modifiers = re.match(r'\w+((?:\s+(?:nsw|nuw|exact|disjoint)\b)*)',rhs_text(inst))[1]
     return frozenset(modifiers.split())
@@ -4088,24 +4093,40 @@ class Lowering:
             self.metadata_contracts(inst)[0] or nofpclass_mask(attributes) or re.search(r'\brange\(',attributes)))
 
     def demanded_result_lanes(self, inst, users):
-        """Find result lanes that can reach a use beyond lane routing, independently of effects."""
+        """Find result lanes that can reach a use beyond lane and aggregate routing."""
         def lane_count(value):
             return len(vector_elements(value.type)) if value.type.is_vector else 1
 
-        pending = [(inst,lane,lane) for lane in range(lane_count(inst))]
+        pending = [(inst,lane,lane,()) for lane in range(lane_count(inst))]
         seen = set()
         demanded = set()
         shuffle_sources = {}
+        aggregate_paths = {}
         while pending:
-            value,lane,origin = pending.pop()
-            if origin in demanded or (value,lane,origin) in seen: continue
-            seen.add((value,lane,origin))
+            item = pending.pop()
+            # A lane embedded in an aggregate keeps its position within the field.
+            value,lane,origin,path = item
+            if origin in demanded or item in seen: continue
+            seen.add(item)
             for user in users.get(value,()):
                 opcode = user.opcode
-                if opcode=='extractelement':
+                if opcode in ('extractvalue','insertvalue'):
+                    if user not in aggregate_paths:
+                        aggregate_paths[user] = aggregate_indices(user)
+                    indices = aggregate_paths[user]
+                    if opcode=='extractvalue':
+                        if path[:len(indices)]==indices:
+                            pending.append((user,lane,origin,path[len(indices):]))
+                    else:
+                        aggregate,inserted = user.operands
+                        if value==inserted:
+                            pending.append((user,lane,origin,indices+path))
+                        if value==aggregate and path[:len(indices)]!=indices:
+                            pending.append((user,lane,origin,path))
+                elif opcode=='extractelement':
                     _,index = user.operands
                     if index.value_kind.name!='constant_int' or index.get_constant_value()==lane:
-                        pending.append((user,0,origin))
+                        pending.append((user,0,origin,path))
                 elif opcode=='insertelement':
                     vector,_,index = user.operands
                     if index.value_kind.name!='constant_int':
@@ -4118,7 +4139,7 @@ class Lowering:
                             lanes = (lane,)
                         else:
                             lanes = (at,)
-                    pending.extend((user,output,origin) for output in lanes)
+                    pending.extend((user,output,origin,path) for output in lanes)
                 elif opcode=='shufflevector':
                     if user not in shuffle_sources:
                         sources = tuple(user.operands)
@@ -4131,14 +4152,14 @@ class Lowering:
                                 source,element = divmod(self.c.known(selection.value),size)
                                 projections.append((sources[source],element))
                         shuffle_sources[user] = projections
-                    pending.extend((user,output,origin) for output,source in enumerate(shuffle_sources[user])
+                    pending.extend((user,output,origin,path) for output,source in enumerate(shuffle_sources[user])
                                    if source==(value,lane))
                 elif opcode=='select':
                     condition,on_true,on_false = user.operands
                     if value==condition:
                         # A scalar select condition controls the entire result.
                         lanes = (lane,) if condition.type.is_vector else range(lane_count(user))
-                        pending.extend((user,output,origin) for output in lanes)
+                        pending.extend((user,output,origin,path) for output in lanes)
                         continue
                     if condition.value_kind.name in ('constant_int','constant_vector','constant_data_vector',
                                                      'constant_aggregate_zero','poison_value'):
@@ -4147,7 +4168,7 @@ class Lowering:
                         selected = self.c.known(control.value)
                         if control.poison==1 or (selected is not None and value!=(on_true if selected else on_false)):
                             continue
-                    pending.append((user,lane,origin))
+                    pending.append((user,lane,origin,path))
                 elif opcode=='bitcast':
                     source = vector_elements(value.type)[0] if value.type.is_vector else value.type
                     target = vector_elements(user.type)[0] if user.type.is_vector else user.type
@@ -4155,10 +4176,10 @@ class Lowering:
                     # Reversing both lane sequences leaves their overlaps unchanged.
                     first = lane*source_width//target_width
                     last = ((lane+1)*source_width-1)//target_width
-                    pending.extend((user,output,origin) for output in range(first,last+1))
+                    pending.extend((user,output,origin,path) for output in range(first,last+1))
                 elif opcode in ('phi','freeze','trunc','zext','sext'):
                     # These operations keep each input lane in its original position.
-                    pending.append((user,lane,origin))
+                    pending.append((user,lane,origin,path))
                 else:
                     demanded.add(origin)
                     break
@@ -4185,7 +4206,7 @@ class Lowering:
         self.fptrunc_round_modes[inst] = rounding[1]
 
     def is_exact_integral_rounding(self, operand, result_width, instruction_map):
-        """Prove that every defined choice is finite, integral and in range."""
+        """Prove rounding is mode-independent and leaves exception flags unchanged."""
         pending = [operand]
         seen = set()
         while pending:
@@ -4221,8 +4242,14 @@ class Lowering:
                 magnitude = bits&(sign_bit-1)
                 if not magnitude: continue
                 exponent = (magnitude>>fraction_width)-bias
-                if not 0<=exponent<=bias: return False
                 fraction = magnitude&((1<<fraction_width)-1)
+                if exponent==bias+1:
+                    # Floating results may be infinity or quiet NaN without
+                    # raising invalid. Neither is valid for an integer result.
+                    if result_width is None and (not fraction or fraction & (1<<(fraction_width-1))):
+                        continue
+                    return False
+                if exponent<0: return False
                 significand = (1<<fraction_width)|fraction
                 shift = exponent-fraction_width
                 integral,remainder = divmod(significand<<max(shift,0),1<<max(-shift,0))
@@ -4237,8 +4264,13 @@ class Lowering:
         name = producer.opcode
         if name=='call':
             *_,callee = call_operands(producer)
-            if callee.value_kind.name!='function' or intrinsic_kind(callee.name)!='constrained_cast':
-                return False
+            if callee.value_kind.name!='function': return False
+            kind = intrinsic_kind(callee.name)
+            if kind=='constrained_round':
+                # An earlier floating round produces integers, infinities or
+                # quiet NaNs. Only another floating round accepts all three.
+                return result_width is None
+            if kind!='constrained_cast': return False
             name = callee.name.split('.')[3]
         if name not in ('sitofp','uitofp'): return False
         negative,positive = self.integral_rounding_source_magnitudes(
@@ -4321,11 +4353,11 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
-        integral = exact or (observable_exceptions and integer_result and
-                             self.is_exact_integral_rounding(operands[0],None,instruction_map))
+        mode_independent = exact or (observable_exceptions and integer_result and
+                                     self.is_exact_integral_rounding(operands[0],None,instruction_map))
         denormal_classes = 0,0,0,0
-        if integral:
-            # Integral operands ignore denormal and rounding modes, even when out of range.
+        if mode_independent:
+            # An out-of-range integer result still raises invalid, regardless of either mode.
             self.floating_type(operands[0].type,operation,allow_half=True)
             policy,input_mode = 'trunc','ieee'
         elif (not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
@@ -4440,12 +4472,22 @@ class Lowering:
         constant_kinds = ('constant_int','constant_vector','constant_data_vector',
                           'constant_aggregate_zero','poison_value')
         constants = {}
+        shuffle_masks = {}
 
         def constant_lane(value, lane):
             if value not in constants:
                 constants[value] = self.operand(value,{})
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
+
+        def vector_indices(vector, index):
+            count = len(vector_elements(vector.type))
+            if index.value_kind.name=='poison_value': return ()
+            if index.value_kind.name=='constant_int':
+                at = index.get_constant_value()
+                return (at,) if at<count else ()
+            # Out-of-bounds choices produce poison and have no defined lane.
+            return range(min(count,1<<integer_width(index.type)))
 
         lanes = range(len(vector_elements(operand.type))) if operand.type.is_vector else (0,)
         pending = [(operand,lane,signed) for lane in lanes]
@@ -4479,6 +4521,28 @@ class Lowering:
                         pending.append((on_true if selected else on_false,lane,signed))
                         continue
                 pending.extend(((on_true,lane,signed),(on_false,lane,signed)))
+                continue
+            if opcode=='insertelement':
+                vector,inserted,index = producer.operands
+                indices = vector_indices(vector,index)
+                if indices:
+                    if lane in indices:
+                        pending.append((inserted,0,signed))
+                    if lane not in indices or len(indices)>1:
+                        pending.append((vector,lane,signed))
+                continue
+            if opcode=='extractelement':
+                vector,index = producer.operands
+                pending.extend((vector,at,signed) for at in vector_indices(vector,index))
+                continue
+            if opcode=='shufflevector':
+                if producer not in shuffle_masks:
+                    shuffle_masks[producer] = self.shuffle_mask(producer)
+                selection = shuffle_masks[producer][lane]
+                if not selection.poison:
+                    left,right = producer.operands
+                    source,at = divmod(self.c.known(selection.value),len(vector_elements(left.type)))
+                    pending.append(((left,right)[source],at,signed))
                 continue
             masked = opcode=='and'
             if masked:
@@ -12015,8 +12079,7 @@ class Lowering:
             result = self.memory_access(pointer,typ,active,None if op=='load' else args[0],align,lifetime_load=op=='load')
             return self.result_metadata(inst,result,active) if op=='load' else result
         if op in ('extractvalue','insertvalue'):
-            indices = [int(x) for x in split_top(str(inst))[2 if op=='insertvalue' else 1:]
-                       if not x.startswith('!')]
+            indices = aggregate_indices(inst)
             if op=='extractvalue':
                 result = args[0]
                 for index in indices: result = result[index]

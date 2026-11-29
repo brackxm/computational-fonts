@@ -570,6 +570,61 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
             compile_ir(defined, optimize=True)
 
 
+@pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
+@pytest.mark.parametrize('flow', ['project', 'skip_field', 'overwrite'])
+def test_dynamic_half_comparison_routes_demand_through_aggregate(op, behavior, quiet_invalid, flow, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v2f16'
+    aggregate = '[2 x {<2 x i1>, i8}]'
+    member, lane, overwrite = int(flow == 'skip_field'), int(flow != 'project'), int(flow != 'overwrite')
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <2 x i1> {intrinsic}(<2 x half>, <2 x half>, metadata, metadata)
+    define i8 @compute(<2 x i16> %bits, i1 %use_comparison, i1 %poison) strictfp "denormal-fp-math"="dynamic" {{
+      %values = bitcast <2 x i16> %bits to <2 x half>
+      %first = extractelement <2 x half> %values, i32 0
+      %maybe_poison = select i1 %poison, half poison, half %first
+      %input = insertelement <2 x half> %values, half %maybe_poison, i32 0
+      %cmp = call <2 x i1> {intrinsic}(
+          <2 x half> %input, <2 x half> <half 1.0, half 0.0>,
+          metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
+      %nested = insertvalue {aggregate} zeroinitializer, <2 x i1> %cmp, 0, 0
+      %selected = insertvalue {aggregate} %nested, {{<2 x i1>, i8}} zeroinitializer, {overwrite}
+      %chosen = select i1 %use_comparison, {aggregate} %selected, {aggregate} zeroinitializer
+      %field = extractvalue {aggregate} %chosen, {member}
+      %pair = extractvalue {{<2 x i1>, i8}} %field, 0
+      %bit = extractelement <2 x i1> %pair, i32 {lane}
+      %result = zext i1 %bit to i8
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 1
+      %output = or i8 %result, %flag
+      ret i8 %output
+    }}
+    '''
+    observed = {
+        'project': ('%pair, i32 0', '%pair, i32 1'),
+        'skip_field': ('%chosen, 1', '%chosen, 0'),
+        'overwrite': ('%nested, {<2 x i1>, i8} zeroinitializer, 0', '%nested, {<2 x i1>, i8} zeroinitializer, 1'),
+    }
+    live = source.replace(*observed[flow])
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(live, optimize=True)
+
+    with font(tmp_path, bitcode(source) if op == 'fcmps' else source, optimize=True) as machine:
+        result = int(flow == 'project')
+        assert machine.invoke(0x3C00, 0x0001, 1, 0) == result
+        assert machine.invoke(0x3C00, 0x8001, 0, 0) == 0
+        assert machine.invoke(0x3C00, 0x7E01, 1, 0) == result | (quiet_invalid << 1)
+        assert machine.invoke(0x3C00, 0x7C01, 1, 0) == result | 2
+        assert machine.invoke(0x3C00, 0x7C01, 0, 1) == 2
+        if flow == 'project':
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(0x3C00, 0x0001, 1, 1)
+        else:
+            assert machine.invoke(0x3C00, 0x0001, 1, 1) == 0
+
+
 @pytest.mark.parametrize('marker,first_mask', [('e', 1), ('E', 2)])
 @pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
 def test_dynamic_half_comparison_with_regrouped_mask(marker, first_mask, op, quiet_invalid, tmp_path):

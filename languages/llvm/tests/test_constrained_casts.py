@@ -321,6 +321,64 @@ def test_constrained_integer_to_half_proves_exact_selected_vector_lanes():
     assert 'floating_exception_status' in compile_ir(bitcode(unknown), optimize=True).metadata
 
 
+@pytest.mark.parametrize('op,extension,constant', [
+    ('sitofp', 'sext', -65504),
+    ('uitofp', 'zext', 65504),
+])
+def test_constrained_integer_to_half_proves_exact_inserted_and_shuffled_lanes(op, extension, constant):
+    source = f'''declare <3 x half> @llvm.experimental.constrained.{op}.v3f16.v3i32(
+        <3 x i32>, metadata, metadata)
+    define i16 @compute(i11 %bits, i2 %lane) strictfp {{
+        %wide = {extension} i11 %bits to i32
+        %inserted = insertelement <3 x i32> <i32 2049, i32 0, i32 2049>, i32 %wide, i32 0
+        %input = shufflevector <3 x i32> %inserted, <3 x i32> <i32 2049, i32 {constant}, i32 2049>,
+            <3 x i32> <i32 4, i32 0, i32 poison>
+        %converted = call <3 x half> @llvm.experimental.constrained.{op}.v3f16.v3i32(
+            <3 x i32> %input, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %value = extractelement <3 x half> %converted, i2 %lane
+        %result = bitcast half %value to i16
+        ret i16 %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, [2047, 0]) == ((float_bits(constant, 16),), set())
+    value = -1 if op == 'sitofp' else 2047
+    assert evaluate(program, [2047, 1]) == ((float_bits(value, 16),), set())
+    assert evaluate(program, [2047, 2])[1] == {'trap.poison_result'}
+
+    inexact = source.replace('<i32 4, i32 0, i32 poison>', '<i32 4, i32 2, i32 poison>')
+    assert 'floating_exception_status' in compile_ir(inexact).metadata
+
+
+def test_constrained_integer_to_half_proves_exact_dynamically_routed_lane():
+    source = '''declare half @llvm.experimental.constrained.uitofp.f16.i32(i32, metadata, metadata)
+    define i16 @compute(i1 %index) strictfp {
+        %inserted = insertelement <3 x i32> <i32 2048, i32 65504, i32 32>, i32 2049, i1 %index
+        %input = extractelement <3 x i32> %inserted, i32 2
+        %converted = call half @llvm.experimental.constrained.uitofp.f16.i32(
+            i32 %input, metadata !"round.dynamic", metadata !"fpexcept.maytrap") strictfp
+        %result = bitcast half %converted to i16
+        ret i16 %result
+    }'''
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    for index in range(2):
+        assert evaluate(program, [index]) == ((float_bits(32, 16),), set())
+
+    dynamic_extract = source.replace(
+        '<3 x i32> %inserted, i32 2', '<3 x i32> <i32 2048, i32 65504, i32 2049>, i1 %index')
+    program = compile_ir(bitcode(dynamic_extract))
+    assert 'floating_exception_status' not in program.metadata
+    for index, value in enumerate((2048, 65504)):
+        assert evaluate(program, [index]) == ((float_bits(value, 16),), set())
+
+    inexact = dynamic_extract.replace('i1 %index', 'i2 %index')
+    program = compile_ir(inexact)
+    assert 'floating_exception_status' in program.metadata
+    assert evaluate(program, [2]) == ((float_bits(2048, 16),), set())
+    assert evaluate(program, [3])[1] == {'trap.poison_result'}
+
+
 def test_constrained_integer_to_half_distinguishes_signed_and_unsigned_inputs_at_merge():
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare i32 @fetestexcept(i32)

@@ -406,27 +406,74 @@ def test_constrained_half_integer_rounding_checks_argument_class(noundef):
 
 
 @pytest.mark.parametrize('exceptions', ['ignore', 'strict', 'maytrap'])
-def test_constrained_half_dynamic_rounding_accepts_integral_vector_literals(exceptions, tmp_path):
-    source = f'''declare <3 x half> @llvm.experimental.constrained.rint.v3f16(<3 x half>, metadata, metadata)
+def test_constrained_half_dynamic_rounding_proves_invariant_vector_literals(exceptions, tmp_path):
+    source = f'''declare <6 x half> @llvm.experimental.constrained.rint.v6f16(<6 x half>, metadata, metadata)
     define i16 @compute(i32 %lane) strictfp "denormal-fp-math"="dynamic" {{
-        %rounded = call <3 x half> @llvm.experimental.constrained.rint.v3f16(
-            <3 x half> <half 0xH8000, half 0xHFBFF, half poison>,
+        %rounded = call <6 x half> @llvm.experimental.constrained.rint.v6f16(
+            <6 x half> <half 0xH8000, half 0xHFBFF, half 0xH7C00, half 0xHFC00, half 0xHFE55, half poison>,
             metadata !"round.dynamic", metadata !"fpexcept.{exceptions}") strictfp
-        %value = extractelement <3 x half> %rounded, i32 %lane
+        %value = extractelement <6 x half> %rounded, i32 %lane
         %bits = bitcast half %value to i16
         ret i16 %bits
     }}'''
     with font(tmp_path, bitcode(source), optimize=True) as machine:
         assert machine.manifest['optimization_skipped']['reason'] == 'floating-bit-operations'
-        assert machine.invoke(0) == 0x8000
-        assert machine.invoke(1) == 0xfbff
+        assert 'floating_exception_status' not in machine.manifest
+        for lane, expected in enumerate((0x8000, 0xfbff, 0x7c00, 0xfc00, 0x7e00)):
+            assert machine.invoke(lane) == expected
         with pytest.raises(WasmTrap, match='poison_result'):
-            machine.invoke(2)
+            machine.invoke(5)
     if exceptions != 'ignore':
         static_denormals = source.replace('"denormal-fp-math"="dynamic"', '"denormal-fp-math"="ieee"')
-        for nonintegral in ('0xH0001', '0xHB800', '0xH7C00', '0xH7C01'):
+        for nonintegral in ('0xH0001', '0xHB800', '0xH7C01'):
             program = compile_ir(static_denormals.replace('0xHFBFF', nonintegral))
             assert 'floating_exception_status' in program.metadata
+
+
+@pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
+def test_constrained_half_dynamic_rounding_after_floating_round(exceptions):
+    source = f'''declare void @llvm.set.rounding(i32)
+    declare <3 x half> @llvm.experimental.constrained.nearbyint.v3f16(<3 x half>, metadata, metadata)
+    declare <3 x half> @llvm.experimental.constrained.rint.v3f16(<3 x half>, metadata, metadata)
+    define <3 x i16> @compute(<3 x i16> %bits, i32 %mode) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %non_subnormal = or <3 x i16> %bits, <i16 1024, i16 1024, i16 1024>
+        %input = bitcast <3 x i16> %non_subnormal to <3 x half>
+        call void @llvm.set.rounding(i32 %mode)
+        %nearby = call <3 x half> @llvm.experimental.constrained.nearbyint.v3f16(
+            <3 x half> %input, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+        call void @llvm.set.rounding(i32 4)
+        %result = call <3 x half> @llvm.experimental.constrained.rint.v3f16(
+            <3 x half> %nearby, metadata !"round.dynamic", metadata !"fpexcept.{exceptions}") strictfp
+        %encoded = bitcast <3 x half> %result to <3 x i16>
+        ret <3 x i16> %encoded
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, (0x3e00, 0xbe00, 0x7c01, 2)) == ((0x4000, 0xbc00, 0x7e00), set())
+    assert evaluate(program, (0x3e00, 0xbe00, 0xfc00, 3)) == ((0x3c00, 0xc000, 0xfc00), set())
+
+
+def test_constrained_half_integer_rounding_after_floating_round_retains_invalid():
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.trunc.f16(half, metadata)
+    declare i17 @llvm.experimental.constrained.lrint.i17.f16(half, metadata, metadata)
+    define {i17, i32} @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %non_subnormal = or i16 %bits, 1024
+        %input = bitcast i16 %non_subnormal to half
+        %truncated = call half @llvm.experimental.constrained.trunc.f16(
+            half %input, metadata !"fpexcept.ignore") strictfp
+        %result = call i17 @llvm.experimental.constrained.lrint.i17.f16(
+            half %truncated, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %value = insertvalue {i17, i32} poison, i17 %result, 0
+        %reported = insertvalue {i17, i32} %value, i32 %flags, 1
+        ret {i17, i32} %reported
+    }'''
+    program = compile_ir(source)
+    assert evaluate(program, (0x3e00,)) == ((1, 0), set())
+    for invalid in (0x7c00, 0xfe55, 0x7c01):
+        assert evaluate(program, (invalid,)) == ((0, 1), set())
 
 
 @pytest.mark.parametrize('cast,cast_width', [('sitofp', 12), ('uitofp', 11)])
