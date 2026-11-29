@@ -135,7 +135,12 @@ def test_first_result_width_and_zero_contract_native(result,count,zero_poison,tm
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
 def test_first_search_propagates_poison_from_its_flag(binary,optimize,tmp_path):
     source = first_source().replace('i1 false)', 'i1 range(i1 1, 0) false)')
-    with font(tmp_path,bitcode(source) if binary else source,optimize=optimize) as machine:
+    data = bitcode(source) if binary else source
+    if llvm.llvm_version_info>=(21,):
+        with pytest.raises(LLVMError,match='immarg value 0 out of range'):
+            compile_ir(data,optimize=optimize)
+        return
+    with font(tmp_path,data,optimize=optimize) as machine:
         for args in [(0,0,0,0),(7,0,0,0)]:
             with pytest.raises(WasmTrap,match='poison_result'):
                 machine.invoke(*args)

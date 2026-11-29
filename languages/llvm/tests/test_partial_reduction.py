@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strided integer partial sums checked against actual native LLVM and scalar C."""
 import ctypes
+from contextlib import nullcontext
 import itertools
 import random
 import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
 from test_bits_hints import bitcode
@@ -31,9 +33,13 @@ ret {a} %r}}'''
 @pytest.mark.parametrize('width',[1,3,8,33,65,128])
 @pytest.mark.parametrize('count,factor',[(1,1),(1,16),(2,2),(3,3),(4,4),(16,1)])
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
-def test_partial_reduction_actual_native(width,count,factor,binary,optimize,tmp_path):
+def test_integer_partial_reduction_matches_strided_oracle(width,count,factor,binary,optimize,tmp_path):
     text=source(width,count,factor);rng=random.Random(101+width+count);mask=(1<<width)-1
-    with native_vector(tmp_path,text) as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
+    # The promoted LLVM 22 intrinsic allows other groupings, and its native
+    # backend cannot legalize every width. The original intrinsic is the
+    # native oracle for the strided grouping.
+    reference = native_vector(tmp_path,text) if llvm.llvm_version_info<(22,) else nullcontext()
+    with reference as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         cases=[([0]*count,[0]*(count*factor)),([mask]*count,[mask]*(count*factor)),
                (list(range(count)),list(range(count*factor)))]
         cases += [([rng.getrandbits(width) for _ in range(count)],[rng.getrandbits(width) for _ in range(count*factor)]) for _ in range(4)]
@@ -41,7 +47,10 @@ def test_partial_reduction_actual_native(width,count,factor,binary,optimize,tmp_
             start=[x&mask for x in start];values=[x&mask for x in values]
             args=encode(start+values,width)
             expected=tuple(encode([(a+sum(values[i::count]))&mask for i,a in enumerate(start)],width))
-            assert machine.invoke(*args)==native(*args)==(expected[0] if len(expected)==1 else expected)
+            expected = expected[0] if len(expected)==1 else expected
+            assert machine.invoke(*args)==expected
+            if native is not None:
+                assert native(*args)==expected
         assert machine.manifest.get('partial_reduction_intrinsics') or optimize
 
 

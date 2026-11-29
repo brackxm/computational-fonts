@@ -281,15 +281,15 @@ tests and further backend work.
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
-| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, data-layout byte order and index-width `llvm.ptrmask`; allocation provenance retained |
+| Virtual pointers (opt-in) | Pointer/integer casts, numeric comparisons, data-layout byte order, and scalar or vector index-width `llvm.ptrmask` with allocation provenance |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Integer vector intrinsics | Fixed and scalable forms of the supported elementwise bit/min/max, overflow and saturation intrinsics and `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}`. |
-| Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
+| Partial reductions | Fixed and scalable `llvm.vector.partial.reduce.add` for i1–i128 and `llvm.vector.partial.reduce.fadd` for binary16/binary32/binary64. The older experimental integer spelling also works. |
 | Vector structure | Fixed and scalable `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8 for integer, default-space pointer, and binary16/binary32/binary64 lanes. Integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
-| Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
+| Vector search | Fixed and scalable integer `llvm.experimental.cttz.elts` and `llvm.vp.cttz.elts`, masked integer `llvm.experimental.vector.match` with a fixed lookup vector, and integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active`. |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
 | Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
@@ -310,7 +310,7 @@ tests and further backend work.
 | Atomic bulk memory | Element-wise unordered atomic `memcpy`, `memmove`, and `memset` with power-of-two element sizes, explicit alignment, and positive i1–i128 byte counts |
 | Masked memory | `llvm.masked.load/store` and `expandload/compressstore`; 1–16 lanes of i8/i16/i32/i64/i128, pointers, or binary16/binary32/binary64 with no scalar allocation padding in the default address space |
 | Indexed memory | `llvm.masked.gather/scatter`; 1–16 lanes of i1–i128, default-space pointers, or binary16/binary32/binary64; guarded scalar accesses, including odd integer widths and padded scalar stride |
-| Histograms | Masked `llvm.experimental.vector.histogram.add`; scalar i1–i128 counters, duplicate-bucket accumulation and wrapping updates |
+| Histograms | Fixed and scalable masked `llvm.experimental.vector.histogram.add`, `uadd.sat`, `umax`, and `umin` with scalar i1–i128 counters and duplicate-bucket updates. |
 | Strided VP memory | `llvm.experimental.vp.strided.load/store` for fixed and scalable integer, default-space pointer, and binary16/binary32/binary64 vectors. Signed runtime byte strides, negative traversal, broadcasts and overlapping stores. |
 | Vector compaction | `llvm.experimental.vector.compress` for fixed and scalable integer, pointer, and binary16/binary32/binary64 vectors. Lane-ordered packing with passthrough suffixes. |
 | Experimental VP lane operations | `llvm.experimental.vp.splat`, `reverse`, and `splice` for fixed and scalable integer, default-space pointer, and binary16/binary32/binary64 vectors. |
@@ -324,10 +324,12 @@ tests and further backend work.
 | Result metadata | Integer load/direct/indirect call `!range` unions; pointer load `!nonnull`, `!align`, `!dereferenceable`, `!dereferenceable_or_null`; load `!noundef` |
 | Optimization | Optional LLVM SROA, instruction combining and CFG simplification; circuit folding/sharing always enabled |
 
-`llvm.experimental.vector.histogram.add.vNp0.iW` updates integer counters at
-1–16 pointer lanes. Each active occurrence adds the scalar increment once,
-including repeated pointers to the same bucket; additions wrap at the counter
-width. Inactive lanes do not inspect their pointer or memory. Counter widths
+`llvm.experimental.vector.histogram.*` updates integer counters at
+1–16 actual pointer lanes. Each active occurrence applies the update once,
+including repeated pointers to the same bucket. `add` wraps at the counter
+width, `uadd.sat` clamps at the unsigned maximum, and `umax` and `umin`
+compare the current counter and the scalar operand as unsigned integers.
+Inactive lanes leave their pointer and memory unobserved. Counter widths
 are i1–i128, including sub-byte and padded scalar integers. Accesses use scalar
 ABI alignment and preserve the bytes outside each counter's store span.
 
@@ -345,7 +347,7 @@ without borrowing authority from storage addresses or other buckets. Numeric
 pointer-byte updates require virtual-pointer mode. Expansion charges three
 lowered operations per lane, and manifests list retained overloads in
 `histogram_intrinsics`. This implements the identical/disjoint-counter profile
-of LLVM's [histogram intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vector-histogram-intrinsics).
+of LLVM's [histogram intrinsics](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-experimental-vector-histogram-intrinsic).
 The optional LLVM 20 optimization pipeline is bypassed for modules using these
 intrinsics: its alias analysis can miss writes through the pointer vector and
 incorrectly reuse a value loaded before an update. Manifests record
@@ -1439,11 +1441,12 @@ python languages/llvm/run.py languages/llvm/fonts/vector_length_sum.ttf 1 2 3 4 
 # 15
 ~~~
 
-`llvm.experimental.vector.partial.reduce.add` folds a vector into a smaller
-accumulator vector. Both inputs have the same integer element type, and the
-result matches the accumulator type. Each vector has 1–16 fixed lanes; the
-source length must be a positive integer multiple of the result length.
-Equal lengths are allowed and perform ordinary elementwise addition.
+`llvm.vector.partial.reduce.add` folds an integer vector into an
+accumulator vector. The legacy spelling is `llvm.experimental.vector.partial.reduce.add`.
+Both inputs have the same element type and vector kind, and the result matches
+the accumulator type. Each vector has 1–16 actual lanes. The source length
+must be a positive integer multiple of the result length. Equal lengths
+perform ordinary elementwise addition.
 
 For N result lanes, output lane i is `start[i] + values[i] + values[i+N] + …`,
 wrapping at the element width. A two-lane accumulator `[100,200]` with source
@@ -1453,19 +1456,24 @@ nine source lanes, work at every supported element width from i1 through i128.
 The external ABI remains scalar lane registers, with low/high registers for
 elements wider than 64 bits.
 
+`llvm.vector.partial.reduce.fadd` uses the same groups for binary16,
+binary32, and binary64 and rounds each addition in the destination format.
+LLVM leaves the grouping and order unspecified. The compiler chooses
+interleaved groups and ascending source lane order. Static denormal modes
+apply to each addition. [LLVM partial reduction intrinsics](https://releases.llvm.org/22.1.0/docs/LangRef.html#vector-partial-reduction-intrinsics)
+
 Poison and virtual pointer authority stay local to each output's accumulator
 and contributing source lanes. An unrelated poisoned lane does not taint a
 selected result. Unused poison is allowed, and `freeze` uses the existing
 fixed-zero refinement. Call-site `noundef` promises still apply to complete
-vector operands. Scalar additions count toward `max_lowered_instructions`;
-ordinary lane, gate and glyph limits also apply. Used overloads appear in
-`partial_reduction_intrinsics`. Shapes are checked before optional LLVM
-normalization. Floating-point, pointer and scalable vectors remain outside
-this profile.
+vector operands. Scalar additions count toward `max_lowered_instructions`.
+Ordinary lane, gate and glyph limits also apply. Used overloads appear in
+`partial_reduction_intrinsics`. The compiler checks shapes before optional
+LLVM normalization.
 
-This uses LLVM 20's [experimental partial reduction intrinsic](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-vector-partial-reduce-add-intrinsic).
-Native differential tests execute the actual LLVM intrinsic, including odd
-widths, non-power-of-two groups and wide results. `partial-reduction.ll` and
+LLVM 20 native differential tests execute the experimental integer intrinsic,
+including odd widths, non-power-of-two groups and wide results. LLVM 22 tests
+use a scalar reference for the chosen grouping. `partial-reduction.ll` and
 `partial-reduction-addresses.ll` have paired bitcode and executable fonts;
 `partial-reduction-reference.c` supplies independent scalar C checks compiled
 and executed both natively and as fonts.
@@ -1479,10 +1487,12 @@ python languages/llvm/run.py languages/llvm/fonts/partial_pointer.ttf 42 19 1
 # 19
 ~~~
 
-Vector search supports 1–16 fixed lanes. `llvm.experimental.cttz.elts` returns
+Vector search supports 1–16 actual lanes. `llvm.experimental.cttz.elts` returns
 the first nonzero integer lane, counting from lane zero; an all-zero vector
 returns the lane count, or poison when its constant `is_zero_poison` flag is
-true. A call-site contract that poisons this flag also poisons the result.
+true. A call-site range contract that poisons this flag also poisons the
+result on LLVM 20. LLVM 21 and later reject an out-of-range immediate at
+verification.
 Its integer result must represent the full lane count. Input and result
 integer widths can differ and remain within i1–i128.
 
@@ -1497,8 +1507,8 @@ wide enough to represent the full vector lane count.
 Disabled lanes and lanes at or above EVL contribute neither data poison nor
 virtual pointer authority. Poison in any enabled data lane taints the result.
 An executed poison EVL, or a poison mask lane below EVL, reports
-`unsupported_poison_vp_control`; mask lanes outside EVL are ignored. EVL above
-the fixed lane count reports `undefined_behavior` before checking mask lanes.
+`unsupported_poison_vp_control`. Mask lanes outside EVL are ignored. EVL above
+the actual lane count reports `undefined_behavior` before checking mask lanes.
 Call-site `noundef` and range promises still apply, including to empty searches.
 The overload appears in both `vp_intrinsics` and `vector_search_intrinsics`
 unless optimization removes it. This follows LLVM's [predicated element search specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vp-cttz-elts-intrinsics).
@@ -1520,9 +1530,9 @@ python languages/llvm/run.py languages/llvm/fonts/vp_search_poison_tail.ttf 7 15
 ~~~
 
 `llvm.experimental.vector.match` tests each enabled input lane against all
-elements of a second integer vector. Both vectors have the same element type
-and may have different lane counts. Its result is an i1 vector with the input
-lane count; inactive lanes return zero and ignore poisoned input data.
+elements of a fixed integer lookup vector. Both vectors have the same element
+type and may have different lane counts. The i1 result matches the shape of
+the first input. Inactive lanes return zero and ignore poisoned input data.
 `llvm.experimental.vector.extract.last.active` returns the highest enabled
 lane, or its scalar passthrough when no lane is enabled. Only the chosen data
 or passthrough value contributes poison and pointer authority. Integer and
@@ -2952,8 +2962,8 @@ pointer entry parameters and results remain unsupported.
 
 Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation or
 zero extension at the declared pointer width. All integer-style pointer
-`icmp` predicates compare modeled pointer bits. Scalar and fixed-vector
-`llvm.ptrmask` use an integer mask matching the pointer index width and preserve
+`icmp` predicates compare modeled pointer bits. Scalar, fixed-vector, and
+scalable-vector `llvm.ptrmask` use an integer mask matching the pointer index width and preserve
 bits above that width. Global initializers accept pointer casts, `trunc`, and
 symbolic integer `add`, `sub`, `mul`, `and`, `or`, and `xor` expressions when
 the LLVM reader accepts the opcode. Arithmetic honors `nuw` and `nsw` and

@@ -168,8 +168,13 @@ def test_search_lane_limit_and_immediate_contracts(optimize):
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
 def test_call_contracts_apply_to_disabled_searches(binary,optimize,tmp_path):
     text=source().replace('i1 false,','i1 range(i1 1,0) false,')
-    with font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
-        with pytest.raises(WasmTrap,match='poison_result'):machine.invoke(*([0]*8),0)
+    data=bitcode(text) if binary else text
+    if llvm.llvm_version_info>=(21,):
+        with pytest.raises(LLVMError,match='immarg value 0 out of range'):
+            compile_ir(data,function='compute',optimize=optimize)
+    else:
+        with font(tmp_path,data,function='compute',optimize=optimize) as machine:
+            with pytest.raises(WasmTrap,match='poison_result'):machine.invoke(*([0]*8),0)
     text=source().replace('<4 x i32> %values,i1 false','<4 x i32> noundef poison,i1 false')
     with font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         with pytest.raises(WasmTrap,match='undefined_behavior'):machine.invoke(*([0]*8),0)

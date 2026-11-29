@@ -284,6 +284,7 @@ VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','um
 VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
+INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
 VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
@@ -460,21 +461,26 @@ def intrinsic_kind(name):
     if name.startswith('llvm.is.constant.'): return 'constant_query'
     if re.fullmatch(r'llvm\.vscale\.i[1-9][0-9]*',name): return 'vscale'
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
-    if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
-    if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
+    if re.fullmatch(rf'llvm\.(?:experimental\.)?vector\.partial\.reduce\.add\.({INTEGER_VECTOR_OVERLOAD})(?:\.\1)?\.{INTEGER_VECTOR_OVERLOAD}',name):
+        return 'partial_reduction'
+    if re.fullmatch(rf'llvm\.vector\.partial\.reduce\.fadd\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name):
+        return 'partial_reduction'
+    if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
-    if re.fullmatch(r'llvm\.experimental\.vector\.histogram\.add\.v[1-9][0-9]*p0\.i[1-9][0-9]*',name): return 'histogram'
+    if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
+        return 'histogram'
     matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
         return 'float_matrix' if name.split('.')[3].endswith(('f16','f32','f64')) else 'matrix'
-    if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i[1-9][0-9]*|v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*)',name): return 'ptrmask'
+    if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vector_search'
+    if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.'+VECTOR_SHAPE,name): return 'vector_search'
+    if re.fullmatch(rf'llvm\.experimental\.vector\.match\.{INTEGER_VECTOR_OVERLOAD}\.v[1-9][0-9]*i[1-9][0-9]*',name):
+        return 'vector_search'
+    if re.fullmatch(rf'llvm\.ptrmask\.(?:p0\.i[1-9][0-9]*|{VECTOR_OVERLOAD}p0\.{INTEGER_VECTOR_OVERLOAD})',name): return 'ptrmask'
     memory_payload = VECTOR_SHAPE
     pointer_vector = r'\.(?:nx)?v[1-9][0-9]*p0'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
@@ -3613,7 +3619,7 @@ class Lowering:
                             self.vector_search_intrinsics.add(callee_name)
                             if kind=='vp_search': self.vp_intrinsics.add(callee_name)
                         if kind=='partial_reduction':
-                            self.check_partial_reduction(inst,operands)
+                            self.check_partial_reduction(inst,definition,operands,function)
                             self.partial_reduction_intrinsics.add(callee_name)
                         if kind=='vscale':
                             width = integer_width(inst.type)
@@ -6489,9 +6495,8 @@ class Lowering:
             if factor.value.width>32:
                 poison = c.OR(poison,c.nonzero(Value(value.bits[32:])))
             return Scalar(self.resize(value,32),poison)
-        if kind=='partial_reduction': return self.partial_reduction(args,active)
         if kind=='vp_search': return self.vp_search(name,args,active)
-        if kind=='histogram': return self.histogram(args,active)
+        if kind=='histogram': return self.histogram(name,args,active)
         if kind=='matrix_memory': return self.matrix_memory(name,args,active)
         if kind=='matrix': return self.matrix(name,args,active)
         if kind=='vector_search': return self.vector_search(name,args,active)
@@ -6671,20 +6676,25 @@ class Lowering:
         return Scalar(value,poison)
 
     def check_histogram(self, inst, operands, definition):
-        pointers = self.vector_elements(operands[0].type)
-        mask = self.vector_elements(operands[2].type)
-        integer_width(operands[1].type)
-        if str(pointers[0])!='ptr' or len(pointers)!=len(mask) or str(mask[0])!='i1':
+        pointer_overload,increment_type = definition.name.rsplit('.',2)[-2:]
+        expected = (overloaded_type(pointer_overload),increment_type,overloaded_type(pointer_overload[:-2]+'i1'))
+        signature = definition.global_value_type
+        if (str(inst.type)!='void' or str(signature.get_function_return())!='void' or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(value.type) for value in operands[:-1])!=expected):
             raise LLVMError('histogram requires matching default-space pointer and i1 mask vectors')
+        self.vector_elements(operands[0].type)
+        integer_width(operands[1].type)
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on histogram intrinsic')
 
-    def histogram(self, args, active):
-        """Each active occurrence adds once, including duplicate bucket pointers."""
+    def histogram(self, name, args, active):
+        """Apply the update once per active occurrence, including duplicate bucket pointers."""
         c = self.c
         pointers,increment,mask = args
+        operation = '.'.join(name.split('.')[4:-2])
         poison = self.any_poison(mask)
         self.flag('trap.unsupported_poison_mask',poison,active)
         active = c.AND(active,c.NOT(poison))
@@ -6715,7 +6725,10 @@ class Lowering:
         for pointer,on in zip(pointers,enabled):
             when = c.AND(active,on)
             old = self.memory_access(pointer,typ,when,alignment=alignment)
-            value = self.binary(None,old,increment,when,opcode='add')
+            if operation=='add':
+                value = self.binary(None,old,increment,when,opcode='add')
+            else:
+                value = self.intrinsic(f'llvm.{operation}.i{increment.value.width}',[old,increment],when)
             self.memory_access(pointer,typ,when,value,alignment)
         return ()
 
@@ -6875,23 +6888,35 @@ class Lowering:
                 result.append(value)
         return self.add_poison(tuple(result),poison)
 
-    def check_partial_reduction(self, inst, operands):
+    def check_partial_reduction(self, inst, definition, operands, function):
+        target,source = map(overloaded_type,definition.name.rsplit('.',2)[-2:])
+        signature = definition.global_value_type
+        if (str(inst.type)!=target or str(signature.get_function_return())!=target or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=(target,source) or
+                tuple(str(value.type) for value in operands[:-1])!=(target,source)):
+            raise LLVMError('partial reduction requires matching accumulator and result types')
         result = self.vector_elements(inst.type)
-        accumulator,values = [self.vector_elements(value.type) for value in operands[:2]]
-        for elements in (result,accumulator,values): integer_width(elements[0])
-        if str(inst.type)!=str(operands[0].type) or str(result[0])!=str(values[0]):
-            raise LLVMError('partial reduction requires matching accumulator/result types and integer elements')
+        values = self.vector_elements(operands[1].type)
+        if result[0]!=values[0] or inst.type.type_kind!=operands[1].type.type_kind:
+            raise LLVMError('partial reduction requires matching element types and vector kinds')
         if len(values)%len(result):
             raise LLVMError('partial reduction source length must be a positive multiple of result length')
+        if '.fadd.' in definition.name:
+            if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
+                raise LLVMError('strictfp floating partial reduction is unsupported')
+            self.check_floating_arithmetic(inst,function,'floating partial reduction',allow_half=True)
 
-    def partial_reduction(self, args, active):
+    def partial_reduction(self, args, active, modes):
         accumulator,values = args
         self.lowered += len(values)
         if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
         result = []
         for i,value in enumerate(accumulator):
             for addend in values[i::len(accumulator)]:
-                value = self.binary(None,value,addend,active,opcode='add')
+                if modes is None:
+                    value = self.binary(None,value,addend,active,opcode='add')
+                else:
+                    value = self.floating_add(value,addend,modes,subtract=False)
             result.append(value)
         return tuple(result)
 
@@ -6905,13 +6930,15 @@ class Lowering:
             if str(operands[1].type)!='i1' or operands[1].value_kind.name!='constant_int':
                 raise LLVMError('cttz.elts requires a constant i1 zero-poison flag')
             if name.startswith('llvm.vp.'):
-                mask = self.vector_elements(operands[2].type)
-                if len(mask)!=len(elements) or str(mask[0])!='i1':
+                data_type,mask_type = operands[0].type,operands[2].type
+                mask = self.vector_elements(mask_type)
+                if mask_type.type_kind!=data_type.type_kind or len(mask)!=len(elements) or str(mask[0])!='i1':
                     raise LLVMError('vector search requires matching data and mask lane counts')
                 if str(operands[3].type)!='i32': raise LLVMError('VP search length must be i32')
             return
-        mask = self.vector_elements(operands[2 if '.vector.match.' in name else 1].type)
-        if len(mask)!=len(elements) or str(mask[0])!='i1':
+        mask_type = operands[2 if '.vector.match.' in name else 1].type
+        mask = self.vector_elements(mask_type)
+        if mask_type.type_kind!=operands[0].type.type_kind or len(mask)!=len(elements) or str(mask[0])!='i1':
             raise LLVMError('vector search requires matching data and mask lane counts')
         if '.vector.match.' in name:
             other = self.vector_elements(operands[1].type)
@@ -12085,6 +12112,8 @@ class Lowering:
                         args.append(Scalar(c.const(alignments[inst],64)))
                 if kind=='type_test':
                     result = self.type_test(args[0],self.type_checks[inst])
+                elif kind=='partial_reduction':
+                    result = self.partial_reduction(args,active,self.float_arithmetic_modes.get(inst))
                 elif kind=='type_checked_load':
                     result = self.type_checked_load(*args,self.type_checks[inst],active,
                                                     relative=name.endswith('.relative'))
