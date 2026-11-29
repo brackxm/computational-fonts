@@ -337,6 +337,8 @@ FP_ROUNDING_INTRINSICS = {
     'llvm.get.rounding':('i32',()), 'llvm.set.rounding':('void',('i32',)),
     'llvm.reset.fpenv':('void',()), 'llvm.reset.fpmode':('void',()),
 }
+FP_ENVIRONMENT_INTRINSIC = re.compile(r'llvm\.(get|set)\.fp(env|mode)\.i([1-9][0-9]*)')
+RISCV_FP_STATUS_POSITIONS = (4,3,2,1,0)
 C_ROUNDING_LIBRARY = {'fegetround':('i32',()), 'fesetround':('i32',('i32',))}
 # C FE_* values in LLVM mode order, followed by the failure return and the
 # getter's representation of ties-away. None means return the rejected input.
@@ -359,7 +361,7 @@ C_FP_STATUS_LIBRARY = {
 GLIBC_FP_STATUS_ABIS = {
     'x86_64':((0,2,3,4,5),16,False),
     'aarch64':((0,1,2,3,4),32,True),
-    'riscv64':((4,3,2,1,0),32,False),
+    'riscv64':(RISCV_FP_STATUS_POSITIONS,32,False),
     'loongarch64':((20,19,18,17,16),32,True),
 }
 INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
@@ -476,7 +478,7 @@ def intrinsic_kind(name):
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
-    if name in FP_ROUNDING_INTRINSICS: return 'fp_rounding_state'
+    if name in FP_ROUNDING_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name): return 'fp_rounding_state'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
@@ -1674,6 +1676,8 @@ class Lowering:
         self.float_rounding_modes = {}
         self.rounding_state = self.c.const(1,3)
         target = llvm.get_triple_parts(module.triple)
+        self.riscv_fcsr_width = {'riscv32':32,'riscv64':64}.get(target.Arch)
+        self.riscv_fcsr_written = False
         self.fp_tininess_before_rounding = target.Arch.startswith(('aarch64','arm','thumb'))
         self.fp_fma_invalid_with_quiet_nan = (self.fp_tininess_before_rounding or
                                               target.Arch.startswith(('riscv','loongarch')))
@@ -3782,7 +3786,16 @@ class Lowering:
                                     tuple(str(value.type) for value in operands[:-1])!=(typ,typ)):
                                 raise LLVMError('clmul requires matching integer operand and result types')
                         if kind=='fp_rounding_state':
-                            expected = FP_ROUNDING_INTRINSICS[callee_name]
+                            expected = FP_ROUNDING_INTRINSICS.get(callee_name)
+                            if expected is None:
+                                operation = FP_ENVIRONMENT_INTRINSIC.fullmatch(callee_name)
+                                if self.riscv_fcsr_width is None:
+                                    raise LLVMError('floating-point environment access requires a RISC-V target')
+                                if int(operation[3])!=self.riscv_fcsr_width:
+                                    raise LLVMError('RISC-V floating-point environment access requires the XLEN integer type')
+                                word = f'i{self.riscv_fcsr_width}'
+                                expected = (word,()) if operation[1]=='get' else ('void',(word,))
+                                self.riscv_fcsr_written |= operation[1]=='set'
                             declared = self.function_signature(definition)
                             if ((str(declared[0]),tuple(map(str,declared[1])))!=expected or declared[2]!='ccc' or
                                     declared[3] or any(declared[4]) or declared!=signature):
@@ -4348,7 +4361,7 @@ class Lowering:
                 new = self.floating_minmax(ATOMIC_FLOAT_EXTREMA[operation],(old,new),modes,
                                            propagate_snan=strict,exceptions=exceptions)
             else:
-                rounding = self.current_float_rounding('dynamic') if strict else 'tonearest'
+                rounding = self.current_float_rounding('dynamic',exceptions) if strict else 'tonearest'
                 new = self.floating_binary(operation,old,new,modes,rounding=rounding,exceptions=exceptions)
         elif operation!='xchg':
             a,b = old.value,new.value
@@ -5056,10 +5069,13 @@ class Lowering:
 
     def integral_rounding_controls(self, inst, data, active):
         policy,input_mode,(value_classes,outward_classes,origin_classes,status_classes),demanded = self.float_rounding[inst]
+        rounding = self.current_float_rounding(policy,active)
         if value_classes or outward_classes or origin_classes or status_classes:
             # The circuit can establish exponent and sign facts about the
             # concrete lanes even when their LLVM operands have no class facts.
             c = self.c
+            if policy=='dynamic' and self.riscv_fcsr_written:
+                active = c.AND(active,self.valid_float_rounding())
 
             def affected_sign(classes, sign):
                 if classes==FLOAT_CLASS_MASKS['sub']: return 1
@@ -5067,7 +5083,6 @@ class Lowering:
                 if classes==FLOAT_CLASS_MASKS['psub']: return c.NOT(sign)
                 return 0
 
-            rounding = self.current_float_rounding(policy)
             downward = self.rounding_is(rounding,'downward') if outward_classes & FLOAT_CLASS_MASKS['nsub'] else 0
             upward = self.rounding_is(rounding,'upward') if outward_classes & FLOAT_CLASS_MASKS['psub'] else 0
             # Only upward rounding of a positive subnormal can overflow a
@@ -5657,7 +5672,14 @@ class Lowering:
 
     def floating_rounding_state(self, name, args, active):
         c = self.c
-        if name=='llvm.get.rounding': return Scalar(self.resize(self.rounding_state,32))
+        if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
+            return self.riscv_floating_environment(environment[1],environment[2],args,active)
+        if name=='llvm.get.rounding':
+            state = self.rounding_state
+            if self.riscv_fcsr_written:
+                # The RISC-V FLT_ROUNDS lookup maps reserved frm encodings to zero.
+                state = c.mux(self.valid_float_rounding(),state,c.const(0,3))
+            return Scalar(self.resize(state,32))
         if not args:
             self.rounding_state = c.mux(active,c.const(1,3),self.rounding_state)
             if name=='llvm.reset.fpenv':
@@ -5671,15 +5693,41 @@ class Lowering:
         self.rounding_state = c.mux(write,self.resize(mode.value,3),self.rounding_state)
         return ()
 
+    def riscv_rounding_encoding(self, mode):
+        # LLVM and RISC-V swap codes 0/1 and 2/3. Codes 4–7 keep their bits.
+        low,mid,high = mode.bits
+        return Value((self.c.XOR(low,self.c.NOT(high)),mid,high))
+
+    def riscv_floating_environment(self, operation, field, args, active):
+        c = self.c
+        if operation=='get':
+            # LLVM reads the whole FCSR for either getter. The mode setter
+            # ignores the five accrued exception bits in that saved value.
+            flags = self.encode_fp_status(self.fp_status,RISCV_FP_STATUS_POSITIONS,FP_STATUS_WIDTH)
+            mode = self.riscv_rounding_encoding(self.rounding_state)
+            return Scalar(self.resize(Value(flags.bits+mode.bits),self.riscv_fcsr_width))
+        value, = args
+        self.flag('trap.undefined_behavior',value.poison,active)
+        write = c.AND(active,c.NOT(value.poison))
+        mode = self.riscv_rounding_encoding(Value(value.value.bits[5:8]))
+        self.rounding_state = c.mux(write,mode,self.rounding_state)
+        if field=='env':
+            flags = Value(tuple(value.value.bits[position] for position in RISCV_FP_STATUS_POSITIONS))
+            self.fp_status = c.mux(write,flags,self.fp_status)
+        return ()
+
     def c_rounding_library(self, function, args, active):
         c = self.c
         active = self.live(active)
         encodings,failure,ties_away = self.c_rounding_abi
         if self.symbol_key(function)=='fegetround':
-            value = c.const(ties_away,32)
-            for mode,encoding in enumerate(encodings):
-                selected = c.eq(self.rounding_state,c.const(mode,3))
-                value = c.mux(selected,c.const(encoding,32),value)
+            if self.riscv_fcsr_written:
+                value = self.resize(self.riscv_rounding_encoding(self.rounding_state),32)
+            else:
+                value = c.const(ties_away,32)
+                for mode,encoding in enumerate(encodings):
+                    selected = c.eq(self.rounding_state,c.const(mode,3))
+                    value = c.mux(selected,c.const(encoding,32),value)
             result = Scalar(value)
         else:
             argument, = function.arguments
@@ -5770,10 +5818,17 @@ class Lowering:
         header = self.function_header(function)
         return self.call_argument(Scalar(result),header[:callee_span(header)[0]],active)
 
-    def current_float_rounding(self, rounding):
+    def valid_float_rounding(self):
+        return self.c.lt(self.rounding_state,self.c.const(len(IEEE_ROUNDING_MODES),3))
+
+    def current_float_rounding(self, rounding, active=0):
         if rounding!='dynamic': return rounding
+        if active and self.riscv_fcsr_written:
+            self.flag('trap.unsupported_rounding_mode',self.c.NOT(self.valid_float_rounding()),self.live(active))
         code = self.c.known(self.rounding_state)
-        return IEEE_ROUNDING_MODES[code] if code is not None else rounding
+        if code is None: return rounding
+        # The reserved path has already raised a trap for any executed operation.
+        return IEEE_ROUNDING_MODES[code] if code<len(IEEE_ROUNDING_MODES) else 'tonearest'
 
     def rounding_is(self, rounding, mode):
         if rounding!='dynamic': return int(rounding==mode)
@@ -12849,7 +12904,7 @@ class Lowering:
                                                   signal_inexact=name.startswith('llvm.experimental.constrained.rint.'))
                 elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
                     element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-                    rounding = self.current_float_rounding(self.fptrunc_round_modes.get(inst,'tonearest'))
+                    rounding = self.current_float_rounding(self.fptrunc_round_modes.get(inst,'tonearest'),active)
                     result = self.floating_convert(args[0],self.float_conversion_modes[inst],
                                                    result_width=bit_width(element),rounding=rounding,exceptions=exceptions)
                 elif kind in ('float_integer_round','constrained_integer_round'):
@@ -12866,7 +12921,7 @@ class Lowering:
                     result = self.floating_fma(*args,self.float_fma_modes[inst])
                 elif kind in ('float_powi','constrained_powi'):
                     modes = self.float_arithmetic_modes[inst]
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
+                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                     if exceptions!=0:
                         exceptions = c.AND(exceptions,c.NOT(args[1].poison))
                     if inst in self.powi_runtime_exponents:
@@ -12881,7 +12936,7 @@ class Lowering:
                         result = self.floating_powi(args[0],exponent,modes,rounding=rounding,exceptions=exceptions)
                     result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
+                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                     result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
                                                  quiet_nan=kind=='constrained_ldexp',rounding=rounding,exceptions=exceptions)
                 elif kind=='float_frexp':
@@ -12897,7 +12952,7 @@ class Lowering:
                     result = self.matrix(definition.name,args,active,modes=modes)
                 elif kind=='constrained_arithmetic':
                     operation = definition.name.split('.')[3]
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
+                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                     if operation=='sqrt':
                         result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding,
                                                     exceptions=exceptions)
@@ -12917,7 +12972,7 @@ class Lowering:
                                                    signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
+                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                     input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
                     result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions,
                                                      input_mode=input_mode,active=self.live(active),
@@ -13825,7 +13880,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.floating_bits_used else {}),
                     **({'fenv_library_calls':sorted(lowering.c_fenv_calls)} if lowering.c_fenv_calls else {}),
                     **({'floating_exception_status':'ieee-sticky-masked-v1'}
-                       if lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls else {}),
+                       if (lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls or
+                           any(FP_ENVIRONMENT_INTRINSIC.fullmatch(name) for name in lowering.floating_bit_intrinsics))
+                       else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
                         'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
                        if lowering.invariant_intrinsics else {}),

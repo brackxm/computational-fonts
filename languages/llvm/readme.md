@@ -960,6 +960,17 @@ resets the rounding mode and retains the flags. On the supported glibc ABIs,
 `feraiseexcept` adds inexact when raising overflow or underflow.
 [glibc floating-point status operations](https://sourceware.org/glibc/manual/latest/html_node/Status-bit-operations.html)
 
+For RV32 and RV64, `llvm.get.fpenv`, `llvm.set.fpenv`, `llvm.get.fpmode`, and
+`llvm.set.fpmode` use the target's XLEN integer type and the standard RISC-V
+`fcsr` layout. Both getters return the rounding encoding and accrued
+exception flags. `set.fpenv` restores both fields. `set.fpmode` restores the
+rounding field and retains the current flags. The standard FCSR profile reads
+bits above bit 7 as zero and ignores writes to those bits. Reserved rounding
+encodings round-trip through these intrinsics and report
+`unsupported_rounding_mode` if an executed operation uses dynamic rounding.
+[RISC-V FCSR](https://docs.riscv.org/reference/isa/v20240411/unpriv/f-st-ext.html#floating-point-control-and-status-register)
+[LLVM RISC-V lowering](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/Target/RISCV/RISCVISelLowering.cpp#L13573-L13631)
+
 Constrained arithmetic, precision and integer/float casts, comparisons,
 extrema, exponent scaling, integer powers, and integral rounders update these flags
 for `fpexcept.strict` and `fpexcept.maytrap`. Quiet comparisons, extrema, and

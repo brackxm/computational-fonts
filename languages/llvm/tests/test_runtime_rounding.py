@@ -15,7 +15,7 @@ from test_constrained_minmax_ldexp import constrained_ir as scaling_ir
 from test_constrained_rounding import rounding_ir
 from test_floating_integer import float_bits
 from test_floating_powi import powi_ir
-from test_llvm import Limits, WasmTrap, compile_ir, evaluate, font
+from test_llvm import LLVMError, Limits, WasmTrap, compile_ir, evaluate, font
 from test_vectors import native_vector
 
 
@@ -133,6 +133,189 @@ def test_rounding_reset_restores_nearest_even_on_the_executed_path(reset):
     for mode in range(5):
         assert evaluate(program, (mode, 0)) == ((mode,), set())
         assert evaluate(program, (mode, 1)) == ((1,), set())
+
+
+@pytest.mark.parametrize('width', [32, 64])
+@pytest.mark.parametrize('as_bitcode', [False, True])
+def test_riscv_fcsr_save_restore_and_reset(width, as_bitcode, tmp_path):
+    word = f'i{width}'
+    result = '{' + ', '.join([word]*5 + ['i32']) + '}'
+    source = f'''target triple = "riscv{width}-unknown-linux-gnu"
+    declare {word} @llvm.get.fpenv.{word}()
+    declare {word} @llvm.get.fpmode.{word}()
+    declare void @llvm.set.fpenv.{word}({word})
+    declare void @llvm.set.fpmode.{word}({word})
+    declare void @llvm.reset.fpenv()
+    declare void @llvm.reset.fpmode()
+    declare i32 @llvm.get.rounding()
+    define void @restore_mode({word} %saved) strictfp {{
+      call void @llvm.set.fpmode.{word}({word} %saved)
+      ret void
+    }}
+    define {result} @compute({word} %fcsr) strictfp {{
+      %initial = call {word} @llvm.get.fpenv.{word}()
+      call void @llvm.set.fpenv.{word}({word} %fcsr)
+      %saved = call {word} @llvm.get.fpmode.{word}()
+      call void @llvm.set.fpenv.{word}({word} 18)
+      call void @restore_mode({word} %saved)
+      %restored = call {word} @llvm.get.fpenv.{word}()
+      %rounding = call i32 @llvm.get.rounding()
+      call void @llvm.reset.fpmode()
+      %reset_mode = call {word} @llvm.get.fpenv.{word}()
+      call void @llvm.reset.fpenv()
+      %reset_env = call {word} @llvm.get.fpmode.{word}()
+      %r0 = insertvalue {result} poison, {word} %initial, 0
+      %r1 = insertvalue {result} %r0, {word} %saved, 1
+      %r2 = insertvalue {result} %r1, {word} %restored, 2
+      %r3 = insertvalue {result} %r2, {word} %reset_mode, 3
+      %r4 = insertvalue {result} %r3, {word} %reset_env, 4
+      %r = insertvalue {result} %r4, i32 %rounding, 5
+      ret {result} %r
+    }}'''
+    with font(tmp_path, bitcode(source) if as_bitcode else source, function='compute',
+              optimize=True) as machine:
+        assert machine.manifest['floating_exception_status'] == 'ieee-sticky-masked-v1'
+        for frm in range(8):
+            rounding = (1, 0, 3, 2, 4, 0, 0, 0)[frm]
+            for flags in (0, 1, 2, 4, 8, 16, 31):
+                raw = (frm << 5) | flags
+                with_reserved_bits = raw | (1 << (width-1)) | (1 << 8)
+                assert machine.invoke(with_reserved_bits) == (0, raw, (frm << 5) | 18, 18, 0, rounding)
+
+
+@pytest.mark.parametrize('width', [32,64])
+def test_riscv_fcsr_rounds_only_on_executed_dynamic_paths(width, tmp_path):
+    word = f'i{width}'
+    result = '{i16, ' + word + '}'
+    source = f'''target triple = "riscv{width}-unknown-linux-gnu"
+    declare void @llvm.set.fpenv.{word}({word})
+    declare {word} @llvm.get.fpenv.{word}()
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    define {result} @compute({word} %env, i2 %action) strictfp {{
+    entry:
+      call void @llvm.set.fpenv.{word}({word} %env)
+      switch i2 %action, label %finish [i2 1, label %dynamic i2 2, label %static]
+    dynamic:
+      %a = call half @llvm.experimental.constrained.rint.f16(half 0xH3800,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      br label %finish
+    static:
+      %b = call half @llvm.experimental.constrained.rint.f16(half 0xH3800,
+          metadata !"round.tonearest", metadata !"fpexcept.strict") strictfp
+      br label %finish
+    finish:
+      %value = phi half [0xH4000, %entry], [%a, %dynamic], [%b, %static]
+      %bits = bitcast half %value to i16
+      %current = call {word} @llvm.get.fpenv.{word}()
+      %r0 = insertvalue {result} poison, i16 %bits, 0
+      %r = insertvalue {result} %r0, {word} %current, 1
+      ret {result} %r
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for frm in range(8):
+            env = (frm << 5) | 8
+            assert machine.invoke(env,0) == (0x4000,env)
+            assert machine.invoke(env,2) == (0,env|1)
+            if frm<5:
+                assert machine.invoke(env,1) == (0x3c00 if frm in (3,4) else 0,env|1)
+            else:
+                with pytest.raises(WasmTrap,match='unsupported_rounding_mode'):
+                    machine.invoke(env,1)
+
+
+def test_riscv_fcsr_interoperates_with_c_rounding_and_exception_flags():
+    source = '''target triple = "riscv64-unknown-linux-gnu"
+    declare void @llvm.set.fpenv.i64(i64)
+    declare i64 @llvm.get.fpenv.i64()
+    declare i32 @fegetround()
+    declare i32 @fetestexcept(i32)
+    declare i32 @feclearexcept(i32)
+    define {i32,i32,i64} @compute(i64 %env) strictfp {
+      call void @llvm.set.fpenv.i64(i64 %env)
+      %mode = call i32 @fegetround()
+      %flags = call i32 @fetestexcept(i32 31)
+      call i32 @feclearexcept(i32 5)
+      %current = call i64 @llvm.get.fpenv.i64()
+      %r0 = insertvalue {i32,i32,i64} poison, i32 %mode, 0
+      %r1 = insertvalue {i32,i32,i64} %r0, i32 %flags, 1
+      %r = insertvalue {i32,i32,i64} %r1, i64 %current, 2
+      ret {i32,i32,i64} %r
+    }'''
+    program = compile_ir(source)
+    for frm in range(8):
+        for flags in (0,5,11,31):
+            assert evaluate(program, ((frm << 5)|flags,)) == ((frm,flags,(frm << 5)|(flags & 26)),set())
+
+
+def test_riscv_fcsr_controls_strict_arithmetic_and_atomic_updates():
+    source = '''target triple = "riscv64-unknown-linux-gnu"
+    @cell = global float 1.0, align 4
+    declare void @llvm.set.fpenv.i64(i64)
+    declare i64 @llvm.get.fpenv.i64()
+    declare float @llvm.experimental.constrained.fadd.f32(float, float, metadata, metadata)
+    define {i32, i64} @compute(i64 %env, i1 %atomic) strictfp {
+      call void @llvm.set.fpenv.i64(i64 %env)
+      %half_ulp = bitcast i32 864026624 to float
+      br i1 %atomic, label %rmw, label %add
+    rmw:
+      %old = atomicrmw fadd ptr @cell, float %half_ulp monotonic, align 4
+      %updated = load float, ptr @cell, align 4
+      br label %join
+    add:
+      %sum = call float @llvm.experimental.constrained.fadd.f32(float 1.0, float %half_ulp,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      br label %join
+    join:
+      %value = phi float [%updated, %rmw], [%sum, %add]
+      %bits = bitcast float %value to i32
+      %state = call i64 @llvm.get.fpenv.i64()
+      %r0 = insertvalue {i32, i64} poison, i32 %bits, 0
+      %r = insertvalue {i32, i64} %r0, i64 %state, 1
+      ret {i32, i64} %r
+    }'''
+    program = compile_ir(bitcode(source))
+    for atomic in (0,1):
+        for frm in range(5):
+            env = frm << 5
+            expected = 0x3f800001 if frm in (3,4) else 0x3f800000
+            assert evaluate(program,(env,atomic)) == ((expected,env|1),set())
+        for frm in (5,6,7):
+            _,flags = evaluate(program,(frm << 5,atomic))
+            assert flags == {'trap.unsupported_rounding_mode'}
+
+
+@pytest.mark.parametrize('field', ['env','mode'])
+def test_riscv_fcsr_poison_write_traps_only_on_taken_path(field):
+    source = f'''target triple = "riscv32-unknown-linux-gnu"
+    declare void @llvm.set.fp{field}.i32(i32)
+    declare i32 @llvm.get.fpenv.i32()
+    define i32 @compute(i1 %write) strictfp {{
+      br i1 %write, label %update, label %read
+    update:
+      call void @llvm.set.fp{field}.i32(i32 poison)
+      br label %read
+    read:
+      %value = call i32 @llvm.get.fpenv.i32()
+      ret i32 %value
+    }}'''
+    program = compile_ir(source)
+    assert evaluate(program,(0,)) == ((0,),set())
+    assert evaluate(program,(1,)) == ((0,),{'trap.undefined_behavior'})
+
+
+@pytest.mark.parametrize('target,width,error', [
+    ('x86_64',32,'RISC-V target'), ('riscv32',64,'XLEN'), ('riscv64',32,'XLEN'),
+])
+def test_raw_floating_environment_access_checks_the_target_signature(target,width,error):
+    word = f'i{width}'
+    source = f'''target triple = "{target}-unknown-linux-gnu"
+    declare {word} @llvm.get.fpenv.{word}()
+    define {word} @compute() {{
+      %state = call {word} @llvm.get.fpenv.{word}()
+      ret {word} %state
+    }}'''
+    with pytest.raises(LLVMError,match=error):
+        compile_ir(source)
 
 
 @pytest.mark.parametrize('level', [0, 1])
