@@ -251,14 +251,16 @@ def metadata_tags(inst):
     return {part.split()[0] for part in split_top(rhs_text(inst)) if part.startswith('!')}
 
 
-CLOSED_CALLING_CONVENTIONS = {
+ARM32_AAPCS_CONVENTIONS = frozenset(('arm_aapcscc','arm_aapcs_vfpcc'))
+ARM32_AAPCS_ENVS = frozenset(('eabi','eabihf','gnueabi','gnueabihf','gnueabihft64','musleabi','musleabihf','android'))
+CLOSED_CALLING_CONVENTIONS = ARM32_AAPCS_CONVENTIONS | {
     'ccc', 'fastcc', 'coldcc', 'ghccc', 'preserve_mostcc', 'preserve_allcc', 'preserve_nonecc',
     'cxx_fast_tlscc', 'swiftcc', 'tailcc', 'swifttailcc', 'x86_64_sysvcc', 'win64cc', 'x86_vectorcallcc', 'x86_regcallcc',
     'x86_stdcallcc', 'x86_fastcallcc', 'x86_thiscallcc',
     'aarch64_vector_pcs', 'aarch64_sve_vector_pcs',
 }
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
-STACK32_VA_LIST_ABIS = frozenset(('i386','win32','wasm32'))
+STACK32_VA_LIST_ABIS = frozenset(('i386','win32','wasm32','aapcs32'))
 VARIADIC_BYVAL_ABIS = STACK32_VA_LIST_ABIS | {'sysv','riscv64','windows_arm64'}
 POINTER_VA_LIST_ABIS = STACK32_VA_LIST_ABIS | {'win64','riscv64','darwin_arm64','windows_arm64'}
 
@@ -1181,6 +1183,9 @@ class Lowering:
             stack32_abi = {'linux':'i386','windows':'win32'}.get(target.OS)
         elif target.Arch=='wasm32':
             stack32_abi = 'wasm32'
+        elif target.Arch in ('arm','thumb') and (
+                target.OS in ('linux','freebsd','windows') or target.Env in ARM32_AAPCS_ENVS):
+            stack32_abi = 'aapcs32'
         default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi=='riscv64'
                           else 'e-p:64:64-i64:64-n8:16:32:64')
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
@@ -1190,6 +1195,9 @@ class Lowering:
             f80_alignment = 128 if target.Env=='msvc' else 32
             default_layout = f'e-m:x-p:32:32-i64:64-i128:128-f80:{f80_alignment}-n8:16:32-a:0:32-S32'
         if stack32_abi=='wasm32': default_layout = 'e-m:e-p:32:32-i64:64-i128:128-n32:64-S128'
+        if stack32_abi=='aapcs32':
+            mangling = 'w' if target.ObjectFormat=='COFF' else 'e'
+            default_layout = f'e-m:{mangling}-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64'
         layout = module.data_layout or default_layout
         if not layout.startswith('e'):
             raise LLVMError('only little-endian data layouts are supported')
@@ -1610,12 +1618,15 @@ class Lowering:
                 bool(variadic),tuple(map(abi_attribute,parameters[:count])))
 
     def va_list_abi_for_cc(self, convention):
+        if convention in ARM32_AAPCS_CONVENTIONS:
+            return 'aapcs32' if self.va_list_abi=='aapcs32' else None
         if convention not in X86_64_VARIADIC_CONVENTIONS: return self.va_list_abi
         if self.va_list_abi in ('sysv','win64','portable'):
             return X86_64_VARIADIC_CONVENTIONS[convention]
 
     def check_variadic_convention(self, convention, abi):
-        if convention!='ccc' and (convention not in X86_64_VARIADIC_CONVENTIONS or abi is None):
+        if convention!='ccc' and (abi is None or (convention not in X86_64_VARIADIC_CONVENTIONS and
+                                                  convention not in ARM32_AAPCS_CONVENTIONS)):
             raise LLVMError(f'unsupported variadic calling convention: {convention}')
 
     def win32_variadic_inreg_count(self, variadic, parameters):
@@ -10115,8 +10126,44 @@ class Lowering:
             self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
         return Pointer(area.object,c.const(initial-base,64))
 
+    def aapcs32_argument_layout(self, typ, attribute=None):
+        if attribute and attribute.kind=='byval':
+            typ = self.abi_type(attribute)
+            size = self.layout.get_abi_size(typ)
+            alignment = max(4,attribute.alignment or self.layout.get_abi_alignment(typ))
+            return max(4,(size+3)&-4),alignment
+
+        spelling = str(typ)
+        if spelling=='ptr' or spelling in ('half','float'):
+            return 4,4
+        if spelling=='double':
+            return 8,8
+        if re.fullmatch(r'i\d+',spelling):
+            width = integer_width(typ)
+            if width<=32: return 4,4
+            return (8 if width<=64 else 16),8
+        if typ.is_array:
+            element = next(iter(typ.elements))
+            if str(element) in ('i32','i64'):
+                size = self.store_size(element)
+                return array_length(typ)*size,size
+        if typ.is_vector:
+            size = self.store_size(typ)
+            lane = str(vector_elements(typ)[0])
+            if size in (8,16) and lane in ('i8','i16','i32','i64','half','float','double'):
+                return size,8
+        raise LLVMError(f'unsupported AAPCS32 variadic carrier: {typ}')
+
+    def aapcs32_result_words(self, typ):
+        if str(typ)=='void': return 0
+        if typ.is_struct or typ.is_array:
+            return sum(self.aapcs32_result_words(element) for element in aggregate_elements(typ))
+        return self.aapcs32_argument_layout(typ)[0]//4
+
     def stack32_slot_layout(self, typ, abi, attribute=None):
         """Stack size and alignment for one ABI-lowered 32-bit carrier."""
+        if abi=='aapcs32':
+            return self.aapcs32_argument_layout(typ,attribute)
         if abi!='wasm32' and attribute and attribute.kind=='byval':
             extent = self.layout.get_abi_size(self.abi_type(attribute))
             return max(4,(extent+3)&-4),max(4,attribute.alignment or 4)
@@ -10158,12 +10205,13 @@ class Lowering:
         if aggregate and abi=='wasm32':
             return self.typed_source('ptr'),4,4
         if aggregate:
-            return typ,max(4,(self.layout.get_abi_size(typ)+3)&-4),4
+            alignment = min(8,max(4,self.layout.get_abi_alignment(typ))) if abi=='aapcs32' else 4
+            return typ,max(4,(self.layout.get_abi_size(typ)+3)&-4),alignment
         size,alignment = self.stack32_slot_layout(typ,abi)
         return typ,size,alignment
 
     def stack32_argument_area(self, function, args, types, parameters, active, owned, abi):
-        """Build an x86 outgoing stack slice or a wasm32 unnamed-argument buffer."""
+        """Materialize the unnamed carriers and the initial cursor."""
         c = self.c
         result,fixed_types,_,_,fixed_abi = self.function_signature(function)
         count = len(fixed_types)
@@ -10187,13 +10235,19 @@ class Lowering:
         # retaining only the unnamed span and the initial alignment padding.
         stack_alignment = max((entry[3] for entry in stores),default=4)
         initial = 0
-        if abi!='wasm32' and stack_alignment>4:
+        if abi=='aapcs32':
+            stack_alignment = max(stack_alignment,8)
+            # r0-r3 are saved in four words immediately below incoming SP.
+            # A hidden result pointer occupies r0 when the result exceeds them.
+            initial = -16 + (4 if self.aapcs32_result_words(result)>4 else 0)
+        elif abi!='wasm32' and stack_alignment>4:
             if result.is_struct or result.is_array:
                 raise LLVMError('aligned x86-32 variadic arguments require an ABI-lowered result')
             # The x86 backend inserts a stack-passed result pointer for integers
             # that need more than the two return registers.
             if re.fullmatch(r'i\d+',str(result)) and integer_width(result)>64:
                 initial = self.pointer_size
+        if abi!='wasm32' and stack_alignment>4:
             for typ,attribute in zip(fixed_types,fixed_abi):
                 size,alignment = self.stack32_slot_layout(typ,abi,attribute)
                 initial = ((initial+alignment-1)&-alignment)+size
