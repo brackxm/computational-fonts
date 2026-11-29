@@ -1,13 +1,15 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Read bitcode module records needed to preserve legacy lifetime signatures."""
+"""Read bitcode module records needed to preserve legacy intrinsic signatures."""
 
 from dataclasses import dataclass
+import re
 from struct import unpack_from
 
 
 LIFETIME_NAMES = ('llvm.lifetime.start.p0','llvm.lifetime.end.p0')
-_ENCODED_NAMES = {name.encode():name for name in LIFETIME_NAMES}
+MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
+_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (b'llvm.masked.',)
 _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
 _FUNCTION, _FUNCTION_TYPE = 8,21
 _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
@@ -16,16 +18,15 @@ _PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
 _CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
 
 
-def lifetime_alias(name, occupied):
+def temporary_intrinsic_name(name, occupied):
     # Keep the encoded length and choose a name absent from the source.
-    prefix = 'llvm.lifemark.'
-    alias = name.replace('.lifetime.','.lifemark.')
+    prefix = 'llvm.preserve.'
     serial = 0
-    while occupied(alias):
+    while True:
         suffix = format(serial,'x').zfill(len(name)-len(prefix))
         alias = prefix+suffix
+        if not occupied(alias): return alias
         serial += 1
-    return alias
 
 
 class BitcodeError(ValueError):
@@ -183,20 +184,25 @@ def module_names(block, block_info):
         elif version>=2 and (entry.code in _PARTITION_FIELDS or entry.code==_COMDAT):
             values = entry.values
             if len(values)<2: raise BitcodeError('missing bitcode name reference')
-            role = 'auxiliary' if entry.code==_COMDAT else 'symbol'
+            arity = None
             if entry.code==_FUNCTION and len(values)>=5 and values[4] and values[2]<len(type_codes):
                 typ = type_codes[values[2]]
-                if typ.code==_FUNCTION_TYPE and len(typ.values)>=4:
-                    role = 'sized'
-            yield values[0],values[1],role
+                if typ.code==_FUNCTION_TYPE and len(typ.values)>=2:
+                    arity = len(typ.values)-2
+            yield values[0],values[1],arity,entry.code==_COMDAT
             field = _PARTITION_FIELDS.get(entry.code)
             if field is not None and len(values)>=field+2:
-                yield values[field],values[field+1],'auxiliary'
+                yield values[field],values[field+1],None,True
 
 
-def preserve_legacy_lifetimes(data):
-    """Alias two-argument declarations before an LLVM reader can upgrade them."""
-    if not any(name in data for name in _ENCODED_NAMES):
+def legacy_intrinsic(name, arity):
+    return (arity>=2 and name in LIFETIME_NAMES or
+            arity==4 and MASKED_WITH_ALIGNMENT.match(name))
+
+
+def preserve_legacy_intrinsics(data):
+    """Alias legacy declarations before an LLVM reader can upgrade their calls."""
+    if not any(prefix in data for prefix in _INTRINSIC_PREFIXES):
         return data,{},set()
     start,end = 0,len(data)
     if data.startswith(b'\xde\xc0\x17\x0b'):
@@ -224,21 +230,23 @@ def preserve_legacy_lifetimes(data):
         begin += start
         table = data[begin:begin+length]
         patches,other_ranges = {},set()
-        for offset,size,role in references:
+        for offset,size,arity,auxiliary_name in references:
             if not size: continue
             if offset+size>length: raise BitcodeError('invalid bitcode name reference')
             name = table[offset:offset+size]
-            if role=='sized' and name in _ENCODED_NAMES:
-                patches[offset] = _ENCODED_NAMES[name]
-            else:
-                other_ranges.add((offset,offset+size,role))
+            if arity is not None and name.startswith(_INTRINSIC_PREFIXES) and name.isascii():
+                spelling = name.decode('ascii')
+                if legacy_intrinsic(spelling,arity):
+                    patches[offset] = spelling
+                    continue
+            other_ranges.add((offset,offset+size,auxiliary_name))
         references.clear()
         for offset,name in patches.items():
             name_end = offset+len(name)
-            shared = {(a,b,role) for a,b,role in other_ranges if a<name_end and offset<b}
-            if shared-{(offset,name_end,'auxiliary')}:
-                raise BitcodeError('overlapping legacy lifetime name in bitcode')
-            replacement = lifetime_alias(name,lambda alias: alias.encode() in table or alias in renamed)
+            shared = {(a,b,aux) for a,b,aux in other_ranges if a<name_end and offset<b}
+            if shared-{(offset,name_end,True)}:
+                raise BitcodeError('overlapping legacy intrinsic name in bitcode')
+            replacement = temporary_intrinsic_name(name,lambda alias: alias.encode() in table or alias in renamed)
             if output is None: output = bytearray(data)
             output[begin+offset:begin+name_end] = replacement.encode()
             renamed[replacement] = name

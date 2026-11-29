@@ -53,6 +53,14 @@ void compact(const uint64_t *input,uint64_t *output,unsigned parts){
 OPS=['load','store','expandload','compressstore']
 
 
+def legacy_masked_bitcode(source, name):
+    # Prevent the producing LLVM from upgrading the call before serialization.
+    fixture = 'fixture.masked'
+    with llvm.parse_assembly(source.replace(name+'(','@'+fixture+'(')) as module:
+        module.get_function(fixture).name = name[1:]
+        return module.as_bitcode()
+
+
 def encode(values,width):
     return [part for value in values for part in ([value] if width<=64 else [value&((1<<64)-1),value>>64])]
 
@@ -146,12 +154,10 @@ def test_legacy_masked_alignment_only_applies_to_enabled_accesses(op,binary,tmp_
     source = masked_source(op,32,alignment=16).replace('ptr %p,i32 16','ptr noundef %p,i32 16')
     original = f'@llvm.masked.{op}.v4i32.p0'
     quoted = r'@"llvm.\6dasked.'+op+'.v4i32.p0"'
-    source = 'source_filename = "'+original+'"\n'+source.replace(original,quoted)
-    # Serialize through the compiler reader to retain the legacy call contracts.
-    if binary:
-        with parse(source) as module:
-            assert module.source_file==original
-            source = module.as_bitcode()
+    source = 'source_filename = "'+original+'"\n'+source
+    source = legacy_masked_bitcode(source,original) if binary else source.replace(original+'(',quoted+'(')
+    with parse(source) as module:
+        assert module.source_file==original
     values = (100,200,300,400)
     with font(tmp_path,source,optimize=binary) as machine:
         assert machine.invoke(0,0,0,0,1,*values)==(values if op=='load' else (7,11,13,17))
@@ -160,11 +166,20 @@ def test_legacy_masked_alignment_only_applies_to_enabled_accesses(op,binary,tmp_
 
 
 @pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='pointer alignment form requires LLVM 22')
-@pytest.mark.parametrize('binary',[False,True])
-def test_current_masked_pointer_alignment_remains_a_call_contract(binary,tmp_path):
+@pytest.mark.parametrize('encoding',['text','bitcode','mixed bitcode'])
+def test_current_masked_pointer_alignment_remains_a_call_contract(encoding,tmp_path):
     source = masked_source('load',32,alignment=16)
     source = source.replace('ptr,i32,','ptr,').replace('ptr %p,i32 16,','ptr noundef align 16 %p,')
-    with font(tmp_path,bitcode(source) if binary else source) as machine:
+    if encoding=='bitcode':
+        source = bitcode(source)
+    elif encoding=='mixed bitcode':
+        legacy = '@llvm.masked.load.v2i32.p0'
+        source += f'\ndeclare <2 x i32> {legacy}(ptr, i32 immarg, <2 x i1>, <2 x i32>)'
+        source = legacy_masked_bitcode(source,legacy)
+        with parse(source) as module:
+            assert len(module.get_function('llvm.fontcircuit.masked.load.v2i32.p0').global_value_type.get_function_parameters())==4
+            assert len(module.get_function('llvm.masked.load.v4i32.p0').global_value_type.get_function_parameters())==3
+    with font(tmp_path,source,optimize=True) as machine:
         values = (100,200,300,400)
         assert machine.invoke(1,0,0,0,0,*values)==(7,200,300,400)
         with pytest.raises(WasmTrap,match='undefined_behavior'):
@@ -242,10 +257,17 @@ def test_unsupported_masked_lane_widths_are_rejected(op,width):
     with pytest.raises(LLVMError,match='masked memory requires'): compile_ir(masked_source(op,width),function='compute')
 
 
-@pytest.mark.parametrize('alignment',[0,3,6])
+@pytest.mark.parametrize('alignment',[0,3,6,None])
 @pytest.mark.parametrize('op',['load','store'])
-def test_invalid_masked_alignment_is_rejected(alignment,op):
-    with pytest.raises(LLVMError): compile_ir(masked_source(op,32,alignment=alignment),function='compute')
+@pytest.mark.parametrize('binary',[False,True])
+def test_invalid_masked_alignment_is_rejected(alignment,op,binary):
+    source = masked_source(op,32,alignment=1 if alignment is None else alignment)
+    if alignment is None:
+        source = source.replace('%values){','%values,i32 %alignment){').replace('ptr %p,i32 1,','ptr %p,i32 %alignment,')
+    if binary:
+        source = legacy_masked_bitcode(source,f'@llvm.masked.{op}.v4i32.p0')
+    with pytest.raises(LLVMError,match='alignment|immarg operand has non-immediate parameter'):
+        compile_ir(source,function='compute')
 
 
 @pytest.mark.parametrize('op',OPS)
@@ -271,12 +293,15 @@ ret i8 7}}'''
         with pytest.raises(WasmTrap,match='undefined_behavior'): machine.invoke()
 
 
-@pytest.mark.parametrize('op',['gather','scatter'])
-@pytest.mark.parametrize('binary',[False,True])
-def test_legacy_indexed_masked_calls_keep_guarded_contracts(op,binary,tmp_path):
-    data,mask,pointers = '<2 x i8>','<2 x i1>','<2 x ptr>'
-    name = f'@llvm.masked.{op}.v2i8.v2p0'
-    if op=='gather':
+@pytest.mark.parametrize('op',['load','store','gather','scatter'])
+@pytest.mark.parametrize('serialization',['text','compiler bitcode','legacy bitcode'])
+@pytest.mark.parametrize('optimize',[False,True])
+def test_legacy_masked_calls_keep_guarded_contracts(op,serialization,optimize,tmp_path):
+    data,mask = '<2 x i8>','<2 x i1>'
+    indexed = op in ('gather','scatter')
+    pointers = '<2 x ptr>' if indexed else 'ptr'
+    name = f'@llvm.masked.{op}.v2i8.{"v2" if indexed else ""}p0'
+    if op in ('load','gather'):
         declaration = f'declare {data} {name}({pointers}, i32 immarg, {mask}, {data})'
         call = f'%value = call noundef {data} {name}({pointers} poison, i32 1, {mask} zeroinitializer, {data} poison)'
     else:
@@ -291,17 +316,34 @@ masked:
 done:
   ret i8 7
 }}'''
-    if binary:
+    if serialization=='compiler bitcode':
         with parse(source) as module:
             source = module.as_bitcode()
-    with font(tmp_path,source) as machine:
+    elif serialization=='legacy bitcode':
+        source = legacy_masked_bitcode(source,name)
+    with font(tmp_path,source,optimize=optimize) as machine:
+        if optimize:
+            assert machine.manifest['optimization_skipped']['reason']=='masked-memory-call-contracts'
         assert machine.invoke(0)==7
         with pytest.raises(WasmTrap,match='undefined_behavior'):
             machine.invoke(1)
 
 
+def test_masked_dereferenceability_survives_optimization(tmp_path):
+    name = '@llvm.masked.load.v2i8.p0'
+    source = f'''declare <2 x i8> {name}(ptr, i32 immarg, <2 x i1>, <2 x i8>)
+define i8 @compute() {{
+  %value = call <2 x i8> {name}(ptr dereferenceable(1) null, i32 1,
+      <2 x i1> zeroinitializer, <2 x i8> zeroinitializer)
+  ret i8 7
+}}'''
+    with font(tmp_path,legacy_masked_bitcode(source,name),optimize=True) as machine:
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke()
+
+
 @pytest.mark.parametrize('op',['gather','scatter'])
-@pytest.mark.parametrize('serialization',['text','compiler bitcode','LLVM bitcode'])
+@pytest.mark.parametrize('serialization',['text','compiler bitcode','legacy bitcode','LLVM bitcode'])
 def test_legacy_indexed_zero_alignment_uses_scalar_abi(op,serialization,tmp_path):
     if op=='gather':
         declaration = 'declare <2 x i32> @llvm.masked.gather.v2i32.v2p0(<2 x ptr>, i32 immarg, <2 x i1>, <2 x i32>)'
@@ -329,6 +371,8 @@ define i32 @compute(i32 %value, i8 %offset, i1 %enabled) {{
     if serialization=='compiler bitcode':
         with parse(source) as module:
             source = module.as_bitcode()
+    elif serialization=='legacy bitcode':
+        source = legacy_masked_bitcode(source,f'@llvm.masked.{op}.v2i32.v2p0')
     elif serialization=='LLVM bitcode':
         source = bitcode(source)
     with font(tmp_path,source) as machine:

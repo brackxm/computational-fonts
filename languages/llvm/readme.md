@@ -1831,15 +1831,14 @@ memory/gate/block budgets still apply.
 
 LLVM 22 uses a pointer argument's `align` attribute for masked loads, stores,
 gathers, and scatters. With no attribute, the compiler uses one-byte alignment.
-For legacy textual IR, the compiler validates the alignment operand before
-LLVM upgrades the call. It retains the original operand and call-site
-contracts such as `noundef`. This keeps the legacy access alignment
-conditional on an enabled lane.
+For legacy text IR and string-table bitcode, the compiler preserves the
+original alignment operand before LLVM 22 can upgrade the call. It validates
+the operand and applies it only when a lane is enabled. Call-site contracts
+such as `noundef` are retained and checked whenever the call executes.
+The compiler bypasses its optional optimizer for masked calls with trapping
+call-site contracts.
 [LLVM 22 masked memory](https://releases.llvm.org/22.1.0/docs/LangRef.html#masked-vector-load-and-store-intrinsics)
-
-LLVM 22 upgrades legacy bitcode in its reader. Call-site attributes discarded
-by that upgrade are unavailable to the compiler. LLVM 20 retains the legacy
-bitcode signature and those contracts. [LLVM 22 auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp)
+[LLVM 22 auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp#L5137-L5194)
 
 Poison memory masks are explicitly outside this subset and report
 `WasmTrap: unsupported_poison_mask` when executed. This is a support diagnostic,

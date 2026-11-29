@@ -19,7 +19,9 @@ from llvmlite import binding as llvm
 from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
-from .bitcode import BitcodeError, LIFETIME_NAMES, lifetime_alias, preserve_legacy_lifetimes
+from .bitcode import (
+    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_legacy_intrinsics, temporary_intrinsic_name,
+)
 
 
 class LLVMError(ValueError):
@@ -289,7 +291,6 @@ VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
 VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
-MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
 VP_FAULT_FIRST = 'llvm.vp.load.ff.'
 VP_FAULT_FIRST_COMPAT = 'llvm.fontcircuit.vp.load.ff.'
@@ -930,26 +931,28 @@ def preserve_lifetime_text(source):
     if 'lifetime' not in source and '\\' not in source: return source,{}
     tokens = list(global_tokens(source))
     names = {name for _,name in tokens}
-    replacements = {name:lifetime_alias(name,names.__contains__) for name in LIFETIME_NAMES if name in names}
+    replacements = {name:temporary_intrinsic_name(name,names.__contains__) for name in LIFETIME_NAMES if name in names}
     text = rename_global_tokens(source,tokens,replacements) if replacements else source
     return text,{alias:name for name,alias in replacements.items()}
 
 
-def normalize_preserved_lifetimes(module, aliases, auxiliary):
+def normalize_preserved_intrinsics(module, aliases, auxiliary):
     sized = set()
     leftovers = aliases.copy()
     for function in module.functions:
         original = leftovers.pop(function.name,None)
         if original is None: continue
         if not function.is_declaration:
-            raise LLVMError('lifetime markers require intrinsic declarations')
-        if str(function.global_value_type)=='void (ptr)':
+            raise LLVMError(f'@{original} requires an intrinsic declaration')
+        if masked := MASKED_WITH_ALIGNMENT.match(original):
+            name = legacy_masked_name(masked[1],function.global_value_type)
+        elif str(function.global_value_type)=='void (ptr)':
             name = original
         else:
             name = 'llvm.fontcircuit.'+original.removeprefix('llvm.')
             sized.add(name)
         function.name = name
-        if function.name!=name: raise LLVMError('conflicting lifetime declarations')
+        if function.name!=name: raise LLVMError(f'conflicting intrinsic declarations for @{original}')
     if not (sized or leftovers or auxiliary): return None
 
     # LLVM 22 checks an immarg/range conflict in the verifier. The legacy
@@ -1120,16 +1123,16 @@ def parse(source):
     try:
         aliases = {}
         auxiliary = set()
-        newer_lifetimes = llvm.llvm_version_info>=(22,)
+        newer_intrinsics = llvm.llvm_version_info>=(22,)
         if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
-            if newer_lifetimes: source,aliases,auxiliary = preserve_legacy_lifetimes(source)
+            if newer_intrinsics: source,aliases,auxiliary = preserve_legacy_intrinsics(source)
             module = llvm.parse_bitcode(source,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
-            if newer_lifetimes: text,aliases = preserve_lifetime_text(text)
+            if newer_intrinsics: text,aliases = preserve_lifetime_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
-        if newer_lifetimes:
-            normalized = normalize_preserved_lifetimes(module,aliases,auxiliary) if aliases else None
+        if newer_intrinsics:
+            normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         else:
             normalized = normalize_sizeless_lifetimes(module)
         if normalized is not None:
@@ -1452,6 +1455,7 @@ class Lowering:
         self.matrix_memory_alignments = {}
         self.histogram_intrinsics = set()
         self.masked_alignment_operands = {}
+        self.masked_call_contracts_used = False
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -7842,14 +7846,17 @@ class Lowering:
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
             raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
-        _,parameters,_ = call_parts(inst)
+        prefix,parameters,_ = call_parts(inst)
+        call_attributes = syntax_text(' '.join((prefix,*parameters)))
+        if re.search(r'\b(?:noundef|dereferenceable(?:_or_null)?)\b',call_attributes):
+            self.masked_call_contracts_used = True
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on masked memory intrinsic')
         if op in ('load','store','gather','scatter'):
             pointer_index = 0 if op in ('load','gather') else 1
             if len(parameters)==3:
-                # LLVM 22 also upgrades the old operand when reading older IR.
+                # The three-argument form carries alignment on its pointer.
                 align = re.search(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]))
                 self.masked_alignment_operands[inst] = pointer_index+1,int(align[1]) if align else 1
                 return
@@ -13305,6 +13312,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # Before LLVM 22 the GEP-to-integer fold can build an add with mismatched
     # operand widths when pointer indices are narrower than pointers.
     # Lower floating operations directly from the checked IR and its denormal settings.
+    # LLVM can remove a masked operation whose call-site contract we trap on.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     # SROA may remove intervening allocations that determine inalloca stack order.
     # Keep preallocated argument setup and cleanup explicit for lowered bundles.
@@ -13330,7 +13338,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
                             if lowering.sizeless_lifetime_allocas else {'reason':'floating-bit-operations'}
-                            if lowering.floating_bits_used else None)
+                            if lowering.floating_bits_used else {'reason':'masked-memory-call-contracts'}
+                            if lowering.masked_call_contracts_used else None)
     target = None
     if optimize and optimization_skipped is None:
         triple = module.triple

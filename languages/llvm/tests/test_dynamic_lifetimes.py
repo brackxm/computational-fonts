@@ -238,10 +238,11 @@ def test_lifetime_profiles_keep_proven_base_and_whole_object_rules(invalid,optim
 @pytest.mark.parametrize('encoding', ['text', 'bitcode', 'wrapper', 'padded_wrapper'])
 def test_lifetime_import_preserves_shared_names_and_literals(encoding):
     token = 'llvm.lifetime.start.p0'
+    collision = 'llvm.preserve.'+'0'*8
     text = MARKERS + f'''
         ${token} = comdat any
         @shared = linkonce_odr global i8 6, comdat(${token}), partition "{token}"
-        @llvm.lifemark.start.p0 = private constant i8 7
+        @{collision} = private constant i8 7
         @{token}.suffix = private constant i8 8
         @payload = private constant [23 x i8] c"${token}"
         define i8 @compute() {{
@@ -269,7 +270,7 @@ def test_lifetime_import_preserves_shared_names_and_literals(encoding):
         assert f'comdat(${token})' in globals_by_name['shared']
         assert f'partition "{token}"' in globals_by_name['shared']
         assert f'c"${token}"' in globals_by_name['payload']
-        assert 'constant i8 7' in globals_by_name['llvm.lifemark.start.p0']
+        assert 'constant i8 7' in globals_by_name[collision]
         assert 'constant i8 8' in globals_by_name[token+'.suffix']
     assert evaluate(compile_ir(source), []) == ((42,), set())
 
