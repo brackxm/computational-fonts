@@ -3722,6 +3722,30 @@ class Lowering:
 
     def float_value_class_mask(self, operand, function, instruction_map):
         """Return classes excluded from every defined lane of a floating operand."""
+        excluded = FLOAT_CLASS_MASKS['all']
+        pending = [operand]
+        visited = set()
+        # These operations only select existing floating values. Follow each
+        # possible source once, including backedges through loop phis.
+        while pending and excluded:
+            source = pending.pop()
+            if source in visited: continue
+            visited.add(source)
+            producer = instruction_map.get(source)
+            opcode = producer.opcode if producer is not None else None
+            if opcode=='phi':
+                pending.extend(producer.operands)
+            elif opcode=='select':
+                pending.extend(list(producer.operands)[1:])
+            elif opcode in ('insertelement','shufflevector'):
+                pending.extend(list(producer.operands)[:2])
+            elif opcode=='extractelement':
+                pending.append(next(producer.operands))
+            else:
+                excluded &= self.float_source_class_mask(source,function,producer)
+        return excluded
+
+    def float_source_class_mask(self, operand, function, producer):
         value_kind = operand.value_kind.name
         if value_kind=='argument':
             argument = next(arg for arg in function.arguments if arg==operand)
@@ -3736,7 +3760,6 @@ class Lowering:
                 for index,present in enumerate(self.floating_classes(lane.value)):
                     if present: excluded &= ~(1<<index)
             return excluded
-        producer = instruction_map.get(operand)
         if producer is None: return 0
         if producer.opcode in ('sitofp','uitofp'):
             return FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['nan']

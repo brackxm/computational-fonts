@@ -1002,6 +1002,9 @@ normal value, and comparisons whose operand classes exclude values that could
 change the result. For example, the compiler uses `nofpclass` on function
 parameters and producing calls, and knows that integer-to-float casts and
 integral rounders produce values outside the subnormal range.
+Comparisons, integer conversions, and integral rounders retain these class
+guarantees through `phi`, `select`, and vector lane operations when every
+possible source provides the guarantee.
 A binary16 comparison whose result is unused can also
 update exception flags with dynamic input denormals because flushing
 preserves NaN classes. Constrained

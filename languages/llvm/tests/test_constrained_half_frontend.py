@@ -163,6 +163,51 @@ def test_strict_half_mode_independent_denormals_compose(tmp_path):
         assert machine.invoke(0xBE00, 0, 0x400) == (0xC000, 1, 0xFFFF, 32)
 
 
+@pytest.mark.parametrize("as_bitcode", [False, True])
+def test_constrained_half_class_facts_survive_control_flow_and_vector_lanes(as_bitcode, tmp_path):
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.floor.f16(half, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    declare i1 @llvm.experimental.constrained.fcmps.f16(half, half, metadata, metadata)
+    define {i16, i16, i1, i32} @compute(half nofpclass(sub) %a, half nofpclass(sub) %b,
+        i1 %branch, i1 %choose) strictfp "denormal-fp-math"="dynamic,dynamic" {
+    entry:
+      br i1 %branch, label %left, label %right
+    left:
+      %selected = select i1 %choose, half %a, half 0xHB800
+      br label %join
+    right:
+      br label %join
+    join:
+      %value = phi half [ %selected, %left ], [ %b, %right ]
+      %partial = insertelement <2 x half> poison, half %value, i32 0
+      %vector = insertelement <2 x half> %partial, half %b, i32 1
+      %swapped = shufflevector <2 x half> %vector, <2 x half> poison, <2 x i32> <i32 1, i32 0>
+      %lane = extractelement <2 x half> %swapped, i32 1
+      %floor = call half @llvm.experimental.constrained.floor.f16(half %lane,
+          metadata !"fpexcept.strict") strictfp
+      %cast = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %lane,
+          metadata !"fpexcept.strict") strictfp
+      %less = call i1 @llvm.experimental.constrained.fcmps.f16(half %lane, half 0xH0000,
+          metadata !"olt", metadata !"fpexcept.strict") strictfp
+      %bits = bitcast half %floor to i16
+      %flags = call i32 @fetestexcept(i32 33) strictfp
+      %r0 = insertvalue {i16, i16, i1, i32} poison, i16 %bits, 0
+      %r1 = insertvalue {i16, i16, i1, i32} %r0, i16 %cast, 1
+      %r2 = insertvalue {i16, i16, i1, i32} %r1, i1 %less, 2
+      %r3 = insertvalue {i16, i16, i1, i32} %r2, i32 %flags, 3
+      ret {i16, i16, i1, i32} %r3
+    }
+    '''
+    with font(tmp_path, bitcode(source) if as_bitcode else source, float_entry=True, optimize=as_bitcode) as machine:
+        assert machine.invoke(0x3E00, 0xC200, 1, 1) == (0x3C00, 1, 0, 32)
+        assert machine.invoke(0x3E00, 0xC200, 1, 0) == (0xBC00, 0, 1, 32)
+        assert machine.invoke(0x3E00, 0xC200, 0, 1) == (0xC200, 0xFFFD, 1, 0)
+        assert machine.invoke(0x0001, 0xC200, 0, 1) == (0xC200, 0xFFFD, 1, 0)
+
+
 @pytest.mark.parametrize("level", [0, 1])
 @pytest.mark.parametrize(("arch", "fp16_flag", "round_up", "inexact"), [
     ("x86_64", "-mavx512fp16", 0x800, 32),
