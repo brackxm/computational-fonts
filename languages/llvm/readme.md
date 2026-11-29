@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32 and MIPS ELF, RV32 ELF, and LoongArch ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32 and MIPS ELF, RV32 ELF, LoongArch ELF, and Hexagon ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1536,7 +1536,7 @@ inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and PowerPC64LE, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
-little-endian Arm AAPCS32 and MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
+little-endian Arm AAPCS32 and MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, LoongArch ELF, and Hexagon ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
 Windows ARM64 `sret`, Windows x86 variadic vector, and little-endian MIPS carrier conventions,
 unsupported semantic metadata,
@@ -2442,6 +2442,20 @@ placement for raw split integers. Clang IR that masks the cursor or converts an
 N32 pointer slot back to a pointer uses `--pointer-model virtual`.
 [LLVM MIPS argument conventions](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/Mips/MipsCallingConv.td#L128-L183)
 [Clang MIPS ABI lowering](https://github.com/llvm/llvm-project/blob/main/clang/lib/CodeGen/Targets/Mips.cpp#L210-L285)
+
+Hexagon ELF without musl uses a four-byte cursor after the named stack arguments.
+Unnamed scalars and core vector carriers occupy four- or eight-byte slots.
+Raw split integers through `i128` and `<4 x i32>` occupy consecutive stack
+pieces. Hexagon musl uses a twelve-byte `va_list` with a current register-save
+pointer, a register-save limit, and a stack cursor. Up to six core registers
+hold arguments. Eight-byte carriers use even register pairs. A pair that
+cannot fit consumes the final odd slot and moves subsequent small arguments
+to the stack. Large `byval` arguments use inline stack copies and preserve
+available registers. The compiler retains the alignment of both areas when
+named stack arguments leave a gap between them. Clang's pointer casts for
+cursor alignment use `--pointer-model virtual`.
+[Clang Hexagon `va_arg` lowering](https://github.com/llvm/llvm-project/blob/main/clang/lib/CodeGen/Targets/Hexagon.cpp#L171-L376)
+[LLVM Hexagon calling conventions](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/Hexagon/HexagonCallingConv.td)
 
 Apple arm64 uses a pointer cursor over unnamed stack arguments. The compiler
 accounts for packed named spills, odd register pairs for named `i128`, and the

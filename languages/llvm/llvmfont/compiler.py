@@ -262,12 +262,13 @@ CLOSED_CALLING_CONVENTIONS = ARM32_AAPCS_CONVENTIONS | {
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
 WASM_VA_LIST_ABIS = frozenset(('wasm32','wasm64'))
 MIPS_VA_LIST_ABIS = frozenset(('mips_o32','mips_n32','mips_n64'))
+HEXAGON_VA_LIST_ABIS = frozenset(('hexagon','hexagon_musl'))
 STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64le'}
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
-VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'sysv','windows_arm64'}
-POINTER_VA_LIST_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64'}
+VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | HEXAGON_VA_LIST_ABIS | {'sysv','windows_arm64'}
+POINTER_VA_LIST_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64','hexagon'}
 
 
 def calling_convention(text):
@@ -355,6 +356,7 @@ SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
 WINDOWS_ARM64_VA_REGISTER_BYTES = 64
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
+HEXAGON_MUSL_VA_LIST_TYPE = '{ ptr, ptr, ptr }'
 AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
 AARCH64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
 RISCV_ABI_FLOAT_WIDTHS = {'riscv32':{'ilp32':0,'ilp32f':32,'ilp32d':64,'ilp32e':0},
@@ -1210,6 +1212,8 @@ class Lowering:
                 stack32_abi = 'mips_o32'
             else:
                 self.va_list_abi = 'mips_n64'
+        elif target.Arch=='hexagon' and target.ObjectFormat=='ELF':
+            stack32_abi = 'hexagon_musl' if target.Env.startswith('musl') else 'hexagon'
         elif target.Arch in ('arm','thumb') and (
                 target.OS in ('linux','freebsd','windows') or target.Env in ARM32_AAPCS_ENVS):
             stack32_abi = 'aapcs32'
@@ -1221,6 +1225,9 @@ class Lowering:
         if self.va_list_abi=='mips_n64': default_layout = 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
+        if stack32_abi in HEXAGON_VA_LIST_ABIS:
+            default_layout = ('e-m:e-p:32:32:32-a:0-n16:32-i64:64:64-i32:32:32-i16:16:16-i1:8:8-'
+                              'f32:32:32-f64:64:64-v32:32:32-v64:64:64-v512:512:512-v1024:1024:1024-v2048:2048:2048')
         if stack32_abi=='i386': default_layout = 'e-m:e-p:32:32-i128:128-f64:32:64-f80:32-n8:16:32-S128'
         if stack32_abi=='win32':
             f80_alignment = 128 if target.Env=='msvc' else 32
@@ -2883,6 +2890,7 @@ class Lowering:
                     elif va_list_abi in REGISTER_SAVE_VA_LIST_ABIS: self.register_save_argument_layout(inst.type)
                     elif va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
                     elif va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
+                    elif va_list_abi in HEXAGON_VA_LIST_ABIS: self.hexagon_va_arg_layout(inst.type)
                     elif va_list_abi in STACK_VA_LIST_ABIS:
                         if va_list_abi in WASM_VA_LIST_ABIS:
                             self.check_wasm_variadic_vector(inst.type,function,va_list_abi)
@@ -9941,12 +9949,12 @@ class Lowering:
         return (Scalar(c.const(gp,32)),Scalar(c.const(sse,32)),
                 Pointer(overflow.object,c.const(overflow_offset,64)),registers)
 
-    def record_va_list_intrinsic(self, name, args, active, layout):
+    def record_va_list_intrinsic(self, name, args, active, layout, *, alignment=8):
         c = self.c
         storage_type = self.typed_source(layout)
         if name=='llvm.va_start.p0':
             fields = self.variadic_frames[self.variadic_frame_stack[-1]]
-            return self.memory_access(args[0],storage_type,active,fields,alignment=8)
+            return self.memory_access(args[0],storage_type,active,fields,alignment=alignment)
         if name=='llvm.va_copy.p0':
             size = Scalar(c.const(self.store_size(storage_type),64))
             return self.memory_intrinsic('llvm.memmove.p0.p0.i64',[*args,size,Scalar(c.const(0,1))],active)
@@ -10575,15 +10583,133 @@ class Lowering:
                 self.memory_access(destination,typ,active,value)
         return Pointer(area.object,c.const(initial,64))
 
-    def stack_va_arg(self, pointer, typ, active, size, alignment):
+    def stack_slot_pointers(self, cursor, size, alignment):
         c = self.c
-        pointer_type = self.typed_source('ptr')
-        cursor = self.memory_access(pointer,pointer_type,active,alignment=self.pointer_size)
         offset = c.bitwise('and',c.add(cursor.offset,c.const(alignment-1,64)),c.const(-alignment,64))
         argument = Pointer(cursor.object,offset,cursor.poison,cursor.origins)
-        result = self.memory_access(argument,typ,active,alignment=alignment)
         advanced = Pointer(cursor.object,c.add(offset,c.const(size,64)),cursor.poison,cursor.origins)
+        return argument,advanced
+
+    def stack_va_arg(self, pointer, typ, active, size, alignment):
+        pointer_type = self.typed_source('ptr')
+        cursor = self.memory_access(pointer,pointer_type,active,alignment=self.pointer_size)
+        argument,advanced = self.stack_slot_pointers(cursor,size,alignment)
+        result = self.memory_access(argument,typ,active,alignment=alignment)
         self.memory_access(pointer,pointer_type,active,advanced,alignment=self.pointer_size)
+        return result
+
+    def hexagon_argument_layout(self, typ, attribute=None, *, split_stack=False):
+        if attribute and attribute.kind=='byval':
+            typ = self.abi_type(attribute)
+            return max(8,self.layout.get_abi_size(typ)),attribute.alignment or self.layout.get_abi_alignment(typ)
+        spelling = str(typ)
+        if spelling=='ptr' or spelling=='float': return 4,4
+        if spelling=='double': return 8,8
+        if re.fullmatch(r'i\d+',spelling):
+            width = integer_width(typ)
+            if width<=64:
+                size = 4 if width<=32 else 8
+                return size,size
+            if split_stack:
+                return 16,8
+        if split_stack and spelling=='<4 x i32>': return 16,8
+        if spelling in ('<2 x i16>','<4 x i8>','<2 x i32>','<4 x i16>','<8 x i8>'):
+            size = self.store_size(typ)
+            return size,size
+        raise LLVMError(f'unsupported Hexagon variadic ABI argument type: {typ}')
+
+    def hexagon_va_arg_layout(self, typ):
+        if typ.is_struct or typ.is_array:
+            size = (self.layout.get_abi_size(typ)+3)&-4
+            return size,max(4,self.layout.get_abi_alignment(typ))
+        return self.hexagon_argument_layout(typ,split_stack=True)
+
+    def hexagon_result_words(self, typ):
+        if str(typ)=='void': return 0
+        if typ.is_array or typ.is_struct:
+            return sum(self.hexagon_result_words(part) for part in aggregate_elements(typ))
+        return (self.store_size(typ)+3)//4
+
+    def hexagon_argument_area(self, function, args, types, parameters, active, owned, musl):
+        c = self.c
+        result,fixed_types,_,_,fixed_abi = self.function_signature(function)
+        next_register = int(self.hexagon_result_words(result)>2)
+        stack_size,stack_alignment = 0,8
+
+        def place(size, alignment, use_registers):
+            nonlocal next_register,stack_size,stack_alignment
+            if use_registers:
+                words = size//4
+                first = (next_register+words-1)&-words
+                next_register = min(6,first+words)
+                if first+words<=6: return True,first*4
+            stack_alignment = max(stack_alignment,alignment)
+            offset = (stack_size+alignment-1)&-alignment
+            stack_size = offset+size
+            return False,offset
+
+        for typ,attribute in zip(fixed_types,fixed_abi):
+            size,alignment = self.hexagon_argument_layout(typ,attribute)
+            place(size,alignment,not (attribute and attribute.kind=='byval'))
+
+        first_register = next_register if musl else 6
+        first_stack = stack_size
+        register_padding = (first_register&1)*4
+        register_end = register_padding+(6-first_register)*4
+        stores = []
+        count = len(fixed_types)
+        for typ,value,parameter in zip(types,args[count:],parameters[count:]):
+            attribute = abi_attribute(parameter)
+            size,alignment = self.hexagon_argument_layout(typ,attribute,split_stack=not musl)
+            in_register,offset = place(size,alignment,musl and attribute is None)
+            if attribute:
+                typ = self.abi_type(attribute)
+            elif re.fullmatch(r'i\d+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter)):
+                typ = self.typed_source(f'i{size*8}')
+                value = Scalar(self.resize(value.value,size*8,True),value.poison,origins=value.origins)
+            stores.append((in_register,offset,typ,value,attribute is not None))
+
+        # Preserve both the register-pair alignment and the incoming stack
+        # phase, without keeping the named stack slots in the backing object.
+        overflow_offset = register_end+(first_stack-register_end)%stack_alignment
+        area = self.allocate_bytes(overflow_offset+stack_size-first_stack,active)
+        owned.append(c.known(area.object))
+        for in_register,offset,typ,value,byval in stores:
+            if in_register:
+                offset += register_padding-first_register*4
+            else:
+                offset += overflow_offset-first_stack
+            slot = Pointer(area.object,c.const(offset,64))
+            if byval:
+                size = Scalar(c.const(self.layout.get_abi_size(typ),64))
+                self.memory_intrinsic('llvm.memcpy.p0.p0.i64',[slot,value,size,Scalar(c.const(0,1))],active)
+            else:
+                self.memory_access(slot,typ,active,value)
+        overflow = Pointer(area.object,c.const(overflow_offset,64))
+        if not musl: return overflow
+        if not register_end: return overflow,overflow,overflow
+        return (Pointer(area.object,c.const(register_padding,64)),
+                Pointer(area.object,c.const(register_end,64)),overflow)
+
+    def hexagon_musl_va_arg(self, pointer, typ, active):
+        c = self.c
+        storage = self.typed_source(HEXAGON_MUSL_VA_LIST_TYPE)
+        current,end,overflow = self.memory_access(pointer,storage,active,alignment=4)
+        size,alignment = self.hexagon_va_arg_layout(typ)
+        if 0<size<=8:
+            # The musl frontend uses the register width for small values.
+            alignment = size
+        argument,next_stack = self.stack_slot_pointers(overflow,size,alignment)
+        if 0<size<=8:
+            register,next_register = self.stack_slot_pointers(current,size,alignment)
+            self.flag('trap.undefined_behavior',c.OR(current.poison,end.poison),active)
+            same_area = c.eq(current.object,end.object)
+            fits = c.AND(same_area,c.NOT(c.lt(end.offset,next_register.offset)))
+            argument = self.mux(fits,register,argument)
+            current = self.mux(fits,next_register,end)
+            next_stack = self.mux(fits,overflow,next_stack)
+        result = self.memory_access(argument,typ,active,alignment=alignment)
+        self.memory_access(pointer,storage,active,(current,end,next_stack),alignment=4)
         return result
 
     def windows_arm64_argument_layout(self, typ):
@@ -10651,6 +10777,8 @@ class Lowering:
         if abi in POINTER_VA_LIST_ABIS:
             return self.pointer_va_list_intrinsic(name,args,active)
         if abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
+        if abi=='hexagon_musl':
+            return self.record_va_list_intrinsic(name,args,active,HEXAGON_MUSL_VA_LIST_TYPE,alignment=4)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
         c = self.c
@@ -10684,6 +10812,9 @@ class Lowering:
         if abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
         if abi=='windows_arm64':
             return self.stack_va_arg(pointer,typ,active,*self.windows_arm64_argument_layout(typ))
+        if abi=='hexagon':
+            return self.stack_va_arg(pointer,typ,active,*self.hexagon_va_arg_layout(typ))
+        if abi=='hexagon_musl': return self.hexagon_musl_va_arg(pointer,typ,active)
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
             value = self.stack_va_arg(pointer,carrier,active,size,alignment)
@@ -11326,6 +11457,9 @@ class Lowering:
                 elif abi=='windows_arm64':
                     self.variadic_frames[variadic_frame] = self.windows_arm64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
+                elif abi in HEXAGON_VA_LIST_ABIS:
+                    self.variadic_frames[variadic_frame] = self.hexagon_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned,abi=='hexagon_musl')
                 elif abi in STACK_VA_LIST_ABIS:
                     self.variadic_frames[variadic_frame] = self.stack_argument_area(
                         function,args,variadic_types,call_parameters,active,owned,abi)
