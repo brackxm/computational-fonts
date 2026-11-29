@@ -164,8 +164,8 @@ def callee_span(text):
     raise LLVMError('unsupported call syntax')
 
 
-def call_parts(inst):
-    text = rhs_text(inst)
+def call_parts(inst, *, text=None):
+    if text is None: text = rhs_text(inst)
     callee_start,start = callee_span(text)
     depth,quoted,escape = 1,False,False
     for end in range(start,len(text)):
@@ -307,8 +307,14 @@ def overloaded_type(overload):
     return f'<{lanes} x {element}>' if lanes else element
 
 
+TYPE_METADATA_INTRINSICS = {'llvm.type.test':'type_test', 'llvm.public.type.test':'type_test',
+                            'llvm.type.checked.load':'type_checked_load',
+                            'llvm.type.checked.load.relative':'type_checked_load'}
+
+
 def intrinsic_kind(name):
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
+    if name in TYPE_METADATA_INTRINSICS: return TYPE_METADATA_INTRINSICS[name]
     if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_compare'
@@ -635,6 +641,9 @@ class Lowering:
         self.aliases = {}
         self.used_aliases = set()
         self.metadata_nodes = {}
+        self.symbol_type_metadata = {}
+        self.type_checks = {}
+        self.type_members = {}
         self.comdats = {}
         self.used_comdats = set()
         self.odr_definitions = {}
@@ -644,7 +653,8 @@ class Lowering:
         relative_vtables = any(name.startswith('_ZTV') and not value.is_declaration and
                                RELATIVE_VTABLE_TYPE.fullmatch(str(value.global_value_type))
                                for name,value in self.globals.items())
-        relative_load = any(name.startswith('llvm.load.relative.') for name in self.functions)
+        relative_load = ('llvm.type.checked.load.relative' in self.functions or
+                         any(name.startswith('llvm.load.relative.') for name in self.functions))
         syntax = mask_strings(module_text)
         self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
                                          relative_load and '__cxa_call_unexpected' in self.functions)
@@ -661,6 +671,15 @@ class Lowering:
             if node: self.metadata_nodes[node[1]] = split_top(node[2]) if node[2].strip() else []
             attributes = re.fullmatch(r'attributes #(\d+) = \{\s*(.*?)\s*\}',line)
             if attributes: attribute_groups[attributes[1]] = attributes[2]
+            if '!type ' in line and line.startswith(('@','define ','declare ')):
+                types = re.findall(r'\s!type !(\d+)\b',mask_strings(line))
+                if types:
+                    if line.startswith('@'):
+                        spelling = re.match(r'(@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))\s*=',line)[1]
+                    else:
+                        start,end = callee_span(line)
+                        spelling = line[start:end-1].strip()
+                    self.symbol_type_metadata[self.global_name(spelling)] = types
         # LLVMPrintValueToString assigns metadata slots in a function's scope;
         # those numbers need not match LLVMPrintModuleToString. Match tagged
         # instructions in order against their module-level spelling. Attribute
@@ -676,9 +695,13 @@ class Lowering:
             cursor = 0
             for block in function.blocks:
                 for inst in block.instructions:
-                    scope_decl = (inst.opcode=='call' and list(inst.operands)[-1].value_kind.name=='function' and
-                                  list(inst.operands)[-1].name=='llvm.experimental.noalias.scope.decl')
-                    if not metadata_tags(inst) and not scope_decl: continue
+                    metadata_argument = False
+                    if inst.opcode in ('call','invoke'):
+                        callee = list(inst.operands)[-1]
+                        metadata_argument = (callee.value_kind.name=='function' and
+                                             (callee.name=='llvm.experimental.noalias.scope.decl' or
+                                              callee.name in TYPE_METADATA_INTRINSICS))
+                    if not metadata_tags(inst) and not metadata_argument: continue
                     text = str(inst).strip()
                     pattern,position = [],0
                     for slot in re.finditer(r'[!#]\d+',mask_strings(text)):
@@ -1323,6 +1346,28 @@ class Lowering:
             raise LLVMError(f'unsupported {tag} metadata node')
         return self.metadata_nodes[match[1]]
 
+    def collect_type_members(self):
+        used = set(self.type_checks.values())
+        if not used: return
+        for name,attachments in self.symbol_type_metadata.items():
+            # A pointer to a symbol can only appear after its address was
+            # resolved during closed-module validation.
+            if name in self.global_pointers:
+                identity = self.c.known(self.global_pointers[name].object)
+            elif name in self.address_taken:
+                identity = self.function_ids[name]
+            else:
+                continue
+            for attachment in attachments:
+                fields = self.metadata_nodes.get(attachment,())
+                if len(fields)<2: raise LLVMError('!type requires a byte offset and a type identifier')
+                if fields[1] not in used: continue
+                offset = re.fullmatch(r'i([1-9][0-9]*) (-?\d+|true|false)',fields[0])
+                if not offset: raise LLVMError('!type requires a constant integer byte offset')
+                value = int({'true':'1','false':'0'}.get(offset[2],offset[2]))
+                value %= 1<<min(int(offset[1]),64)
+                self.type_members.setdefault(fields[1],{})[identity,value] = None
+
     def noalias_scope(self, inst):
         # LLVM verifies the scope/domain graph. Resolve operands from the
         # module spelling, since instruction-local metadata slots can differ.
@@ -1643,6 +1688,7 @@ class Lowering:
         standard = set(self.exception_types.get(name) for name in EH_RUNTIME_CLASSES)
         if self.exception_unexpected_used and any(standard.intersection(types) for types in self.exception_filters.values()):
             self.exception_throw_types.add(self.exception_type_id(EH_BAD_EXCEPTION))
+        self.collect_type_members()
 
     def global_pointer(self, name):
         if name in ('llvm.global_ctors','llvm.global_dtors','llvm.used','llvm.compiler.used'):
@@ -2070,6 +2116,8 @@ class Lowering:
                         continue
                     if kind in FLOAT_METADATA_CONTROLS and str(operand.type)=='metadata':
                         continue  # The intrinsic checks the number and values of the compile-time controls.
+                    if kind in ('type_test','type_checked_load') and str(operand.type)=='metadata':
+                        continue  # Type identifiers refer to module metadata, not runtime operands.
                     if kind=='expect_probability' and index==2:
                         if (operand_kind!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -2235,6 +2283,9 @@ class Lowering:
                         if kind=='ptrmask' and not self.virtual_pointers:
                             raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
                         if kind=='load_relative': integer_width(operands[1].type)
+                        if kind in ('type_test','type_checked_load'):
+                            _,canonical_parameters,_ = call_parts(inst,text=self.metadata_texts[inst])
+                            self.type_checks[inst] = canonical_parameters[-1].removeprefix('metadata ')
                         if kind=='va_list':
                             if any(abi_attribute(parameter) for parameter in parameters):
                                 raise LLVMError('unsupported ABI attribute on va_list intrinsic')
@@ -4111,16 +4162,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         if kind=='load_relative':
             base,index = args
-            slot = Pointer(base.object,c.add(base.offset,self.resize(index.value,64,signed=True)),
-                           c.OR(base.poison,index.poison))
-            delta = self.memory_access(slot,self.typed_source('i32'),active,alignment=4)
-            displacement = self.resize(delta.value,64,signed=True)
-            poison = c.OR(slot.poison,delta.poison)
-            if not delta.origins:
-                return Pointer(base.object,c.add(base.offset,displacement),poison,base.origins)
-            address = c.add(self.pointer_address(base),displacement)
-            origins = self.merge_origins(self.pointer_origins(base),delta.origins)
-            return self.pointer_cast(Scalar(address,poison,origins=origins),self.typed_source('ptr'))
+            return self.load_relative_pointer(base,self.byte_offset(base,index),active)
         if kind=='float_saturating':
             width = int(name.rsplit('.',2)[1].partition('i')[2])
             signed = name.startswith('llvm.fptosi.')
@@ -6702,6 +6744,52 @@ class Lowering:
             else:
                 cells[start+i] = self.mux(self.c.AND(active,hit),cell,cells[start+i])
 
+    def byte_offset(self, base, index):
+        c = self.c
+        return Pointer(base.object,c.add(base.offset,self.resize(index.value,64,signed=True)),
+                       c.OR(base.poison,index.poison),base.origins)
+
+    def load_relative_pointer(self, base, slot, active):
+        c = self.c
+        delta = self.memory_access(slot,self.typed_source('i32'),active,alignment=4)
+        displacement = self.resize(delta.value,64,signed=True)
+        poison = c.OR(slot.poison,delta.poison)
+        if not delta.origins:
+            return Pointer(base.object,c.add(base.offset,displacement),poison,base.origins)
+        address = c.add(self.pointer_address(base),displacement)
+        origins = self.merge_origins(self.pointer_origins(base),delta.origins)
+        return self.pointer_cast(Scalar(address,poison,origins=origins),self.typed_source('ptr'))
+
+    def type_test(self, pointer, identifier):
+        c = self.c
+        members = self.type_members.get(identifier,())
+        self.lowered += len(members)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        address = self.pointer_address(pointer) if self.virtual_pointers and members else None
+        match = 0
+        for identity,offset in members:
+            member = Pointer(c.const(identity,32),c.const(offset,64))
+            equal = (c.eq(address,self.pointer_address(member)) if address is not None else
+                     self.pointer_equal(pointer,member))
+            match = c.OR(match,equal)
+        return Scalar(Value((match,)),pointer.poison)
+
+    def type_checked_load(self, base, index, identifier, active, *, relative):
+        c = self.c
+        match = self.type_test(base,identifier)
+        load = c.AND(match.value.bits[0],c.NOT(match.poison))
+        typ = self.typed_source('ptr')
+        pointer = self.zero(typ)
+        load_active = c.AND(active,load)
+        if load_active!=0:
+            slot = self.byte_offset(base,index)
+            candidate = (self.load_relative_pointer(base,slot,load_active) if relative else
+                         self.memory_access(slot,typ,load_active,alignment=8))
+            pointer = self.mux(load,candidate,pointer)
+        # When the check fails the pointer field is undefined. Use null and
+        # keep the failed check's memory access inactive.
+        return self.add_poison(pointer,match.poison),match
+
     def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False):
         """Finite byte-addressed RAM: predicates select each candidate byte."""
         c = self.c
@@ -7426,7 +7514,7 @@ class Lowering:
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name=='llvm.allow.runtime.check' or kind=='noalias_scope': runtime_operands = ()
-            elif kind in FLOAT_METADATA_CONTROLS:
+            elif kind in FLOAT_METADATA_CONTROLS or kind in ('type_test','type_checked_load'):
                 runtime_operands = [value for value in runtime_operands if str(value.type)!='metadata']
             type_id = self.exception_type_uses.get(inst)
             args = [self.vp_predicates[inst] if inst in self.vp_predicates and i==2 else
@@ -7449,7 +7537,12 @@ class Lowering:
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
-                if kind in ('float_minmax','constrained_minmax'):
+                if kind=='type_test':
+                    result = self.type_test(args[0],self.type_checks[inst])
+                elif kind=='type_checked_load':
+                    result = self.type_checked_load(*args,self.type_checks[inst],active,
+                                                    relative=name.endswith('.relative'))
+                elif kind in ('float_minmax','constrained_minmax'):
                     result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
                                                   propagate_snan=kind=='constrained_minmax')
                 elif kind in ('float_round','constrained_round'):
@@ -8015,6 +8108,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # SROA can expose atomic-copy or annotated pointer payloads as integer views
     # in opaque mode. Numeric byte representations are available in virtual mode.
     # Lower floating operations directly from the checked IR and its denormal settings.
+    # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
@@ -8023,7 +8117,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
-                            if lowering.exceptions_used else {'reason':'floating-bit-operations'}
+                            if lowering.exceptions_used else {'reason':'type-metadata'}
+                            if lowering.type_checks else {'reason':'floating-bit-operations'}
                             if lowering.floating_bits_used else None)
     optimized = bool(optimize and optimization_skipped is None)
     if optimized:
@@ -8109,6 +8204,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                         'pointer_origin_limit':256} if lowering.virtual_pointers else {}),
                     **({'virtual_address_region_shift':RELATIVE_ADDRESS_SHIFT+RELATIVE_IDENTITY_BITS}
                        if lowering.relative_addresses else {}),
+                    **({'type_metadata':'closed-module'} if lowering.type_checks else {}),
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
                        if lowering.pointer_memory_used else {}),
                     **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),

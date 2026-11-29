@@ -3195,6 +3195,24 @@ RTTI proxy can retrieve the dynamic type's RTTI address. Bounded C++ allocation
 and destructor registration are described above.
 [Clang relative vtable generation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/clang/lib/CodeGen/CGVTables.cpp#L584)
 
+LLVM `!type` attachments associate global or function addresses at specific
+byte offsets with type identifiers. The closed module resolves string and
+integer identifiers and metadata nodes, including distinct nodes with identical
+contents. `llvm.type.test` and `llvm.public.type.test` check membership against
+these addresses. The public form uses whole-program visibility within the
+module.
+
+`llvm.type.checked.load` and `llvm.type.checked.load.relative` test the
+base address and read the function slot on success. The second operand is
+a signed byte offset. The relative form follows Clang's vtable convention and
+resolves the signed i32 displacement from the base address point. A failed
+check returns `(null, false)`. The function pointer
+still goes through the existing finite-target, signature, and memory checks.
+Manifests report `type_metadata: "closed-module"`. These modules lower directly
+from their type attachments when optional optimization is requested.
+[LLVM type metadata](https://releases.llvm.org/20.1.0/docs/TypeMetadata.html)
+[LLVM checked-load expansion](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Transforms/IPO/WholeProgramDevirt.cpp#L2057)
+
 Regenerate the runtime-check and strict-vtable examples:
 
 ~~~sh
