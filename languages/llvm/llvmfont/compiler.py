@@ -12,6 +12,7 @@ from itertools import chain
 from pathlib import Path
 import re
 import time
+from typing import NamedTuple
 
 from llvmlite import binding as llvm
 from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
@@ -375,6 +376,7 @@ PREALLOCATED_INTRINSICS = {
 
 def intrinsic_kind(name):
     if name in PREALLOCATED_INTRINSICS: return 'preallocated'
+    if name=='llvm.swift.async.context.addr': return 'swift_async_context'
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
     if name in TYPE_METADATA_INTRINSICS: return TYPE_METADATA_INTRINSICS[name]
     if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
@@ -752,12 +754,27 @@ def is_atomic(inst):
             bool(re.match(r'(?:load|store) atomic\b',rhs_text(inst))))
 
 
+SWIFT_ABI_ATTRIBUTES = frozenset(('swiftself','swiftasync','swifterror'))
+FIXED_ARITY_ABI_ATTRIBUTES = frozenset(('byref','inalloca','nest','preallocated'))
+
+
+class ABIAttribute(NamedTuple):
+    kind: str | None
+    pointee: str | None = None
+    alignment: int | None = None
+    sret_inreg: bool = False
+    swift: frozenset[str] = frozenset()
+
+
 def abi_attribute(parameter):
     """Read the storage type or static chain, ABI alignment, and sret register choice."""
     syntax = mask_strings(parameter)
+    names = syntax_text(parameter) if 'swift' in syntax or 'nest' in syntax or 'inreg' in syntax else ''
+    swift = SWIFT_ABI_ATTRIBUTES.intersection(names.split())
     match = re.search(r'\b(byval|byref|sret|inalloca|preallocated)\(',syntax)
     if not match:
-        if 'nest' in syntax and re.search(r'\bnest\b',syntax_text(parameter)): return 'nest',None,None,False
+        if re.search(r'\bnest\b',names): return ABIAttribute('nest',swift=swift)
+        if swift: return ABIAttribute(None,swift=swift)
         return None
     start = match.end()
     depth = 1
@@ -769,8 +786,8 @@ def abi_attribute(parameter):
     else: raise LLVMError('unterminated ABI storage type')
     align = re.search(r'\balign (\d+)\b',syntax)
     abi_alignment = int(align[1]) if align and match[1] in ('byval','byref') else None
-    inreg = match[1]=='sret' and re.search(r'\binreg\b',syntax_text(parameter)) is not None
-    return match[1],pointee,abi_alignment,inreg
+    inreg = match[1]=='sret' and re.search(r'\binreg\b',names) is not None
+    return ABIAttribute(match[1],pointee,abi_alignment,inreg,swift)
 
 
 def normalize_sizeless_lifetimes(module):
@@ -933,6 +950,8 @@ class Lowering:
         self.source_types = {}
         self.store_sizes = {}
         self.frames = [[]]  # The outer ABI adapter owns entry/result storage.
+        self.swift_async_context_calls = {}
+        self.swift_error_arguments = {}
         self.variadic_ir_used = False
         self.variadic_argument_types = {}
         self.variadic_frames = {}
@@ -1579,7 +1598,7 @@ class Lowering:
         self.variadic_ir_used = True
 
     def abi_type(self, attribute):
-        kind,pointee,_,_ = attribute
+        kind,pointee = attribute.kind,attribute.pointee
         key = kind,pointee
         if key not in self.abi_types:
             typ = self.typed_source(pointee)
@@ -2535,7 +2554,7 @@ class Lowering:
             sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
             if sret_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
-        if re.search(r'\b(?:gc|prefix|prologue|swiftself|swifterror|inreg|alignstack)\b', header):
+        if re.search(r'\b(?:gc|prefix|prologue|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
@@ -2548,8 +2567,11 @@ class Lowering:
             self.check_nofpclass_type(arg.type,attributes)
             attribute = abi_attribute(attributes)
             if attribute:
-                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','inalloca','nest','preallocated'):
-                    raise LLVMError(f'{attribute[0]} requires a fixed-arity function')
+                if attribute.swift & {'swiftasync','swifterror'} and str(arg.type)!='ptr':
+                    raise LLVMError('Swift async and error parameters require default-space pointers')
+                if function.global_value_type.is_function_vararg and (
+                        attribute.kind in FIXED_ARITY_ABI_ATTRIBUTES or attribute.swift):
+                    raise LLVMError('unsupported ABI attribute on variadic function')
                 if attribute[1] is not None: self.abi_type(attribute)
         result_type = function.global_value_type.get_function_return()
         self.zero(result_type)
@@ -2654,7 +2676,7 @@ class Lowering:
                     if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
-                if re.search(r'\b(?:swifterror|addrspace)\b',syntax):
+                if re.search(r'\baddrspace\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
@@ -2767,9 +2789,6 @@ class Lowering:
                     kind = intrinsic_kind(callee.name) if direct else None
                     if bundles and callee_name=='llvm.assume': self.assumption_bundles(inst)
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
-                    prohibited = r'\b(?:swiftself|swifterror)\b'
-                    if re.search(prohibited,call_attributes):
-                        raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
                     convention = signature[2]
                     tail = prefix.startswith('musttail ')
@@ -2801,7 +2820,7 @@ class Lowering:
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
-                            if abi and (call_abi not in ('sysv','riscv64','windows_arm64') or abi[0]!='byval'):
+                            if abi and (call_abi not in ('sysv','riscv64','windows_arm64') or abi.kind!='byval' or abi.swift):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -2811,10 +2830,13 @@ class Lowering:
                         self.check_nofpclass_type(operand.type,parameter)
                         attribute = abi_attribute(parameter)
                         if attribute:
-                            if signature[3] and attribute[0] in ('byref','inalloca','nest','preallocated'):
-                                raise LLVMError(f'{attribute[0]} requires a fixed-arity call')
+                            if attribute.swift & {'swiftasync','swifterror'} and str(operand.type)!='ptr':
+                                raise LLVMError('Swift async and error arguments require default-space pointers')
+                            if signature[3] and (attribute.kind in FIXED_ARITY_ABI_ATTRIBUTES or attribute.swift):
+                                raise LLVMError('unsupported ABI attribute on variadic call')
                             if attribute[1] is not None: self.abi_type(attribute)
                             if attribute[0]=='inalloca': self.inalloca_calls[inst] = index,attribute
+                            if 'swifterror' in attribute.swift: self.swift_error_arguments[inst] = index
                     if bundles and callee_name!='llvm.assume':
                         if signature[3] or kind is not None:
                             raise LLVMError('preallocated operand bundles require an ordinary fixed-arity call')
@@ -2834,7 +2856,8 @@ class Lowering:
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
                         attributes = self.function_header(definition)
-                        if re.search(r'\b(?:byref|inalloca|nest|preallocated)\b',syntax_text(attributes)+' '+call_attributes):
+                        if re.search(r'\b(?:byref|inalloca|nest|preallocated|swiftself|swiftasync|swifterror)\b',
+                                     syntax_text(attributes)+' '+call_attributes):
                             raise LLVMError('unsupported ABI attributes on intrinsics')
                         if kind not in NOFPCLASS_INTRINSICS:
                             attributes += ' '+prefix+' '+' '.join(parameters)
@@ -2844,6 +2867,10 @@ class Lowering:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
                         if kind=='preallocated':
                             self.check_preallocated_intrinsic(inst,definition,operands,signature)
+                        if kind=='swift_async_context':
+                            if str(inst.type)!='ptr' or signature[1:]!=((),'ccc',False,()):
+                                raise LLVMError('swift.async.context.addr requires its standard ccc signature')
+                            self.swift_async_context_calls.setdefault(function,[]).append(inst)
                         if kind=='eh_typeid': self.exceptions_used = True
                         if kind=='ptrmask':
                             if not self.virtual_pointers:
@@ -3452,7 +3479,8 @@ class Lowering:
 
     def allocation_stride(self, inst):
         if inst not in self.alloca_strides:
-            parts = split_top(rhs_text(inst)[len('alloca '):].removeprefix('inalloca '))
+            source = rhs_text(inst).removeprefix('alloca ').removeprefix('inalloca ').removeprefix('swifterror ')
+            parts = split_top(source)
             typ = self.typed_source(parts[0])
             self.zero(typ)
             self.alloca_strides[inst] = self.layout.get_abi_size(typ)
@@ -8779,7 +8807,9 @@ class Lowering:
                 raise LLVMError('entry inalloca pointers require a caller stack allocation')
             if attribute and attribute[0]=='preallocated':
                 raise LLVMError('entry preallocated pointers require a caller argument setup')
-            if attribute is None:
+            if attribute and attribute.swift and parameter.type.is_pointer and attribute.pointee is None:
+                raise LLVMError('entry Swift ABI pointer parameters require caller-provided storage')
+            if attribute is None or attribute.pointee is None:
                 if parameter.type.is_vector:
                     start = len(types)
                     args.append(fields(fields,parameter.type,name))
@@ -10088,6 +10118,8 @@ class Lowering:
             prefix,parameters,bundles = call_parts(inst)
             if kind=='eh_typeid':
                 return Scalar(c.const(self.exception_type_uses[inst],32))
+            if kind=='swift_async_context':
+                return self.call_argument(self.result_metadata(inst,allocations[inst],active),prefix,active)
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
             if name in ('llvm.allow.runtime.check','llvm.reloc.none') or kind=='noalias_scope': runtime_operands = ()
@@ -10111,6 +10143,12 @@ class Lowering:
                 index,attribute = self.inalloca_calls[inst]
                 slot_size = self.store_size(self.abi_type(attribute))
                 active,claimed = self.claim_inalloca(args[index],slot_size,active)
+            saved_error = ()
+            if self.exceptions_used and inst in self.swift_error_arguments:
+                pointer = args[self.swift_error_arguments[inst]]
+                size = self.store_size(self.typed_source('ptr'))
+                saved_error = [(identity,start,c.AND(hit,c.NOT(pointer.poison)),self.memory[identity][start:start+size])
+                               for identity,start,hit in self.memory_locations(pointer,size,1,active)]
             if inst in self.masked_alignment_operands:
                 position,alignment = self.masked_alignment_operands[inst]
                 args.insert(position,Scalar(c.const(alignment,64)))
@@ -10293,6 +10331,9 @@ class Lowering:
                 cells = self.memory[identity]
                 cells[:slot_size] = [self.mux(enabled,undef,byte) for byte in cells[:slot_size]]
             if self.unwinding!=0:
+                # A Swift error register is an in/out value with a normal return.
+                for identity,start,hit,cells in saved_error:
+                    self.write_memory_location(identity,start,hit,c.AND(active,self.unwinding),cells)
                 attributes = list(inst.attributes)
                 if name: attributes.extend(self.functions[name].attributes)
                 if any(re.search(r'\bnounwind\b',mask_strings(attr.decode())) for attr in attributes):
@@ -10538,7 +10579,8 @@ class Lowering:
         args = [self.call_argument(self.operand(value,env),parameter,active)
                 for value,parameter in zip(values,parameters)]
         for index,attribute in enumerate(map(abi_attribute,parameters)):
-            if not attribute or attribute[0] not in ('inalloca','preallocated'): continue
+            if not attribute or (attribute.kind not in ('inalloca','preallocated') and
+                                 'swifterror' not in attribute.swift): continue
             incoming = self.function_signature(frame.function)[4]
             valid = 0
             if index<len(incoming) and incoming[index]==attribute:
@@ -10629,6 +10671,7 @@ class Lowering:
         call_return,call_parameters = call_contracts
         env = dict(zip(function.arguments,args))
         incoming_byval = []
+        swift_context = None
         for i,(parameter,arg) in enumerate(zip(function.arguments,args)):
             attributes = ' '.join(x.decode() for x in parameter.attributes)
             attribute = abi_attribute(attributes)
@@ -10642,6 +10685,8 @@ class Lowering:
                     incoming_byval.append(c.known(arg.object))
             caller = call_parameters[i] if i<len(call_parameters) else ''
             env[parameter] = self.call_argument(arg,attributes,active,float_attributes=caller)
+            if attribute and 'swiftasync' in attribute.swift:
+                swift_context = env[parameter]
         for block in blocks:
             for inst in instructions[block]:
                 if inst in self.preallocated_setups: env[inst] = Scalar(c.const(0,32),1)
@@ -10677,6 +10722,12 @@ class Lowering:
                 self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
         self.variadic_frame_stack.append(variadic_frame)
         allocations,preallocated = {},{}
+        if queries := self.swift_async_context_calls.get(function):
+            typ = queries[0].type
+            slot = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+            owned.append(c.known(slot.object))
+            self.memory_access(slot,typ,active,self.zero(typ) if swift_context is None else swift_context)
+            allocations.update(dict.fromkeys(queries,slot))
         for inst in instructions[blocks[0]]:
             if (inst.opcode=='alloca' and inst not in self.inalloca_allocations and
                     list(inst.operands)[0].value_kind.name=='constant_int'):

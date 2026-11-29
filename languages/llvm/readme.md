@@ -1521,9 +1521,7 @@ inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions outside the closed-call
-profile below, and other ABI attributes such
-as Swift-specific parameters and `inreg`
-outside the Windows ARM64 `sret` convention,
+profile below, and `inreg` outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
@@ -1965,6 +1963,17 @@ the scope and invalidates its pointers. A `musttail` thunk forwards its
 incoming slots. Types, pointer identity, and token order are checked. The
 optional LLVM optimizer is bypassed to preserve the setup and cleanup operations.
 See the [LLVM preallocated intrinsics](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-call-preallocated-setup-intrinsic).
+
+Closed fixed-arity calls match `swiftself`, `swiftasync`, and `swifterror`
+independently of their other ABI attributes. A `swifterror` alloca holds a
+caller-owned error value. Calls forward the slot and write back its result
+on normal return. An unwind preserves the value from before the call.
+`llvm.swift.async.context.addr` returns the current activation's writable
+context slot. It starts with the `swiftasync` argument or null and expires
+with the frame. A `musttail` call can forward the incoming error slot or pass
+an explicit context to the next activation.
+See the [Swift parameter attributes](https://releases.llvm.org/22.1.0/docs/LangRef.html#parameter-attributes)
+and [async context intrinsic](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-swift-async-context-addr-intrinsic).
 
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
 memory. Calls check that the result span is live and properly aligned, even if
