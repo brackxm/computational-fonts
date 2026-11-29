@@ -234,6 +234,99 @@ def test_constrained_integer_to_half_checks_signed_or_unsigned_alignment(op, mas
     assert 'floating_exception_status' in compile_ir(potentially_inexact).metadata
 
 
+@pytest.mark.parametrize('op,shift,amount', [
+    ('sitofp', 'shl', 4), ('uitofp', 'shl', 5),
+    ('sitofp', 'ashr', 4), ('sitofp', 'lshr', 5), ('uitofp', 'lshr', 5),
+])
+def test_constrained_integer_to_half_proves_shifted_inputs(op, shift, amount):
+    source = cast_ir(op, 16, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('bitcast i16 %bits to i16', f'{shift} i16 %bits, {amount}')
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    for bits in (0, 31, 2049, 32767, 32768, 65535):
+        value = bits - 65536 if shift == 'ashr' and bits >= 32768 else bits
+        shifted = ((value << amount) if shift == 'shl' else (value >> amount)) & 65535
+        if op == 'sitofp' and shifted >= 32768:
+            shifted -= 65536
+        assert evaluate(program, [bits]) == ((float_bits(shifted, 16),), set())
+    inexact = source.replace(f'%bits, {amount}', f'%bits, {amount - 1}')
+    assert 'floating_exception_status' in compile_ir(inexact).metadata
+    if shift == 'ashr':
+        unsigned = source.replace('constrained.sitofp', 'constrained.uitofp')
+        assert 'floating_exception_status' in compile_ir(unsigned).metadata
+
+
+def test_constrained_integer_to_half_follows_each_vector_shift():
+    source = cast_ir('sitofp', 16, 16, lanes=3, rounding='dynamic', exceptions='maytrap')
+    source = source.replace('%value = bitcast <3 x i16> %bits to <3 x i16>', '''
+        %shifted = shl <3 x i16> %bits, <i16 4, i16 5, i16 16>
+        %value = freeze <3 x i16> %shifted''')
+    program = compile_ir(bitcode(source))
+    assert 'floating_exception_status' not in program.metadata
+    expected = (float_bits(-32768, 16), float_bits(-32, 16), 0)
+    assert evaluate(program, [2048, 2047, 65535]) == (expected, set())
+
+
+@pytest.mark.parametrize('op,extension', [('sitofp', 'sext'), ('uitofp', 'zext')])
+def test_constrained_integer_to_half_composes_extension_and_shift(op, extension):
+    source = cast_ir(op, 128, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('i128 %bits)', 'i8 %bits)')
+    source = source.replace('%value = bitcast i128 %bits to i128', f'''
+        %extended = {extension} i8 %bits to i128
+        %value = shl i128 %extended, 8''')
+    program = compile_ir(bitcode(source))
+    assert 'floating_exception_status' not in program.metadata
+    for bits in (0, 17, 127, 128, 255):
+        value = bits - 256 if op == 'sitofp' and bits >= 128 else bits
+        assert evaluate(program, [bits]) == ((float_bits(value * 256, 16),), set())
+    overflowing = source.replace('%extended, 8', '%extended, 9')
+    assert 'floating_exception_status' in compile_ir(overflowing).metadata
+
+
+def test_constrained_integer_to_half_checks_shifted_range_at_overflow_boundary():
+    source = cast_ir('uitofp', 32, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('i32 %bits)', 'i16 range(i16 2047, 2048) %bits)')
+    source = source.replace('%value = bitcast i32 %bits to i32', '''
+        %extended = zext i16 %bits to i32
+        %value = shl i32 %extended, 5''')
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, [2047]) == ((0x7bff,), set())
+    assert evaluate(program, [2048])[1] == {'trap.poison_result'}
+    overflowing = source.replace('i16 2047, 2048', 'i16 2048, 2049')
+    assert 'floating_exception_status' in compile_ir(overflowing).metadata
+
+
+def test_constrained_integer_to_half_proves_shift_after_truncation():
+    source = cast_ir('sitofp', 16, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('i16 %bits)', 'i32 %bits)')
+    source = source.replace('%value = bitcast i16 %bits to i16', '''
+        %shifted = shl i32 %bits, 4
+        %value = trunc i32 %shifted to i16''')
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, [0x80000800]) == ((float_bits(-32768, 16),), set())
+
+
+def test_constrained_integer_to_half_shift_retains_inexact_and_overflow_flags():
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare half @llvm.experimental.constrained.uitofp.f16.i16(i16, metadata, metadata)
+    declare i32 @fetestexcept(i32)
+    define {i16,i32} @compute(i16 %bits) strictfp {
+        %shifted = shl i16 %bits, 4
+        %converted = call half @llvm.experimental.constrained.uitofp.f16.i16(
+            i16 %shifted, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %value = bitcast half %converted to i16
+        %flags = call i32 @fetestexcept(i32 -1)
+        %first = insertvalue {i16,i32} poison, i16 %value, 0
+        %result = insertvalue {i16,i32} %first, i32 %flags, 1
+        ret {i16,i32} %result
+    }'''
+    program = compile_ir(source)
+    for bits, value, flags in ((2048, 32768, 0), (2049, 32768, 32), (4095, math.inf, 40)):
+        assert evaluate(program, [bits]) == ((float_bits(value, 16), flags), set())
+
+
 def test_constrained_integer_to_half_bounds_each_masked_lane():
     source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
     source = source.replace('bitcast <3 x i32> %bits to <3 x i32>',

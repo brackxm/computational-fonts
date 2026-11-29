@@ -1072,8 +1072,10 @@ Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
 constant bit masks through `phi` and `select` merges. It follows the source
-lanes of vector insertions, extractions, and shuffles. Poison lanes can be
-excluded from the exactness proof. The proof also uses `range` attributes and
+lanes of vector insertions, extractions, and shuffles. The proof accounts for
+the alignment of constant left shifts and the reduced range of constant right
+shifts, including shifts of extended inputs. Poison lanes can be excluded from
+the exactness proof. The proof also uses `range` attributes and
 `!range` metadata on loads and call results. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.

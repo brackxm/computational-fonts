@@ -4913,7 +4913,16 @@ class Lowering:
         constants = {}
         shuffle_masks = {}
 
-        def exact_interval(width, lo, hi, signed):
+        def lane_width(value):
+            typ = value.type
+            return integer_width(self.vector_elements(typ)[0] if typ.is_vector else typ)
+
+        def exact_width(width, signed, scale):
+            # The signed minimum is a power of two, even if its magnitude
+            # requires one more bit than the positive end of the input range.
+            return width-int(signed)<=precision and width+scale<=max_magnitude_bits
+
+        def exact_interval(width, lo, hi, signed, scale):
             modulus = 1<<width
             count = (hi-lo)%modulus
             if not count: return True  # An empty range leaves no defined input.
@@ -4921,20 +4930,20 @@ class Lowering:
                 sign_bit = 1<<(width-1)
                 magnitude = modulus-lo if signed and lo>=sign_bit else lo
                 bits = magnitude.bit_length()
-                return bits<=max_magnitude_bits and magnitude%(1<<max(0,bits-precision))==0
+                return (not bits or bits+scale<=max_magnitude_bits) and magnitude%(1<<max(0,bits-precision))==0
             # The consecutive integers through 2**precision are exact.
             # Compare circular intervals so a signed range can cross zero.
-            limit = min(1<<precision,(1<<max_magnitude_bits)-1)
+            limit = min(1<<precision,(1<<max(0,max_magnitude_bits-scale))-1)
             first = max(-limit,-(modulus//2)) if signed else 0
             last = min(limit,modulus//2-1 if signed else modulus-1)
             capacity = last-first+1
             return capacity==modulus or (lo-first)%modulus+count<=capacity
 
-        def exact_range_attribute(attributes, width, signed):
+        def exact_range_attribute(attributes, width, signed, scale):
             bounds = INTEGER_RANGE_ATTRIBUTE.search(syntax_text(attributes))
             if not bounds or int(bounds[1])!=width: return False
             mask = (1<<width)-1
-            return exact_interval(width,int(bounds[2])&mask,int(bounds[3])&mask,signed)
+            return exact_interval(width,int(bounds[2])&mask,int(bounds[3])&mask,signed,scale)
 
         def constant_lane(value, lane):
             if value not in constants:
@@ -4942,50 +4951,84 @@ class Lowering:
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
 
-        source = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
-        if exact_range_attribute(parameter,integer_width(source),signed): return True
+        source_width = lane_width(operand)
+        if exact_range_attribute(parameter,source_width,signed,0): return True
 
         arguments = {arg:' '.join(attr.decode() for attr in arg.attributes) for arg in function.arguments}
         lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
-        pending = [(operand,lane,signed) for lane in lanes]
+        # A projection interprets the low bits as signed or unsigned and
+        # scales the resulting integer by an implicit power of two.
+        pending = [(operand,lane,(source_width,signed,0)) for lane in lanes]
         seen = set()
         while pending:
-            value,lane,signed = pending.pop()
-            key = value,lane,signed
+            value,lane,projection = pending.pop()
+            key = value,lane,projection
             if key in seen: continue
             seen.add(key)
-            typ = value.type
-            width = integer_width(self.vector_elements(typ)[0] if typ.is_vector else typ)
-            # The signed minimum is a power of two, even if its magnitude
-            # requires one more bit than the positive end of the input range.
-            if width-int(signed)<=precision and width<=max_magnitude_bits:
-                continue
-            if value in arguments and exact_range_attribute(arguments[value],width,signed):
+            width,signed,scale = projection
+            value_width = lane_width(value)
+            if exact_width(width,signed,scale):
                 continue
             producer = instruction_map.get(value)
             opcode = producer.opcode if producer is not None else None
-            if opcode in ('call','invoke'):
+            # Ranges describe the original value. Truncating it can wrap
+            # the range and change which values round exactly.
+            if width==value_width and value in arguments and exact_range_attribute(
+                    arguments[value],width,signed,scale):
+                continue
+            if width==value_width and opcode in ('call','invoke'):
                 callee = call_operands(producer)[-1]
                 if callee.value_kind.name=='inline_asm' or callee.name=='llvm.eh.typeid.for.p0':
                     # These special lowering paths bypass normal call result contracts.
                     return False
-                if exact_range_attribute(call_parts(producer)[0],width,signed):
+                if exact_range_attribute(call_parts(producer)[0],width,signed,scale):
                     continue
                 if callee.value_kind.name=='function':
                     definition = self.functions[self.symbol_key(callee)]
                     if not definition.is_declaration:
                         header = self.function_header(definition)
-                        if exact_range_attribute(header[:callee_span(header)[0]],width,signed):
+                        if exact_range_attribute(header[:callee_span(header)[0]],width,signed,scale):
                             continue
-            if opcode in ('call','invoke','load'):
+            if width==value_width and opcode in ('call','invoke','load'):
                 intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
-                if intervals and all(lo!=hi and exact_interval(width,lo,hi,signed) for lo,hi in intervals):
+                if intervals and all(lo!=hi and exact_interval(width,lo,hi,signed,scale) for lo,hi in intervals):
                     continue
-            if opcode=='zext' or signed and opcode=='sext':
-                pending.append((next(producer.operands),lane,opcode=='sext'))
+            if opcode in ('zext','sext','trunc'):
+                incoming = next(producer.operands)
+                incoming_width = lane_width(incoming)
+                if width<=incoming_width:
+                    pending.append((incoming,lane,projection))
+                    continue
+                if opcode=='zext' or signed:
+                    pending.append((incoming,lane,(incoming_width,opcode=='sext',scale)))
+                    continue
+                return False
+            if opcode in ('shl','lshr','ashr'):
+                incoming,amount = producer.operands
+                if amount.value_kind.name not in constant_kinds: return False
+                data = constant_lane(amount,lane)
+                if data.poison==1: continue
+                shift = self.c.known(data.value)
+                if shift is None: return False
+                if shift>=value_width: continue  # An oversized shift produces poison.
+                if opcode=='shl':
+                    # Bits shifted out of the projection do not contribute
+                    # to its sign or magnitude. Each surviving bit gains weight.
+                    if shift<width:
+                        pending.append((incoming,lane,(width-shift,signed,scale+shift)))
+                    continue
+                quotient_width = value_width-shift
+                if opcode=='ashr' and not signed and width>quotient_width: return False
+                quotient_signed = signed and (opcode=='ashr' or width<=quotient_width)
+                if exact_width(min(width,quotient_width),quotient_signed,scale):
+                    continue
+                return False
+            if opcode=='freeze':
+                # For poison, lowering chooses zero, which is also exact.
+                pending.append((next(producer.operands),lane,projection))
                 continue
             if opcode=='phi':
-                pending.extend((incoming,lane,signed) for incoming in producer.operands)
+                pending.extend((incoming,lane,projection) for incoming in producer.operands)
                 continue
             if opcode=='select':
                 condition,on_true,on_false = producer.operands
@@ -4994,22 +5037,22 @@ class Lowering:
                     if control.poison==1: continue
                     selected = self.c.known(control.value)
                     if selected is not None:
-                        pending.append((on_true if selected else on_false,lane,signed))
+                        pending.append((on_true if selected else on_false,lane,projection))
                         continue
-                pending.extend(((on_true,lane,signed),(on_false,lane,signed)))
+                pending.extend(((on_true,lane,projection),(on_false,lane,projection)))
                 continue
             if opcode=='insertelement':
                 vector,inserted,index = producer.operands
                 indices = self.possible_vector_indices(vector,index)
                 if indices:
                     if lane in indices:
-                        pending.append((inserted,0,signed))
+                        pending.append((inserted,0,projection))
                     if lane not in indices or len(indices)>1:
-                        pending.append((vector,lane,signed))
+                        pending.append((vector,lane,projection))
                 continue
             if opcode=='extractelement':
                 vector,index = producer.operands
-                pending.extend((vector,at,signed) for at in self.possible_vector_indices(vector,index))
+                pending.extend((vector,at,projection) for at in self.possible_vector_indices(vector,index))
                 continue
             if opcode=='shufflevector':
                 if producer not in shuffle_masks:
@@ -5018,7 +5061,7 @@ class Lowering:
                 if not selection.poison:
                     left,right = producer.operands
                     source,at = divmod(self.c.known(selection.value),len(self.vector_elements(left.type)))
-                    pending.append(((left,right)[source],at,signed))
+                    pending.append(((left,right)[source],at,projection))
                 continue
             masked = opcode=='and'
             if masked:
@@ -5029,10 +5072,11 @@ class Lowering:
             if data.poison==1: continue
             bits = self.c.known(data.value)
             if bits is None: return False
+            bits &= (1<<width)-1
             negative = signed and bool(bits & (1<<(width-1)))
             magnitude = (1<<width)-bits if negative and not masked else bits
             bit_count = magnitude.bit_length()
-            if bit_count>max_magnitude_bits: return False
+            if bit_count and bit_count+scale>max_magnitude_bits: return False
             # A mask bounds the magnitude and guarantees zeros in its
             # trailing bit positions, including for signed magnitudes.
             # Treat the signed minimum separately as an exact power of two.
