@@ -984,7 +984,8 @@ Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 values. Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar
 inputs in the same formats to signed i1–i128 results. The latter four return
 zero for invalid numeric conversions under `fpexcept.ignore` and propagate
-poison operands.
+poison operands. For binary16 inputs and destinations i17 and wider, they
+round directly in the integer domain with a 17-bit signed intermediate.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
 modes. In IEEE denormal mode, rounding toward positive or negative infinity
 can turn a subnormal input into `1` or `-1`. The

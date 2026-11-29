@@ -277,8 +277,9 @@ INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
 FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52}
 FLOAT_ONE_BITS = {16:0x3c00,32:0x3f800000,64:0x3ff0000000000000}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
-INTEGRAL_ROUNDING_POLICIES = {'!"round.tonearest"':'roundeven','!"round.tonearestaway"':'round',
-                              '!"round.downward"':'floor','!"round.upward"':'ceil','!"round.towardzero"':'trunc'}
+INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
+                              'downward':'floor','upward':'ceil','towardzero':'trunc'}
+INTEGRAL_ROUNDING_MODES = {policy:mode for mode,policy in INTEGRAL_ROUNDING_POLICIES.items()}
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
@@ -2802,9 +2803,10 @@ class Lowering:
             raise LLVMError('constrained rounding requires its standard signature')
         policy = 'round' if integer_result else operation
         if has_rounding_mode:
-            policy = INTEGRAL_ROUNDING_POLICIES.get(str(operands[1]))
-            if policy is None:
+            mode = STATIC_IEEE_ROUNDING_MODE.fullmatch(str(operands[1]))
+            if mode is None:
                 raise LLVMError('constrained rounding requires a static IEEE rounding mode')
+            policy = INTEGRAL_ROUNDING_POLICIES[mode[1]]
         if str(operands[-2])!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
@@ -3897,11 +3899,39 @@ class Lowering:
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
         return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
 
+    def wide_half_round_to_integer(self, policy, data, width, input_mode):
+        c = self.c
+        data = self.flush_float_subnormal(data,input_mode)
+        magnitude,sign = Value(data.value.bits[:-1]),data.value.bits[-1]
+        fraction_width = FLOAT_FRACTION_WIDTHS[16]
+        significand,exponent = self.floating_significand(magnitude,fraction_width)
+
+        # At the largest finite exponent, the hidden bit has weight 2**15.
+        # Align it above the 15 lower magnitude bits, guard, and sticky.
+        largest_exponent = (1<<exponent.width)-2
+        distance = c.add(c.const(largest_exponent,exponent.width),exponent,True)
+        packed = Value((0,)*(18-significand.width)+significand.bits)
+        fixed_point = self.shift_right_jam(packed,distance)
+        rounding = INTEGRAL_ROUNDING_MODES[policy]
+        increment = self.floating_round_increment(fixed_point,rounding,self.floating_round_away(rounding,sign))
+        truncated = Value(fixed_point.bits[2:])
+        rounded = c.add_if(truncated,c.const(1,truncated.width),increment)
+
+        # Every finite binary16 integer magnitude fits in 16 bits. Negate at
+        # 17 bits and extend the signed result to the requested width.
+        work_width = rounded.width+1
+        signed = c.add_subtract(c.const(0,work_width),self.resize(rounded,work_width),sign)
+        result = Scalar(self.resize(signed,width,True),data.poison,origins=data.origins)
+        nonfinite = c.eq(exponent,c.const(largest_exponent+1,exponent.width))
+        return self.mux(nonfinite,Scalar(c.const(0,width),data.poison),result)
+
     def floating_round_to_integer(self, policy, data, width, input_mode):
         def lane(value):
-            rounded = self.floating_round(policy,value,input_mode)
             # For an invalid conversion LLVM permits an arbitrary integer.
             # An actual poison operand still propagates.
+            if value.value.width==16 and width>=17:
+                return self.wide_half_round_to_integer(policy,value,width,input_mode)
+            rounded = self.floating_round(policy,value,input_mode)
             return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
 
         return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)

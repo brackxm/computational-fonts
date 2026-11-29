@@ -290,6 +290,28 @@ def test_constrained_half_rounding_at_integer_width_limits(width, value, expecte
         assert machine.invoke(float_bits(value, 16)) == expected
 
 
+def test_constrained_half_integer_rounding_scales_to_wide_results():
+    name = 'llvm.experimental.constrained.lrint.i128.f16'
+    count = 64
+    arguments = ', '.join(f'i16 %bits{index}' for index in range(count))
+    source = [f'declare i128 @{name}(half, metadata, metadata)',
+              f'define i128 @compute({arguments}) strictfp {{']
+    total = '0'
+    for index in range(count):
+        source.extend((
+            f'%value{index} = bitcast i16 %bits{index} to half',
+            f'%round{index} = call i128 @{name}(half %value{index}, '
+            'metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp',
+            f'%total{index} = xor i128 {total}, %round{index}',
+        ))
+        total = f'%total{index}'
+    source.extend((f'ret i128 {total}', '}'))
+    # The full program fits the default gate budget even with independent inputs.
+    program = compile_ir('\n'.join(source))
+    args = (0,) * (count - 5) + (0x7bff, 0xfbff, 0xc100, 0x7c00, 0xfe01)
+    assert evaluate(program, args) == ((62, 0), set())
+
+
 def test_constrained_half_rounding_rejects_oversized_vectors():
     with pytest.raises(ResourceLimit, match='vector exceeds 16 lanes'):
         compile_ir(rounding_ir('round', 16, lanes=17))
