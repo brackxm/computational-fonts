@@ -162,6 +162,49 @@ def test_constrained_half_range_and_lane_proofs_compose(as_bitcode, tmp_path):
         assert machine.invoke(0, 0x3E00) == 0
 
 
+@pytest.mark.parametrize("as_bitcode", [False, True])
+def test_constrained_half_shift_packed_comparison_and_nsz_rounding(as_bitcode, tmp_path):
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare half @llvm.experimental.constrained.uitofp.f16.i16(i16, metadata, metadata)
+    declare half @llvm.experimental.constrained.nearbyint.f16(half, metadata, metadata)
+    declare <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(<2 x half>, <2 x half>, metadata, metadata)
+    declare i32 @fetestexcept(i32)
+    define {i16, i1, i16, i32} @compute(i8 %integer, i16 %compare_bits, i16 %round_bits)
+        strictfp "denormal-fp-math"="ieee,dynamic" {
+      %wide = zext i8 %integer to i16
+      %scaled = shl i16 %wide, 5
+      %converted = call half @llvm.experimental.constrained.uitofp.f16.i16(i16 %scaled,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %variable = bitcast i16 %compare_bits to half
+      %v0 = insertelement <2 x half> poison, half %variable, i32 0
+      %v1 = insertelement <2 x half> %v0, half %converted, i32 1
+      %compared = call <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(
+          <2 x half> %v1, <2 x half> zeroinitializer, metadata !"ogt", metadata !"fpexcept.strict") strictfp
+      %packed = bitcast <2 x i1> %compared to i2
+      %masked = and i2 %packed, 2
+      %kept = icmp ne i2 %masked, 0
+      %round_input = bitcast i16 %round_bits to half
+      %rounded = call nsz half @llvm.experimental.constrained.nearbyint.f16(half %round_input,
+          metadata !"round.towardzero", metadata !"fpexcept.strict") strictfp
+      %rounded_bits = bitcast half %rounded to i16
+      %rounded_magnitude = and i16 %rounded_bits, 32767
+      %converted_bits = bitcast half %converted to i16
+      %flags = call i32 @fetestexcept(i32 41) strictfp
+      %r0 = insertvalue {i16, i1, i16, i32} poison, i16 %converted_bits, 0
+      %r1 = insertvalue {i16, i1, i16, i32} %r0, i1 %kept, 1
+      %r2 = insertvalue {i16, i1, i16, i32} %r1, i16 %rounded_magnitude, 2
+      %result = insertvalue {i16, i1, i16, i32} %r2, i32 %flags, 3
+      ret {i16, i1, i16, i32} %result
+    }
+    '''
+    with font(tmp_path, bitcode(source) if as_bitcode else source, optimize=as_bitcode) as machine:
+        assert machine.invoke(255, 0x0001, 0x8001) == (float_bits(8160, 16), 1, 0, 0)
+        assert machine.invoke(0, 0x8001, 0xBE00) == (0, 0, 0x3C00, 0)
+        # The masked-off lane of fcmps still raises invalid for a quiet NaN.
+        assert machine.invoke(1, 0x7E01, 0x4100) == (float_bits(32, 16), 1, 0x4000, 1)
+
+
 def test_constrained_half_unused_lanes_and_sticky_status_compose(tmp_path):
     source = '''
     target triple = "x86_64-unknown-linux-gnu"

@@ -3604,23 +3604,8 @@ class Lowering:
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_compare','constrained_fpext'):
                             self.check_constrained_compare_extend(
-                                inst,definition,operands,function,parameters,kind,instruction_map)
-                            result_attributes = prefix+' '+declaration
-                            if (self.fcmp_modes.get(inst)=='dynamic' and
-                                    self.constrained_fcmp_predicates[inst] not in ('ord','uno') and
-                                    not self.result_contract_observes_value(inst,result_attributes)):
-                                # A return range can turn a masked bit into observable poison.
-                                has_range = (self.metadata_contracts(inst)[0] or
-                                             re.search(r'\brange\(',syntax_text(result_attributes)))
-                                demanded = self.demanded_result_lanes(
-                                    inst,result_use_map(),track_comparison_bits=not has_range)
-                                # All lanes can raise invalid independently of result demand.
-                                if not demanded:
-                                    self.fcmp_modes[inst] = 'ieee'
-                                elif inst.type.is_vector:
-                                    self.fcmp_modes[inst] = tuple(
-                                        'dynamic' if lane in demanded else 'ieee'
-                                        for lane in range(len(self.vector_elements(inst.type))))
+                                inst,definition,operands,function,parameters,kind,instruction_map,
+                                result_attributes=prefix+' '+declaration,result_uses=result_use_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
@@ -4390,7 +4375,7 @@ class Lowering:
         self.check_float_precision_cast(inst,operands[0].type,function,half_payload=True)
 
     def check_constrained_compare_extend(self, inst, definition, operands, function, parameters, kind,
-                                         instruction_map):
+                                         instruction_map, *, result_attributes, result_uses):
         compare = kind=='constrained_compare'
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
         if compare: target_suffix = source_suffix[:-3]+'i1'
@@ -4421,25 +4406,43 @@ class Lowering:
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
                 allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'))[1]
             if mode=='dynamic' and predicate not in ('ord','uno'):
-                tiny = FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['zero']
-                left,right = (tiny & ~(nofpclass_mask(syntax_text(parameter)) |
-                                       self.float_value_class_mask(operand,function,instruction_map))
-                              for parameter,operand in zip(parameters[:2],operands[:2]))
-                negative = FLOAT_CLASS_MASKS['nsub']
-                positive = FLOAT_CLASS_MASKS['psub']
-                # Flushing can only replace an inequality between tiny operands
-                # with equality. Negative subnormals precede both zeros, and
-                # positive subnormals follow them. Two subnormals of the same
-                # sign can have either order.
-                can_be_less = (left & negative and right) or (left and right & positive)
-                can_be_greater = (right & negative and left) or (right and left & positive)
-                relation = predicate[1:]
-                if not (can_be_less and relation in ('lt','ge','eq','ne') or
-                        can_be_greater and relation in ('gt','le','eq','ne')):
-                    mode = 'ieee'
+                mode = self.constrained_comparison_modes(inst,predicate,operands,parameters,function,instruction_map,
+                                                         result_attributes,result_uses)
             self.fcmp_modes[inst] = mode
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
+
+    def constrained_comparison_modes(self, inst, predicate, operands, parameters, function, instruction_map,
+                                     result_attributes, result_uses):
+        lanes = range(len(self.vector_elements(inst.type))) if inst.type.is_vector else (0,)
+        demanded = lanes
+        if not self.result_contract_observes_value(inst,result_attributes):
+            # A return range can turn a masked bit into observable poison.
+            has_range = self.metadata_contracts(inst)[0] or re.search(r'\brange\(',syntax_text(result_attributes))
+            demanded = self.demanded_result_lanes(inst,result_uses(),track_comparison_bits=not has_range)
+        # All lanes can raise invalid independently of result demand.
+        tiny = FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['zero']
+        negative,positive = FLOAT_CLASS_MASKS['nsub'],FLOAT_CLASS_MASKS['psub']
+        contracts = tuple(nofpclass_mask(syntax_text(parameter)) for parameter in parameters[:2])
+        relation = predicate[1:]
+
+        def lane_mode(lane):
+            if lane not in demanded: return 'ieee'
+            left,right = (tiny & ~(contract | self.float_value_class_mask(
+                              operand,function,instruction_map,source_lane=lane))
+                          for contract,operand in zip(contracts,operands[:2]))
+            # Flushing can only replace an inequality between tiny operands
+            # with equality. Negative subnormals precede both zeros, and
+            # positive subnormals follow them. Two subnormals of the same
+            # sign can have either order.
+            can_be_less = (left & negative and right) or (left and right & positive)
+            can_be_greater = (right & negative and left) or (right and left & positive)
+            if (can_be_less and relation in ('lt','ge','eq','ne') or
+                    can_be_greater and relation in ('gt','le','eq','ne')):
+                return 'dynamic'
+            return 'ieee'
+
+        return tuple(map(lane_mode,lanes)) if inst.type.is_vector else lane_mode(0)
 
     def result_contract_observes_value(self, inst, attributes):
         # A value constraint can poison an unused result. With noundef,
@@ -5211,10 +5214,11 @@ class Lowering:
                 return tested,mask.get_constant_value()
         return None,0
 
-    def float_value_class_mask(self, operand, function, instruction_map):
-        """Return classes excluded from every defined lane of a floating operand."""
+    def float_value_class_mask(self, operand, function, instruction_map, *, source_lane=None):
+        """Return classes excluded from the selected lane or from all defined lanes."""
         excluded = FLOAT_CLASS_MASKS['all']
-        lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        lanes = (source_lane,) if source_lane is not None else (
+            range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,))
         pending = [(operand,lane,excluded) for lane in lanes]
         visited = {}
         branch_guards = {}

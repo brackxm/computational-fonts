@@ -1028,6 +1028,8 @@ Comparisons, integer conversions, and integral rounders retain these class
 guarantees through `phi`, `select`, and vector lane operations when every
 possible source lane provides the guarantee. Constant lane indices and shuffle
 masks restrict the proof to the lanes that supply the operand.
+For vector comparisons, each result lane uses the class guarantees of its
+own operands.
 The compiler can also prove this for guarded calls. For example, a branch
 that requires one operand to have a nonzero exponent allows the other
 operand to be subnormal.
