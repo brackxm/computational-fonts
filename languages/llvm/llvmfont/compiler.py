@@ -269,7 +269,7 @@ RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
 VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | HEXAGON_VA_LIST_ABIS | {
-    'sysv','systemz','windows_arm64'}
+    'ppc32','sysv','systemz','windows_arm64'}
 POINTER_VA_LIST_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64','hexagon'}
 BIG_ENDIAN_TARGETS = frozenset(('aarch64_be','armeb','thumbeb','bpfeb','lanai','m68k','mips','mips64',
                                 'powerpc','powerpc64','riscv32be','riscv64be','s390x','sparc','sparcv9','tce'))
@@ -360,6 +360,8 @@ SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
 WINDOWS_ARM64_VA_REGISTER_BYTES = 64
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
+PPC32_VA_LIST_TYPE = '{ i8, i8, i16, ptr, ptr }'
+PPC32_REGISTER_LIMITS = {'gp':8, 'fp':8, 'vector':12}
 SYSTEMZ_VA_LIST_TYPE = '{ i64, i64, ptr, ptr }'
 SYSTEMZ_REGISTER_LIMITS = {'gp':5, 'fp':4, 'vector':8}
 SYSTEMZ_SAVE_OFFSETS = {'gp':16, 'fp':128}
@@ -1214,6 +1216,9 @@ class Lowering:
             self.va_list_abi = 'loongarch64'
         elif target.Arch in ('powerpc64','powerpc64le') and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'ppc64'
+        elif target.Arch in ('powerpc','powerpcle') and target.ObjectFormat=='ELF':
+            stack32_abi = 'ppc32'
+            self.ppc32_spe = target.SubArch=='spe' or module.triple.split('-')[-1].endswith('spe')
         elif target.Arch=='s390x' and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'systemz'
         elif target.Arch=='sparc' and target.ObjectFormat=='ELF':
@@ -1241,6 +1246,7 @@ class Lowering:
         if self.va_list_abi=='mips_n64': default_layout = 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
+        if stack32_abi=='ppc32': default_layout = 'e-m:e-p:32:32-Fn32-i64:64-n32'
         if stack32_abi in HEXAGON_VA_LIST_ABIS:
             default_layout = ('e-m:e-p:32:32:32-a:0-n16:32-i64:64:64-i32:32:32-i16:16:16-i1:8:8-'
                               'f32:32:32-f64:64:64-v32:32:32-v64:64:64-v512:512:512-v1024:1024:1024-v2048:2048:2048')
@@ -1740,7 +1746,7 @@ class Lowering:
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
         if abi is None or (self.big_endian and abi not in SPARC_VA_LIST_ABIS
-                           and abi not in ('portable','aapcs32','aapcs64','ppc64','systemz')
+                           and abi not in ('portable','aapcs32','aapcs64','ppc32','ppc64','systemz')
                            and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
@@ -2943,6 +2949,7 @@ class Lowering:
                 if inst.opcode=='va_arg':
                     self.check_va_list(operands[0],va_list_abi)
                     if va_list_abi=='sysv': self.sysv_argument_class(inst.type)
+                    elif va_list_abi=='ppc32': self.ppc32_va_arg_layout(inst.type,function)
                     elif va_list_abi=='systemz': self.systemz_va_arg_layout(inst.type,function)
                     elif va_list_abi=='win64': self.win64_argument_layout(inst.type)
                     elif va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
@@ -3032,6 +3039,7 @@ class Lowering:
                             if call_abi in WASM_VA_LIST_ABIS:
                                 self.check_wasm_variadic_vector(typ,function,call_abi)
                             if call_abi=='ppc64': self.check_ppc64_variadic_carrier(typ,function)
+                            if call_abi=='ppc32': self.ppc32_argument_layout(typ,function)
                             if call_abi=='systemz': self.systemz_argument_layout(typ,function)
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -10141,6 +10149,181 @@ class Lowering:
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result
 
+    def ppc32_float_uses_gpr(self, function):
+        features = self.target_features(function)
+        if self.ppc_soft_float(function) or '+spe' in features: return True
+        if '-spe' in features: return False
+        return self.ppc32_spe or bool(re.search(r'"target-cpu"="e500(?:v2)?"',
+                                               self.function_attributes.get(function,'')))
+
+    def ppc32_argument_layout(self, typ, function):
+        """Return the register bank, stack size, and stack alignment."""
+        spelling = str(typ)
+        if spelling in ('ptr','half'): return 'gp',4,4
+        if re.fullmatch(r'i[0-9]+',spelling):
+            size = (integer_width(typ)+31)//32*4
+            return 'gp',size,4 if size==4 else 8
+        if spelling in ('float','double'):
+            size = self.store_size(typ)
+            return ('gp' if self.ppc32_float_uses_gpr(function) else 'fp'),size,size
+        if typ.is_vector:
+            features = self.target_features(function)
+            element = str(vector_elements(typ)[0])
+            standard = self.store_size(typ)==16 and element in ('i8','i16','i32','float')
+            vsx = self.store_size(typ)==16 and element in ('i64','double') and '+vsx' in features
+            if (standard or vsx or spelling=='<2 x i32>') and (
+                    '+altivec' in features or '+vsx' in features) and not self.ppc32_float_uses_gpr(function):
+                return 'vector',16,16
+        raise LLVMError(f'unsupported PowerPC32 variadic ABI argument type: {typ}')
+
+    def ppc32_va_arg_layout(self, typ, function):
+        carrier = self.typed_source('ptr') if typ.is_struct or typ.is_array else typ
+        return carrier,*self.ppc32_argument_layout(carrier,function)
+
+    def ppc32_indirect_result(self, function, typ):
+        counts = dict.fromkeys(PPC32_REGISTER_LIMITS,0)
+        pending = [typ]
+        while pending:
+            part = pending.pop()
+            if part.is_struct or part.is_array:
+                pending.extend(aggregate_elements(part))
+            elif str(part)!='void':
+                bank,size,_ = self.ppc32_argument_layout(part,function)
+                counts[bank] += size//4 if bank=='gp' else 1
+                # All three result banks have eight entries. The vector
+                # argument bank has four additional entries.
+                if counts[bank]>8: return True
+        return False
+
+    def ppc32_float_register_bits(self, data, width):
+        # The saved FPR has double precision even when the argument is a
+        # float. Preserve NaN sign and payload across the format change.
+        c = self.c
+        if width==64:
+            value = self.widen_float(data.value,width)
+            fraction = (0,)*29+data.value.bits[:23]
+            exponent = (1,)*11
+        else:
+            value = self.narrow_float(data.value,width)
+            fraction = data.value.bits[29:52]
+            fraction = (c.OR(fraction[0],c.NOT(c.nonzero(Value(fraction)))),)+fraction[1:]
+            exponent = (1,)*8
+        nan = self.floating_is_nan(Value(data.value.bits[:-1]))
+        special = Value(fraction+exponent+data.value.bits[-1:])
+        return Scalar(c.mux(nan,special,value),data.poison,origins=data.origins)
+
+    def ppc32_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        c = self.c
+        result,fixed_types,_,_,_ = self.function_signature(function)
+        fixed_count = len(fixed_types)
+        counts = {'gp':int(self.ppc32_indirect_result(function,result)), 'fp':0, 'vector':0}
+        # Overflow arguments begin after the eight-byte linkage area. Keep
+        # its phase relative to the incoming 16-byte-aligned stack pointer.
+        stack_size,register_size = 8,0
+        initial = None
+        stores = []
+        word_type = self.typed_source('i32')
+        for index,(typ,value) in enumerate(zip(fixed_types+variadic_types,args)):
+            unnamed = index>=fixed_count
+            if index==fixed_count:
+                initial = counts['gp'],counts['fp'],stack_size
+            bank,size,alignment = self.ppc32_argument_layout(typ,function)
+            pieces = size//4 if bank=='gp' else 1
+            first = counts[bank]
+            if bank=='gp' and pieces>1:
+                first = (first+1)&-2
+            in_registers = 0 if unnamed and bank=='vector' else min(pieces,PPC32_REGISTER_LIMITS[bank]-first)
+            counts[bank] = first+in_registers
+            stack_offset = stack_size
+            if in_registers<pieces:
+                stack_alignment = 4 if in_registers else alignment
+                stack_offset = (stack_size+stack_alignment-1)&-stack_alignment
+                stack_size = stack_offset+size-4*in_registers
+            if not unnamed: continue
+
+            parameter = parameters[index]
+            attribute = abi_attribute(parameter)
+            if attribute and attribute.kind=='byval':
+                value = self.byval_copy(value,self.abi_type(attribute),active,self.frames[-2])
+            if bank=='gp' and (pieces>1 or re.fullmatch(r'i[0-9]+',str(typ))):
+                signed = bool(re.search(r'\bsignext\b',syntax_text(parameter)))
+                bits = self.resize(value.value,size*8,signed)
+                words = self.endian_order(tuple(Value(bits.bits[i:i+32]) for i in range(0,bits.width,32)))
+                values = [(word_type,Scalar(word,value.poison,origins=value.origins)) for word in words]
+            elif bank=='fp' and str(typ)=='float' and in_registers:
+                values = [(self.typed_source('double'),self.ppc32_float_register_bits(value,64))]
+            else:
+                values = [(typ,value)]
+            for piece,(stored,data) in enumerate(values):
+                on_stack = piece>=in_registers
+                if on_stack:
+                    offset = stack_offset+4*(piece-in_registers)
+                else:
+                    stride = 4 if bank=='gp' else 8
+                    offset = (0 if bank=='gp' else 32)+stride*(first+piece)
+                    register_size = max(register_size,offset+stride)
+                if bank=='gp':
+                    offset += self.big_endian_slot_padding(stored,4)
+                stores.append((on_stack,offset,stored,data))
+
+        gp,fp,stack_start = initial if initial is not None else (counts['gp'],counts['fp'],stack_size)
+        registers = self.allocate_bytes(max(1,register_size),active)
+        overflow = self.allocate_bytes(stack_size,active)
+        owned.extend(c.known(area.object) for area in (registers,overflow))
+        for on_stack,offset,typ,value in stores:
+            area = overflow if on_stack else registers
+            self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+        return (Scalar(c.const(gp,8)),Scalar(c.const(fp,8)),Scalar(c.const(0,16)),
+                Pointer(overflow.object,c.const(stack_start,64)),registers)
+
+    def ppc32_va_slot(self, registers, overflow, count, typ, bank, size, alignment, active):
+        c = self.c
+        stack_slot,next_stack = self.stack_slot_pointers(overflow,size,alignment)
+        if bank=='vector':
+            return self.memory_access(stack_slot,typ,active),count,next_stack
+        self.flag('trap.undefined_behavior',count.poison,active)
+        limit = c.const(PPC32_REGISTER_LIMITS[bank],8)
+        in_registers = c.lt(count.value,limit)
+        shift = 2 if bank=='gp' else 3
+        padding = self.big_endian_slot_padding(typ,4) if bank=='gp' else 0
+        displacement = Value((0,)*shift+count.value.bits+(0,)*(56-shift))
+        base = padding if bank=='gp' else 32
+        address = c.add(registers.offset,c.add(displacement,c.const(base,64)))
+        register = Pointer(registers.object,address,registers.poison,registers.origins)
+        stack_slot = Pointer(stack_slot.object,c.add(stack_slot.offset,c.const(padding,64)),
+                             stack_slot.poison,stack_slot.origins)
+        if bank=='fp' and str(typ)=='float':
+            saved = self.memory_access(register,self.typed_source('double'),c.AND(active,in_registers))
+            spilled = self.memory_access(stack_slot,typ,c.AND(active,c.NOT(in_registers)))
+            value = self.mux(in_registers,self.ppc32_float_register_bits(saved,32),spilled)
+        else:
+            value = self.memory_access(self.mux(in_registers,register,stack_slot),typ,active)
+        advanced = c.mux(in_registers,c.add(count.value,c.const(1,8)),limit)
+        return value,Scalar(advanced,count.poison),self.mux(in_registers,overflow,next_stack)
+
+    def ppc32_va_arg(self, pointer, typ, active, function):
+        c = self.c
+        record = self.typed_source(PPC32_VA_LIST_TYPE)
+        gp,fp,reserved,overflow,registers = self.memory_access(pointer,record,active,alignment=4)
+        carrier,bank,size,alignment = self.ppc32_va_arg_layout(typ,function)
+        count = fp if bank=='fp' else gp
+        if bank=='gp' and size>4:
+            even = c.bitwise('and',c.add(count.value,c.const(1,8)),c.const(-2,8))
+            count = Scalar(even,count.poison)
+            parts = []
+            for index in range(size//4):
+                word,count,overflow = self.ppc32_va_slot(registers,overflow,count,self.typed_source('i32'),
+                                                        bank,4,8 if index==0 else 4,active)
+                parts.append(word)
+            bits = tuple(bit for word in self.endian_order(parts) for bit in word.value.bits)
+            origins = self.merge_origins(*(word.origins for word in parts))
+            result = Scalar(Value(bits[:bit_width(carrier)]),self.any_poison(tuple(parts)),origins=origins)
+        else:
+            result,count,overflow = self.ppc32_va_slot(registers,overflow,count,carrier,bank,size,alignment,active)
+        gp,fp = (gp,count) if bank=='fp' else (count,fp)
+        self.memory_access(pointer,record,active,(gp,fp,reserved,overflow,registers),alignment=4)
+        return result if carrier==typ else self.memory_access(result,typ,active)
+
     def systemz_soft_float(self, function):
         return ('+soft-float' in self.target_features(function) or
                 '"use-soft-float"="true"' in self.function_attributes.get(function,''))
@@ -10692,7 +10875,7 @@ class Lowering:
         return (typ.is_vector and self.store_size(typ)==16 and
                 str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','i128','float','double'))
 
-    def ppc64_soft_float(self, function):
+    def ppc_soft_float(self, function):
         return ('-hard-float' in self.target_features(function) or
                 '"use-soft-float"="true"' in self.function_attributes.get(function,''))
 
@@ -10700,11 +10883,11 @@ class Lowering:
         element = next(iter(typ.elements)) if typ.is_array else typ
         if element.is_vector:
             features = self.target_features(function)
-            if '-altivec' in features or self.ppc64_soft_float(function):
+            if '-altivec' in features or self.ppc_soft_float(function):
                 raise LLVMError('PowerPC64 variadic vector carriers require Altivec')
             if str(vector_elements(element)[0])=='double' and '-vsx' in features:
                 raise LLVMError('PowerPC64 variadic double-vector carriers require VSX')
-        if typ.is_array and str(element)=='float' and self.ppc64_soft_float(function):
+        if typ.is_array and str(element)=='float' and self.ppc_soft_float(function):
             raise LLVMError('PowerPC64 variadic packed float carriers require hard float')
 
     def ppc64_argument_layout(self, typ, attribute=None):
@@ -10735,7 +10918,7 @@ class Lowering:
         return self.big_endian_slot_padding(typ,size)
 
     def ppc64_indirect_result(self, function, typ):
-        soft_float = self.ppc64_soft_float(function)
+        soft_float = self.ppc_soft_float(function)
         gprs = fprs = vectors = 0
         pending = [typ]
         while pending:
@@ -11198,6 +11381,7 @@ class Lowering:
 
     def va_list_intrinsic(self, name, args, active, abi):
         if abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
+        if abi=='ppc32': return self.record_va_list_intrinsic(name,args,active,PPC32_VA_LIST_TYPE,alignment=4)
         if abi=='systemz': return self.record_va_list_intrinsic(name,args,active,SYSTEMZ_VA_LIST_TYPE)
         if abi in POINTER_VA_LIST_ABIS:
             return self.pointer_va_list_intrinsic(name,args,active)
@@ -11228,6 +11412,7 @@ class Lowering:
 
     def va_arg(self, pointer, typ, active, abi, function):
         if abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
+        if abi=='ppc32': return self.ppc32_va_arg(pointer,typ,active,function)
         if abi=='systemz': return self.systemz_va_arg(pointer,typ,active,function)
         if abi=='win64': return self.win64_va_arg(pointer,typ,active)
         if abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
@@ -11877,6 +12062,9 @@ class Lowering:
             if self.symbol_key(function) in self.abi_va_start_functions:
                 if abi=='sysv':
                     self.variadic_frames[variadic_frame] = self.sysv_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
+                elif abi=='ppc32':
+                    self.variadic_frames[variadic_frame] = self.ppc32_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
                 elif abi=='systemz':
                     self.variadic_frames[variadic_frame] = self.systemz_argument_area(

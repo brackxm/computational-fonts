@@ -214,7 +214,7 @@ def test_big_endian_libstdcxx_hash_groups_full_words_and_tail():
 
 
 def test_big_endian_native_variadic_profiles_require_explicit_support():
-    source = '''target triple = "powerpc-unknown-linux-gnu"
+    source = '''target triple = "m68k-unknown-linux-gnu"
     target datalayout = "E-p:32:32"
     declare void @llvm.va_start.p0(ptr)
     define void @take(i32 %fixed, ...) {
