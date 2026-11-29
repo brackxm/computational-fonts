@@ -188,8 +188,8 @@ def test_constrained_integer_to_half_accepts_exact_input_ranges(op, ints, lanes,
         group = values[start:start + group_size]
         expected = tuple(float_bits(value, 16) for value in group)
         assert evaluate(program, [value % (1 << ints) for value in group]) == (expected, set())
-    with pytest.raises(LLVMError, match='static IEEE rounding mode'):
-        compile_ir(cast_ir(op, ints + 1, 16, lanes=lanes, rounding='dynamic'))
+    with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
+        compile_ir(cast_ir(op, ints + 1, 16, lanes=lanes, rounding='dynamic', exceptions='strict'))
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -200,7 +200,7 @@ def test_constrained_integer_to_half_accepts_exact_input_ranges(op, ints, lanes,
     ('uitofp', 'sext', 12, None),
 ])
 def test_constrained_integer_to_half_checks_extended_input_ranges(op, extension, ints, values, nested):
-    source = cast_ir(op, 32, 16, lanes=3, rounding='dynamic')
+    source = cast_ir(op, 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
     source = source.replace('(<3 x i32> %bits)', f'(<3 x i{ints}> %bits)')
     if nested:
         outer = 'sext' if op == 'sitofp' else 'zext'
@@ -210,7 +210,7 @@ def test_constrained_integer_to_half_checks_extended_input_ranges(op, extension,
     else:
         source = source.replace('bitcast <3 x i32> %bits', f'{extension} <3 x i{ints}> %bits')
     if values is None:
-        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+        with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
             compile_ir(source)
     else:
         program = compile_ir(bitcode(source), optimize=True)
@@ -236,14 +236,14 @@ def test_constrained_integer_to_half_checks_signed_or_unsigned_alignment(op, mas
 
 
 def test_constrained_integer_to_half_bounds_each_masked_lane():
-    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic')
+    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
     source = source.replace('bitcast <3 x i32> %bits to <3 x i32>',
                             'and <3 x i32> %bits, <i32 2047, i32 65504, i32 0>')
     program = compile_ir(bitcode(source), optimize=True)
     assert evaluate(program, [0xffffffff] * 3) == ((0x67ff, 0x7bff, 0), set())
     for inexact in (65520, 65536):
         rejected = source.replace('i32 65504', f'i32 {inexact}')
-        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+        with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
             compile_ir(rejected)
 
 
@@ -462,9 +462,6 @@ def test_constrained_narrowing_uses_source_input_and_result_output_denormal_mode
 
 
 @pytest.mark.parametrize('op,options,message', [
-    ('fptrunc', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
-    ('sitofp', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
-    ('uitofp', {'rounding': 'dynamic'}, 'static IEEE rounding mode'),
     ('fptrunc', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ('fptosi', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ('fptoui', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),

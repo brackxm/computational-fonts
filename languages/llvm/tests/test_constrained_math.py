@@ -116,9 +116,7 @@ def test_constrained_vector_remainder_keeps_poison_in_its_lane(tmp_path):
 
 
 @pytest.mark.parametrize('operation,options,error', [
-    ('sqrt', {'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
     ('sqrt', {'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
-    ('fma', {'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
     ('fma', {'flags': 'fast '}, 'fast-math'),
     ('fmuladd', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ('fmuladd', {'attributes': '"denormal-fp-math"="dynamic,ieee"'}, 'dynamic output denormal mode'),

@@ -278,9 +278,10 @@ def test_constrained_half_dynamic_rounding_accepts_integral_vector_literals(exce
         assert machine.invoke(1) == 0xfbff
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(2)
-    for nonintegral in ('0xH0001', '0xHB800', '0xH7C00', '0xH7C01'):
-        with pytest.raises(LLVMError, match='static IEEE rounding mode'):
-            compile_ir(source.replace('0xHFBFF', nonintegral))
+    if exceptions != 'ignore':
+        for nonintegral in ('0xH0001', '0xHB800', '0xH7C00', '0xH7C01'):
+            with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
+                compile_ir(source.replace('0xHFBFF', nonintegral))
 
 
 @pytest.mark.parametrize('cast,cast_width', [('sitofp', 12), ('uitofp', 11)])
@@ -298,7 +299,7 @@ def test_constrained_half_dynamic_integer_rounding_checks_cast_range(cast, cast_
         for raw in (0, 1, 1023, 1024, 2047, (1 << cast_width) - 1):
             signed = raw - (1 << cast_width) if cast == 'sitofp' and raw >= 2048 else raw
             assert machine.invoke(raw) == signed & 4095
-    with pytest.raises(LLVMError, match='static IEEE rounding mode'):
+    with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
         compile_ir(source.replace('i12 @llvm.experimental.constrained.lrint.i12.',
                                   'i11 @llvm.experimental.constrained.lrint.i11.')
                          .replace('define i12 @compute', 'define i11 @compute').replace('ret i12', 'ret i11'))
@@ -318,9 +319,9 @@ def test_constrained_half_integer_rounding_with_strict_exceptions_requires_in_ra
 
 @pytest.mark.parametrize('operation,kwargs,error', [
     ('ceil', dict(exceptions='fpexcept.strict'), 'requires fpexcept.ignore'),
-    ('rint', dict(rounding='round.dynamic'), 'requires a static IEEE rounding mode'),
     ('llround', dict(integer_width=64, exceptions='fpexcept.maytrap'), 'requires fpexcept.ignore'),
-    ('lrint', dict(integer_width=32, rounding='round.dynamic'), 'requires a static IEEE rounding mode'),
+    ('lrint', dict(integer_width=32, rounding='round.dynamic', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
+     'dynamic input denormal mode'),
     ('lrint', dict(integer_width=32, rounding='round.downward', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
      'dynamic input denormal mode'),
     ('round', dict(attributes='strictfp "denormal-fp-math"="ieee,dynamic"'), 'dynamic input denormal mode'),

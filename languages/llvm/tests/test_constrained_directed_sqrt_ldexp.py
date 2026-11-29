@@ -113,7 +113,6 @@ define i16 @compute(i1 %lane) strictfp {
 
 
 @pytest.mark.parametrize('options,error', [
-    ({'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
     ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
     ({'attributes': '"denormal-fp-math"="ieee,dynamic" "denormal-fp-math-f32"="ieee"'},

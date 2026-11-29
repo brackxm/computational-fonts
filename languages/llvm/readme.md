@@ -897,6 +897,17 @@ bounds and NaN zeros carry no origin. The `half-saturating-casts.ll` demo
 compares signed and unsigned i8 and i32 results for the same binary16 input.
 See the [LLVM saturating cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic).
 
+`llvm.get.rounding` and `llvm.set.rounding` share a rounding mode across calls
+and control flow within one shape. Each shape starts in nearest-even mode.
+LLVM encodes the five modes as 0 for toward zero, 1 for nearest-even, 2 for
+upward, 3 for downward, and 4 for nearest with ties away from zero.
+An executed write with any other encoding reports `unsupported_rounding_mode`.
+`llvm.reset.fpenv` and `llvm.reset.fpmode` restore the default rounding mode.
+Constrained operations with `round.dynamic` use the current mode wherever
+the corresponding static rounding modes are supported. The rounding state
+is local to the font's modeled execution and is independent of the host.
+[LLVM floating-point environment intrinsics](https://releases.llvm.org/20.1.0/docs/LangRef.html#floating-point-environment-manipulation-intrinsics)
+
 Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept five static rounding modes
 for scalar and fixed-vector binary16, binary32, and binary64 with
 `fpexcept.ignore`. The modes are nearest-even, nearest with ties away from zero,
@@ -933,8 +944,8 @@ Constrained `fptrunc` supports the same format pairs and five static modes as
 input in two directions and widens the upward-rounded half to binary32.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
 out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
-rounding modes. When every possible input converts exactly to a finite value,
-those casts also accept `round.dynamic`, `fpexcept.strict`, and
+rounding modes and `round.dynamic`. When every possible input converts
+exactly to a finite value, those casts also accept `fpexcept.strict` and
 `fpexcept.maytrap`. The compiler checks the full input type range, constants,
 integer extensions, and constant bit masks. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
@@ -983,8 +994,8 @@ be a literal or the result of a direct `zext` or `sext` from a narrower integer.
 For example, `zext i2` covers 0 through 3 and `sext i2` covers −2 through 1.
 The circuit uses exponentiation by squaring and takes the reciprocal after
 multiplication for negative exponents. The gate and glyph budgets apply to
-each program. The constrained form requires `round.tonearest` and
-`fpexcept.ignore`. `floating-powi.ll` cubes a binary32 input and
+each program. The constrained form accepts all five static rounding modes
+and `round.dynamic` with `fpexcept.ignore`. `floating-powi.ll` cubes a binary32 input and
 `floating-powi-runtime.ll` takes a runtime exponent. [LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
@@ -995,11 +1006,11 @@ zero for invalid numeric conversions under `fpexcept.ignore` and propagate
 poison operands. For binary16 inputs, they round directly in the integer
 circuit and extend a 17-bit signed result for destinations wider than i17.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
-modes. They also accept `round.dynamic` for provably integral binary16
-operands. Accepted proofs include finite integral literals and conversions
-from signed i12 or unsigned i11 and narrower integer inputs. The same proof
-allows `fpexcept.strict` and `fpexcept.maytrap` for the integral rounders when
-the rounded result fits its destination. In IEEE denormal mode, rounding
+modes and `round.dynamic`. The integral rounders also accept `fpexcept.strict`
+and `fpexcept.maytrap` for provably integral binary16 inputs when the result
+fits its destination. Accepted proofs include finite integral literals and
+conversions from signed i12 or unsigned i11 and narrower integer inputs.
+In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The
 `constrained-scaling-rounding.ll` demo selects a minimum, scales it by a

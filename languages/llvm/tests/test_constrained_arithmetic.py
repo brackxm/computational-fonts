@@ -105,8 +105,6 @@ define i{width} @compute(i1 %lane) strictfp {{
 
 @pytest.mark.parametrize('width', [16, 32])
 @pytest.mark.parametrize('operation,options,error', [
-    ('fadd', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
-    ('fdiv', {'rounding': 'round.dynamic'}, 'requires a static IEEE rounding mode'),
     ('fadd', {'exceptions': 'fpexcept.maytrap'}, 'requires fpexcept.ignore'),
     ('fadd', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
     ('frem', {'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),

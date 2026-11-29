@@ -172,7 +172,6 @@ def test_directed_fma_in_harfbuzz_and_lane_poison(width, tmp_path):
 
 @pytest.mark.parametrize('operation', ['fma', 'fmuladd'])
 @pytest.mark.parametrize('options,error', [
-    ({'rounding': 'dynamic'}, 'requires a static IEEE rounding mode'),
     ({'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
     ({'exceptions': 'strict'}, 'requires fpexcept.ignore'),
 ])

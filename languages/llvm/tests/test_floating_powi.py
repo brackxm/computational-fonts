@@ -134,7 +134,6 @@ def test_powi_applies_static_denormal_modes(mode, expected):
 @pytest.mark.parametrize('exponent,options,message', [
     ('%exponent', {}, 'constant i32 exponent'),
     ('%exponent', {'constrained': True}, 'constant i32 exponent'),
-    (2, {'constrained': True, 'rounding': 'round.downward'}, 'requires round.tonearest'),
     (2, {'constrained': True, 'exceptions': 'fpexcept.strict'}, 'requires fpexcept.ignore'),
     (2, {'attributes': 'strictfp'}, 'strictfp powi'),
     (2, {'call_attributes': 'strictfp'}, 'strictfp powi'),
