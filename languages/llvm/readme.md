@@ -3211,6 +3211,23 @@ the exception's virtual `what()` method. Relative vtables and pointer-encoded
 offsets use `--pointer-model virtual`.
 [Itanium RTTI and dynamic cast algorithm](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
 
+Null polymorphic `typeid` expressions lower through `__cxa_bad_typeid` and
+throw `std::bad_typeid`. The exception supports matching through its standard
+base classes, virtual `what()`, and `typeid` on the caught object. Runtime RTTI
+records expose their mangled name and type-specific fields as immutable memory
+when the program reads them. These records cover fundamental types, the
+ABI-provided fundamental pointer types, and supported standard exception
+classes. Identity-only operations use the same RTTI addresses without
+reserving the backing bytes. [Itanium RTTI layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
+
+Clang's `std::type_info::name`, equality, and ordering work through their
+ordinary pointer and string operations. The 64-bit little-endian libstdc++
+`_Hash_bytes` implementation also supports `type_info::hash_code` and hashes
+bounded byte ranges with a caller-supplied seed. The existing virtual pointer
+model applies to IR that orders or converts pointers numerically.
+[libstdc++ type_info](https://gcc.gnu.org/onlinedocs/libstdc%2B%2B/latest-doxygen/a00038_source.html)
+[libstdc++ byte hashing](https://github.com/gcc-mirror/gcc/blob/master/libstdc++-v3/libsupc++/hash_bytes.cc)
+
 LLVM `!type` attachments associate global or function addresses at specific
 byte offsets with type identifiers. The closed module resolves string and
 integer identifiers and metadata nodes, including distinct nodes with identical

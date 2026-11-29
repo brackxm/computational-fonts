@@ -8,6 +8,7 @@ wires, including control, poison, memory addressing and execution-limit flags.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 import re
 import time
@@ -523,6 +524,7 @@ CXX_EXCEPTIONS = {
     '__cxa_throw':('void',('ptr','ptr','ptr')), '__cxa_get_exception_ptr':('ptr',('ptr',)),
     '__cxa_begin_catch':('ptr',('ptr',)), '__cxa_end_catch':('void',()),
     '__cxa_bad_cast':('void',()),
+    '__cxa_bad_typeid':('void',()),
     '__cxa_rethrow':('void',()), '_ZSt9terminatev':('void',()),
     '__cxa_init_primary_exception':('ptr',('ptr','ptr','ptr')),
     '__cxa_current_primary_exception':('ptr',()), '__cxa_rethrow_primary_exception':('void',('ptr',)),
@@ -534,6 +536,7 @@ CXX_EXCEPTIONS = {
     '_ZSt14get_unexpectedv':('ptr',()), '_ZSt14set_unexpectedPFvvE':('ptr',('ptr',)),
     '_ZNKSt13bad_exception4whatEv':('ptr',('ptr',)),
     '_ZNKSt8bad_cast4whatEv':('ptr',('ptr',)),
+    '_ZNKSt10bad_typeid4whatEv':('ptr',('ptr',)),
     **{name:('void',('ptr',)) for name in EXCEPTION_PTR_RETHROW},
     **{name:(result,parameters) for name,(_,result,parameters) in EXCEPTION_PTR_METHODS.items()},
 }
@@ -543,9 +546,13 @@ EH_UNWIND_HEADER_BYTES = 32
 EH_DEFAULT_UNEXPECTED = 0x50000000
 EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
 EH_BAD_CAST = '_ZTISt8bad_cast'
-EH_WHAT_METHODS = {'_ZNKSt13bad_exception4whatEv':EH_BAD_EXCEPTION,'_ZNKSt8bad_cast4whatEv':EH_BAD_CAST}
-EH_WHAT_TARGETS = {EH_BAD_EXCEPTION:0x50000001,EH_BAD_CAST:0x50000002}
-EH_WHAT_MESSAGES = {EH_BAD_EXCEPTION:b'std::bad_exception\0',EH_BAD_CAST:b'std::bad_cast\0'}
+EH_BAD_TYPEID = '_ZTISt10bad_typeid'
+EH_IMPLICIT_THROWS = {'__cxa_bad_cast':EH_BAD_CAST,'__cxa_bad_typeid':EH_BAD_TYPEID}
+EH_WHAT_METHODS = {'_ZNKSt13bad_exception4whatEv':EH_BAD_EXCEPTION,'_ZNKSt8bad_cast4whatEv':EH_BAD_CAST,
+                   '_ZNKSt10bad_typeid4whatEv':EH_BAD_TYPEID}
+EH_WHAT_TARGETS = {EH_BAD_EXCEPTION:0x50000001,EH_BAD_CAST:0x50000002,EH_BAD_TYPEID:0x50000003}
+EH_WHAT_MESSAGES = {EH_BAD_EXCEPTION:b'std::bad_exception\0',EH_BAD_CAST:b'std::bad_cast\0',
+                    EH_BAD_TYPEID:b'std::bad_typeid\0'}
 # Relative relocations need the whole address space within signed i32 reach.
 # Preserve the logical identity banks and give each object an 8 KiB slot.
 RELATIVE_ADDRESS_SHIFT = 13
@@ -554,10 +561,12 @@ RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
 # Clang addresses the RTTI runtime vtable past two four-byte header entries.
 RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
                                   r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
-EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception', EH_BAD_CAST:'_ZTISt9exception'}
+EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception', EH_BAD_CAST:'_ZTISt9exception',
+                      EH_BAD_TYPEID:'_ZTISt9exception'}
 EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
                                 '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
 EH_RTTI_VTABLES = {
+    '_ZTVN10__cxxabiv123__fundamental_type_infoE':'leaf',
     '_ZTVN10__cxxabiv117__class_type_infoE':'leaf',
     '_ZTVN10__cxxabiv120__si_class_type_infoE':'single',
     '_ZTVN10__cxxabiv121__vmi_class_type_infoE':'multiple',
@@ -582,6 +591,7 @@ LIBRARY_SIGNATURES = {
     **CXX_PLACEMENT,
     **CXX_EXCEPTIONS,
     '__dynamic_cast':('ptr',('ptr','ptr','ptr','i64')),
+    '_ZSt11_Hash_bytesPKvmm':('i64',('ptr','i64','i64')),
     **{name:('ptr' if allocate else 'void',
              (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned+('ptr',)*nothrow)
        for name,(allocate,array,sized,aligned,nothrow) in CXX_HEAP.items()},
@@ -664,7 +674,7 @@ class Lowering:
         syntax = mask_strings(module_text)
         self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
                                          relative_load and any(name in self.functions for name in
-                                                               ('__cxa_call_unexpected','__cxa_bad_cast')))
+                                                               ('__cxa_call_unexpected',*EH_IMPLICIT_THROWS)))
         self.relative_addresses = self.virtual_pointers and (
             relative_addresses or self.relative_runtime_vtables or relative_load or
             bool(re.search(r'\bi32 trunc \(i64 sub \(i64 ptrtoint \(',syntax)))
@@ -810,6 +820,10 @@ class Lowering:
         self.exception_continuations = []
         self.exception_types = {}
         self.exception_type_names = {}
+        self.pending_runtime_rtti = {}
+        self.runtime_rtti_vtables = {}
+        self.runtime_rtti_names = {}
+        self.cxx_hash_used = False
         self.exception_pointer_types = {}
         self.exception_function_types = set()
         self.exception_null_members = {}
@@ -1743,12 +1757,7 @@ class Lowering:
             if (str(global_value.global_value_type) not in ('ptr','[0 x ptr]') or
                     global_value.linkage.name!='external' or name in self.thread_local_models):
                 raise LLVMError('unsupported Itanium RTTI vtable declaration')
-            # RTTI records use the address point after two pointer slots. The
-            # runtime vtable is opaque, but its address can be in an initializer.
-            pointer = self.allocate_bytes(16)
-            identity = self.c.known(pointer.object)
-            self.memory[identity] = [Scalar(self.c.const(0,8),1)]*16
-            self.readonly.add(identity)
+            pointer = self.runtime_rtti_vtable(name)
             self.global_pointers[name] = pointer
             return pointer
         if (global_value.is_declaration and name.startswith('_ZTI') and
@@ -1758,10 +1767,17 @@ class Lowering:
                     not re.search(r'\bconstant\b',syntax_text(str(global_value))) or
                     '!absolute_symbol' in metadata_tags(global_value)):
                 raise LLVMError('unsupported Itanium external RTTI declaration')
-            # The runtime owns these RTTI records. Only their identity is used
-            # by the closed exception runtime, so no record bytes are exposed.
-            identity = self.exception_type_id(name)
-            pointer = Pointer(self.c.const(0x30000000+identity,32),self.c.const(0,64))
+            pointer = self.runtime_rtti_pointer(name)
+            self.global_pointers[name] = pointer
+            return pointer
+        if (global_value.is_declaration and name.startswith('_ZTS') and
+                ('_ZTI'+name[4:] in EH_RUNTIME_CLASSES or name[4:] in EH_FUNDAMENTAL_TYPES or
+                 external_exception_pointer_type(name[4:]))):
+            if (global_value.linkage.name!='external' or name in self.thread_local_models or
+                    not re.search(r'\bconstant\b',syntax_text(str(global_value))) or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError('unsupported Itanium external RTTI name declaration')
+            pointer = self.runtime_rtti_name(name)
             self.global_pointers[name] = pointer
             return pointer
         text = re.sub(r'^@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(global_value))
@@ -1909,6 +1925,71 @@ class Lowering:
         if pointer is not None: self.exception_pointer_types[identity] = pointer
         if kind=='function': self.exception_function_types.add(identity)
         return identity
+
+    def runtime_rtti_pointer(self, name):
+        if name in self.globals and not self.globals[name].is_declaration:
+            return self.global_pointer(name)
+        typ = self.exception_type_id(name)
+        identity = 0x30000000+typ
+        if identity not in self.memory:
+            self.pending_runtime_rtti[identity] = name
+            self.object_sizes[identity] = (32 if typ in self.exception_pointer_types else
+                                           24 if self.exception_bases[typ] else 16)
+        return Pointer(self.c.const(identity,32),self.c.const(0,64))
+
+    def runtime_rtti_vtable(self, name):
+        if name in self.globals and not self.globals[name].is_declaration:
+            return self.global_pointer(name)
+        if name not in self.runtime_rtti_vtables:
+            pointer = self.allocate_bytes(16)
+            identity = self.c.known(pointer.object)
+            self.memory[identity] = [Scalar(self.c.const(0,8),1)]*16
+            self.readonly.add(identity)
+            self.runtime_rtti_vtables[name] = pointer
+        return self.runtime_rtti_vtables[name]
+
+    def runtime_rtti_name(self, name):
+        if name in self.globals and not self.globals[name].is_declaration:
+            return self.global_pointer(name)
+        if name not in self.runtime_rtti_names:
+            data = name[4:].encode('ascii')+b'\0'
+            pointer = self.allocate_bytes(len(data))
+            identity = self.c.known(pointer.object)
+            self.memory[identity] = [Scalar(self.c.const(byte,8)) for byte in data]
+            self.readonly.add(identity)
+            self.runtime_rtti_names[name] = pointer
+        return self.runtime_rtti_names[name]
+
+    def materialize_runtime_rtti(self, pointer):
+        if not self.pending_runtime_rtti: return
+        c = self.c
+        fixed_mask = sum((bit in (0,1))<<i for i,bit in enumerate(pointer.object.bits))
+        fixed_bits = sum((bit==1)<<i for i,bit in enumerate(pointer.object.bits))
+        for identity,name in tuple(self.pending_runtime_rtti.items()):
+            if identity&fixed_mask!=fixed_bits: continue
+            typ = self.exception_types[name]
+            bases = self.exception_bases[typ]
+            pointee = self.exception_pointer_types.get(typ)
+            if pointee is not None:
+                kind = '19__pointer_type_info'
+                fields = '{ ptr, ptr, i32, ptr }'
+                extra = (Scalar(c.const(pointee.flags,32)),self.runtime_rtti_pointer('_ZTI'+name[5:].removeprefix('K')))
+            elif bases:
+                kind = '20__si_class_type_info'
+                fields = '{ ptr, ptr, ptr }'
+                extra = (self.runtime_rtti_pointer(EH_RUNTIME_CLASSES[name]),)
+            else:
+                kind = '17__class_type_info' if name in EH_RUNTIME_CLASSES else '23__fundamental_type_info'
+                fields = '{ ptr, ptr }'
+                extra = ()
+            table = self.runtime_rtti_vtable('_ZTVN10__cxxabiv1'+kind+'E')
+            header = self.byte_offset(table,Scalar(c.const(8 if self.relative_runtime_vtables else 16,64)))
+            label = self.runtime_rtti_name('_ZTS'+name[4:])
+            self.reserve_memory(self.object_sizes[identity])
+            packed = self.pack((header,label,*extra),self.typed_source(fields))
+            self.memory[identity] = [cell if cell is not None else Scalar(c.const(0,8)) for cell in packed]
+            self.readonly.add(identity)
+            del self.pending_runtime_rtti[identity]
 
     def exception_rtti_name(self, field):
         # Use the bytes of the name, since LLVM's linker can rename internal
@@ -4526,7 +4607,7 @@ class Lowering:
             if load:
                 result.extend(self.memory_access(address,column_type,active,alignment=align))
             else:
-                locations = list(self.memory_locations(address,column_size,align))
+                locations = list(self.memory_locations(address,column_size,align,active))
                 valid = c.AND(valid,c.nonzero(Value(tuple(hit for _,_,hit in locations))))
                 store_locations.append(locations)
         if load: return tuple(result)
@@ -5247,6 +5328,10 @@ class Lowering:
             self.check_library_signature(function,inst,'checked string calls require the standard ccc signature with size_t64')
             self.check_builtin_control(inst,function,'checked string')
         elif name in BYTE_LIBRARY: self.check_byte_library(inst,function)
+        elif name=='_ZSt11_Hash_bytesPKvmm':
+            self.check_library_signature(function,inst,'libstdc++ byte hashing requires the standard size_t64 signature')
+            self.check_builtin_control(inst,function,'libstdc++ byte hashing')
+            self.cxx_hash_used = True
         elif name in GUARD_LIBRARY: self.check_guard_library(inst,function)
         elif name in HEAP_LIBRARY:
             self.check_library_signature(function,inst,'heap calls require the standard ccc signature with size_t64')
@@ -5273,7 +5358,8 @@ class Lowering:
             if (operands[-1].value_kind.name!='function' and name!='_ZSt9terminatev' and
                     name not in EH_WHAT_METHODS):
                 raise LLVMError('Itanium exception runtime requires direct calls')
-            if name=='__cxa_bad_cast': self.exception_throw_types.add(self.exception_type_id(EH_BAD_CAST))
+            if name in EH_IMPLICIT_THROWS:
+                self.exception_throw_types.add(self.exception_type_id(EH_IMPLICIT_THROWS[name]))
             if name in EXCEPTION_INITIALIZERS:
                 type_id = self.exception_type_uses.get(inst)
                 if type_id==EH_CATCH_ALL:
@@ -5504,6 +5590,85 @@ class Lowering:
         header = self.function_header(function)
         return self.call_argument(result,header[:callee_span(header)[0]],active)
 
+    def readonly_string_length(self, base, active):
+        c = self.c
+        # Resolve terminators in immutable candidate buffers before lowering
+        # the hash. This keeps dynamic lengths bounded by actual strings.
+        candidates = []
+        origins = {c.known(origin.object) for origin in base.origins}
+        for identity,cells in self.memory.items():
+            if origins and None not in origins and identity not in origins: continue
+            hit = c.eq(base.object,c.const(identity,32))
+            if hit==0: continue
+            if identity not in self.readonly: return None
+            data = []
+            for cell in cells:
+                value = c.known(cell.value)
+                tag = cell.provenance.valid if cell.provenance is not None else 0
+                if value is None or cell.poison not in (0,1) or tag not in (0,1): return None
+                fault = ('unsupported_poison_bytes' if cell.poison else
+                         'pointer_as_integer' if tag else None)
+                data.append((value,fault))
+            candidates.append((hit,data))
+        result = c.const(0,64)
+        found = 0
+        for hit,data in candidates:
+            self.lowered += len(data)
+            if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+            end = None
+            fault = 'invalid_memory'
+            for start in range(len(data)-1,-1,-1):
+                value,byte_fault = data[start]
+                if byte_fault is not None: end,fault = None,byte_fault
+                elif value==0: end,fault = start,None
+                selected = c.AND(hit,c.eq(base.offset,c.const(start,64)))
+                if selected==0: continue
+                found = c.OR(found,selected)
+                if fault is not None: self.flag('trap.'+fault,selected,active)
+                else: result = c.mux(selected,c.const(end-start,64),result)
+        self.flag('trap.invalid_memory',c.OR(base.poison,c.NOT(found)),active)
+        return Scalar(result)
+
+    def hash_bytes(self, function, args, active):
+        """The little-endian size_t64 libstdc++ MurmurHash2 variant."""
+        c = self.c
+        base,length,seed = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+                            for value,parameter in zip(args,function.arguments)]
+        capacity = self.byte_search_capacity(base,length.value)
+        capacity = min(capacity,sum((bit!=0)<<i for i,bit in enumerate(length.value.bits)))
+        self.lowered += capacity
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        nonempty = c.nonzero(length.value)
+        valid = c.NOT(c.OR(base.poison,c.NOT(self.valid_span(base,length.value))))
+        self.flag('trap.invalid_memory',c.NOT(valid),c.AND(active,nonempty))
+        access = c.AND(active,valid)
+        byte = self.typed_source('i8')
+        multiplier = c.const(0xc6a4a7935bd1e995,64)
+
+        def shift_mix(value):
+            return c.bitwise('xor',value,Value(value.bits[47:]+(0,)*47))
+
+        state = c.bitwise('xor',seed.value,c.mul(length.value,multiplier))
+        for start in range(0,capacity,8):
+            bits = []
+            for position in range(start,min(start+8,capacity)):
+                present = c.lt(c.const(position,64),length.value)
+                read = c.AND(access,present)
+                cell = self.memory_access(self.byte_search_pointer(base,position),byte,read)
+                self.flag('trap.unsupported_poison_bytes',cell.poison,read)
+                bits.extend(c.mux(present,cell.value,c.const(0,8)).bits)
+            block = self.resize(Value(tuple(bits)),64)
+            if start+8<=capacity:
+                full = c.NOT(c.lt(length.value,c.const(start+8,64)))
+                if full!=0:
+                    mixed = c.mul(shift_mix(c.mul(block,multiplier)),multiplier)
+                    block = c.mux(full,mixed,block)
+            updated = c.mul(c.bitwise('xor',state,block),multiplier)
+            state = c.mux(c.lt(c.const(start,64),length.value),updated,state)
+        result = Scalar(shift_mix(c.mul(shift_mix(state),multiplier)),c.OR(length.poison,seed.poison))
+        header = self.function_header(function)
+        return self.call_argument(result,header[:callee_span(header)[0]],active)
+
     def scan_bytes(self, name, args, active):
         c = self.c
         compare = name in ('memcmp','bcmp','strcmp','strncmp')
@@ -5514,6 +5679,11 @@ class Lowering:
         reverse = name=='memrchr'
         length = args[-1] if bounded else None
         if bounded: self.flag('trap.undefined_behavior',length.poison,active)
+        if active!=0:
+            for pointer in args[:2 if compare else 1]: self.materialize_runtime_rtti(pointer)
+        if name=='strlen' and self.cxx_hash_used:
+            length_result = self.readonly_string_length(args[0],active)
+            if length_result is not None: return length_result
         capacity = max((len(cells) for cells in self.memory.values()),default=0)
         count = min(c.known(length.value),capacity) if bounded and c.known(length.value) is not None else capacity
         self.lowered += count
@@ -5580,6 +5750,7 @@ class Lowering:
 
     def byte_search_capacity(self, base, length=None):
         c = self.c
+        self.materialize_runtime_rtti(base)
         identity = c.known(base.object)
         if identity is None:
             size = max((len(cells) for cells in self.memory.values()),default=0)
@@ -6238,8 +6409,7 @@ class Lowering:
         if name not in self.standard_exception_vtables:
             c = self.c
             storage = self.typed_source('ptr')
-            type_id = self.exception_types[name]
-            rtti = Pointer(c.const(0x30000000+type_id,32),c.const(0,64))
+            rtti = self.runtime_rtti_pointer(name)
             what = Pointer(c.const(EH_WHAT_TARGETS[name],32),c.const(0,64))
             slot_size = 4 if self.relative_runtime_vtables else 8
             table = self.allocate_bytes(5*slot_size)
@@ -6481,8 +6651,8 @@ class Lowering:
                 for value,parameter in zip(args,function.arguments)]
         if name=='_ZSt9terminatev': return self.terminate_exception(active)
         if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
-        if name=='__cxa_bad_cast':
-            payload,valid = self.make_standard_exception(EH_BAD_CAST,active)
+        if name in EH_IMPLICIT_THROWS:
+            payload,valid = self.make_standard_exception(EH_IMPLICIT_THROWS[name],active)
             self.raise_exception(payload,valid)
             return ()
         if name=='__cxa_call_unexpected': return self.call_unexpected(args[0],active,depth)
@@ -6722,7 +6892,7 @@ class Lowering:
         c = self.c
         end = c.add(self.resize(pointer.offset,65),self.resize(length,65))
         valid = 0
-        for identity,cells in self.memory.items():
+        for identity in chain(self.memory,self.pending_runtime_rtti):
             hit = c.AND(c.eq(pointer.object,c.const(identity,32)),
                         c.NOT(c.lt(self.object_extent(identity,65),end)))
             valid = c.OR(valid,c.AND(hit,self.alive.get(identity,1)))
@@ -6830,6 +7000,9 @@ class Lowering:
         c = self.c
         dest,source,length,_ = args
         known = c.known(length.value)
+        if active!=0 and known!=0:
+            self.materialize_runtime_rtti(dest)
+            if isinstance(source,Pointer): self.materialize_runtime_rtti(source)
         capacity = max((len(cells) for cells in self.memory.values()),default=0)
         count = min(known,capacity) if known is not None else capacity
         self.lowered += count
@@ -6917,9 +7090,10 @@ class Lowering:
             self.store_sizes[typ] = size
         return self.store_sizes[typ]
 
-    def memory_locations(self, pointer, size, alignment):
+    def memory_locations(self, pointer, size, alignment, active):
         """Yield possible aligned, live locations with their address predicates."""
         c = self.c
+        if active!=0: self.materialize_runtime_rtti(pointer)
         for identity, cells in self.memory.items():
             same = c.eq(pointer.object,c.const(identity,32))
             if same == 0: continue
@@ -6997,7 +7171,7 @@ class Lowering:
         valid = 0
         loaded = [Scalar(c.const(0,8)) for _ in range(size)]
         stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
-        for identity,start,hit in self.memory_locations(pointer,size,alignment):
+        for identity,start,hit in self.memory_locations(pointer,size,alignment,active):
             valid = c.OR(valid,hit)
             if stored is None:
                 cells = self.memory[identity]
@@ -7182,6 +7356,7 @@ class Lowering:
             if name in CHECKED_MEMORY: return self.checked_memory(function,args,active)
             if name in CHECKED_STRINGS: return self.checked_string(function,args,active)
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
+            if name=='_ZSt11_Hash_bytesPKvmm': return self.hash_bytes(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in CXX_HEAP: return self.cxx_heap(function,args,active)
