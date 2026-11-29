@@ -151,10 +151,25 @@ def test_constrained_half_floor_ignores_dynamic_denormals_with_no_negative_subno
         with pytest.raises(WasmTrap, match='poison_result'):
             machine.invoke(0x0001, 0x8001, 1)
 
-    # Denormal flushing can also affect virtual pointer provenance.
-    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
-        compile_ir(source, pointer_model='virtual')
-    compile_ir(source.replace('nofpclass(nsub)', 'nofpclass(sub)'), pointer_model='virtual')
+    # Raw entry bits carry no virtual pointer origins, so flushing has no extra effect.
+    program = compile_ir(source, pointer_model='virtual')
+    assert evaluate(program, (0x0001, 0x8000, 0)) == ((0,), set())
+
+
+def test_constrained_half_floor_can_prove_sign_from_vector_bits(tmp_path):
+    source = '''declare <2 x half> @llvm.experimental.constrained.floor.v2f16(<2 x half>, metadata)
+    define <2 x i16> @compute(<2 x i16> %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %magnitude = and <2 x i16> %bits, <i16 32767, i16 32767>
+        %value = bitcast <2 x i16> %magnitude to <2 x half>
+        %rounded = call <2 x half> @llvm.experimental.constrained.floor.v2f16(
+            <2 x half> %value, metadata !"fpexcept.strict") strictfp
+        %result = bitcast <2 x half> %rounded to <2 x i16>
+        ret <2 x i16> %result
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x8001, 0x0001) == (0, 0)
+        assert machine.invoke(0xbe00, 0xc100) == (0x3c00, 0x4000)
+        assert machine.invoke(0xfc00, 0x7c00) == (0x7c00, 0x7c00)
 
 
 @pytest.mark.parametrize('operation', ['rint', 'lrint'])
@@ -452,6 +467,90 @@ def test_constrained_integer_rounding_counts_unflushed_subnormals_as_inexact(inp
     program = compile_ir(source, function='compute')
     assert evaluate(program, (0x0001, 1)) == ((0, flags), set())
     assert evaluate(program, ((1 << (width - 1)) | 1, 1)) == ((0, flags), set())
+
+
+def test_constrained_half_lrint_can_prove_no_subnormals_from_exponent_bits():
+    source = integer_rounding_status_ir('lrint', 'strict', input_mode='dynamic').replace(
+        '%value = bitcast i16 %bits to half',
+        '%normal = or i16 %bits, 1024\n        %value = bitcast i16 %normal to half',
+    )
+    program = compile_ir(bitcode(source), function='compute', optimize=True)
+    assert evaluate(program, (0x0001, 2)) == ((1, 32), set())
+    assert evaluate(program, (0x8001, 3)) == ((127, 32), set())
+    assert evaluate(program, (0x4000, 2)) == ((4, 0), set())
+    assert evaluate(program, (0x7c00, 2)) == ((0, 1), set())
+
+
+def test_constrained_half_lrint_branches_around_dynamic_subnormal_inputs(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32)
+    declare i8 @llvm.experimental.constrained.lrint.i8.f16(half, metadata, metadata)
+    declare i32 @fetestexcept(i32)
+    define {i8, i32} @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+    entry:
+        %value = bitcast i16 %bits to half
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %value, i32 144)
+        br i1 %subnormal, label %done, label %convert
+    convert:
+        %rounded = call i8 @llvm.experimental.constrained.lrint.i8.f16(
+            half %value, metadata !"round.downward", metadata !"fpexcept.strict") strictfp
+        br label %done
+    done:
+        %result = phi i8 [ 0, %entry ], [ %rounded, %convert ]
+        %flags = call i32 @fetestexcept(i32 -1)
+        %out = insertvalue {i8, i32} poison, i8 %result, 0
+        %pair = insertvalue {i8, i32} %out, i32 %flags, 1
+        ret {i8, i32} %pair
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x0001) == (0, 0)
+        assert machine.invoke(0x8001) == (0, 0)
+        assert machine.invoke(0x3e00) == (1, 32)
+        assert machine.invoke(0xbe00) == (254, 32)
+        assert machine.invoke(0x7c01) == (0, 1)
+
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('br i1 %subnormal, label %done, label %convert',
+                                  'br i1 %subnormal, label %convert, label %done'))
+
+
+@pytest.mark.parametrize('operation', ['lrint', 'lround'])
+@pytest.mark.parametrize('mode', ['ieee', 'preserve-sign', 'positive-zero', 'dynamic'])
+def test_constrained_half_integer_rounding_drops_origin_on_input_flush(operation, mode, tmp_path):
+    controls = ', metadata, metadata' if operation == 'lrint' else ', metadata'
+    rounding = ', metadata !"round.tonearest"' if operation == 'lrint' else ''
+    name = f'llvm.experimental.constrained.{operation}.i64.f16'
+    source = f'''declare i64 @{name}(half{controls})
+    define i32 @compute(i32 %value, i1 %subnormal) strictfp "denormal-fp-math"="ieee,{mode}" {{
+        %p = alloca i32
+        store i32 %value, ptr %p
+        %address = ptrtoint ptr %p to i64
+        %cleared = and i64 %address, 0
+        %low = trunc i64 %cleared to i16
+        %magnitude = select i1 %subnormal, i16 1, i16 15360
+        %bits = or i16 %low, %magnitude
+        %input = bitcast i16 %bits to half
+        %rounded = call i64 @{name}(half %input{rounding}, metadata !"fpexcept.ignore") strictfp
+        %rounded_low = and i64 %rounded, 0
+        %recovered = or i64 %rounded_low, 4294967296
+        %q = inttoptr i64 %recovered to ptr
+        %result = load i32, ptr %q
+        ret i32 %result
+    }}'''
+    if mode == 'dynamic':
+        with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+            compile_ir(source, pointer_model='virtual')
+        source = source.replace(
+            '%magnitude = select i1 %subnormal, i16 1, i16 15360\n        %bits = or i16 %low, %magnitude',
+            '%normal = or i16 %low, 15360\n        %bits = select i1 %subnormal, i16 1, i16 %normal',
+        )
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(42, 0) == 42
+        if mode == 'ieee':
+            assert machine.invoke(42, 1) == 42
+        else:
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(42, 1)
 
 
 @pytest.mark.parametrize('floating,suffix', [('float', 'f32'), ('double', 'f64')])

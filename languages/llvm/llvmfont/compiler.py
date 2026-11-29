@@ -2746,10 +2746,10 @@ class Lowering:
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
-                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode
+                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0)
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
-                                self.float_rounding[inst] = policy,'ieee'
+                                self.float_rounding[inst] = policy,'ieee',(0,0)
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
@@ -3544,11 +3544,13 @@ class Lowering:
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
         integral = exact or (observable_exceptions and integer_result and
                              self.is_exact_integral_rounding(operands[0],None,instruction_map))
+        denormal_classes = 0,0
         if integral:
             # Integral operands ignore denormal and rounding modes, even when out of range.
             self.floating_type(operands[0].type,operation,allow_half=True)
             policy,input_mode = 'trunc','ieee'
-        elif not integer_result or policy in ('floor','ceil','dynamic') or (observable_exceptions and has_rounding_mode):
+        elif (not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
+              (observable_exceptions and has_rounding_mode)):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
                                                      allow_strictfp=True,allow_half=True,allow_dynamic_input=True)[1]
             if input_mode=='dynamic':
@@ -3561,17 +3563,41 @@ class Lowering:
                 negative = reports_inexact or not integer_result or policy in ('floor','dynamic')
                 positive = reports_inexact or policy in ('ceil','dynamic')
                 affected = (FLOAT_CLASS_MASKS['nsub'] if negative else 0) | (FLOAT_CLASS_MASKS['psub'] if positive else 0)
-                if self.virtual_pointers:
-                    # Flushing also discards the input's virtual pointer origin.
-                    affected = FLOAT_CLASS_MASKS['sub']
-                if affected & ~excluded:
-                    raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
+                # Flushing can discard an origin even when the numeric result and flags match.
+                origin_classes = FLOAT_CLASS_MASKS['sub'] if self.virtual_pointers else 0
+                denormal_classes = affected & ~excluded,origin_classes & ~excluded
                 input_mode = 'ieee'
         else:
             # Nearest and toward-zero integer rounding map every subnormal to zero.
             self.floating_type(operands[0].type,operation,allow_half=True)
             input_mode = 'ieee'
-        self.float_rounding[inst] = policy,input_mode
+        self.float_rounding[inst] = policy,input_mode,denormal_classes
+
+    def integral_rounding_controls(self, inst, data, active):
+        policy,input_mode,(value_classes,origin_classes) = self.float_rounding[inst]
+        if value_classes or origin_classes:
+            # The circuit can establish exponent and sign facts about the
+            # concrete lanes even when their LLVM operands have no class facts.
+            c = self.c
+
+            def affected_sign(classes, sign):
+                if classes==FLOAT_CLASS_MASKS['sub']: return 1
+                if classes==FLOAT_CLASS_MASKS['nsub']: return sign
+                if classes==FLOAT_CLASS_MASKS['psub']: return c.NOT(sign)
+                return 0
+
+            for lane in data if isinstance(data,tuple) else (data,):
+                sign = lane.value.bits[-1]
+                sensitive = affected_sign(value_classes,sign)
+                if lane.origins and origin_classes & ~value_classes:
+                    authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
+                    sensitive = c.OR(sensitive,c.AND(authority,affected_sign(origin_classes & ~value_classes,sign)))
+                if sensitive==0: continue
+                subnormal = self.floating_is_subnormal(lane.value)
+                if not c.conflicting_requirements((active,1),(lane.poison,0),(sensitive,1),(subnormal,1)):
+                    raise LLVMError('dynamic input denormal mode is unsupported for constrained rounding '
+                                    'unless results, exception flags and origins are provably mode-independent')
+        return policy,input_mode
 
     def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False, allow_half=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
@@ -9526,7 +9552,7 @@ class Lowering:
                     result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
                                                   propagate_snan=kind=='constrained_minmax',exceptions=exceptions)
                 elif kind in ('float_round','constrained_round'):
-                    policy,input_mode = self.float_rounding[inst]
+                    policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
                     result = self.floating_round(policy,args[0],input_mode,exceptions=exceptions,
                                                   signal_inexact=name.startswith('llvm.experimental.constrained.rint.'))
                 elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
@@ -9536,7 +9562,7 @@ class Lowering:
                                                    result_width=bit_width(element),rounding=rounding,exceptions=exceptions)
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-                    policy,input_mode = self.float_rounding[inst]
+                    policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
                     # The libm ties-away conversions raise invalid but suppress inexact.
                     signal_inexact = name.startswith(('llvm.experimental.constrained.lrint.',
                                                       'llvm.experimental.constrained.llrint.'))

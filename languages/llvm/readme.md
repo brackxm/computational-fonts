@@ -1108,9 +1108,11 @@ modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. Accepted proofs include
 integral literals and casts from integer types whose full range fits exactly
 in the floating format and destination integer type.
-With dynamic input denormals, constrained rounding accepts operands whose
-possible classes and rounding policy make both the result and any observable
-exception flags independent of flushing.
+With dynamic input denormals, constrained rounding accepts inputs when class
+contracts, known sign and exponent bits, or control flow establish that
+flushing cannot change the result, exception flags, or pointer origin.
+In the virtual pointer model, static denormal flushing drops the flushed
+operand's allocation origin even if the rounded integer bits stay the same.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The
