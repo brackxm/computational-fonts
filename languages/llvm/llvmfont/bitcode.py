@@ -17,6 +17,8 @@ _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
 _PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
 _CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
 _FUNCTION_BLOCK, _ATOMICRMW_OLD, _ATOMICRMW = 12,38,59
+_CONSTANTS, _CONSTANT_CAST, _INSTRUCTION_CAST = 11,11,3
+_PTRTOINT, _PTRTOADDR = 9,13
 # LLVM 22's IEEE extrema and the older opcodes used to carry them through LLVM 20.
 _ATOMIC_EXTREMA = {19:(13,'fmaximum'),20:(14,'fminimum')}
 
@@ -252,40 +254,80 @@ def replace_record_field(output, base, field, value):
     output[begin:finish] = ((original & ~mask) | (encoded<<shift)).to_bytes(finish-begin,'little')
 
 
-def preserve_atomic_extrema(data):
-    """Make LLVM 22 atomic extrema readable and retain their exact operations."""
-    start,stream = bitcode_stream(data)
-    output,operations = None,{}
-    ordinal = 0
+def module_records(stream):
     block_info = {}
     for module in stream.entries(2,block_info):
         if not isinstance(module,Block) or module.code!=_MODULE: continue
         module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
+        yield module.stream.entries(module.width,module_info,module.code),module_info
+
+
+def check_address_constants(block, block_info):
+    for record in block.stream.entries(block.width,block_info,block.code):
+        if isinstance(record,Record) and record.code==_CONSTANT_CAST and record.values[:1]==[_PTRTOADDR]:
+            # Older readers can accept this record and return a poison constant.
+            raise BitcodeError('ptrtoaddr constant expressions require the LLVM 22 reader')
+
+
+def reject_newer_address_constants(data):
+    _,stream = bitcode_stream(data)
+    for entries,block_info in module_records(stream):
+        for entry in entries:
+            if not isinstance(entry,Block): continue
+            if entry.code==_CONSTANTS:
+                check_address_constants(entry,block_info)
+            elif entry.code==_FUNCTION_BLOCK:
+                for child in entry.stream.entries(entry.width,block_info,entry.code):
+                    if isinstance(child,Block) and child.code==_CONSTANTS:
+                        check_address_constants(child,block_info)
+
+
+def skip_relative_value(values, slot):
+    if slot>=len(values) or values[slot]>0xffffffff:
+        raise BitcodeError('invalid bitcode value ID')
+    # Forward references, including a zero delta, carry a type ID.
+    return slot+(1 if 0<values[slot]<0x80000000 else 2)
+
+
+def preserve_newer_instructions(data):
+    """Make newer instructions readable and retain their exact operations."""
+    start,stream = bitcode_stream(data)
+    output = None
+    counts = {'atomicrmw':0,'ptrtoint':0}
+    operations = {key:{} for key in counts}
+    for entries,module_info in module_records(stream):
         version = 0
-        for function in module.stream.entries(module.width,module_info,module.code):
+        for function in entries:
             if isinstance(function,Record) and function.code==1 and len(function.values)==1:
                 version = function.values[0]
             if not isinstance(function,Block) or function.code!=_FUNCTION_BLOCK: continue
-            for record in function.stream.entries(function.width,module_info,function.code,tracked=(_ATOMICRMW,)):
-                if not isinstance(record,Record) or record.code not in (_ATOMICRMW,_ATOMICRMW_OLD): continue
-                ordinal += 1
-                if record.code!=_ATOMICRMW or not version: continue
-                # Both operands are relative value IDs. Forward references
-                # also carry a type ID, including a zero delta.
-                slot = 0
-                for _ in range(2):
-                    if slot>=len(record.values) or record.values[slot]>0xffffffff:
-                        raise BitcodeError('invalid atomicrmw value ID')
-                    delta = record.values[slot]
-                    slot += 1 if 0<delta<0x80000000 else 2
-                if len(record.values)-slot not in (4,5):
-                    raise BitcodeError('invalid atomicrmw record')
-                replacement = _ATOMIC_EXTREMA.get(record.values[slot])
+            records = function.stream.entries(function.width,module_info,function.code,
+                                              tracked=(_ATOMICRMW,_INSTRUCTION_CAST))
+            for record in records:
+                if not isinstance(record,Record) or not version: continue
+                values = record.values
+                if record.code in (_ATOMICRMW,_ATOMICRMW_OLD):
+                    group = 'atomicrmw'
+                    counts[group] += 1
+                    if record.code==_ATOMICRMW_OLD: continue
+                    slot = skip_relative_value(values,skip_relative_value(values,0))
+                    if len(values)-slot not in (4,5): raise BitcodeError('invalid atomicrmw record')
+                    replacement = _ATOMIC_EXTREMA.get(values[slot])
+                elif record.code==_INSTRUCTION_CAST:
+                    group = 'ptrtoint'
+                    slot = skip_relative_value(values,0)+1
+                    if len(values)-slot not in (1,2): raise BitcodeError('invalid cast record')
+                    if values[slot] not in (_PTRTOINT,_PTRTOADDR): continue
+                    counts[group] += 1
+                    replacement = (_PTRTOINT,'ptrtoaddr') if values[slot]==_PTRTOADDR else None
+                else:
+                    continue
                 if replacement is None: continue
-                opcode,operations[ordinal] = replacement
+                opcode,operations[group][counts[group]] = replacement
                 if output is None: output = bytearray(data)
                 replace_record_field(output,start,record.fields[slot],opcode)
-    return bytes(output) if output is not None else data,ordinal,operations
+    rewrites = {key:(counts[key],overrides) for key,overrides in operations.items() if overrides}
+    return bytes(output) if output is not None else data,rewrites
 
 
 def preserve_legacy_intrinsics(data):

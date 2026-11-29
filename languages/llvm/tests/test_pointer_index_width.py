@@ -152,7 +152,6 @@ def test_narrow_ptrmask_preserves_allocation_authority(tmp_path):
         assert machine.invoke(255) == ord('B')
 
 
-@pytest.mark.skipif(llvm.llvm_version_info < (22,), reason='ptrtoaddr requires LLVM 22')
 def test_ptrtoaddr_uses_index_width_and_drops_authority(tmp_path):
     source = indexed_layout(32) + '''
     @data = global [2 x i8] c"AB"

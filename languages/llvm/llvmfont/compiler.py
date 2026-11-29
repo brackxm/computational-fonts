@@ -20,8 +20,8 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_atomic_extrema, preserve_legacy_intrinsics,
-    temporary_intrinsic_name,
+    BitcodeError, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, preserve_legacy_intrinsics,
+    preserve_newer_instructions, reject_newer_address_constants, temporary_intrinsic_name,
 )
 
 
@@ -806,6 +806,7 @@ DEFINED_LINKAGES = (SYMBOL_LINKAGES-{'weak','linkonce'}) | {'weak_any','linkonce
 ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 ATOMIC_EXTREMA_COMPAT = {'fminimum':'fmin','fmaximum':'fmax'}
 ATOMIC_EXTREMA_METADATA = '!fontcircuit.atomic.extrema'
+PTRTOADDR_METADATA = '!fontcircuit.ptrtoaddr'
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
@@ -1189,50 +1190,82 @@ def verify_vector_atomic_module(module):
     return True
 
 
-def preserve_atomic_extrema_text(source):
-    if not any(name in source for name in ATOMIC_EXTREMA_COMPAT): return source,0,{}
+def preserve_newer_instructions_text(source):
+    if 'ptrtoaddr' not in source and not any(name in source for name in ATOMIC_EXTREMA_COMPAT):
+        return source,{}
     quoted = r'"(?:[^"\\]|\\.)*"'
     identifier = r'[-a-zA-Z$._0-9]+'
     token_pattern = rf';[^\n]*|[@%$!](?:{quoted}|{identifier})|{quoted}|{identifier}|\S'
     tokens = (match for match in re.finditer(token_pattern,source) if not match[0].startswith(';'))
-    ordinal = 0
-    operations = {}
+    counts = {'atomicrmw':0,'ptrtoint':0}
+    operations = {key:{} for key in counts}
     chunks = []
     start = 0
     for keyword in tokens:
-        if keyword[0]!='atomicrmw': continue
+        if keyword[0] not in ('atomicrmw','ptrtoint','ptrtoaddr'): continue
         operand = next(tokens,None)
-        if operand is not None and operand[0]=='volatile': operand = next(tokens,None)
-        if operand is None or operand[0] not in ATOMIC_RMW: continue
-        operation = operand[0]
-        ordinal += 1
-        if operation not in ATOMIC_EXTREMA_COMPAT: continue
-        operations[ordinal] = operation
-        chunks.extend((source[start:operand.start()],ATOMIC_EXTREMA_COMPAT[operation]))
-        start = operand.end()
-    return ''.join((*chunks,source[start:])),ordinal,operations
+        if operand is None: break
+        if keyword[0]=='atomicrmw':
+            if operand[0]=='volatile': operand = next(tokens,None)
+            if operand is None or operand[0] not in ATOMIC_RMW: continue
+            group,operation = 'atomicrmw',operand[0]
+            replacement = ATOMIC_EXTREMA_COMPAT.get(operation)
+            field = operand
+        else:
+            if operand[0]=='(' and keyword[0]=='ptrtoaddr':
+                raise LLVMError('ptrtoaddr constant expressions require the LLVM 22 reader')
+            if operand[0] in ('(',':'): continue
+            group,operation = 'ptrtoint',keyword[0]
+            replacement = 'ptrtoint' if operation=='ptrtoaddr' else None
+            field = keyword
+        counts[group] += 1
+        if replacement is None: continue
+        operations[group][counts[group]] = operation
+        chunks.extend((source[start:field.start()],replacement))
+        start = field.end()
+    rewrites = {key:(counts[key],overrides) for key,overrides in operations.items() if overrides}
+    return ''.join((*chunks,source[start:])),rewrites
 
 
-def attach_atomic_extrema(text, count, operations):
-    # Canonical LLVM text has a single line for each atomicrmw instruction.
+def attach_instruction_compatibility(text, rewrites):
+    # LLVM's canonical spelling gives each of these instructions a single line.
     local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
-    pattern = rf'(?m)^[ \t]+(?:{local} = )?atomicrmw (?:volatile )?(?P<operation>[a-z_]+)\b[^\n]*$'
-    ordinal = 0
+    pattern = rf'(?m)^[ \t]+(?:{local} = )?(?P<group>atomicrmw|ptrtoint)(?: (?:volatile )?(?P<operation>[a-z_]+))?\b[^\n]*$'
+    counts = Counter()
 
     def attach(match):
-        nonlocal ordinal
-        ordinal += 1
-        operation = operations.get(ordinal)
+        group = match['group']
+        if group not in rewrites: return match[0]
+        counts[group] += 1
+        operation = rewrites[group][1].get(counts[group])
         if operation is None: return match[0]
-        if match['operation']!=ATOMIC_EXTREMA_COMPAT[operation]:
+        if group=='atomicrmw' and match['operation']!=ATOMIC_EXTREMA_COMPAT[operation]:
             raise LLVMError('could not associate an atomic extrema opcode with its instruction')
-        if ATOMIC_EXTREMA_METADATA+' ' in mask_strings(match[0]):
-            raise LLVMError('conflicting atomic extrema metadata')
-        return match[0]+f', {ATOMIC_EXTREMA_METADATA} !{{!"{operation}"}}'
+        tag = ATOMIC_EXTREMA_METADATA if group=='atomicrmw' else PTRTOADDR_METADATA
+        if tag+' ' in mask_strings(match[0]):
+            raise LLVMError(f'conflicting {tag} metadata')
+        return match[0]+f', {tag} !{{!"{operation}"}}'
 
     text = re.sub(pattern,attach,text)
-    if ordinal!=count: raise LLVMError('could not associate atomic extrema opcodes with their instructions')
+    if any(counts[group]!=count for group,(count,_) in rewrites.items()):
+        raise LLVMError('could not associate compatibility opcodes with their instructions')
     return text
+
+
+def verify_compat_address_width(inst, layout):
+    source = next(inst.operands).type
+    target = inst.type
+    if source.is_vector:
+        source = next(iter(source.elements))
+        target = next(iter(target.elements))
+    space = re.search(r'\baddrspace\((\d+)\)',str(source))
+    address_space = int(space[1]) if space else 0
+    widths = {0:64}
+    for match in re.finditer(r'(?:^|-)p[ue]*(\d*)(?:\([^)]*\))?:([0-9:]+)(?=-|$)',layout):
+        fields = match[2].split(':')
+        widths[int(match[1] or 0)] = int(fields[3] if len(fields)>3 else fields[0])
+    if target.type_width!=widths.get(address_space,widths[0]):
+        raise LLVMError('ptrtoaddr requires the pointer index width')
 
 
 def parse(source):
@@ -1246,30 +1279,30 @@ def parse(source):
         aliases = {}
         auxiliary = set()
         newer_intrinsics = llvm.llvm_version_info>=(22,)
-        atomic_count,atomic_extrema = 0,{}
+        rewrites = {}
         if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
             if newer_intrinsics: source,aliases,auxiliary = preserve_legacy_intrinsics(source)
+            else: reject_newer_address_constants(source)
             try:
                 module = llvm.parse_bitcode(source,context=context)
             except RuntimeError as error:
                 if newer_intrinsics or 'Invalid record' not in str(error): raise
-                compatible,atomic_count,atomic_extrema = preserve_atomic_extrema(source)
-                if not atomic_extrema: raise
+                compatible,rewrites = preserve_newer_instructions(source)
+                if not rewrites: raise
                 context.close()
                 context = llvm.create_context()
                 module = llvm.parse_bitcode(compatible,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
             if newer_intrinsics: text,aliases = preserve_lifetime_text(text)
-            else: text,atomic_count,atomic_extrema = preserve_atomic_extrema_text(text)
+            else: text,rewrites = preserve_newer_instructions_text(text)
             module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
         if newer_intrinsics:
             normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         else:
             normalized = normalize_newer_intrinsic_signatures(module)
-        if atomic_extrema:
-            normalized = attach_atomic_extrema(str(module) if normalized is None else normalized,
-                                               atomic_count,atomic_extrema)
+        if rewrites:
+            normalized = attach_instruction_compatibility(str(module) if normalized is None else normalized,rewrites)
         if normalized is not None:
             module.close()
             module = None
@@ -1283,6 +1316,12 @@ def parse(source):
             module.verify()
         except RuntimeError:
             if newer_intrinsics or not verify_vector_atomic_module(module): raise
+        if 'ptrtoint' in rewrites:
+            for function in module.functions:
+                for block in function.blocks:
+                    for inst in block.instructions:
+                        if inst.opcode=='ptrtoint' and PTRTOADDR_METADATA in metadata_tags(inst):
+                            verify_compat_address_width(inst,module.data_layout)
         return module
     except (RuntimeError, UnicodeError, LLVMError, BitcodeError) as error:
         if module is not None: module.close()
@@ -1478,6 +1517,8 @@ class Lowering:
         self.cxx_placement_used = False
         self.atomic_memory_used = False
         self.atomic_rmw_operations = {}
+        self.address_only_casts = set()
+        self.native_address_cast_used = bool(re.search(r'(?<![-a-zA-Z$._0-9@%!])ptrtoaddr ',syntax))
         self.atomic_memory_intrinsics = set()
         self.cxx_guards_used = False
         self.fixed_point_used = False
@@ -3436,6 +3477,11 @@ class Lowering:
                         if not self.virtual_pointers and comparison[2] not in ('eq','ne'):
                             raise LLVMError('ordered pointer comparison is unsupported')
                 tags = metadata_tags(inst)
+                if PTRTOADDR_METADATA in tags:
+                    if inst.opcode!='ptrtoint' or self.metadata_values(inst,PTRTOADDR_METADATA)!=['!"ptrtoaddr"']:
+                        raise LLVMError('invalid ptrtoaddr compatibility metadata')
+                    verify_compat_address_width(inst,self.module.data_layout)
+                    self.address_only_casts.add(inst)
                 if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call','invoke')) or (
                         tags & {'!dereferenceable','!dereferenceable_or_null'} and inst.opcode not in ('load','inttoptr')) or (
                         '!align' in tags and inst.opcode!='load') or (
@@ -12918,7 +12964,8 @@ class Lowering:
                          for x in self.shuffle_mask(inst))
         if op=='bitcast': return self.bitcast(args[0],inst.type)
         if op in ('ptrtoint','ptrtoaddr','inttoptr'):
-            result = self.pointer_cast(args[0],inst.type,capture_provenance=op!='ptrtoaddr')
+            capture = op!='ptrtoaddr' and inst not in self.address_only_casts
+            result = self.pointer_cast(args[0],inst.type,capture_provenance=capture)
             return self.result_metadata(inst,result,active) if op=='inttoptr' else result
         if op == 'select':
             condition,a,b = args
@@ -13533,6 +13580,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # InstCombine can truncate an overflowing constant vscale to a defined value.
     # Before LLVM 22 the GEP-to-integer fold can build an add with mismatched
     # operand widths when pointer indices are narrower than pointers.
+    # Pointer casts carrying ptrtoaddr through older readers have distinct provenance.
+    # An inferred layout can change the index width required by a native ptrtoaddr.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM can remove a masked operation whose call-site contract we trap on.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
@@ -13554,6 +13603,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)
+                            else {'reason':'ptrtoaddr-provenance'} if lowering.address_only_casts
+                            else {'reason':'ptrtoaddr-inferred-layout'}
+                            if lowering.native_address_cast_used and not module.data_layout and lowering.pointer_index_width!=64
                             else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'inalloca-stack-order'}
                             if lowering.inalloca_calls or lowering.inalloca_allocations else {'reason':'preallocated-arguments'}

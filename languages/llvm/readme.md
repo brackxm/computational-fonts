@@ -17,8 +17,8 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr` or directional vector splices,
-create a separate virtual environment, install the requirements
+For LLVM 22 text or bitcode using `ptrtoaddr` constant expressions or
+directional vector splices, create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode. With LLVM 22, the compiler preserves legacy lifetime sizes in text
@@ -3002,11 +3002,14 @@ does for the corresponding instruction. LLVM folds fixed constant shuffles
 into vector literals that can contain symbolic `extractelement` expressions.
 [LLVM constant expressions](https://llvm.org/docs/LangRef.html#constant-expressions)
 
-The LLVM 22 reader also supports scalar and fixed-vector `ptrtoaddr` and its
-constant-expression form. In the virtual pointer model it extracts the low
-index-width bits and preserves lane poison. The resulting integer carries no allocation
-authority, so converting those bits with `inttoptr` alone cannot authorize
-a load, store, or callback. [LLVM ptrtoaddr](https://releases.llvm.org/22.1.0/docs/LangRef.html#ptrtoaddr-to-instruction)
+Both readers support scalar and fixed-vector `ptrtoaddr` instructions in text
+IR and bitcode. Constant expressions require LLVM 22. In the virtual pointer
+model the cast extracts the low index-width bits and preserves lane poison.
+The resulting integer carries no allocation authority, so converting those
+bits with `inttoptr` alone cannot authorize a load, store, or callback.
+LLVM 20 preserves the instruction through import with metadata and bypasses
+the optional LLVM optimization passes for a reachable compatibility cast.
+[LLVM ptrtoaddr](https://releases.llvm.org/22.1.0/docs/LangRef.html#ptrtoaddr-to-instruction)
 
 Allocation authority travels alongside integer values and memory bytes.
 Arithmetic and byte reconstruction retain contributing origins; selections
