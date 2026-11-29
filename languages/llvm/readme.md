@@ -252,6 +252,7 @@ tests and further backend work.
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, `callbr` for supported `asm goto` templates, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
+| Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
@@ -1491,7 +1492,7 @@ fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque 
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
 volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below,
-inline assembly outside the `asm goto` profile,
+inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions
@@ -2245,17 +2246,22 @@ python languages/llvm/run.py languages/llvm/fonts/llvm_indirect_loop.ttf 5
 # 10
 ~~~
 
-`callbr` supports `asm goto` templates with i8, i16, i32, or i64 register
-inputs and outputs, and declared indirect labels. Outputs can have a
+Inline assembly supports register-only templates through `call`, `invoke`,
+and `callbr`, with i8, i16, i32, or i64 inputs and outputs. Outputs can have a
 same-width tied input or be write-only. Multiple outputs form a flat LLVM
 structure. A write-only register must be assigned before the template reads
-it. An exit that leaves one unassigned gives it the default value zero.
-The compiler evaluates
-the template in order. The first taken jump selects its LLVM successor.
-Otherwise execution continues along the fallthrough edge. Both kinds of edges
-carry the output value at the point where the template exits and support
-ordinary SSA joins and loops. Poison consumed by a branch test or a
-`noundef` operand reports undefined behavior and suppresses the affected edge.
+it. An exit that leaves one unassigned gives it the default value zero. Empty
+`asm volatile` compiler barriers are supported, including the memory clobber.
+The supported templates have no memory operations and cannot unwind, so a
+supported `invoke` uses its normal successor.
+[LLVM inline assembler expressions](https://releases.llvm.org/22.1.0/docs/LangRef.html#inline-assembler-expressions)
+
+`callbr` also supports jumps to its declared indirect labels. The compiler
+evaluates the template in order and the first taken jump selects its LLVM
+successor. Otherwise execution continues along the fallthrough edge. Each edge
+carries the output values present when the template exits. Both kinds of edge
+support ordinary SSA joins and loops. Poison consumed by a branch test or a
+`noundef` operand reports undefined behavior and stops the active path.
 Jump targets and modeled assembly steps respect the indirect-target and
 lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/LangRef.html#callbr-instruction)
 

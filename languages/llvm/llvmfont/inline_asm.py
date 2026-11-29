@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Decode register-only asm goto templates from verified LLVM IR."""
+"""Decode register-only inline asm templates from verified LLVM IR."""
 
 from dataclasses import dataclass
 import re
@@ -78,10 +78,10 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
     outputs, inputs, rest = fields[:output_count], fields[output_count:input_end], fields[input_end:]
     labels, clobbers = rest[:destination_count], rest[destination_count:]
     if len(outputs) != output_count or any(item not in ('=r', '=&r') for item in outputs):
-        raise ValueError('asm goto outputs require integer register constraints')
+        raise ValueError('inline asm outputs require integer register constraints')
     if (len(inputs) != len(input_widths) or labels != ['!i'] * destination_count
             or any(not re.fullmatch(r'~\{[a-zA-Z0-9_.]+\}', item) for item in clobbers)):
-        raise ValueError('asm goto requires register or constant inputs, label constraints, and optional clobbers')
+        raise ValueError('inline asm requires register or constant inputs, label constraints, and optional clobbers')
 
     slots = list(range(input_end))
     tied = [None] * output_count
@@ -90,14 +90,14 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             continue
         if kind == 'i':
             if constants[index] is None:
-                raise ValueError('asm goto immediate constraints require integer constants')
+                raise ValueError('inline asm immediate constraints require integer constants')
             continue
         if not re.fullmatch(r'[0-9]+', kind):
-            raise ValueError('asm goto requires register, constant, or tied inputs')
+            raise ValueError('inline asm requires register, constant, or tied inputs')
         output = int(kind)
         if (output >= output_count or tied[output] is not None
                 or output_widths[output] != input_widths[index]):
-            raise ValueError('asm goto tied input requires a unique output of matching width')
+            raise ValueError('inline asm tied input requires a unique output of matching width')
         tied[output] = index
         slots[output_count + index] = output
     widths = (*output_widths, *input_widths)
@@ -118,38 +118,38 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
         elif reference:
             index = register_index(reference)
             if index is None:
-                raise ValueError(f'invalid asm goto input operand {token}')
+                raise ValueError(f'invalid inline asm input operand {token}')
             modifier = reference[3]
             if kinds[index] == 'r':
                 if (width != widths[index] if modifier is None else
                         MODIFIER_WIDTHS.get(modifier) != width or width > widths[index]):
-                    raise ValueError(f'asm goto register width does not match the instruction for {token}')
+                    raise ValueError(f'inline asm register width does not match the instruction for {token}')
                 return index, 0
             if destination or modifier is not None:
-                raise ValueError(f'unsupported asm goto immediate operand {token}')
+                raise ValueError(f'unsupported inline asm immediate operand {token}')
             value = constants[index - output_count]
         else:
-            raise ValueError(f'unsupported asm goto operand {token}')
+            raise ValueError(f'unsupported inline asm operand {token}')
 
         # The supported 64-bit x86 immediate forms sign-extend from 32 bits.
         limit = 32 if width == 64 else width
         upper = 1 << (limit - int(width == 64))
         if not -(1 << (limit - 1)) <= value < upper:
-            raise ValueError(f'asm goto immediate is out of range for {width} bits')
+            raise ValueError(f'inline asm immediate is out of range for {width} bits')
         return None, value
 
     def label(token):
         reference = re.fullmatch(r'\$\{([0-9]+):l\}', token)
         index = int(reference[1]) - len(slots) if reference else -1
         if not 0 <= index < destination_count:
-            raise ValueError('asm goto jump requires a declared indirect label operand')
+            raise ValueError('inline asm jump requires a declared indirect label operand')
         return index
 
     def aarch64_register(token):
         reference = OPERAND.fullmatch(token)
         index = register_index(reference)
         if index is None or kinds[index] != 'r' or reference[3] not in (None, 'w', 'x'):
-            raise ValueError('asm goto requires an AArch64 register operand')
+            raise ValueError('inline asm requires an AArch64 register operand')
         return index, 32 if reference[3] == 'w' else 64
 
     def aarch64_jump(name, args):
@@ -157,25 +157,25 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             return Jump(None, label(args))
         if name.startswith('b.') and name[2:] in ARM_CONDITIONS:
             if not has_flags:
-                raise ValueError('asm goto conditional branch requires a preceding cmp, cmn, or tst')
+                raise ValueError('inline asm conditional branch requires a preceding cmp, cmn, or tst')
             return Jump(ARM_CONDITIONS[name[2:]], label(args))
         if name not in ('cbz', 'cbnz', 'tbz', 'tbnz'):
-            raise ValueError(f'unsupported asm goto instruction {name}')
+            raise ValueError(f'unsupported inline asm instruction {name}')
         operands = [token.strip() for token in args.split(',')]
         test_bit = name.startswith('t')
         if len(operands) != (3 if test_bit else 2):
-            raise ValueError(f'asm goto {name} operand count is invalid')
+            raise ValueError(f'inline asm {name} operand count is invalid')
         index, width = aarch64_register(operands[0])
         bit = None
         if test_bit:
             literal = ARM_IMMEDIATE.fullmatch(operands[1])
             if not literal:
-                raise ValueError('asm goto bit test requires a constant bit index')
+                raise ValueError('inline asm bit test requires a constant bit index')
             bit = int(literal[1], 16 if 'x' in literal[1].lower() else 10)
             if bit >= min(width, widths[index]):
-                raise ValueError('asm goto bit test exceeds the defined register width')
+                raise ValueError('inline asm bit test exceeds the defined register width')
         elif width > widths[index]:
-            raise ValueError('asm goto zero test exceeds the defined register width')
+            raise ValueError('inline asm zero test exceeds the defined register width')
         return RegisterJump(index, width, bit, name.endswith('nz'), label(operands[-1]))
 
     steps = []
@@ -189,16 +189,16 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
                 continue
             if index < output_count:
                 if tied[index] is None and index not in written:
-                    raise ValueError('asm goto reads a write-only output before assigning it')
+                    raise ValueError('inline asm reads a write-only output before assigning it')
             elif late_output_written:
-                raise ValueError('asm goto requires an early-clobber output before reading other registers')
+                raise ValueError('inline asm requires an early-clobber output before reading other registers')
 
     def add_operation(operation, width, dest, source, immediate=0):
         nonlocal has_flags, late_output_written
         writes = operation in ('mov', 'add', 'sub')
         if writes:
             if dest >= output_count or width != widths[dest]:
-                raise ValueError('asm goto register writes require a full output register')
+                raise ValueError('inline asm register writes require a full output register')
         check_reads(source, None if operation == 'mov' else dest)
         steps.append(RegisterOperation(operation, width, dest, source, immediate))
         has_flags |= operation != 'mov'
@@ -209,28 +209,28 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
     def aarch64_operation(name, args):
         operands = [operand.strip() for operand in args.split(',')]
         if not 2 <= len(operands) <= 3:
-            raise ValueError(f'asm goto {name} requires two operands')
+            raise ValueError(f'inline asm {name} requires two operands')
         dest, width = aarch64_register(operands[0])
         if width > widths[dest]:
-            raise ValueError(f'asm goto {name} exceeds the defined register width')
+            raise ValueError(f'inline asm {name} exceeds the defined register width')
         literal = ARM_IMMEDIATE.fullmatch(operands[1])
         if literal and name != 'mov':
             spelling = literal[1]
             value = int(spelling, 16 if 'x' in spelling.lower() else 10)
             if name == 'tst':
                 if len(operands) != 2 or not arm_logical_immediate(value, width):
-                    raise ValueError('asm goto tst requires an encodable AArch64 bitmask')
+                    raise ValueError('inline asm tst requires an encodable AArch64 bitmask')
             else:
                 shift = re.fullmatch(r'lsl\s+#(0|12)', operands[2].lower()) if len(operands) == 3 else None
                 if value > 4095 or len(operands) == 3 and not shift:
-                    raise ValueError(f'asm goto {name} requires a 12-bit immediate with an optional lsl #12')
+                    raise ValueError(f'inline asm {name} requires a 12-bit immediate with an optional lsl #12')
                 if shift:
                     value <<= int(shift[1])
             add_operation(name, width, dest, None, value)
         else:
             source, source_width = aarch64_register(operands[1])
             if len(operands) != 2 or source_width != width or width > widths[source]:
-                raise ValueError(f'asm goto {name} requires matching, defined register widths')
+                raise ValueError(f'inline asm {name} requires matching, defined register widths')
             add_operation(name, width, dest, source)
 
     comment = '#' if arch == 'x86_64' else '//'
@@ -240,7 +240,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             if not instruction:
                 continue
             if arch not in ('x86_64', 'aarch64'):
-                raise ValueError('asm goto instructions require an x86-64 or AArch64 target')
+                raise ValueError('inline asm instructions require an x86-64 or AArch64 target')
             name = instruction[0].lower()
             args = instruction[1].strip() if len(instruction) == 2 else ''
             if name == 'nop' and not args:
@@ -258,7 +258,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             if operation:
                 operands = args.split(',')
                 if len(operands) != 2:
-                    raise ValueError(f'asm goto {name} requires two operands')
+                    raise ValueError(f'inline asm {name} requires two operands')
                 width = WIDTHS[operation[2]]
                 source, immediate = operand(operands[0].strip(), width)
                 dest, _ = operand(operands[1].strip(), width, destination=True)
@@ -266,10 +266,10 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
             elif name == 'jmp' or name in CONDITIONS:
                 target = label(args)
                 if name != 'jmp' and not has_flags:
-                    raise ValueError('asm goto conditional jump requires a preceding cmp or test, add, or sub')
+                    raise ValueError('inline asm conditional jump requires a preceding cmp or test, add, or sub')
                 steps.append(Jump(CONDITIONS.get(name), target))
             else:
-                raise ValueError(f'unsupported asm goto instruction {name}')
+                raise ValueError(f'unsupported inline asm instruction {name}')
     return Template(tuple(steps), tuple(output_widths), tuple(tied))
 
 

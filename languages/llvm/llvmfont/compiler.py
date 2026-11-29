@@ -16,7 +16,7 @@ import time
 from llvmlite import binding as llvm
 from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
-from . import asm_goto
+from . import inline_asm
 
 
 class LLVMError(ValueError):
@@ -914,7 +914,7 @@ class Lowering:
         self.block_lookups = {}
         self.indirect_branches = {}
         self.switch_cases = {}
-        self.asm_gotos = {}
+        self.inline_assembly = {}
         self.call_targets = {}
         self.callee_constraints = {}
         self.result_contracts = {}
@@ -2393,8 +2393,8 @@ class Lowering:
                     continue
                 is_call = inst.opcode in ('call','invoke')
                 operands = call_operands(inst) if is_call else list(inst.operands)
-                if inst.opcode=='callbr':
-                    self.check_asm_goto(inst,operands,blocks[0])
+                if inst.opcode=='callbr' or is_call and operands[-1].value_kind.name=='inline_asm':
+                    self.check_inline_asm(inst,list(inst.operands),blocks[0])
                     continue
                 if inst.opcode=='resume' and str(operands[0].type)!=EH_RESULT_TYPE:
                     raise LLVMError('Itanium resume requires a landingpad payload { ptr, i32 }')
@@ -2915,7 +2915,7 @@ class Lowering:
                 if str(inst.type) != 'void': self.zero(inst.type)
         if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
 
-    def check_asm_goto(self, inst, operands, entry):
+    def check_inline_asm(self, inst, operands, entry):
         callee = operands[-1]
         if callee.value_kind.name!='inline_asm':
             raise LLVMError('callbr requires inline asm goto')
@@ -2924,41 +2924,54 @@ class Lowering:
             result_type = result_type.rsplit(' = type ',1)[0]
             output_types = list(inst.type.elements)
             if not output_types:
-                raise LLVMError('asm goto does not support empty structure results')
+                raise LLVMError('inline asm does not support empty structure results')
         else:
             output_types = [] if result_type=='void' else [inst.type]
         register_widths = {'i8':8,'i16':16,'i32':32,'i64':64}
         if any(str(typ) not in register_widths for typ in output_types):
-            raise LLVMError('asm goto results require integer register-width types')
+            raise LLVMError('inline asm results require integer register-width types')
         output_widths = tuple(register_widths[str(typ)] for typ in output_types)
         rendered = str(callee)
-        literal = re.fullmatch(r'ptr asm(?: sideeffect)? "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
+        # The supported operations use neither the stack nor the unwind mechanism.
+        literal = re.fullmatch(r'ptr asm(?: sideeffect)?(?: alignstack)?(?: unwind)? '
+                               r'"((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
         if not literal:
-            raise LLVMError('unsupported asm goto dialect or modifier')
+            raise LLVMError('unsupported inline asm dialect or modifier')
         text = rhs_text(inst)
-        prefix = re.match(r'callbr (noundef )?'+re.escape(result_type+' '+rendered[len('ptr '):]),text)
+        opcode = r'(?:(?:tail|notail) )?call' if inst.opcode=='call' else inst.opcode
+        prefix = re.match(opcode+r' (?:ccc )?(noundef )?'+
+                          re.escape(result_type+' '+rendered[len('ptr '):]),text)
         if not prefix:
-            raise LLVMError('unsupported asm goto calling convention or attributes')
-        arguments = re.match(r'\((.*?)\)(?: #\d+)?\s+to label\b',text[prefix.end():],re.S)
+            raise LLVMError('unsupported inline asm calling convention or attributes')
+        argument_text = text[prefix.end():]
+        end = r'(?=$|,\s*!)' if inst.opcode=='call' else r'\s+to label\b'
+        arguments = re.match(r'\((.*?)\)(?: #\d+)?'+end,mask_strings(argument_text),re.S)
         attributes = ' '.join(attribute.decode() for attribute in inst.attributes)
         if (not arguments or metadata_tags(inst)-{'!srcloc','!dbg','!prof','!llvm.loop'} or
                 re.search(r'\b(?:noreturn|returns_twice)\b',attributes)):
-            raise LLVMError('unsupported asm goto call syntax or metadata')
-        first_label = next(i for i,operand in enumerate(operands[:-1]) if operand.value_kind.name=='basic_block')
-        inputs,labels = operands[:first_label],operands[first_label:-1]
+            raise LLVMError('unsupported inline asm call syntax or metadata')
+        if inst.opcode=='callbr':
+            first_label = next(i for i,operand in enumerate(operands[:-1]) if operand.value_kind.name=='basic_block')
+            inputs,labels = operands[:first_label],operands[first_label:-1]
+        elif inst.opcode=='invoke':
+            inputs,labels = operands[:-3],operands[-3:-2]
+        else:
+            inputs,labels = operands[:-1],(None,)
         if entry in labels:
             raise LLVMError('branches to entry are unsupported')
         if len(set(labels[1:]))>self.limits.max_indirect_targets:
             raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
-        parameters = split_top(arguments[1]) if arguments[1].strip() else []
+        start,stop = arguments.span(1)
+        parameter_text = argument_text[start:stop]
+        parameters = split_top(parameter_text) if parameter_text.strip() else []
         if len(parameters)!=len(inputs):
-            raise LLVMError('unsupported asm goto argument syntax')
+            raise LLVMError('unsupported inline asm argument syntax')
         widths,constants,noundef = [],[],[]
         for i,(parameter,operand) in enumerate(zip(parameters,inputs)):
             match = re.fullmatch(r'i(8|16|32|64)(?:\s+(noundef))?(?:\s+(?:-?\d+|poison|undef))?',
                                  syntax_text(parameter).strip())
             if not match:
-                raise LLVMError('asm goto requires integer register-width arguments with optional noundef')
+                raise LLVMError('inline asm requires integer register-width arguments with optional noundef')
             width = int(match[1])
             widths.append(width)
             if match[2]: noundef.append(i)
@@ -2970,14 +2983,14 @@ class Lowering:
         target = llvm.get_triple_parts(self.module.triple or llvm.get_default_triple())
         try:
             template,constraints = (self.llvm_bytes(group).decode('ascii') for group in literal.groups())
-            decoded = asm_goto.decode(template,constraints,widths,constants,len(labels)-1,
-                                      arch=target.Arch,output_widths=output_widths)
+            decoded = inline_asm.decode(template,constraints,widths,constants,len(labels)-1,
+                                        arch=target.Arch,output_widths=output_widths)
         except ValueError as error:
             raise LLVMError(str(error)) from None
-        self.asm_gotos[inst] = inputs,labels,tuple(noundef),bool(prefix[1]),decoded
+        self.inline_assembly[inst] = inputs,labels,tuple(noundef),bool(prefix[1]),decoded
 
-    def lower_asm_goto(self, inst, env, active):
-        inputs,labels,noundef,noundef_result,template = self.asm_gotos[inst]
+    def lower_inline_asm(self, inst, env, active):
+        inputs,labels,noundef,noundef_result,template = self.inline_assembly[inst]
         arguments = [self.operand(operand,env) for operand in inputs]
         self.lowered += len(template.steps)
         if self.lowered>self.limits.max_lowered_instructions:
@@ -3007,12 +3020,12 @@ class Lowering:
 
         for step in template.steps:
             if remaining==0: break
-            if isinstance(step,asm_goto.RegisterOperation):
+            if isinstance(step,inline_asm.RegisterOperation):
                 dest = values[step.destination]
                 source = (Scalar(c.const(step.source_immediate,step.width)) if step.source_register is None
                           else values[step.source_register])
-                value,updated_flags = asm_goto.register_operation(c,step.operation,self.resize(dest.value,step.width),
-                                                                 self.resize(source.value,step.width))
+                value,updated_flags = inline_asm.register_operation(c,step.operation,self.resize(dest.value,step.width),
+                                                                   self.resize(source.value,step.width))
                 if updated_flags is not None:
                     flags = updated_flags
                     poison = c.OR(dest.poison,source.poison)
@@ -3023,7 +3036,7 @@ class Lowering:
                     values[step.destination] = Scalar(value,poison,origins=origins)
             else:
                 tested_poison = 0
-                if isinstance(step,asm_goto.RegisterJump):
+                if isinstance(step,inline_asm.RegisterJump):
                     register = values[step.register]
                     tested_poison = register.poison
                     taken = (c.nonzero(self.resize(register.value,step.width)) if step.bit is None
@@ -3041,6 +3054,8 @@ class Lowering:
                 successor(labels[step.destination+1],c.AND(remaining,taken))
                 remaining = c.AND(remaining,c.NOT(taken))
         successor(labels[0],remaining)
+        completed = c.nonzero(Value(tuple(predicate for _,predicate in edges)))
+        self.halted = c.OR(self.halted,c.AND(active,c.NOT(completed)))
         return result,edges
 
     def check_lifetime(self, definition, operands, instructions, static_allocas):
@@ -9877,6 +9892,11 @@ class Lowering:
                         key = (block,dst)
                         next_edges[key] = c.OR(next_edges.get(key,0),c.AND(enabled,predicate))
                     if op == 'phi': pass
+                    elif inst in self.inline_assembly:
+                        value,successors = self.lower_inline_asm(inst,local,enabled)
+                        if value is not None: local[inst] = value
+                        if op!='call':
+                            for dst,predicate in successors: edge(dst,predicate)
                     elif op=='invoke':
                         normal,unwind = operands[-3:-1]
                         pad = next(candidate for candidate in instructions[unwind] if candidate.opcode!='phi')
@@ -9921,10 +9941,6 @@ class Lowering:
                             hit = c.eq(condition.value,c.const(constant,condition.value.width))
                             edge(dst,hit); taken = c.OR(taken,hit)
                         edge(operands[1],c.NOT(taken))
-                    elif op=='callbr':
-                        value,successors = self.lower_asm_goto(inst,local,enabled)
-                        if value is not None: local[inst] = value
-                        for dst,predicate in successors: edge(dst,predicate)
                     elif op=='indirectbr':
                         pointer = self.operand(operands[0],local)
                         targets = self.indirect_branches[inst]

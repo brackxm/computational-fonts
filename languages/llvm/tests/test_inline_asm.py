@@ -1,0 +1,134 @@
+# Copyright 2026 Michael Brackx
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise register-only inline asm through ordinary calls and invokes."""
+
+import ctypes
+import shutil
+import subprocess
+
+import pytest
+from llvmlite import binding as llvm
+
+from test_bits_hints import bitcode
+from test_callbr import X86, clang_aarch64_ir
+from test_llvm import LLVMError, Limits, ResourceLimit, compile_ir, evaluate, font
+
+
+@pytest.mark.parametrize('tail', ['', 'tail ', 'notail '])
+@pytest.mark.parametrize('optimize', [False, True])
+def test_inline_asm_call_handles_qualified_arguments_and_tail_markers(tail, optimize):
+    source = X86 + rf'''
+    define i32 @compute(i32 %"a),b") {{
+        %value = {tail}call i32 asm alignstack "addl $$7, $0; subl $$2, $0", "=r,0,~{{flags}}"(i32 %"a),b")
+        ret i32 %value
+    }}'''
+    program = compile_ir(bitcode(source), optimize=optimize)
+    for value in (0, 1, 73, 0xffffffff):
+        assert evaluate(program, (value,)) == (((value + 5) & 0xffffffff,), set())
+
+
+def test_inline_asm_steps_count_toward_the_lowering_limit():
+    source = X86 + r'''
+    define i32 @compute(i32 %x) {
+        %out = call i32 asm "addl $$1, $0; subl $$2, $0", "=r,0,~{flags}"(i32 %x)
+        ret i32 %out
+    }'''
+    with pytest.raises(ResourceLimit, match='max_lowered_instructions'):
+        compile_ir(source, limits=Limits(max_lowered_instructions=3))
+
+
+@pytest.mark.parametrize('argument_contract,result_contract', [('noundef ', ''), ('', 'noundef ')])
+def test_inline_asm_boundary_trap_stops_the_caller(argument_contract, result_contract):
+    source = X86 + rf'''
+    declare void @abort() noreturn
+    define internal i32 @apply(i32 %x) {{
+        %value = call {result_contract}i32 asm "addl $$7, $0", "=r,0,~{{flags}}"(i32 {argument_contract}%x)
+        ret i32 %value
+    }}
+    define i32 @compute(i1 %bad) {{
+        %x = select i1 %bad, i32 poison, i32 13
+        %result = call i32 @apply(i32 %x)
+        br i1 %bad, label %should_not_run, label %done
+    should_not_run:
+        call void @abort()
+        unreachable
+    done:
+        ret i32 %result
+    }}'''
+    program = compile_ir(source, function='compute')
+    assert evaluate(program, (0,)) == ((20,), set())
+    assert evaluate(program, (1,))[1] == {'trap.undefined_behavior'}
+
+
+def test_register_inline_asm_invoke_can_only_take_the_normal_edge():
+    source = X86 + r'''
+    declare i32 @__gxx_personality_v0(...)
+    define i32 @compute(i32 %input) personality ptr @__gxx_personality_v0 {
+    entry:
+        %value = invoke i32 asm sideeffect unwind "addl $$42, $0", "=r,0,~{flags}"(i32 %input)
+            to label %success unwind label %failure
+    success:
+        %result = phi i32 [%value, %entry]
+        ret i32 %result
+    failure:
+        %exception = landingpad {ptr, i32} cleanup
+        ret i32 193
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, (0,)) == ((42,), set())
+    assert evaluate(program, (0xffffffff,)) == ((41,), set())
+
+
+@pytest.mark.parametrize('callee,diagnostic', [
+    ('asm sideeffect "jmp ${0:l}", ""()', 'declared indirect label'),
+    ('asm sideeffect "call external", ""()', 'unsupported inline asm instruction'),
+    ('asm sideeffect inteldialect "nop", ""()', 'unsupported inline asm dialect'),
+    ('asm sideeffect "", ""() ["deopt"(i32 1)]', 'unsupported inline asm call syntax'),
+])
+def test_inline_asm_call_rejects_unmodeled_effects(callee, diagnostic):
+    with pytest.raises(LLVMError, match=diagnostic):
+        compile_ir(X86 + f'define void @compute() {{ call void {callee}\n ret void }}')
+
+
+def test_clang_inline_asm_calls_match_native_register_results(tmp_path):
+    clang = shutil.which('clang')
+    target = llvm.get_triple_parts(llvm.get_default_triple())
+    if clang is None or (target.Arch, target.OS) != ('x86_64', 'linux'):
+        pytest.skip('native x86-64 Linux Clang required')
+    source = r'''
+    unsigned long long compute(unsigned seed, unsigned increment) {
+        unsigned output;
+        asm volatile("" : : : "memory");
+        asm("movl %2, %1\n\tsubl $8, %1\n\taddl %2, %0"
+            : "+r"(seed), "=&r"(output) : "r"(increment) : "cc");
+        return ((unsigned long long)seed << 32) | output;
+    }
+    '''
+    base = [clang, '-O1', '-x', 'c', '-']
+    ll = subprocess.run(base + ['-emit-llvm', '-S', '-o', '-'], input=source, text=True,
+                        capture_output=True, check=True).stdout
+    assert 'tail call' in ll and '~{memory}' in ll
+    library = tmp_path / 'registers.so'
+    subprocess.run(base + ['-shared', '-fPIC', '-o', str(library)], input=source, text=True,
+                   capture_output=True, check=True)
+    native = ctypes.CDLL(str(library)).compute
+    native.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    native.restype = ctypes.c_uint64
+    with font(tmp_path, ll, optimize=True) as machine:
+        for args in ((0, 0), (7, 1), (3, 0xffffffff), (0x7fffffff, 1)):
+            assert machine.invoke(*args) == native(*args)
+
+
+@pytest.mark.parametrize('binary', [False, True])
+def test_clang_aarch64_inline_asm_calls(binary, tmp_path):
+    source = r'''
+    unsigned compute(unsigned input) {
+        unsigned output;
+        asm volatile("" : : : "memory");
+        asm("mov %w0, %w1" : "=r"(output) : "r"(input));
+        return output ^ 127;
+    }
+    '''
+    with font(tmp_path, clang_aarch64_ir(source, binary), optimize=True) as machine:
+        for value in (0, 3, 0xffffffff):
+            assert machine.invoke(value) == value ^ 127
