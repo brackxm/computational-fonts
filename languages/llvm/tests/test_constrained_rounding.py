@@ -453,6 +453,72 @@ def test_constrained_half_dynamic_rounding_after_floating_round(exceptions):
     assert evaluate(program, (0x3e00, 0xbe00, 0xfc00, 3)) == ((0x3c00, 0xc000, 0xfc00), set())
 
 
+def test_constrained_half_rint_proves_exact_lanes_after_vector_routing():
+    source = '''declare void @llvm.set.rounding(i32)
+    declare <4 x half> @llvm.experimental.constrained.uitofp.v4f16.v4i16(<4 x i16>, metadata, metadata)
+    declare <4 x half> @llvm.experimental.constrained.rint.v4f16(<4 x half>, metadata, metadata)
+    define <4 x i16> @compute(<4 x i16> %bits, i32 %mode, i1 %index) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %cast = call <4 x half> @llvm.experimental.constrained.uitofp.v4f16.v4i16(
+            <4 x i16> %bits, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %unknown = bitcast <4 x i16> %bits to <4 x half>
+        %selected = select <4 x i1> <i1 true, i1 false, i1 true, i1 poison>, <4 x half> %cast, <4 x half> %unknown
+        %reordered = shufflevector <4 x half> %selected,
+            <4 x half> <half 0xHFE55, half 0xH8000, half poison, half 0xH0001>, <4 x i32> <i32 2, i32 0, i32 4, i32 5>
+        %first = extractelement <4 x half> %reordered, i1 %index
+        %sign_reversed = fneg half %first
+        %input = insertelement <4 x half> %reordered, half %sign_reversed, i32 1
+        call void @llvm.set.rounding(i32 %mode)
+        %rounded = call <4 x half> @llvm.experimental.constrained.rint.v4f16(
+            <4 x half> %input, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %result = bitcast <4 x half> %rounded to <4 x i16>
+        ret <4 x i16> %result
+    }'''
+    for ir in (source, bitcode(source)):
+        program = compile_ir(ir)
+        assert 'floating_exception_status' not in program.metadata
+        for mode in range(5):
+            assert evaluate(program, (65535, 1, 1024, 0, mode, 0)) == ((0x6400, 0xe400, 0x7e00, 0x8000), set())
+            assert evaluate(program, (65535, 1, 1024, 0, mode, 1)) == ((0x6400, 0xfc00, 0x7e00, 0x8000), set())
+
+
+def test_constrained_half_lrint_proves_only_reachable_vector_lanes_fit():
+    source = '''declare void @llvm.set.rounding(i32)
+    declare <4 x half> @llvm.experimental.constrained.uitofp.v4f16.v4i16(<4 x i16>, metadata, metadata)
+    declare i8 @llvm.experimental.constrained.lrint.i8.f16(half, metadata, metadata)
+    define i8 @compute(<4 x i16> %value, i32 %mode, i1 %index) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %limited = and <4 x i16> %value, <i16 127, i16 31, i16 65535, i16 65535>
+        %cast = call <4 x half> @llvm.experimental.constrained.uitofp.v4f16.v4i16(
+            <4 x i16> %limited, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %input = extractelement <4 x half> %cast, i1 %index
+        call void @llvm.set.rounding(i32 %mode)
+        %result = call i8 @llvm.experimental.constrained.lrint.i8.f16(
+            half %input, metadata !"round.dynamic", metadata !"fpexcept.maytrap") strictfp
+        ret i8 %result
+    }'''
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, (255, 30, 65535, 65535, 3, 0)) == ((127,), set())
+    assert evaluate(program, (255, 30, 65535, 65535, 4, 1)) == ((30,), set())
+
+    wider = source.replace('i1 %index', 'i32 %index')
+    program = compile_ir(wider)
+    assert 'floating_exception_status' in program.metadata
+    assert evaluate(program, (255, 30, 65535, 65535, 3, 4))[1] == {'trap.poison_result'}
+
+    # Keeping the unrestricted lanes makes overflow observable, even
+    # though all four possible half inputs remain integral or infinite.
+    with_flags = 'target triple = "x86_64-unknown-linux-gnu"\ndeclare i32 @fetestexcept(i32)\n' + wider
+    with_flags = with_flags.replace('define i8 @compute', 'define {i8, i32} @compute').replace(
+        'ret i8 %result', '''%status = call i32 @fetestexcept(i32 -1)
+        %rounded = insertvalue {i8, i32} poison, i8 %result, 0
+        %both = insertvalue {i8, i32} %rounded, i32 %status, 1
+        ret {i8, i32} %both''')
+    program = compile_ir(with_flags)
+    assert evaluate(program, (255, 30, 128, 65535, 3, 2)) == ((0, 1), set())
+    assert evaluate(program, (255, 30, 65535, 65535, 3, 3)) == ((0, 1), set())
+    assert evaluate(program, (255, 30, 65535, 65535, 3, 1)) == ((30, 0), set())
+
+
 def test_constrained_half_integer_rounding_after_floating_round_retains_invalid():
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare i32 @fetestexcept(i32)

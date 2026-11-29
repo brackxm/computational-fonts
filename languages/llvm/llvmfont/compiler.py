@@ -4397,26 +4397,75 @@ class Lowering:
 
     def is_exact_integral_rounding(self, operand, result_width, instruction_map):
         """Prove rounding is mode-independent and leaves exception flags unchanged."""
-        pending = [operand]
+        constants = {}
+        shuffle_masks = {}
+
+        def constant_lane(value, lane):
+            if value not in constants:
+                constants[value] = self.operand(value,{})
+            data = constants[value]
+            return data[lane] if isinstance(data,tuple) else data
+
+        def vector_indices(vector, index):
+            count = len(self.vector_elements(vector.type))
+            if index.value_kind.name=='poison_value': return ()
+            if index.value_kind.name=='constant_int':
+                at = index.get_constant_value()
+                return (at,) if at<count else ()
+            # Out-of-bounds choices produce poison.
+            return range(min(count,1<<integer_width(index.type)))
+
+        lanes = range(len(self.vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        pending = [(operand,lane) for lane in lanes]
         seen = set()
+        condition_constants = ('constant_int','constant_vector','constant_data_vector',
+                               'constant_aggregate_zero','poison_value','undef_value')
         while pending:
-            value = pending.pop()
-            if value in seen: continue
-            seen.add(value)
+            value,lane = pending.pop()
+            if (value,lane) in seen: continue
+            seen.add((value,lane))
             producer = instruction_map.get(value)
-            if producer is not None and producer.opcode=='phi':
-                pending.extend(producer.operands)
-            elif producer is not None and producer.opcode=='select':
+            opcode = producer.opcode if producer is not None else None
+            if opcode=='phi':
+                pending.extend((incoming,lane) for incoming in producer.operands)
+            elif opcode=='freeze' or (opcode=='fneg' and result_width is None):
+                # Freezing poison in this compiler produces zero. Negation
+                # preserves integrality but can change signed integer bounds.
+                pending.append((next(producer.operands),lane))
+            elif opcode=='select':
                 condition,on_true,on_false = producer.operands
-                if condition.value_kind.name=='constant_int':
-                    pending.append(on_true if condition.get_constant_value() else on_false)
-                elif condition.value_kind.name!='poison_value':
-                    pending.extend((on_true,on_false))
-            elif not self.is_integral_rounding_source(value,result_width,producer,instruction_map):
+                if condition.value_kind.name in condition_constants:
+                    control = constant_lane(condition,lane)
+                    if control.poison==1: continue
+                    selected = self.c.known(control.value)
+                    if selected is not None:
+                        pending.append((on_true if selected else on_false,lane))
+                        continue
+                pending.extend(((on_true,lane),(on_false,lane)))
+            elif opcode=='insertelement':
+                vector,inserted,index = producer.operands
+                indices = vector_indices(vector,index)
+                if indices:
+                    if lane in indices:
+                        pending.append((inserted,0))
+                    if lane not in indices or len(indices)>1:
+                        pending.append((vector,lane))
+            elif opcode=='extractelement':
+                vector,index = producer.operands
+                pending.extend((vector,at) for at in vector_indices(vector,index))
+            elif opcode=='shufflevector':
+                if producer not in shuffle_masks:
+                    shuffle_masks[producer] = self.shuffle_mask(producer)
+                selection = shuffle_masks[producer][lane]
+                if not selection.poison:
+                    left,right = producer.operands
+                    source,at = divmod(self.c.known(selection.value),len(self.vector_elements(left.type)))
+                    pending.append(((left,right)[source],at))
+            elif not self.is_integral_rounding_source(value,lane,result_width,producer,instruction_map,constant_lane):
                 return False
         return True
 
-    def is_integral_rounding_source(self, operand, result_width, producer, instruction_map):
+    def is_integral_rounding_source(self, operand, lane, result_width, producer, instruction_map, constant_lane):
         element = self.vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         float_width = FLOAT_BIT_WIDTHS.get(str(element))
         if float_width is None: return False
@@ -4425,30 +4474,27 @@ class Lowering:
         bias = (1<<(float_width-fraction_width-2))-1
         if operand.value_kind.name in ('constant_fp','constant_vector','constant_data_vector',
                                        'constant_aggregate_zero','poison_value','undef_value'):
-            value = self.operand(operand,{})
-            for lane in value if isinstance(value,tuple) else (value,):
-                bits = self.c.known(lane.value)
-                if bits is None: return False
-                magnitude = bits&(sign_bit-1)
-                if not magnitude: continue
-                exponent = (magnitude>>fraction_width)-bias
-                fraction = magnitude&((1<<fraction_width)-1)
-                if exponent==bias+1:
-                    # Floating results may be infinity or quiet NaN without
-                    # raising invalid. Neither is valid for an integer result.
-                    if result_width is None and (not fraction or fraction & (1<<(fraction_width-1))):
-                        continue
-                    return False
-                if exponent<0: return False
-                significand = (1<<fraction_width)|fraction
-                shift = exponent-fraction_width
-                integral,remainder = divmod(significand<<max(shift,0),1<<max(-shift,0))
-                if remainder: return False
-                if result_width is not None:
-                    signed_value = -integral if bits&sign_bit else integral
-                    bound = 1<<(result_width-1)
-                    if not -bound<=signed_value<bound: return False
-            return True
+            data = constant_lane(operand,lane)
+            if data.poison==1: return True
+            bits = self.c.known(data.value)
+            if bits is None: return False
+            magnitude = bits&(sign_bit-1)
+            if not magnitude: return True
+            exponent = (magnitude>>fraction_width)-bias
+            fraction = magnitude&((1<<fraction_width)-1)
+            if exponent==bias+1:
+                # Floating results may be infinity or quiet NaN without
+                # raising invalid. Neither is valid for an integer result.
+                return result_width is None and (not fraction or bool(fraction & (1<<(fraction_width-1))))
+            if exponent<0: return False
+            significand = (1<<fraction_width)|fraction
+            shift = exponent-fraction_width
+            integral,remainder = divmod(significand<<max(shift,0),1<<max(-shift,0))
+            if remainder: return False
+            if result_width is None: return True
+            signed_value = -integral if bits&sign_bit else integral
+            bound = 1<<(result_width-1)
+            return -bound<=signed_value<bound
 
         if producer is None: return False
         name = producer.opcode
@@ -4456,20 +4502,20 @@ class Lowering:
             *_,callee = call_operands(producer)
             if callee.value_kind.name!='function': return False
             kind = intrinsic_kind(callee.name)
-            if kind=='constrained_round':
+            if kind in ('float_round','constrained_round'):
                 # An earlier floating round produces integers, infinities or
                 # quiet NaNs. Only another floating round accepts all three.
                 return result_width is None
             if kind!='constrained_cast': return False
             name = callee.name.split('.')[3]
         if name not in ('sitofp','uitofp'): return False
+        # Finite integer casts remain integral even when they round; overflow
+        # to infinity also leaves a subsequent floating round exact.
+        if result_width is None: return True
         negative,positive = self.integral_rounding_source_magnitudes(
-            next(producer.operands),name=='sitofp',instruction_map)
-        # An integer-to-float cast stays integral even when it rounds. An
-        # input beyond the last finite value can round to infinity.
+            next(producer.operands),lane,name=='sitofp',instruction_map,constant_lane)
         finite_limit = ((1<<(fraction_width+1))-1)<<(bias-fraction_width)
         if max(negative,positive)>finite_limit: return False
-        if result_width is None: return True
 
         def round_outward(magnitude):
             spacing = 1<<max(0,magnitude.bit_length()-fraction_width-1)
@@ -4478,7 +4524,7 @@ class Lowering:
         bound = 1<<(result_width-1)
         return round_outward(negative)<=bound and round_outward(positive)<bound
 
-    def integral_rounding_source_magnitudes(self, operand, signed, instruction_map):
+    def integral_rounding_source_magnitudes(self, operand, lane, signed, instruction_map, constant_lane):
         producer = instruction_map.get(operand)
         # A sign extension preserves a signed range, and a zero extension
         # leaves a nonnegative value even when the cast is signed.
@@ -4498,17 +4544,13 @@ class Lowering:
             return full_range
         if operand is None: return full_range
 
-        negative = positive = 0
-        value = self.operand(operand,{})
-        for lane in value if isinstance(value,tuple) else (value,):
-            if lane.poison==1: continue
-            bits = self.c.known(lane.value)
-            if bits is None: return full_range
-            if bits & sign:
-                negative = max(negative,sign if masked else (1<<width)-bits)
-                if not masked: continue
-            positive = max(positive,bits & ~sign)
-        return negative,positive
+        data = constant_lane(operand,lane)
+        if data.poison==1: return 0,0
+        bits = self.c.known(data.value)
+        if bits is None: return full_range
+        if masked:
+            return (sign if bits & sign else 0),bits & ~sign
+        return ((1<<width)-bits,0) if bits & sign else (0,bits)
 
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map,
                                    *, result_attributes, result_uses):
@@ -4549,7 +4591,7 @@ class Lowering:
         if mode_independent:
             # An out-of-range integer result still raises invalid, regardless of either mode.
             self.floating_type(operands[0].type,operation,allow_half=True)
-            policy,input_mode = 'trunc','ieee'
+            policy,input_mode = ('trunc' if integer_result else 'exact'),'ieee'
         elif (not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
               (observable_exceptions and has_rounding_mode)):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
@@ -6035,6 +6077,13 @@ class Lowering:
         fraction_width = FLOAT_FRACTION_WIDTHS[width]
         fraction,exponent = Value(bits[:fraction_width]),Value(bits[fraction_width:-1])
         magnitude,sign = Value(bits[:-1]),bits[-1]
+        if operation=='exact':
+            # Preserve the input bits and origins, except for the same
+            # preferred NaN selected by the general rounding path.
+            nan = self.floating_is_nan(magnitude)
+            preferred_nan = ((1<<(exponent.width+1))-1)<<(fraction_width-1)
+            original = Scalar(data.value,data.poison,origins=data.origins)
+            return self.mux(nan,Scalar(c.const(preferred_nan,width),data.poison),original)
         bias = (1<<(exponent.width-1))-1
         below_one = c.lt(exponent,c.const(bias,exponent.width))
         integral = c.NOT(c.lt(exponent,c.const(bias+fraction_width,exponent.width)))
