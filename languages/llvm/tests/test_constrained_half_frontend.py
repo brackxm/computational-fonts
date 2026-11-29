@@ -9,7 +9,7 @@ import pytest
 
 from test_bits_hints import bitcode
 from test_floating_integer import float_bits
-from test_llvm import font
+from test_llvm import LLVMError, compile_ir, font
 
 
 @pytest.mark.parametrize("level", [0, 1])
@@ -269,8 +269,10 @@ def test_constrained_half_class_facts_survive_control_flow_and_vector_lanes(as_b
     declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
     declare i1 @llvm.experimental.constrained.fcmps.f16(half, half, metadata, metadata)
     define {i16, i16, i1, i32} @compute(half nofpclass(sub) %a, half nofpclass(sub) %b,
-        i1 %branch, i1 %choose) strictfp "denormal-fp-math"="dynamic,dynamic" {
+        i16 %other_bits, i1 %branch, i1 %choose) strictfp "denormal-fp-math"="dynamic,dynamic" {
     entry:
+      %other = bitcast i16 %other_bits to half
+      %unrelated = insertelement <2 x half> <half 0xH8001, half poison>, half %other, i32 1
       br i1 %branch, label %left, label %right
     left:
       %selected = select i1 %choose, half %a, half 0xHB800
@@ -279,9 +281,8 @@ def test_constrained_half_class_facts_survive_control_flow_and_vector_lanes(as_b
       br label %join
     join:
       %value = phi half [ %selected, %left ], [ %b, %right ]
-      %partial = insertelement <2 x half> poison, half %value, i32 0
-      %vector = insertelement <2 x half> %partial, half %b, i32 1
-      %swapped = shufflevector <2 x half> %vector, <2 x half> poison, <2 x i32> <i32 1, i32 0>
+      %vector = insertelement <2 x half> %unrelated, half %value, i32 0
+      %swapped = shufflevector <2 x half> %unrelated, <2 x half> %vector, <2 x i32> <i32 1, i32 2>
       %lane = extractelement <2 x half> %swapped, i32 1
       %floor = call half @llvm.experimental.constrained.floor.f16(half %lane,
           metadata !"fpexcept.strict") strictfp
@@ -299,10 +300,13 @@ def test_constrained_half_class_facts_survive_control_flow_and_vector_lanes(as_b
     }
     '''
     with font(tmp_path, bitcode(source) if as_bitcode else source, float_entry=True, optimize=as_bitcode) as machine:
-        assert machine.invoke(0x3E00, 0xC200, 1, 1) == (0x3C00, 1, 0, 32)
-        assert machine.invoke(0x3E00, 0xC200, 1, 0) == (0xBC00, 0, 1, 32)
-        assert machine.invoke(0x3E00, 0xC200, 0, 1) == (0xC200, 0xFFFD, 1, 0)
-        assert machine.invoke(0x0001, 0xC200, 0, 1) == (0xC200, 0xFFFD, 1, 0)
+        assert machine.invoke(0x3E00, 0xC200, 0x8001, 1, 1) == (0x3C00, 1, 0, 32)
+        assert machine.invoke(0x3E00, 0xC200, 0x7C01, 1, 0) == (0xBC00, 0, 1, 32)
+        assert machine.invoke(0x3E00, 0xC200, 0x0001, 0, 1) == (0xC200, 0xFFFD, 1, 0)
+        assert machine.invoke(0x0001, 0xC200, 0x7E01, 0, 1) == (0xC200, 0xFFFD, 1, 0)
+    unguarded = source.replace("%swapped, i32 1", "%swapped, i32 0")
+    with pytest.raises(LLVMError, match="dynamic input denormal mode is unsupported"):
+        compile_ir(bitcode(unguarded) if as_bitcode else unguarded, float_entry=True, optimize=as_bitcode)
 
 
 @pytest.mark.parametrize("level", [0, 1])

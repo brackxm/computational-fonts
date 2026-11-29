@@ -4313,17 +4313,20 @@ class Lowering:
     def float_value_class_mask(self, operand, function, instruction_map):
         """Return classes excluded from every defined lane of a floating operand."""
         excluded = FLOAT_CLASS_MASKS['all']
-        pending = [(operand,excluded)]
+        lanes = range(len(vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        pending = [(operand,lane,excluded) for lane in lanes]
         visited = {}
         branch_guards = {}
-        # Follow the candidate classes back through the values that could reach
-        # the operand. A class test can narrow the candidates on a control-flow edge.
+        shuffle_masks = {}
+        # Trace each lane to its possible sources. Class tests can narrow
+        # the candidates on a control-flow edge or a select arm.
         while pending and excluded:
-            source,candidates = pending.pop()
-            seen = visited.get(source,0)
+            source,lane,candidates = pending.pop()
+            key = source,lane
+            seen = visited.get(key,0)
             candidates &= excluded & ~seen
             if not candidates: continue
-            visited[source] = seen | candidates
+            visited[key] = seen | candidates
             producer = instruction_map.get(source)
             opcode = producer.opcode if producer is not None else None
             if opcode=='phi':
@@ -4343,26 +4346,40 @@ class Lowering:
                         tested,mask,if_true = guard
                         if value==tested:
                             classes &= mask if producer.block==if_true else ~mask
-                    pending.append((value,classes))
-                continue
+                    pending.append((value,lane,classes))
             elif opcode=='select':
                 condition,on_true,on_false = producer.operands
                 tested,mask = self.float_class_guard(condition,instruction_map)
                 true_classes = candidates & mask if on_true==tested else candidates
                 false_classes = candidates & ~mask if on_false==tested else candidates
-                pending.extend(((on_true,true_classes),(on_false,false_classes)))
-                continue
-            elif opcode in ('insertelement','shufflevector'):
-                values = list(producer.operands)[:2]
+                pending.extend(((on_true,lane,true_classes),(on_false,lane,false_classes)))
+            elif opcode=='insertelement':
+                vector,value,index = producer.operands
+                if index.value_kind.name=='constant_int':
+                    at = index.get_constant_value()
+                    if at<len(vector_elements(vector.type)):
+                        pending.append((value,0,candidates) if lane==at else (vector,lane,candidates))
+                else:
+                    pending.extend(((vector,lane,candidates),(value,0,candidates)))
+            elif opcode=='shufflevector':
+                if producer not in shuffle_masks:
+                    shuffle_masks[producer] = tuple(None if index.poison else self.c.known(index.value)
+                                                    for index in self.shuffle_mask(producer))
+                index = shuffle_masks[producer][lane]
+                if index is not None:
+                    left,right = producer.operands
+                    source_index,source_lane = divmod(index,len(vector_elements(left.type)))
+                    pending.append(((left,right)[source_index],source_lane,candidates))
             elif opcode=='extractelement':
-                values = (next(producer.operands),)
+                vector,index = producer.operands
+                count = len(vector_elements(vector.type))
+                inputs = (index.get_constant_value(),) if index.value_kind.name=='constant_int' else range(count)
+                pending.extend((vector,input_lane,candidates) for input_lane in inputs if input_lane<count)
             else:
-                excluded &= ~candidates | self.float_source_class_mask(source,function,producer)
-                continue
-            pending.extend((value,candidates) for value in values)
+                excluded &= ~candidates | self.float_source_class_mask(source,lane,function,producer)
         return excluded
 
-    def float_source_class_mask(self, operand, function, producer):
+    def float_source_class_mask(self, operand, lane, function, producer):
         value_kind = operand.value_kind.name
         if value_kind=='argument':
             argument = next(arg for arg in function.arguments if arg==operand)
@@ -4370,13 +4387,11 @@ class Lowering:
         if value_kind in ('constant_fp','constant_vector','constant_data_vector',
                           'constant_aggregate_zero','poison_value','undef_value'):
             value = self.operand(operand,{})
-            excluded = FLOAT_CLASS_MASKS['all']
-            for lane in value if isinstance(value,tuple) else (value,):
-                if lane.poison==1: continue
-                if self.c.known(lane.value) is None: return 0
-                for index,present in enumerate(self.floating_classes(lane.value)):
-                    if present: excluded &= ~(1<<index)
-            return excluded
+            value = value[lane] if isinstance(value,tuple) else value
+            if value.poison==1: return FLOAT_CLASS_MASKS['all']
+            if self.c.known(value.value) is None: return 0
+            classes = self.floating_classes(value.value)
+            return FLOAT_CLASS_MASKS['all'] ^ sum(1<<index for index,present in enumerate(classes) if present)
         if producer is None: return 0
         if producer.opcode in ('sitofp','uitofp'):
             return FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['nan']

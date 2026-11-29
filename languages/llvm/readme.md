@@ -1018,7 +1018,8 @@ function parameters and producing calls, and knows that integer-to-float casts
 and integral rounders produce values outside the subnormal range.
 Comparisons, integer conversions, and integral rounders retain these class
 guarantees through `phi`, `select`, and vector lane operations when every
-possible source provides the guarantee.
+possible source lane provides the guarantee. Constant lane indices and shuffle
+masks restrict the proof to the lanes that supply the operand.
 The compiler can also prove this for guarded calls. For example, a branch
 that requires one operand to have a nonzero exponent allows the other
 operand to be subnormal.
