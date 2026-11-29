@@ -4028,8 +4028,15 @@ class Lowering:
                         if control.poison==1 or (selected is not None and value!=(on_true if selected else on_false)):
                             continue
                     pending.append((user,lane,origin))
-                elif (opcode in ('phi','freeze','trunc','zext','sext') or
-                      (opcode=='bitcast' and lane_count(value)==lane_count(user))):
+                elif opcode=='bitcast':
+                    source = vector_elements(value.type)[0] if value.type.is_vector else value.type
+                    target = vector_elements(user.type)[0] if user.type.is_vector else user.type
+                    source_width,target_width = bit_width(source),bit_width(target)
+                    # Reversing both lane sequences leaves their overlaps unchanged.
+                    first = lane*source_width//target_width
+                    last = ((lane+1)*source_width-1)//target_width
+                    pending.extend((user,output,origin) for output in range(first,last+1))
+                elif opcode in ('phi','freeze','trunc','zext','sext'):
                     # These operations keep each input lane in its original position.
                     pending.append((user,lane,origin))
                 else:
@@ -4074,11 +4081,11 @@ class Lowering:
                     pending.append(on_true if condition.get_constant_value() else on_false)
                 elif condition.value_kind.name!='poison_value':
                     pending.extend((on_true,on_false))
-            elif not self.is_integral_rounding_source(value,result_width,producer):
+            elif not self.is_integral_rounding_source(value,result_width,producer,instruction_map):
                 return False
         return True
 
-    def is_integral_rounding_source(self, operand, result_width, producer):
+    def is_integral_rounding_source(self, operand, result_width, producer, instruction_map):
         element = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
         float_width = FLOAT_BIT_WIDTHS.get(str(element))
         if float_width is None: return False
@@ -4114,16 +4121,52 @@ class Lowering:
                 return False
             name = callee.name.split('.')[3]
         if name not in ('sitofp','uitofp'): return False
-        integer = next(producer.operands).type
-        width = integer_width(vector_elements(integer)[0] if integer.is_vector else integer)
-        magnitude_width = width-int(name=='sitofp')
-        # Even an inexact integer-to-float cast stays integral. The largest
-        # magnitude can round up to a power of two, which must remain finite.
-        if magnitude_width>bias: return False
-        # Account for rounding the largest positive input to the next power
-        # of two. The exact signed minimum already fits at the original width.
-        result_magnitude = magnitude_width+int(magnitude_width>fraction_width+1)
-        return result_width is None or result_magnitude<result_width
+        negative,positive = self.integral_rounding_source_magnitudes(
+            next(producer.operands),name=='sitofp',instruction_map)
+        # An integer-to-float cast stays integral even when it rounds. An
+        # input beyond the last finite value can round to infinity.
+        finite_limit = ((1<<(fraction_width+1))-1)<<(bias-fraction_width)
+        if max(negative,positive)>finite_limit: return False
+        if result_width is None: return True
+
+        def round_outward(magnitude):
+            spacing = 1<<max(0,magnitude.bit_length()-fraction_width-1)
+            return ((magnitude+spacing-1)//spacing)*spacing
+
+        bound = 1<<(result_width-1)
+        return round_outward(negative)<=bound and round_outward(positive)<bound
+
+    def integral_rounding_source_magnitudes(self, operand, signed, instruction_map):
+        producer = instruction_map.get(operand)
+        # A sign extension preserves a signed range, and a zero extension
+        # leaves a nonnegative value even when the cast is signed.
+        while producer is not None and (producer.opcode=='zext' or signed and producer.opcode=='sext'):
+            signed = producer.opcode=='sext'
+            operand = next(producer.operands)
+            producer = instruction_map.get(operand)
+        typ = vector_elements(operand.type)[0] if operand.type.is_vector else operand.type
+        width = integer_width(typ)
+        sign = 1<<(width-1) if signed else 0
+        full_range = sign,(1<<width)-sign-1
+        constants = ('constant_int','constant_vector','constant_data_vector','constant_aggregate_zero')
+        masked = producer is not None and producer.opcode=='and'
+        if masked:
+            operand = next((arg for arg in producer.operands if arg.value_kind.name in constants),None)
+        elif operand.value_kind.name not in constants:
+            return full_range
+        if operand is None: return full_range
+
+        negative = positive = 0
+        value = self.operand(operand,{})
+        for lane in value if isinstance(value,tuple) else (value,):
+            if lane.poison==1: continue
+            bits = self.c.known(lane.value)
+            if bits is None: return full_range
+            if bits & sign:
+                negative = max(negative,sign if masked else (1<<width)-bits)
+                if not masked: continue
+            positive = max(positive,bits & ~sign)
+        return negative,positive
 
     def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map,
                                    *, result_attributes, result_uses):
@@ -4270,46 +4313,71 @@ class Lowering:
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
     def exact_integer_to_float_cast(self, operand, target, signed, instruction_map):
-        instruction = instruction_map.get(operand)
-        while instruction is not None and (instruction.opcode=='zext' or signed and instruction.opcode=='sext'):
-            signed = instruction.opcode=='sext'
-            operand = next(instruction.operands)
-            instruction = instruction_map.get(operand)
-        source = operand.type
-        width = integer_width(vector_elements(source)[0] if source.is_vector else source)
+        """Prove that every defined source lane converts without rounding or overflow."""
         target_width = bit_width(vector_elements(target)[0] if target.is_vector else target)
         precision = FLOAT_FRACTION_WIDTHS[target_width]+1
         max_magnitude_bits = 1<<(target_width-precision-1)
-        # The signed minimum is a power of two, even if its magnitude
-        # requires one more bit than the positive end of the input range.
-        if width-int(signed)<=precision and width<=max_magnitude_bits:
-            return True
+        constant_kinds = ('constant_int','constant_vector','constant_data_vector',
+                          'constant_aggregate_zero','poison_value')
+        constants = {}
 
-        constant_kinds = ('constant_int','constant_vector','constant_data_vector','constant_aggregate_zero')
-        masked = instruction is not None and instruction.opcode=='and'
-        if masked:
-            operand = next((arg for arg in instruction.operands if arg.value_kind.name in constant_kinds),None)
-            if operand is None: return False
-        if operand.value_kind.name not in constant_kinds:
-            return False
-        value = self.operand(operand,{})
-        sign_bit = 1<<(width-1) if signed else 0
-        for lane in value if isinstance(value,tuple) else (value,):
-            bits = self.c.known(lane.value)
-            if bits is None:
-                return False
-            negative = bool(bits&sign_bit)
+        def constant_lane(value, lane):
+            if value not in constants:
+                constants[value] = self.operand(value,{})
+            data = constants[value]
+            return data[lane] if isinstance(data,tuple) else data
+
+        lanes = range(len(vector_elements(operand.type))) if operand.type.is_vector else (0,)
+        pending = [(operand,lane,signed) for lane in lanes]
+        seen = set()
+        while pending:
+            value,lane,signed = pending.pop()
+            key = value,lane,signed
+            if key in seen: continue
+            seen.add(key)
+            typ = value.type
+            width = integer_width(vector_elements(typ)[0] if typ.is_vector else typ)
+            # The signed minimum is a power of two, even if its magnitude
+            # requires one more bit than the positive end of the input range.
+            if width-int(signed)<=precision and width<=max_magnitude_bits:
+                continue
+            producer = instruction_map.get(value)
+            opcode = producer.opcode if producer is not None else None
+            if opcode=='zext' or signed and opcode=='sext':
+                pending.append((next(producer.operands),lane,opcode=='sext'))
+                continue
+            if opcode=='phi':
+                pending.extend((incoming,lane,signed) for incoming in producer.operands)
+                continue
+            if opcode=='select':
+                condition,on_true,on_false = producer.operands
+                if condition.value_kind.name in constant_kinds:
+                    control = constant_lane(condition,lane)
+                    if control.poison==1: continue
+                    selected = self.c.known(control.value)
+                    if selected is not None:
+                        pending.append((on_true if selected else on_false,lane,signed))
+                        continue
+                pending.extend(((on_true,lane,signed),(on_false,lane,signed)))
+                continue
+            masked = opcode=='and'
+            if masked:
+                value = next((arg for arg in producer.operands if arg.value_kind.name in constant_kinds),None)
+                if value is None: return False
+            if value.value_kind.name not in constant_kinds: return False
+            data = constant_lane(value,lane)
+            if data.poison==1: continue
+            bits = self.c.known(data.value)
+            if bits is None: return False
+            negative = signed and bool(bits & (1<<(width-1)))
             magnitude = (1<<width)-bits if negative and not masked else bits
             bit_count = magnitude.bit_length()
-            if bit_count>max_magnitude_bits:
-                return False
+            if bit_count>max_magnitude_bits: return False
             # A mask bounds the magnitude and guarantees zeros in its
             # trailing bit positions, including for signed magnitudes.
             # Treat the signed minimum separately as an exact power of two.
-            significant_bits = bit_count-int(masked and negative)
-            discarded = max(0,significant_bits-precision)
-            if magnitude%(1<<discarded):
-                return False
+            discarded = max(0,bit_count-int(masked and negative)-precision)
+            if magnitude%(1<<discarded): return False
         return True
 
     def check_constrained_cast(self, inst, definition, operands, parameters, function, instruction_map):

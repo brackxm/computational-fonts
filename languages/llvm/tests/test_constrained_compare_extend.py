@@ -570,6 +570,45 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
             compile_ir(defined, optimize=True)
 
 
+@pytest.mark.parametrize('marker,first_mask', [('e', 1), ('E', 2)])
+@pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
+def test_dynamic_half_comparison_with_regrouped_mask(marker, first_mask, op, quiet_invalid, tmp_path):
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    target datalayout = "{marker}-p:64:64"
+    declare i32 @fetestexcept(i32)
+    declare <4 x i1> @llvm.experimental.constrained.{op}.v4f16(<4 x half>, <4 x half>, metadata, metadata)
+    define i8 @compute(<4 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="dynamic" {{
+        %a = bitcast <4 x i16> %bits to <4 x half>
+        %second = extractelement <4 x half> %a, i32 1
+        %selected = select i1 %poison, half poison, half %second
+        %input = insertelement <4 x half> %a, half %selected, i32 1
+        %cmp = call <4 x i1> @llvm.experimental.constrained.{op}.v4f16(
+            <4 x half> %input, <4 x half> <half 1.0, half 2.0, half 0.0, half 0.0>,
+            metadata !"oeq", metadata !"fpexcept.strict") strictfp
+        %groups = bitcast <4 x i1> %cmp to <2 x i2>
+        %chosen = extractelement <2 x i2> %groups, i32 0
+        %mask = zext i2 %chosen to i8
+        %status = call i32 @fetestexcept(i32 1)
+        %invalid = trunc i32 %status to i8
+        %flag = shl i8 %invalid, 2
+        %output = or i8 %mask, %flag
+        ret i8 %output
+    }}
+    '''
+    with font(tmp_path, bitcode(source) if op == 'fcmps' else source, optimize=True) as machine:
+        assert machine.invoke(0x3C00, 0x3C00, 0x0001, 0x8001, 0) == first_mask
+        assert machine.invoke(0x4000, 0x4000, 0x8001, 0x0001, 0) == 3 ^ first_mask
+        assert machine.invoke(0x3C00, 0x4000, 0x7E01, 0x0001, 0) == 3 | (quiet_invalid << 2)
+        assert machine.invoke(0x3C00, 0x4000, 0x7C01, 0x0001, 0) == 7
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3C00, 0x4000, 0x0001, 0x8001, 1)
+
+    sensitive = source.replace('%groups, i32 0', '%groups, i32 1')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(sensitive, optimize=True)
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [
     ('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1), ('fcmp', 'ignore', 0),
 ])

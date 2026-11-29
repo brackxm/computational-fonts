@@ -1009,7 +1009,7 @@ cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in each defined lane
 that can be observed. The compiler follows result lanes through extraction,
 insertion, shuffles, `phi`, `select`, `freeze`, integer width casts, and
-lane-preserving bitcasts to identify which lanes are used.
+bitcasts, including those that regroup vector lanes.
 All defined lanes can still update exception flags.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
@@ -1060,7 +1060,8 @@ Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
-constant bit masks. At the upper binary32 boundary,
+constant bit masks through `phi` and `select` merges. Poison lanes can be
+excluded from the exactness proof. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.
 These casts support scalars and fixed vectors. The integer conversions pair
@@ -1136,8 +1137,9 @@ integer raises invalid. A valid fractional conversion raises inexact for
 modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. The proof follows
 integral literals and finite integer-to-float casts through `phi` and
-`select`. It accounts for the cast rounding the largest positive input up
-before checking whether an integer result can represent it.
+`select`. Integer extensions, constants, and masks can bound the cast input.
+The proof accounts for the cast rounding either end of that range outward
+before checking whether the integer result can represent it.
 With dynamic input denormals, constrained rounding checks whether flushing
 can change the result, exception flags, or pointer origin. The check uses
 class contracts, known sign and exponent bits, control flow, and the current

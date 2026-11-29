@@ -507,6 +507,76 @@ def test_constrained_half_rounding_after_finite_integer_conversion(cast, cast_wi
     assert evaluate(fractional, (0, 0, 1, 3)) == ((65534, 32), set())
 
 
+@pytest.mark.parametrize('extension,input_width', [('zext', 12), ('sext', 13)])
+def test_constrained_half_rounding_uses_extended_integer_bounds(extension, input_width):
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare half @llvm.experimental.constrained.sitofp.f16.i32(i32, metadata, metadata)
+    declare i14 @llvm.experimental.constrained.lrint.i14.f16(half, metadata, metadata)
+    define i14 @compute(i{input_width} %input, i32 %mode) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %extended = {extension} i{input_width} %input to i32
+        %half = call half @llvm.experimental.constrained.sitofp.f16.i32(
+            i32 %extended, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        call void @llvm.set.rounding(i32 %mode)
+        %result = call i14 @llvm.experimental.constrained.lrint.i14.f16(
+            half %half, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i14 %result
+    }}'''
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    for mode in range(5):
+        assert evaluate(program, (4095, mode)) == ((4096,), set())
+        assert evaluate(program, (4094, mode)) == ((4094,), set())
+        if extension == 'sext':
+            assert evaluate(program, (4096, mode)) == ((12288,), set())
+
+    narrow = source.replace('i14', 'i13').replace(
+        'define i13 @compute', 'declare i32 @fetestexcept(i32)\n    define {i13, i32} @compute'
+    ).replace('ret i13 %result', '''%flags = call i32 @fetestexcept(i32 -1)
+        %value = insertvalue {i13, i32} poison, i13 %result, 0
+        %reported = insertvalue {i13, i32} %value, i32 %flags, 1
+        ret {i13, i32} %reported''')
+    program = compile_ir(narrow)
+    # Rounding the largest positive input up in the half cast makes the
+    # integer result invalid. The signed minimum still fits.
+    assert evaluate(program, (4095, 3)) == ((0, 1), set())
+    assert evaluate(program, (4094, 2)) == ((4094, 0), set())
+    if extension == 'sext':
+        assert evaluate(program, (4096, 2)) == ((4096, 0), set())
+
+
+def test_constrained_half_rounding_scales_with_masked_integer_sources():
+    count = 88
+    arguments = ', '.join(f'i20 %input{index}' for index in range(count))
+    source = [
+        'declare void @llvm.set.rounding(i32)',
+        'declare half @llvm.experimental.constrained.uitofp.f16.i20(i20, metadata, metadata)',
+        'declare i17 @llvm.experimental.constrained.lrint.i17.f16(half, metadata, metadata)',
+        f'define i17 @compute(i32 %mode, {arguments}) strictfp "denormal-fp-math"="ieee,dynamic" {{',
+        'call void @llvm.set.rounding(i32 %mode)',
+    ]
+    total = '0'
+    for index in range(count):
+        source.extend((
+            f'%bounded{index} = and i20 %input{index}, 65504',
+            f'%half{index} = call half @llvm.experimental.constrained.uitofp.f16.i20(i20 %bounded{index}, '
+            'metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp',
+            f'%integer{index} = call i17 @llvm.experimental.constrained.lrint.i17.f16(half %half{index}, '
+            'metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp',
+            f'%total{index} = xor i17 {total}, %integer{index}',
+        ))
+        total = f'%total{index}'
+    source.extend((f'ret i17 {total}', '}'))
+
+    # The mask caps every source at the largest finite half. Proving that
+    # makes the independent rounders fit the default gate budget.
+    program = compile_ir('\n'.join(source))
+    assert 'floating_exception_status' not in program.metadata
+    args = (3,) + (0,) * (count - 3) + (65535, 32768, 1)
+    assert evaluate(program, args) == ((65504 ^ 32768,), set())
+
+
 @pytest.mark.parametrize('operation', ['floor', 'ceil', 'trunc', 'round', 'roundeven'])
 @pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
 def test_constrained_half_floating_rounding_reports_invalid_per_lane(operation, exceptions):

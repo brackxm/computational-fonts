@@ -257,6 +257,91 @@ def test_constrained_integer_to_half_recognizes_exact_finite_constants():
         assert 'floating_exception_status' in compile_ir(changed, optimize=True).metadata
 
 
+@pytest.mark.parametrize('op,extension,constant', [
+    ('sitofp', 'sext', -65504),
+    ('uitofp', 'zext', 65504),
+])
+def test_constrained_integer_to_half_proves_exact_phi_and_select(op, extension, constant):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare half @llvm.experimental.constrained.{op}.f16.i32(i32, metadata, metadata)
+    define i16 @compute(i11 %bits, i1 %use_bits, i1 %use_select) strictfp {{
+    entry:
+        %wide = {extension} i11 %bits to i32
+        %choice = select i1 %use_bits, i32 %wide, i32 {constant}
+        %selected = select i1 true, i32 %choice, i32 2049
+        br i1 %use_select, label %merge, label %other
+    other:
+        br label %merge
+    merge:
+        %input = phi i32 [ %selected, %entry ], [ {constant}, %other ]
+        %converted = call half @llvm.experimental.constrained.{op}.f16.i32(
+            i32 %input, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %result = bitcast half %converted to i16
+        ret i16 %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for bits, use_bits, use_select in ((1024, 1, 1), (17, 0, 1), (17, 1, 0)):
+        value = (bits - 2048 if op == 'sitofp' else bits) if use_bits and use_select else constant
+        assert evaluate(program, [bits, use_bits, use_select]) == ((float_bits(value, 16),), set())
+
+    inexact = source.replace(f'[ {constant}, %other ]', '[ 2049, %other ]')
+    assert 'floating_exception_status' in compile_ir(inexact, optimize=True).metadata
+    with_flags = inexact.replace('define i16', 'declare i32 @fetestexcept(i32)\n    define {i16, i32}')
+    with_flags = with_flags.replace('ret i16 %result', '''
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %first = insertvalue {i16, i32} poison, i16 %result, 0
+        %both = insertvalue {i16, i32} %first, i32 %flags, 1
+        ret {i16, i32} %both''')
+    program = compile_ir(bitcode(with_flags), optimize=True)
+    assert evaluate(program, [17, 1, 1]) == ((float_bits(17, 16), 0), set())
+    assert evaluate(program, [17, 1, 0]) == ((float_bits(2048, 16), 32), set())
+
+
+def test_constrained_integer_to_half_proves_exact_selected_vector_lanes():
+    source = '''declare <3 x half> @llvm.experimental.constrained.uitofp.v3f16.v3i32(
+        <3 x i32>, metadata, metadata)
+    define i16 @compute(i1 %lane) strictfp {
+        %first = select <3 x i1> <i1 true, i1 false, i1 poison>,
+            <3 x i32> <i32 2048, i32 2049, i32 2049>,
+            <3 x i32> <i32 2049, i32 65504, i32 2049>
+        %input = select i1 true, <3 x i32> %first, <3 x i32> <i32 2049, i32 2049, i32 2049>
+        %converted = call <3 x half> @llvm.experimental.constrained.uitofp.v3f16.v3i32(
+            <3 x i32> %input, metadata !"round.dynamic", metadata !"fpexcept.maytrap") strictfp
+        %value = extractelement <3 x half> %converted, i1 %lane
+        %result = bitcast half %value to i16
+        ret i16 %result
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for lane, value in enumerate((2048, 65504)):
+        assert evaluate(program, [lane]) == ((float_bits(value, 16),), set())
+    unknown = source.replace('compute(i1 %lane)', 'compute(i1 %lane, <3 x i1> %mask)').replace(
+        '<3 x i1> <i1 true, i1 false, i1 poison>', '<3 x i1> %mask')
+    assert 'floating_exception_status' in compile_ir(bitcode(unknown), optimize=True).metadata
+
+
+def test_constrained_integer_to_half_distinguishes_signed_and_unsigned_inputs_at_merge():
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.sitofp.f16.i32(i32, metadata, metadata)
+    define {i16, i32} @compute(i12 %bits, i1 %unsigned) strictfp {
+        %zero_extended = zext i12 %bits to i32
+        %sign_extended = sext i12 %bits to i32
+        %input = select i1 %unsigned, i32 %zero_extended, i32 %sign_extended
+        %converted = call half @llvm.experimental.constrained.sitofp.f16.i32(
+            i32 %input, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %result = bitcast half %converted to i16
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %first = insertvalue {i16, i32} poison, i16 %result, 0
+        %both = insertvalue {i16, i32} %first, i32 %flags, 1
+        ret {i16, i32} %both
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, [4095, 0]) == ((float_bits(-1, 16), 0), set())
+    assert evaluate(program, [4095, 1]) == ((float_bits(4096, 16), 32), set())
+
+
 @pytest.mark.parametrize('ints,floats,operand,expected', [
     (16, 16, 2049, 0x6801), (32, 32, 16777217, 0x4b800001),
 ])
