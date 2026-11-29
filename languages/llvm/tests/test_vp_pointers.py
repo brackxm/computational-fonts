@@ -5,6 +5,7 @@ import itertools
 import json
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
@@ -272,4 +273,5 @@ def test_bundled_vp_pointer_bitcode_reproduces_fonts(name,source,function,args,e
         assert machine.invoke(*args)==expected
         bundled=HERE/'fonts'/(name+'.ttf')
         assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()
-        assert machine.manifest==json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest=={**manifest,'llvm_version':list(llvm.llvm_version_info)}
