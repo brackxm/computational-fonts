@@ -2920,10 +2920,17 @@ class Lowering:
         if callee.value_kind.name!='inline_asm':
             raise LLVMError('callbr requires inline asm goto')
         result_type = str(inst.type)
-        output = re.fullmatch(r'i(8|16|32|64)',result_type)
-        if result_type!='void' and not output:
-            raise LLVMError('asm goto supports void or one integer register-width result')
-        output_width = int(output[1]) if output else None
+        if inst.type.is_struct:
+            result_type = result_type.rsplit(' = type ',1)[0]
+            output_types = list(inst.type.elements)
+            if not output_types:
+                raise LLVMError('asm goto does not support empty structure results')
+        else:
+            output_types = [] if result_type=='void' else [inst.type]
+        register_widths = {'i8':8,'i16':16,'i32':32,'i64':64}
+        if any(str(typ) not in register_widths for typ in output_types):
+            raise LLVMError('asm goto results require integer register-width types')
+        output_widths = tuple(register_widths[str(typ)] for typ in output_types)
         rendered = str(callee)
         literal = re.fullmatch(r'ptr asm(?: sideeffect)? "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
         if not literal:
@@ -2964,31 +2971,37 @@ class Lowering:
         try:
             template,constraints = (self.llvm_bytes(group).decode('ascii') for group in literal.groups())
             decoded = asm_goto.decode(template,constraints,widths,constants,len(labels)-1,
-                                      arch=target.Arch,output_width=output_width)
+                                      arch=target.Arch,output_widths=output_widths)
         except ValueError as error:
             raise LLVMError(str(error)) from None
         self.asm_gotos[inst] = inputs,labels,tuple(noundef),bool(prefix[1]),decoded
 
     def lower_asm_goto(self, inst, env, active):
         inputs,labels,noundef,noundef_result,template = self.asm_gotos[inst]
-        values = [self.operand(operand,env) for operand in inputs]
+        arguments = [self.operand(operand,env) for operand in inputs]
         self.lowered += len(template.steps)
         if self.lowered>self.limits.max_lowered_instructions:
             raise ResourceLimit('max_lowered_instructions exceeded')
         c = self.c
-        invalid = c.nonzero(Value(tuple(values[i].poison for i in noundef)))
+        # Untied outputs have unspecified entry bits. As for LLVM undef, pick zero.
+        values = [Scalar(c.const(0,width)) if tied is None else arguments[tied]
+                  for width,tied in zip(template.output_widths,template.tied_inputs)] + arguments
+        output_count = len(template.output_widths)
+        aggregate = inst.type.is_struct
+        invalid = c.nonzero(Value(tuple(arguments[i].poison for i in noundef)))
         self.flag('trap.undefined_behavior',invalid,active)
         remaining = c.NOT(invalid)
-        result = self.zero(inst.type,1) if template.output is not None else None
+        result = self.zero(inst.type,1) if output_count else None
         edges = []
 
         def successor(label, predicate):
             nonlocal result
-            if template.output is not None:
-                value = values[template.output]
+            if output_count:
+                value = tuple(values[:output_count]) if aggregate else values[0]
                 if noundef_result:
-                    self.flag('trap.undefined_behavior',value.poison,c.AND(active,predicate))
-                    predicate = c.AND(predicate,c.NOT(value.poison))
+                    poison = self.any_poison(value)
+                    self.flag('trap.undefined_behavior',poison,c.AND(active,predicate))
+                    predicate = c.AND(predicate,c.NOT(poison))
                 result = self.mux(predicate,value,result)
             edges.append((label,predicate))
 

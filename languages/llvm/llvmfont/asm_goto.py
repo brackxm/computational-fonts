@@ -8,7 +8,7 @@ import re
 
 @dataclass(frozen=True)
 class RegisterOperation:
-    """An x86 instruction that reads or updates its destination register."""
+    """An instruction that reads or updates its destination register."""
 
     operation: str
     width: int
@@ -35,7 +35,8 @@ class RegisterJump:
 @dataclass(frozen=True)
 class Template:
     steps: tuple[RegisterOperation | Jump | RegisterJump, ...]
-    output: int | None
+    output_widths: tuple[int, ...]
+    tied_inputs: tuple[int | None, ...]
 
 
 # x86 Jcc encodings, including the alternate spellings accepted by GAS.
@@ -50,32 +51,37 @@ MODIFIER_WIDTHS = {'b': 8, 'w': 16, 'k': 32, 'q': 64}
 OPERAND = re.compile(r'\$(?:([0-9]+)|\{([0-9]+)(?::([a-z]))?\})')
 
 
-def decode(template, constraints, widths, constants, destination_count, *, arch, output_width):
+def decode(template, constraints, input_widths, constants, destination_count, *, arch, output_widths):
     fields = constraints.split(',') if constraints else []
-    output = None
-    earlyclobber = False
-    if output_width is not None:
-        if not fields or fields[0] not in ('=r', '=&r'):
-            raise ValueError('asm goto output requires a tied integer register')
-        earlyclobber = fields.pop(0) == '=&r'
-    count = len(widths)
-    inputs, rest = fields[:count], fields[count:]
+    output_count = len(output_widths)
+    input_end = output_count + len(input_widths)
+    outputs, inputs, rest = fields[:output_count], fields[output_count:input_end], fields[input_end:]
     labels, clobbers = rest[:destination_count], rest[destination_count:]
-    if output_width is not None:
-        tied = [index for index, item in enumerate(inputs) if item == '0']
-        if len(tied) != 1 or widths[tied[0]] != output_width:
-            raise ValueError('asm goto output requires one matching tied register input')
-        output, = tied
-        inputs[output] = 'r'
-    slots = tuple(range(count))
-    if output is not None:
-        slots = (output,) + slots
-    if (len(inputs) != count or any(item not in ('r', 'i') for item in inputs)
-            or labels != ['!i'] * destination_count
+    if len(outputs) != output_count or any(item not in ('=r', '=&r') for item in outputs):
+        raise ValueError('asm goto outputs require integer register constraints')
+    if (len(inputs) != len(input_widths) or labels != ['!i'] * destination_count
             or any(not re.fullmatch(r'~\{[a-zA-Z0-9_.]+\}', item) for item in clobbers)):
         raise ValueError('asm goto requires register or constant inputs, label constraints, and optional clobbers')
-    if any(kind == 'i' and constant is None for kind, constant in zip(inputs, constants)):
-        raise ValueError('asm goto immediate constraints require integer constants')
+
+    slots = list(range(input_end))
+    tied = [None] * output_count
+    for index, kind in enumerate(inputs):
+        if kind == 'r':
+            continue
+        if kind == 'i':
+            if constants[index] is None:
+                raise ValueError('asm goto immediate constraints require integer constants')
+            continue
+        if not re.fullmatch(r'[0-9]+', kind):
+            raise ValueError('asm goto requires register, constant, or tied inputs')
+        output = int(kind)
+        if (output >= output_count or tied[output] is not None
+                or output_widths[output] != input_widths[index]):
+            raise ValueError('asm goto tied input requires a unique output of matching width')
+        tied[output] = index
+        slots[output_count + index] = output
+    widths = (*output_widths, *input_widths)
+    kinds = ['r'] * output_count + inputs
 
     def register_index(reference):
         if reference is None:
@@ -94,14 +100,14 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
             if index is None:
                 raise ValueError(f'invalid asm goto input operand {token}')
             modifier = reference[3]
-            if inputs[index] == 'r':
+            if kinds[index] == 'r':
                 if (width != widths[index] if modifier is None else
                         MODIFIER_WIDTHS.get(modifier) != width or width > widths[index]):
                     raise ValueError(f'asm goto register width does not match the instruction for {token}')
                 return index, 0
             if destination or modifier is not None:
                 raise ValueError(f'unsupported asm goto immediate operand {token}')
-            value = constants[index]
+            value = constants[index - output_count]
         else:
             raise ValueError(f'unsupported asm goto operand {token}')
 
@@ -119,6 +125,13 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
             raise ValueError('asm goto jump requires a declared indirect label operand')
         return index
 
+    def aarch64_register(token):
+        reference = OPERAND.fullmatch(token)
+        index = register_index(reference)
+        if index is None or kinds[index] != 'r' or reference[3] not in (None, 'w', 'x'):
+            raise ValueError('asm goto requires an AArch64 register operand')
+        return index, 32 if reference[3] == 'w' else 64
+
     def aarch64_jump(name, args):
         if name == 'b':
             return Jump(None, label(args))
@@ -128,11 +141,7 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
         test_bit = name.startswith('t')
         if len(operands) != (3 if test_bit else 2):
             raise ValueError(f'asm goto {name} operand count is invalid')
-        register = OPERAND.fullmatch(operands[0])
-        index = register_index(register)
-        if index is None or inputs[index] != 'r' or register[3] not in (None, 'w', 'x'):
-            raise ValueError('asm goto register test requires a register input')
-        width = 32 if register[3] == 'w' else 64
+        index, width = aarch64_register(operands[0])
         bit = None
         if test_bit:
             literal = re.fullmatch(r'#(0[xX][0-9a-fA-F]+|[0-9]+)', operands[1])
@@ -147,7 +156,32 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
 
     steps = []
     has_flags = False
-    output_written = False
+    written = set()
+    late_output_written = False
+
+    def check_reads(*registers):
+        for index in registers:
+            if index is None:
+                continue
+            if index < output_count:
+                if tied[index] is None and index not in written:
+                    raise ValueError('asm goto reads a write-only output before assigning it')
+            elif late_output_written:
+                raise ValueError('asm goto requires an early-clobber output before reading other registers')
+
+    def add_operation(operation, width, dest, source, immediate=0):
+        nonlocal has_flags, late_output_written
+        writes = operation in ('mov', 'add', 'sub')
+        if writes:
+            if dest >= output_count or width != widths[dest]:
+                raise ValueError('asm goto register writes require a full output register')
+        check_reads(source, None if operation == 'mov' else dest)
+        steps.append(RegisterOperation(operation, width, dest, source, immediate))
+        has_flags |= operation != 'mov'
+        if writes:
+            written.add(dest)
+            late_output_written |= outputs[dest] == '=r'
+
     comment = '#' if arch == 'x86_64' else '//'
     for line in template.splitlines():
         for statement in line.partition(comment)[0].split(';'):
@@ -161,7 +195,20 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
             if name == 'nop' and not args:
                 continue
             if arch == 'aarch64':
-                steps.append(aarch64_jump(name, args))
+                if name == 'mov':
+                    operands = args.split(',')
+                    if len(operands) != 2:
+                        raise ValueError('asm goto mov requires two registers')
+                    dest, width = aarch64_register(operands[0].strip())
+                    source, source_width = aarch64_register(operands[1].strip())
+                    if source_width != width or width > widths[source]:
+                        raise ValueError('asm goto mov requires matching, defined register widths')
+                    add_operation(name, width, dest, source)
+                else:
+                    jump = aarch64_jump(name, args)
+                    if isinstance(jump, RegisterJump):
+                        check_reads(jump.register)
+                    steps.append(jump)
                 continue
             operation = re.fullmatch(r'(cmp|test|mov|add|sub)([bwlq])', name)
             if operation:
@@ -171,18 +218,7 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
                 width = WIDTHS[operation[2]]
                 source, immediate = operand(operands[0].strip(), width)
                 dest, _ = operand(operands[1].strip(), width, destination=True)
-                mnemonic = operation[1]
-                writes = mnemonic in ('mov', 'add', 'sub')
-                if writes and output is None:
-                    raise ValueError(f'unsupported asm goto instruction {name} without a tied output')
-                if writes and (dest != output or width != output_width):
-                    raise ValueError('asm goto register writes require the full tied output register')
-                if (output_written and not earlyclobber and
-                        (dest != output or source not in (None, output))):
-                    raise ValueError('asm goto requires an early-clobber output before reading other registers')
-                steps.append(RegisterOperation(mnemonic, width, dest, source, immediate))
-                output_written |= writes
-                has_flags |= mnemonic != 'mov'
+                add_operation(operation[1], width, dest, source, immediate)
             elif name == 'jmp' or name in CONDITIONS:
                 target = label(args)
                 if name != 'jmp' and not has_flags:
@@ -190,7 +226,7 @@ def decode(template, constraints, widths, constants, destination_count, *, arch,
                 steps.append(Jump(CONDITIONS.get(name), target))
             else:
                 raise ValueError(f'unsupported asm goto instruction {name}')
-    return Template(tuple(steps), output)
+    return Template(tuple(steps), tuple(output_widths), tuple(tied))
 
 
 def x86_operation(circuit, operation, dest, source):

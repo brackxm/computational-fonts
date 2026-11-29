@@ -2245,9 +2245,12 @@ python languages/llvm/run.py languages/llvm/fonts/llvm_indirect_loop.ttf 5
 # 10
 ~~~
 
-`callbr` supports `asm goto` templates with integer register inputs,
-declared indirect labels, and either a void result or a single output tied to
-an input register of the same width. The compiler evaluates
+`callbr` supports `asm goto` templates with i8, i16, i32, or i64 register
+inputs and outputs, and declared indirect labels. Outputs can have a
+same-width tied input or be write-only. Multiple outputs form a flat LLVM
+structure. A write-only register must be assigned before the template reads
+it. An exit that leaves one unassigned gives it the default value zero.
+The compiler evaluates
 the template in order. The first taken jump selects its LLVM successor.
 Otherwise execution continues along the fallthrough edge. Both kinds of edges
 carry the output value at the point where the template exits and support
@@ -2259,9 +2262,10 @@ lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/
 On x86-64 the supported AT&T instructions are width-qualified `cmp` and
 `test` with register or immediate sources, `jmp`, the sixteen condition codes
 and their aliases, and `nop`. Width-qualified `mov`, `add`, and `sub` can
-update a full tied output register. An output must use the early-clobber
-constraint if later instructions read other registers. AArch64 supports register tests with `cbz`,
-`cbnz`, `tbz`, and `tbnz`, plus `b` and `nop`. These templates have no
+update a full output register. An output must use the early-clobber
+constraint if later instructions read independently allocated inputs.
+AArch64 supports register `mov` and register tests with `cbz`, `cbnz`,
+`tbz`, and `tbnz`, plus `b` and `nop`. These templates have no
 memory accesses. [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 [Arm A64 instruction set guide](https://documentation-service.arm.com/static/674d8b61c7fc0d1f211dc776)
 

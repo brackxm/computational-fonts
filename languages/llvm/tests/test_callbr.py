@@ -109,7 +109,7 @@ def test_poison_branch_input_only_traps_when_callbr_is_executed(noundef, tmp_pat
     ('jmp .Llocal', '!i', '', 'declared indirect label'),
     ('cmpq $$2147483648, $0; je ${1:l}', 'r,!i', 'i64 0', 'immediate is out of range'),
     ('testw ${0:w}, ${0:w}; je ${1:l}', 'r,!i', 'i8 0', 'register width'),
-    ('movl $$0, $0; jmp ${1:l}', 'r,!i', 'i32 %input', 'unsupported asm goto instruction movl'),
+    ('movl $$0, $0; jmp ${1:l}', 'r,!i', 'i32 %input', 'full output register'),
     ('', 'm,!i', 'ptr null', 'integer register-width arguments'),
 ])
 def test_asm_goto_rejects_unmodeled_effects(template, constraints, args, diagnostic):
@@ -117,9 +117,13 @@ def test_asm_goto_rejects_unmodeled_effects(template, constraints, args, diagnos
         compile_ir(branch_ir(template, constraints, args))
 
 
-def test_untied_output_asm_goto_is_rejected_before_lowering():
-    source = branch_ir('jmp ${1:l}', '=r,!i', '', result='i32')
-    with pytest.raises(LLVMError, match='matching tied register input'):
+@pytest.mark.parametrize('target,template', [
+    (X86, 'addl $$1, $0; jz ${1:l}'),
+    (ARM, 'cbz ${0:w}, ${1:l}'),
+])
+def test_asm_goto_rejects_reading_an_uninitialized_output(target, template):
+    source = branch_ir(template, '=r,!i', '', result='i32', target=target)
+    with pytest.raises(LLVMError, match='reads a write-only output before assigning it'):
         compile_ir(source)
 
 
@@ -155,8 +159,8 @@ def test_early_clobber_output_keeps_other_input_registers_available():
 
 
 @pytest.mark.parametrize('template,diagnostic', [
-    ('movw $$1, ${0:w}', 'full tied output'),
-    ('movl $$1, $1', 'full tied output'),
+    ('movw $$1, ${0:w}', 'full output register'),
+    ('movl $$1, $1', 'full output register'),
     ('movl $$1, $0; cmpl $1, $0; je ${3:l}', 'early-clobber output'),
     ('movl $$1, $0; je ${3:l}', 'preceding cmp or test'),
 ])
@@ -188,6 +192,39 @@ def test_tied_register_output_noundef_is_checked_on_selected_edges(template, tra
         assert evaluate(program, (1,)) == ((42,), set())
 
 
+def test_separate_outputs_capture_the_registers_at_each_exit():
+    source = X86 + r'''
+    %registers = type { i32, i32 }
+    define %registers @compute(i32 %input) {
+        %result = callbr %registers asm "movl $2, $0; testl $0, $0; jz ${3:l}; movl $$71, $1",
+            "=r,=r,r,!i,~{cc}"(i32 %input) to label %fallthrough [label %jump]
+    fallthrough:
+        ret %registers %result
+    jump:
+        ret %registers %result
+    }'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert evaluate(program, (0,)) == ((0, 0), set())
+    assert evaluate(program, (31,)) == ((31, 71), set())
+
+
+def test_aggregate_noundef_checks_all_output_registers():
+    source = X86 + r'''
+    define i32 @compute(i32 %input) {
+        %result = callbr noundef {i32, i32} asm "testl $2, $2; jz ${5:l}; movl $$71, $1",
+            "=r,=r,r,0,1,!i,~{cc}"(i32 %input, i32 42, i32 poison)
+            to label %fallthrough [label %jump]
+    fallthrough:
+        %first = extractvalue {i32,i32} %result, 0
+        ret i32 %first
+    jump:
+        ret i32 17
+    }'''
+    program = compile_ir(source)
+    assert evaluate(program, (0,))[1] == {'trap.undefined_behavior'}
+    assert evaluate(program, (1,)) == ((42,), set())
+
+
 @pytest.mark.parametrize('template,diagnostic', [
     ('tbz ${0:w}, #32, ${1:l}', 'bit test exceeds'),
     ('tbnz ${0:x}, #63, ${1:l}', 'bit test exceeds'),
@@ -216,12 +253,13 @@ def test_clang_aarch64_asm_goto_register_and_bit_tests(binary, tmp_path):
         pytest.skip('Clang unavailable')
     source = r'''
     unsigned compute(unsigned long long word, unsigned long long flags) {
-        asm goto("cbz %w0, %l[zero]\n\ttbnz %x1, #63, %l[high]\n\ttbz %w1, #3, %l[clear]"
-            : : "r"(word), "r"(flags) : : zero, high, clear);
-        return 5;
-    zero: return 7;
-    high: return 9;
-    clear: return 11;
+        unsigned result;
+        asm goto("mov %w0, %w1\n\tcbz %w1, %l[zero]\n\ttbnz %x2, #63, %l[high]\n\ttbz %w2, #3, %l[clear]"
+            : "=&r"(result) : "r"(word), "r"(flags) : : zero, high, clear);
+        return result ^ 5;
+    zero: return result ^ 7;
+    high: return result ^ 9;
+    clear: return result ^ 11;
     }
     '''
     result = subprocess.run(
@@ -232,7 +270,7 @@ def test_clang_aarch64_asm_goto_register_and_bit_tests(binary, tmp_path):
     ir = result.stdout if binary else result.stdout.decode()
     with font(tmp_path, ir, optimize=True) as machine:
         for args, expected in (
-            ((1 << 32, 1 << 63), 7), ((1, 1 << 63), 9), ((1, 0), 11), ((1, 8), 5),
+            ((1 << 32, 1 << 63), 7), ((1, 1 << 63), 8), ((3, 0), 8), ((1, 8), 4),
         ):
             assert machine.invoke(*args) == expected
 
@@ -323,4 +361,34 @@ def test_clang_tied_asm_goto_matches_native_output_on_both_edges(tmp_path):
     native.restype = ctypes.c_uint32
     with font(tmp_path, bitcode_path, optimize=True) as machine:
         for args in ((0, 0), (5, 19), (0xffffffff, 1), (0x80000000, 0), (0x7fffffff, 1)):
+            assert machine.invoke(*args) == native(*args)
+
+
+def test_clang_mixed_asm_goto_outputs_match_native_register_values(tmp_path):
+    clang = shutil.which('clang')
+    target = llvm.get_triple_parts(llvm.get_default_triple())
+    if clang is None or (target.Arch, target.OS) != ('x86_64', 'linux'):
+        pytest.skip('native x86-64 Linux Clang required')
+    source = r'''
+    unsigned long long compute(unsigned value, unsigned increment, unsigned long long seed) {
+        unsigned long long out;
+        asm goto("movq %3, %1\n\taddl %2, %0\n\tjc %l[carry]\n\tsubq $7, %1"
+            : "+r"(value), "=&r"(out) : "r"(increment), "r"(seed) : "cc" : carry);
+        return out ^ value;
+    carry: return out ^ (value + 23u);
+    }
+    '''
+    base = [clang, '-O1', '-x', 'c', '-']
+    bitcode_path = tmp_path / 'mixed.bc'
+    library = tmp_path / 'mixed.so'
+    subprocess.run(base + ['-emit-llvm', '-c', '-o', str(bitcode_path)], input=source, text=True,
+                   capture_output=True, check=True)
+    subprocess.run(base + ['-shared', '-fPIC', '-o', str(library)], input=source, text=True,
+                   capture_output=True, check=True)
+    native = ctypes.CDLL(str(library)).compute
+    native.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64]
+    native.restype = ctypes.c_uint64
+    with font(tmp_path, bitcode_path, optimize=True) as machine:
+        for args in ((0, 0, 0), (17, 205, 1 << 63), (0xffffffff, 1, 0x123456789abcdef),
+                     (0x80000000, 0x80000000, 0xffffffffffffffff)):
             assert machine.invoke(*args) == native(*args)
