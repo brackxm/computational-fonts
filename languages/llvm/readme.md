@@ -17,8 +17,9 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr`, `atomicrmw fminimum`, or `fmaximum`,
-create a separate virtual environment, install the requirements below,
+For LLVM 22 text or bitcode using `ptrtoaddr`, masked-memory alignment
+attributes, or `atomicrmw fminimum` and `fmaximum`, create a separate virtual
+environment, install the requirements below,
 then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode and preserves the original size operands of legacy lifetime markers.
@@ -1707,6 +1708,13 @@ lane order, so the highest enabled lane wins when destinations overlap. The
 `half-masked-memory.ll` demo exercises all six operations with raw binary16
 payloads and an indexed address that can be masked off. All existing
 memory/gate/block budgets still apply.
+
+LLVM 22 uses a pointer argument's `align` attribute for masked loads, stores,
+gathers, and scatters. The reader upgrades alignment operands from older IR
+to those attributes. With no attribute, the compiler uses one-byte alignment.
+Use the LLVM 20 reader for legacy calls with existing contracts such as
+`noundef`. The LLVM 22 upgrader can discard those call-site attributes.
+[LLVM 22 masked memory](https://releases.llvm.org/22.1.0/docs/LangRef.html#masked-vector-load-and-store-intrinsics)
 
 Poison memory masks are explicitly outside this subset and report
 `WasmTrap: unsupported_poison_mask` when executed. This is a support diagnostic,

@@ -19,19 +19,22 @@ from llvmfont import build,compile_ir,LLVMError,Limits
 from fontcircuit.runtime import NativeFont,WasmTrap
 
 
-def indexed_source(op,width,alignment=1):
+def indexed_source(op,width,alignment=1, *, attribute_alignment=False):
     typ=f'<4 x i{width}>'; name=f'llvm.masked.{op}.v4i{width}.v4p0'
     values=[x&((1<<width)-1) for x in [0,1,2,3]]
     data='['+','.join(f'i{width} {v}' for v in values)+']'
     source=f'@g=global [4 x i{width}] {data},align 16\n'
-    signature=f'<4 x ptr>,i32,<4 x i1>,{typ}' if op=='gather' else f'{typ},<4 x ptr>,i32,<4 x i1>'
+    pointer_signature='<4 x ptr>' if attribute_alignment else '<4 x ptr>,i32'
+    pointer_argument=(f'<4 x ptr> align {alignment} %p' if attribute_alignment
+                      else f'<4 x ptr> %p,i32 {alignment}')
+    signature=f'{pointer_signature},<4 x i1>,{typ}' if op=='gather' else f'{typ},{pointer_signature},<4 x i1>'
     source+=f'declare {typ if op=="gather" else "void"} @{name}({signature})\n'
     source+=f'define {typ} @compute(<4 x i32> %indices,<4 x i1> %mask,{typ} %values){{\n'
     source+=f'store [4 x i{width}] {data},ptr @g,align 1\n'
     source+=f'%p=getelementptr i{width},ptr @g,<4 x i32> %indices\n'
-    if op=='gather': source+=f'%r=call {typ} @{name}(<4 x ptr> %p,i32 {alignment},<4 x i1> %mask,{typ} %values)\n'
+    if op=='gather': source+=f'%r=call {typ} @{name}({pointer_argument},<4 x i1> %mask,{typ} %values)\n'
     else:
-        source+=f'call void @{name}({typ} %values,<4 x ptr> %p,i32 {alignment},<4 x i1> %mask)\n'
+        source+=f'call void @{name}({typ} %values,{pointer_argument},<4 x i1> %mask)\n'
         source+=f'%array=load [4 x i{width}],ptr @g,align 1\n'
         previous='poison'
         for i in range(4):
@@ -220,19 +223,24 @@ def test_pointer_vector_abi_and_numeric_views_remain_rejected(source):
 @pytest.mark.parametrize('op',['gather','scatter'])
 @pytest.mark.parametrize('site',['argument','return'])
 def test_indexed_callsite_noundef_is_checked_even_when_unused(op,site,tmp_path):
+    # Keep the contract visible to the compiler. LLVM 22's legacy auto-upgrade
+    # rewrites the intrinsic and discards the original call attributes.
+    attribute_alignment = llvm.llvm_version_info >= (22,0)
+    align_type,align_arg = ('','') if attribute_alignment else (',i32',',i32 1')
     if site=='return' and op=='scatter':
         # Void scatter has no return contract; exercise its stored pointer data.
-        source='''@g=global ptr null
-declare void @llvm.masked.scatter.v1p0.v1p0(<1 x ptr>,<1 x ptr>,i32,<1 x i1>)
-define i8 @compute(){call void @llvm.masked.scatter.v1p0.v1p0(<1 x ptr> noundef poison,<1 x ptr> <ptr @g>,i32 1,<1 x i1> zeroinitializer)
-ret i8 7}'''
+        source=f'''@g=global ptr null
+declare void @llvm.masked.scatter.v1p0.v1p0(<1 x ptr>,<1 x ptr>{align_type},<1 x i1>)
+define i8 @compute(){{call void @llvm.masked.scatter.v1p0.v1p0(<1 x ptr> noundef poison,<1 x ptr> <ptr @g>{align_arg},<1 x i1> zeroinitializer)
+ret i8 7}}'''
     elif site=='return':
-        source='''declare <1 x ptr> @llvm.masked.gather.v1p0.v1p0(<1 x ptr>,i32,<1 x i1>,<1 x ptr>)
-define i8 @compute(){%v=call noundef <1 x ptr> @llvm.masked.gather.v1p0.v1p0(<1 x ptr> zeroinitializer,i32 1,<1 x i1> zeroinitializer,<1 x ptr> poison)
-ret i8 7}'''
+        source=f'''declare <1 x ptr> @llvm.masked.gather.v1p0.v1p0(<1 x ptr>{align_type},<1 x i1>,<1 x ptr>)
+define i8 @compute(){{%v=call noundef <1 x ptr> @llvm.masked.gather.v1p0.v1p0(<1 x ptr> zeroinitializer{align_arg},<1 x i1> zeroinitializer,<1 x ptr> poison)
+ret i8 7}}'''
     else:
-        source=indexed_source(op,8)
-        source='\n'.join(line.replace('<4 x ptr> %p','<4 x ptr> noundef poison') if 'call ' in line else line for line in source.splitlines())
+        source=indexed_source(op,8,attribute_alignment=attribute_alignment)
+        pointer_arg='<4 x ptr> align 1 %p' if attribute_alignment else '<4 x ptr> %p'
+        source='\n'.join(line.replace(pointer_arg,'<4 x ptr> noundef poison') if 'call ' in line else line for line in source.splitlines())
     with font(tmp_path,source,function='compute') as machine:
         with pytest.raises(WasmTrap,match='undefined_behavior'):
             machine.invoke(*([0]*12 if site=='argument' else []))
@@ -274,7 +282,8 @@ def test_indexed_memory_accepts_padded_scalar_stride(op,tmp_path):
 @pytest.mark.parametrize('op',['gather','scatter'])
 @pytest.mark.parametrize('alignment',[0,3])
 def test_unsupported_indexed_alignment_is_rejected(op,alignment):
-    with pytest.raises(LLVMError): compile_ir(indexed_source(op,32,alignment),function='compute')
+    source=indexed_source(op,32,alignment,attribute_alignment=llvm.llvm_version_info >= (22,0))
+    with pytest.raises(LLVMError): compile_ir(source,function='compute')
 
 
 @pytest.mark.parametrize('language',['clang','rust'])

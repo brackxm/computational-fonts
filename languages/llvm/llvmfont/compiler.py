@@ -1056,6 +1056,7 @@ class Lowering:
         self.matrix_intrinsics = set()
         self.matrix_memory_alignments = {}
         self.histogram_intrinsics = set()
+        self.masked_alignment_operands = {}
         self.vp_intrinsics = set()
         self.vp_predicates = {}
         self.vp_memory_alignments = {}
@@ -6200,7 +6201,13 @@ class Lowering:
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on masked memory intrinsic')
         if op in ('load','store','gather','scatter'):
-            alignment = operands[1 if op in ('load','gather') else 2]
+            pointer_index = 0 if op in ('load','gather') else 1
+            if len(parameters)==3:
+                # LLVM 22 also upgrades the old operand when reading older IR.
+                align = re.search(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]))
+                self.masked_alignment_operands[inst] = pointer_index+1,int(align[1]) if align else 1
+                return
+            alignment = operands[pointer_index+1]
             if alignment.value_kind.name!='constant_int': raise LLVMError('masked memory alignment must be constant')
             number = alignment.get_constant_value()
             if not number or number&(number-1): raise LLVMError('masked memory alignment must be a positive power of two')
@@ -9441,6 +9448,9 @@ class Lowering:
                     Pointer(c.const(0x30000000+type_id,32),c.const(0,64)) if type_id is not None and i==1 else
                     self.operand(x,env) for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
+            if inst in self.masked_alignment_operands:
+                position,alignment = self.masked_alignment_operands[inst]
+                args.insert(position,Scalar(c.const(alignment,64)))
             variadic_types = self.variadic_argument_types.get(inst,())
             if bundles: self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
