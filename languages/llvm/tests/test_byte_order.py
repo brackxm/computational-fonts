@@ -214,8 +214,8 @@ def test_big_endian_libstdcxx_hash_groups_full_words_and_tail():
 
 
 def test_big_endian_native_variadic_profiles_require_explicit_support():
-    source = '''target triple = "lanai-unknown-unknown-elf"
-    target datalayout = "E-p:32:32"
+    source = '''target triple = "bpfeb-unknown-unknown"
+    target datalayout = "E-p:64:64"
     declare void @llvm.va_start.p0(ptr)
     define void @take(i32 %fixed, ...) {
         %ap = alloca ptr

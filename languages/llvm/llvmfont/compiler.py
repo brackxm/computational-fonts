@@ -265,7 +265,7 @@ MIPS_VA_LIST_ABIS = frozenset(('mips_o32','mips_n32','mips_n64'))
 HEXAGON_VA_LIST_ABIS = frozenset(('hexagon','hexagon_musl'))
 SPARC_VA_LIST_ABIS = frozenset(('sparc32','sparcv9'))
 STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | SPARC_VA_LIST_ABIS | {
-    'i386','win32','aapcs32','m68k','ppc64'}
+    'i386','win32','aapcs32','lanai','m68k','ppc64'}
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
@@ -1220,8 +1220,8 @@ class Lowering:
         elif target.Arch in ('powerpc','powerpcle') and target.ObjectFormat=='ELF':
             stack32_abi = 'ppc32'
             self.ppc32_spe = target.SubArch=='spe' or module.triple.split('-')[-1].endswith('spe')
-        elif target.Arch=='m68k' and target.ObjectFormat=='ELF':
-            stack32_abi = 'm68k'
+        elif target.Arch in ('lanai','m68k') and target.ObjectFormat=='ELF':
+            stack32_abi = target.Arch
         elif target.Arch=='s390x' and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'systemz'
         elif target.Arch=='sparc' and target.ObjectFormat=='ELF':
@@ -1250,6 +1250,7 @@ class Lowering:
         if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
         if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
         if stack32_abi=='ppc32': default_layout = 'e-m:e-p:32:32-Fn32-i64:64-n32'
+        if stack32_abi=='lanai': default_layout = 'E-m:e-p:32:32-i64:64-a:0:32-n32-S64'
         if stack32_abi=='m68k': default_layout = 'E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16'
         if stack32_abi in HEXAGON_VA_LIST_ABIS:
             default_layout = ('e-m:e-p:32:32:32-a:0-n16:32-i64:64:64-i32:32:32-i16:16:16-i1:8:8-'
@@ -1267,7 +1268,7 @@ class Lowering:
         if stack32_abi=='aapcs32':
             mangling = 'w' if target.ObjectFormat=='COFF' else 'e'
             default_layout = f'e-m:{mangling}-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64'
-        if not module.data_layout and stack32_abi!='m68k' and (
+        if not module.data_layout and stack32_abi not in ('lanai','m68k') and (
                 target.Arch in BIG_ENDIAN_TARGETS or module.triple.split('-',1)[0] in BIG_ENDIAN_TARGETS):
             llvm.initialize_all_targets()
             try:
@@ -1680,7 +1681,7 @@ class Lowering:
 
     def signature_argument_attribute(self, parameter):
         attribute = abi_attribute(parameter)
-        if attribute is None and self.va_list_abi=='sparcv9' and re.search(r'\binreg\b',syntax_text(parameter)):
+        if attribute is None and self.va_list_abi in ('lanai','sparcv9') and re.search(r'\binreg\b',syntax_text(parameter)):
             return ABIAttribute('inreg')
         return attribute
 
@@ -1742,6 +1743,13 @@ class Lowering:
         return int(result_inreg)+sum(bool(re.search(r'\binreg\b',syntax_text(attrs))) and
                                      str(typ) in ('i32','float') for typ,attrs in parameters)
 
+    def lanai_inreg_count(self, parameters, variadic):
+        # Lanai's C convention ignores inreg on variadic calls. For ordinary
+        # calls accept the forms represented in the closed-call signature.
+        return sum(bool(re.search(r'\binreg\b',syntax_text(parameter))) and
+                   (variadic or (attribute := abi_attribute(parameter)) is None or attribute.sret_inreg)
+                   for parameter in parameters)
+
     def check_wasm_variadic_vector(self, typ, function, abi):
         if typ.is_vector and '+simd128' not in self.target_features(function):
             raise LLVMError(f'{abi} variadic vector carriers require +simd128')
@@ -1750,7 +1758,7 @@ class Lowering:
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
         if abi is None or (self.big_endian and abi not in SPARC_VA_LIST_ABIS
-                           and abi not in ('portable','aapcs32','aapcs64','m68k','ppc32','ppc64','systemz')
+                           and abi not in ('portable','aapcs32','aapcs64','lanai','m68k','ppc32','ppc64','systemz')
                            and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
@@ -2739,6 +2747,11 @@ class Lowering:
             prefix = declaration[:callee_span(declaration)[0]]
             if self.sparcv9_inreg_count(result,prefix,parameters)==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
+        if self.va_list_abi=='lanai' and re.search(r'\binreg\b',header):
+            parameters = (' '.join(a.decode() for a in arg.attributes) for arg in function.arguments)
+            supported = self.lanai_inreg_count(parameters,function.global_value_type.is_function_vararg)
+            if supported==len(re.findall(r'\binreg\b',header)):
+                header = re.sub(r'\binreg\b','',header)
         if re.search(r'\b(?:gc|prefix|prologue|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
@@ -3025,6 +3038,8 @@ class Lowering:
                             supported = self.ppc64_inreg_count(parameter_types)
                         elif self.va_list_abi=='sparcv9':
                             supported = self.sparcv9_inreg_count(inst.type,prefix,parameter_types)
+                        elif self.va_list_abi=='lanai':
+                            supported = self.lanai_inreg_count(parameters,signature[3])
                         else: supported = self.win32_variadic_inreg_count(signature[3],parameter_types)
                         if len(inreg)!=supported:
                             raise LLVMError(f'unsupported call attribute: {text.strip()}')
@@ -3045,6 +3060,7 @@ class Lowering:
                             if call_abi=='ppc64': self.check_ppc64_variadic_carrier(typ,function)
                             if call_abi=='ppc32': self.ppc32_argument_layout(typ,function)
                             if call_abi=='systemz': self.systemz_argument_layout(typ,function)
+                            if call_abi=='lanai': self.word_stack_argument_layout(typ,call_abi,abi)
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
                         self.variadic_ir_used = True
@@ -11082,18 +11098,19 @@ class Lowering:
                 if offset>(128 if str(part) in ('float','double') else 48): return True
         return False
 
-    def m68k_argument_layout(self, typ, attribute=None):
-        if attribute and attribute.kind=='byval':
+    def word_stack_argument_layout(self, typ, abi, attribute=None):
+        # m68k places byval data inline. Lanai passes a pointer to a copy.
+        if abi=='m68k' and attribute and attribute.kind=='byval':
             payload = self.abi_type(attribute)
             size = self.layout.get_abi_size(payload)
             alignment = attribute.alignment or self.layout.get_abi_alignment(payload)
             return max(4,(size+3)&-4),max(4,alignment)
         spelling = str(typ)
-        if spelling in ('ptr','float','double') or re.fullmatch(r'i[0-9]+',spelling):
+        if spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling):
             return (self.store_size(typ)+3)&-4,4
-        raise LLVMError(f'unsupported m68k variadic argument carrier: {typ}')
+        raise LLVMError(f'unsupported {abi} variadic argument carrier: {typ}')
 
-    def m68k_indirect_result(self, typ):
+    def word_stack_indirect_result(self, typ, abi):
         data_words = addresses = 0
         pending = [typ]
         while pending:
@@ -11104,7 +11121,10 @@ class Lowering:
                 addresses += 1
             elif str(part)!='void':
                 data_words += (bit_width(part)+31)//32
-        return data_words>2 or addresses>1
+        # m68k can also return one pointer in A0. Lanai returns pointers in
+        # the same two registers used for other words.
+        if abi=='m68k': return data_words>2 or addresses>1
+        return data_words+addresses>2
 
     def stack_slot_layout(self, typ, abi, attribute=None, *, inreg=False):
         """Stack size and alignment for one ABI-lowered carrier."""
@@ -11118,8 +11138,8 @@ class Lowering:
             return self.mips_argument_layout(typ,abi,attribute)
         if abi in SPARC_VA_LIST_ABIS:
             return self.sparc_argument_layout(typ,abi,inreg)
-        if abi=='m68k':
-            return self.m68k_argument_layout(typ,attribute)
+        if abi in ('lanai','m68k'):
+            return self.word_stack_argument_layout(typ,abi,attribute)
         if attribute and attribute.kind=='byval':
             extent = self.layout.get_abi_size(self.abi_type(attribute))
             return max(4,(extent+3)&-4),max(4,attribute.alignment or 4)
@@ -11147,12 +11167,18 @@ class Lowering:
         return size,alignment
 
     def stack_va_arg_layout(self, typ, abi):
+        if abi=='lanai':
+            if re.fullmatch(r'i\d+',str(typ)) and integer_width(typ)>32 and str(typ) not in ('i64','i128'):
+                # Other wide integers legalize to reads with different cursor strides.
+                raise LLVMError(f'unsupported Lanai variadic read carrier: {typ}')
+            size,_ = self.word_stack_argument_layout(typ,abi)
+            return typ,size,self.layout.get_abi_alignment(typ)
         if abi=='m68k':
             alignment = self.layout.get_abi_alignment(typ)
             if typ.is_struct or typ.is_array:
                 size = self.layout.get_abi_size(typ)
                 return typ,max(4,(size+3)&-4),max(4,alignment)
-            size,_ = self.m68k_argument_layout(typ)
+            size,_ = self.word_stack_argument_layout(typ,abi)
             if re.fullmatch(r'i[0-9]+',str(typ)) and integer_width(typ)<=16:
                 # LLVM's generic VAARG expansion advances by the legal
                 # result size. Callers still widen narrow arguments to i32.
@@ -11193,7 +11219,7 @@ class Lowering:
         stores = []
         for typ,value,parameter in zip(types,args[count:],parameters[count:]):
             attribute = abi_attribute(parameter)
-            inline = attribute is not None and not (wasm or sparc)
+            inline = attribute is not None and not (wasm or sparc or abi=='lanai')
             spelling = syntax_text(parameter)
             inreg = abi=='sparcv9' and bool(re.search(r'\binreg\b',spelling))
             size,alignment = self.stack_slot_layout(typ,abi,attribute,inreg=inreg)
@@ -11230,13 +11256,13 @@ class Lowering:
         elif abi=='sparcv9':
             stack_alignment = max(stack_alignment,16)
             initial = 8 if self.sparcv9_indirect_result(function,result) else 0
-        elif abi=='m68k':
+        elif abi in ('lanai','m68k'):
             # Calls use four-byte word slots, but VAARG may align the cursor
             # to the result type (for example to eight bytes for double).
             read_alignment = max(self.layout.get_abi_alignment(t)
                                  for t in (*types,self.typed_source('double')))
             stack_alignment = max(stack_alignment,read_alignment)
-            initial = 4 if self.m68k_indirect_result(result) else 0
+            initial = 4 if self.word_stack_indirect_result(result,abi) else 0
         elif abi in MIPS_VA_LIST_ABIS:
             word = 4 if abi=='mips_o32' else 8
             stack_alignment = max(stack_alignment,2*word)
@@ -11270,7 +11296,7 @@ class Lowering:
             padding = 0
             if abi=='ppc64':
                 padding = self.ppc64_slot_padding(typ,size,inline=inline)
-            elif not inline and (sparc or abi=='m68k'):
+            elif not inline and (sparc or abi in ('lanai','m68k')):
                 padding = self.big_endian_slot_padding(typ,size)
             elif self.big_endian and not inline and (abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS):
                 # LLVM stores spilled N32/N64 f32 values at the stack slot base.
@@ -11547,7 +11573,7 @@ class Lowering:
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
             if abi=='ppc64': padding = self.ppc64_slot_padding(carrier,size)
-            elif abi in ('aapcs32','m68k') or abi in MIPS_VA_LIST_ABIS or abi in SPARC_VA_LIST_ABIS:
+            elif abi in ('aapcs32','lanai','m68k') or abi in MIPS_VA_LIST_ABIS or abi in SPARC_VA_LIST_ABIS:
                 padding = self.big_endian_slot_padding(carrier,size)
             else: padding = 0
             value = self.stack_va_arg(pointer,carrier,active,size,alignment,padding=padding)
