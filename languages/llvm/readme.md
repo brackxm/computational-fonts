@@ -225,28 +225,28 @@ tests and further backend work.
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
-| Floating bit payloads | Internal IEEE binary32/binary64 values, scalar and fixed-vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage and bitcasts; integer entry wrappers |
-| Floating min/max | Scalar and fixed-vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
-| Floating extrema reductions | Fixed-vector binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
-| Ordered floating reductions | Fixed-vector binary16/binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
-| Floating rounding | Scalar and fixed-vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
-| Integer-result rounding | Scalar and fixed-vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary16/binary32/binary64 to signed i1–i128 |
-| Floating arithmetic | Scalar and fixed-vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
-| Floating integer powers | Scalar and fixed-vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
-| Floating decomposition and scaling | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
-| Floating canonicalization | Scalar and fixed-vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Exact scalar and fixed-vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained forms. VP forms support the binary32 and binary64 profiles. |
-| Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
+| Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
+| Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
+| Floating extrema reductions | Fixed and scalable binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
+| Ordered floating reductions | Fixed and scalable binary16/binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
+| Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for binary16, binary32, and binary64 |
+| Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from binary16/binary32/binary64 to signed i1–i128 |
+| Floating arithmetic | Scalar and vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
+| Floating integer powers | Scalar and vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
+| Floating decomposition and scaling | Scalar and vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
+| Floating canonicalization | Scalar and vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
+| Floating remainder | Exact scalar and vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
+| Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
-| LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
+| LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
-| Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
-| Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
+| Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
+| Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
-| Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
+| Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or vector binary16, binary32, and binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal aggregates and vectors, vector splats, byte strings, fixed-vector constant extraction and insertion, `freeze`, `select` |
 | Vectors | Fixed and [scalable vectors with an exact entry scale](#scalable-vectors-with-an-exact-entry-scale), up to 16 actual lanes. Elementwise arithmetic, comparisons, conversions, `select`, `extractelement`, `insertelement`, and constant `shufflevector`. |
@@ -291,7 +291,7 @@ tests and further backend work.
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
-| Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
+| Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
@@ -667,7 +667,7 @@ register ABI and represents every payload, including signaling NaNs, exactly.
 Float constants are decoded using an LLVM constant-folded integer bitcast,
 without converting through a host-language float.
 
-For scalar and fixed-vector binary16, binary32, and binary64 values,
+For scalar and vector binary16, binary32, and binary64 values,
 `llvm.fabs` clears the sign bit,
 `llvm.copysign` copies it from the corresponding lane of the second operand,
 and `fneg` toggles it. These operations preserve NaN payloads and signaling/quiet
@@ -689,7 +689,7 @@ Sign operations retain only the magnitude operand's authority; classification
 results and copysign's sign operand cannot donate authority. Opaque pointer
 storage still cannot be reinterpreted as numeric floating bits.
 
-`fcmp` implements all sixteen predicates for scalar and fixed-vector binary16,
+`fcmp` implements all sixteen predicates for scalar and vector binary16,
 binary32, and binary64 values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
 unordered, and each vector lane has its own result and poison. The constant
@@ -769,7 +769,7 @@ Division applies the same denormal, poison and pointer-origin rules as
 multiplication.
 See the [LLVM division rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fdiv-instruction).
 
-`frem` computes the exact scalar or fixed-vector binary16 or binary32
+`frem` computes the exact scalar or vector binary16 or binary32
 remainder, with the dividend's sign even for a zero result. It aligns the
 significands as integers and reduces the dividend while keeping only one
 divisor-width remainder. Binary16 finite operands require an effective
@@ -796,7 +796,7 @@ representable in binary32, so the compiler computes it in that format and
 widens the result. The same profiles apply to constrained and
 vector-predicated binary64 remainder.
 
-`llvm.sqrt` computes scalar and fixed-vector square roots in binary16,
+`llvm.sqrt` computes scalar and vector square roots in binary16,
 binary32, and binary64. It uses an integer square root to compute the guard
 bit and tests the remaining radicand for ties-to-even rounding. It preserves
 signed zero and positive infinity. Negative nonzero inputs and NaNs produce
@@ -822,7 +822,7 @@ The `half-fused.ll` demo returns both binary16 results for a product whose
 low bits survive cancellation with the addend.
 See the [LLVM contraction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fmuladd-intrinsic).
 
-The fixed-vector `llvm.vector.reduce.fmin` and `fmax` intrinsics select a
+The `llvm.vector.reduce.fmin` and `fmax` intrinsics select a
 numeric extremum unless every lane is NaN. The compiler selects negative zero
 for a mixed-zero minimum and positive zero for a mixed-zero maximum.
 `fminimum` and `fmaximum` propagate any NaN and require the same zero
@@ -855,9 +855,9 @@ encodes the exponent in the requested integer width, including truncation to
 a narrow result as LLVM's constant folder does. For a finite
 nonzero value `x`, the absolute fraction lies in [0.5, 1). When the exponent
 fits the result type, scaling the fraction by that power of two recovers
-`x` in IEEE mode. Fixed-vector
-results are a pair of vectors with corresponding lanes. Input subnormal
-handling follows the function's static input denormal mode. Signed zeros and
+`x` in IEEE mode. Vector results are a pair of vectors with corresponding
+lanes. Input subnormal handling follows the function's static input denormal
+mode. Signed zeros and
 infinities keep their bits. NaNs keep their sign and payload and become quiet.
 The font returns exponent zero for zero, infinity, and NaN. Poison affects both
 fields of the corresponding lane. Virtual pointer origins follow the fraction.
@@ -969,7 +969,7 @@ truncated integer, and inexact on a valid conversion that discards fractional
 bits. Square root raises invalid on a signaling NaN or a negative numeric
 input other than negative zero. It raises inexact for a finite result that
 requires rounding. The flags accumulate across executed instructions and the
-defined lanes of fixed vectors.
+defined lanes of vectors.
 [LLVM constrained floating-point operations](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
 Rounded arithmetic, narrowing, and exponent scaling raise inexact when
@@ -992,7 +992,7 @@ x86-64, where a quiet-NaN addend suppresses invalid for that product.
 [LoongArch fused operation behavior](https://github.com/qemu/qemu/blob/master/target/loongarch/tcg/fpu_helper.c)
 
 Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept five static rounding modes
-and `round.dynamic` for scalar and fixed-vector binary16, binary32, and binary64.
+and `round.dynamic` for scalar and vector binary16, binary32, and binary64.
 The static modes are nearest-even, nearest with ties away from zero,
 upward, downward, and toward zero. Downward rounding gives
 negative zero for exact cancellation of opposite signs. Directed overflow
@@ -1005,7 +1005,7 @@ inexact normal and subnormal quotients, overflow, and division by zero.
 The `constrained-half-arithmetic.ll` demo returns all five binary16 results
 for the chosen operation, including exact remainder.
 Constrained `fcmp` and `fcmps` accept the fourteen ordered and unordered
-comparison predicates for scalar and fixed-vector binary16, binary32, and
+comparison predicates for scalar and vector binary16, binary32, and
 binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 `uno` predicates also accept a dynamic input mode because denormal flushing
 cannot change whether an operand is NaN. Other binary16 predicates accept a
@@ -1069,7 +1069,7 @@ lanes of vector insertions, extractions, and shuffles. Poison lanes can be
 excluded from the exactness proof. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.
-These casts support scalars and fixed vectors. The integer conversions pair
+These casts support scalars and vectors. The integer conversions pair
 binary16, binary32, or binary64 with integer widths from i1 through i128.
 Integer-to-binary16 casts check high input bits for overflow before normalizing
 the low bits, so a 16-lane vector of i128 values fits the default gate budget.
@@ -1084,7 +1084,7 @@ The `constrained-half-integer-casts.ll` demo shows all five rounding modes
 for signed and unsigned inputs at binary16 midpoints and overflow boundaries.
 
 Constrained `fma` and `fmuladd` support all five static rounding modes and
-`round.dynamic` for scalar and fixed-vector binary16, binary32, and binary64.
+`round.dynamic` for scalar and vector binary16, binary32, and binary64.
 The font circuit uses one rounding step for both. The `constrained-directed-fused.ll` and
 `constrained-half-fused.ll` demos cover single rounding, exact cancellation,
 and overflow. Constrained `frem` produces an exact remainder independent of
@@ -1100,14 +1100,14 @@ demo compares the neighboring square roots of two and shows how scaling
 toward zero or toward positive infinity changes the result. [LLVM constrained math](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
 Constrained `minnum`, `maxnum`, `minimum`, `maximum`, and `ldexp` support
-scalar and fixed-vector binary16, binary32, and binary64. `ldexp` takes matching
+scalar and vector binary16, binary32, and binary64. `ldexp` takes matching
 signed i1–i128 exponents and accepts all five static rounding modes. Constrained
 `minnum` and `maxnum` return a quiet NaN for
 a signaling-NaN operand, including when the other operand is numeric.
 Constrained `ldexp` quiets signaling NaNs while
 preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
 
-`llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or fixed-vector
+`llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or vector
 binary16, binary32, and binary64 values to a shared signed scalar exponent.
 The ordinary form overloads the exponent type from i1 through i128. The
 constrained form uses i32 and supports all five static rounding modes and
@@ -1127,7 +1127,7 @@ input and `floating-powi-runtime.ll` takes a runtime exponent.
 [Compiler-rt integer powers](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/powidf2.c)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
-`nearbyint` return scalar or fixed-vector binary16, binary32, and binary64
+`nearbyint` return scalar or vector binary16, binary32, and binary64
 values. With observable exceptions, they raise invalid on signaling NaNs,
 and `rint` also raises inexact on fractional finite inputs.
 Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar inputs
@@ -1186,7 +1186,7 @@ The ordinary forms of comparisons, min/max, rounding, numeric casts and
 arithmetic reject `strictfp`. Comparisons and floating-result rounding require
 a static input denormal mode. Min/max, format casts and arithmetic require
 static input and output modes.
-LLVM `half` values support scalar and fixed-vector constants, storage, and
+LLVM `half` values support scalar and vector constants, storage, and
 bitcasts. Ordinary `fpext` widens to binary32 or binary64. `fptrunc` narrows
 directly from either format with nearest-even, including binary64 values near
 a binary16 midpoint. These casts share the denormal and poison rules of the
@@ -4087,10 +4087,15 @@ at scale two. The 16-lane limit applies to the scaled length. The entry ABI
 uses the same lane order as fixed vectors and records the scale in
 `scalable_vector_scale`. [LLVM vector types](https://releases.llvm.org/22.1.0/docs/LangRef.html#vector-type)
 
-Core vector instructions, supported integer intrinsics and integer VP
-operations, vector structure, typed loads and stores, and masked and VP
-memory can use scalable values. Storage supports individual vectors,
-arrays, and structures whose fields all have the same scalable vector type.
+Core vector instructions, supported integer intrinsics, vector structure,
+typed loads and stores, and masked and VP memory can use scalable values.
+Supported ordinary, constrained, and vector-predicated floating-point
+intrinsics accept scalable binary16, binary32, and binary64 where their LLVM
+signatures accept vectors. Integer and floating-point VP operations use the
+scaled lane count to check the explicit vector length. [LLVM vector predication](https://releases.llvm.org/22.1.0/docs/LangRef.html#vector-predication-intrinsics)
+
+Storage supports individual vectors, arrays, and structures whose fields all
+have the same scalable vector type.
 A scalable allocation or GEP scales the ABI stride of the minimum vector,
 including its padding. Scalable carriers in variadic calls still require
 target-specific ABI support. [LLVM DataLayout size rules](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/DataLayout.cpp#L860-L893)
@@ -4184,9 +4189,9 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The fixed-vector subset supports 79 `llvm.vp.*` families plus five experimental
-families. Vectors have 1–16 lanes. The supported element types depend
-on the operation.
+The compiler supports 79 `llvm.vp.*` families plus five experimental
+families. Fixed and scalable vectors have 1–16 actual lanes. The supported
+element types depend on the operation.
 
 | VP family | Supported operations after `llvm.vp.` |
 | --- | --- |

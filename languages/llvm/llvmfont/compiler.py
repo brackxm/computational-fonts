@@ -283,7 +283,8 @@ VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
 VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
-VECTOR_SHAPE = r'(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
+VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
+VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
@@ -307,7 +308,9 @@ FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmet
                                      'constrained_powi'))
 NOFPCLASS_INTRINSICS = frozenset(('constrained_cast','constrained_compare','constrained_round',
                                  'constrained_integer_round'))
-FLOAT_NARROW_OVERLOADS = r'(v[1-9][0-9]*|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
+FLOAT_ELEMENT_OVERLOAD = r'f(?:16|32|64)'
+FLOAT_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_ELEMENT_OVERLOAD}'
+FLOAT_NARROW_OVERLOADS = rf'({VECTOR_OVERLOAD}|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
@@ -403,49 +406,49 @@ def intrinsic_kind(name):
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
     if name in TYPE_METADATA_INTRINSICS: return TYPE_METADATA_INTRINSICS[name]
     if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.'+FLOAT_OVERLOAD,name):
         return 'constrained_compare'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.fpext\.({VECTOR_OVERLOAD}|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
         return 'constrained_fpext'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'constrained_fptrunc'
-    if (re.fullmatch(r'llvm\.experimental\.constrained\.fpto[su]i\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:16|32|64)',name) or
-            re.fullmatch(r'llvm\.experimental\.constrained\.[su]itofp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name)):
+    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_ELEMENT_OVERLOAD}',name) or
+            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
-    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.'+FLOAT_OVERLOAD,name):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
-    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_fma'
-    if re.fullmatch(r'llvm\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)\.i[1-9][0-9]*',name): return 'float_powi'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_OVERLOAD,name): return 'float_fma'
+    if re.fullmatch(rf'llvm\.powi\.{FLOAT_OVERLOAD}\.i[1-9][0-9]*',name): return 'float_powi'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_OVERLOAD,name):
         return 'constrained_powi'
-    if re.fullmatch(r'llvm\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name): return 'float_ldexp'
-    if re.fullmatch(r'llvm\.frexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name): return 'float_frexp'
-    if re.fullmatch(r'llvm\.sqrt\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_sqrt'
-    if re.fullmatch(r'llvm\.canonicalize\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name)
+    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
+    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
+    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD,name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_OVERLOAD,name): return 'float_canonicalize'
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_OVERLOAD,name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
     if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.ldexp\.(v[1-9][0-9]*|)f(?:16|32|64)\.\1i[1-9][0-9]*',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
-    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_OVERLOAD,name):
         return 'float_round'
-    if re.fullmatch(r'llvm\.ll?(?:round|rint)\.(v[1-9][0-9]*|)i[1-9][0-9]*\.\1f(?:16|32|64)',name):
+    if re.fullmatch(rf'llvm\.ll?(?:round|rint)\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_ELEMENT_OVERLOAD}',name):
         return 'float_integer_round'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_OVERLOAD,name):
         return 'constrained_round'
     if re.fullmatch(r'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.f(?:16|32|64)',name):
         return 'constrained_integer_round'
-    if re.fullmatch(r'llvm\.fpto[su]i\.sat\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_OVERLOAD}',name):
         return 'float_saturating'
-    if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
+    if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+FLOAT_OVERLOAD,name):
         return 'float_minmax'
-    reduction = re.fullmatch(r'llvm\.vector\.reduce\.(f[a-z]+)\.v[1-9][0-9]*f(?:16|32|64)',name)
+    reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name)
     if reduction and reduction[1] in FLOAT_REDUCTIONS:
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
@@ -477,15 +480,15 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'vp_memory'
-    vp_float = re.fullmatch(r'llvm\.vp\.(.+)\.v[1-9][0-9]*f(?:16|32|64)',name)
+    vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name)
     if vp_float:
         op = vp_float[1]
         if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or
                 op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
                 op.startswith('reduce.') and op[7:] in FLOAT_REDUCTIONS):
             return 'vp_float'
-    vp_cast = re.fullmatch(r'llvm\.vp\.([a-z]+)\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)'
-                          r'\.v[1-9][0-9]*(?:f(?:16|32|64)|i[1-9][0-9]*)',name)
+    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
+    vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
@@ -3426,20 +3429,18 @@ class Lowering:
                                     'float_sqrt','float_fma','float_ldexp','float_frexp','float_reduce','float_canonicalize'):
                             with_exponent = kind in ('float_ldexp','float_frexp')
                             overload = definition.name.rsplit('.',2)[-2 if with_exponent else -1]
-                            scalar_float = {'f16':'half','f32':'float','f64':'double'}[overload[-3:]]
-                            lanes = overload[1:-3] if overload.startswith('v') else ''
-                            floating = f'<{lanes} x {scalar_float}>' if lanes else scalar_float
+                            floating = overloaded_type(overload)
                             classify = definition.name.startswith('llvm.is.fpclass.')
                             binary = kind=='float_minmax' or '.copysign.' in definition.name
                             arity = 3 if kind=='float_fma' else 1+int(binary)
                             expected = (floating,'i32') if classify else (floating,)*arity
                             expected_result = floating
                             if classify:
-                                expected_result = f'<{lanes} x i1>' if lanes else 'i1'
+                                expected_result = overloaded_type(overload[:-3]+'i1')
                             if kind=='float_reduce':
-                                expected_result = scalar_float
+                                expected_result = overloaded_type(overload[-3:])
                                 if definition.name.split('.')[3] in ('fadd','fmul'):
-                                    expected = scalar_float,floating
+                                    expected = expected_result,floating
                             if with_exponent:
                                 exponent_type = overloaded_type(definition.name.rsplit('.',1)[-1])
                                 if kind=='float_ldexp':
@@ -3447,10 +3448,10 @@ class Lowering:
                                 else:
                                     expected_result = f'{{ {floating}, {exponent_type} }}'
                             if kind in ('float_saturating','float_integer_round'):
-                                shape,_,width = definition.name.rsplit('.',2)[1].partition('i')
-                                if shape!=overload[:-3]:
+                                target = definition.name.rsplit('.',2)[1]
+                                if target.partition('i')[0]!=overload[:-3]:
                                     raise LLVMError('float-to-integer intrinsics require matching lane counts')
-                                expected_result = f'<{shape[1:]} x i{width}>' if shape else f'i{width}'
+                                expected_result = overloaded_type(target)
                             typ = definition.global_value_type
                             if (str(inst.type)!=expected_result or typ.is_function_vararg or
                                     tuple(map(str,typ.get_function_parameters()))!=expected or
@@ -3477,8 +3478,9 @@ class Lowering:
                                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                                     raise LLVMError(f'strictfp {operation} is unsupported')
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
+                                value_type = operands[-2].type if kind=='float_reduce' else inst.type
                                 modes = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=True)
+                                    function,value_type,operation,allow_half=True)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -7010,12 +7012,11 @@ class Lowering:
             raise LLVMError('VP bswap requires element widths divisible by 16')
 
     def check_vp_float(self, inst, definition, operands, function, parameters, instruction_map):
-        op,*overloads = definition.name[8:].rsplit('.v',2)
-        lanes,element = re.fullmatch(r'(\d+)([if]\d+)',overloads[-1]).groups()
-        floating = {'f16':'half','f32':'float','f64':'double'}
-        scalar_type = floating.get(element,element)
-        data_type = f'<{lanes} x {scalar_type}>'
-        mask_type = f'<{lanes} x i1>'
+        op,*overloads = re.split(r'\.(?=(?:nx)?v[1-9])',definition.name[8:],maxsplit=2)
+        shape,element = re.fullmatch(rf'({VECTOR_OVERLOAD})([if]\d+)',overloads[-1]).groups()
+        scalar_type = overloaded_type(element)
+        data_type = overloaded_type(overloads[-1])
+        mask_type = overloaded_type(shape+'i1')
         reduction = op.startswith('reduce.')
         selection = op in ('select','merge')
         arity = 3 if op in FLOAT_FUSED else 1+int(op in VP_FLOAT_BINARY or op=='copysign')
@@ -7031,10 +7032,9 @@ class Lowering:
         elif selection:
             expected = (mask_type,data_type,data_type,'i32')
         elif op in VP_FLOAT_CASTS:
-            target_lanes,target = re.fullmatch(r'(\d+)([if]\d+)',overloads[0]).groups()
-            if target_lanes!=lanes:
+            if re.match(VECTOR_OVERLOAD,overloads[0])[0]!=shape:
                 raise LLVMError('VP floating casts require matching source and result lane counts')
-            result_type = f'<{lanes} x {floating.get(target,target)}>'
+            result_type = overloaded_type(overloads[0])
         signature = definition.global_value_type
         if (str(inst.type)!=result_type or signature.is_function_vararg or
                 str(signature.get_function_return())!=result_type or
