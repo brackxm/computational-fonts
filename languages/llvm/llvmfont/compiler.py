@@ -1205,13 +1205,14 @@ class Lowering:
         if self.virtual_pointers: return self.c.NOT(self.c.nonzero(self.pointer_address(pointer)))
         return self.c.AND(self.c.eq(pointer.object,self.c.const(0,32)),self.c.eq(pointer.offset,self.c.const(0,64)))
 
-    def pointer_cast(self, data, typ):
+    def pointer_cast(self, data, typ, *, capture_provenance=True):
         if not self.virtual_pointers: raise LLVMError("pointer casts require pointer_model='virtual'")
         if isinstance(data,tuple):
-            return tuple(self.pointer_cast(lane,t) for lane,t in zip(data,vector_elements(typ)))
+            return tuple(self.pointer_cast(lane,t,capture_provenance=capture_provenance)
+                         for lane,t in zip(data,vector_elements(typ)))
         if isinstance(data,Pointer):
             return Scalar(self.resize(self.pointer_address(data),integer_width(typ)),data.poison,
-                          origins=self.value_origins(data))
+                          origins=self.value_origins(data) if capture_provenance else ())
         if str(typ)!='ptr': raise LLVMError('only default-space pointer casts are supported')
         c = self.c
         address = self.resize(data.value,64)
@@ -1290,7 +1291,7 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
-        cast = re.fullmatch(r'(ptrtoint|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
+        cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
             if not self.virtual_pointers: raise LLVMError("constant pointer casts require pointer_model='virtual'")
             source_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',cast[2])
@@ -1303,7 +1304,7 @@ class Lowering:
                 def truncate(lane):
                     return Scalar(self.resize(lane.value,width),lane.poison,origins=lane.origins)
                 return tuple(map(truncate,value)) if typ.is_vector else truncate(value)
-            return self.pointer_cast(value,typ)
+            return self.pointer_cast(value,typ,capture_provenance=cast[1]!='ptrtoaddr')
         operation = re.fullmatch(r'(add|sub|and|or|xor)\s*\((.*)\)',text,re.S)
         if operation and self.virtual_pointers:
             fields = split_top(operation[2])
@@ -2380,13 +2381,13 @@ class Lowering:
                    'call','callbr','invoke','landingpad','resume','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
                    'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','frem','atomicrmw','cmpxchg','fence'}
-        if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
+        if self.virtual_pointers: allowed |= {'ptrtoint','ptrtoaddr','inttoptr'}
         for block in blocks:
             for inst in block.instructions:
                 text = str(inst)
                 syntax = syntax_text(text)
                 if inst.opcode not in allowed:
-                    hint = " (use --pointer-model virtual)" if inst.opcode in ('ptrtoint','inttoptr') else ''
+                    hint = " (use --pointer-model virtual)" if inst.opcode in ('ptrtoint','ptrtoaddr','inttoptr') else ''
                     raise LLVMError(f'unsupported instruction{hint}: {text.strip()}')
                 if inst.opcode=='landingpad':
                     self.check_landing_pad(inst)
@@ -2515,7 +2516,7 @@ class Lowering:
                     for typ in (inst.type,operands[0].type):
                         lane = vector_elements(typ)[0] if typ.is_vector else typ
                         if not (self.virtual_pointers and str(lane)=='ptr'): bit_width(lane)
-                if inst.opcode in ('ptrtoint','inttoptr'):
+                if inst.opcode in ('ptrtoint','ptrtoaddr','inttoptr'):
                     for typ in (inst.type,operands[0].type):
                         lane = vector_elements(typ)[0] if typ.is_vector else typ
                         if lane.is_pointer:
@@ -9667,8 +9668,8 @@ class Lowering:
             return tuple(self.zero(element,1) if x.poison else lanes[c.known(x.value)]
                          for x in self.shuffle_mask(inst))
         if op=='bitcast': return self.bitcast(args[0],inst.type)
-        if op in ('ptrtoint','inttoptr'):
-            result = self.pointer_cast(args[0],inst.type)
+        if op in ('ptrtoint','ptrtoaddr','inttoptr'):
+            result = self.pointer_cast(args[0],inst.type,capture_provenance=op!='ptrtoaddr')
             return self.result_metadata(inst,result,active) if op=='inttoptr' else result
         if op == 'select':
             condition,a,b = args

@@ -17,7 +17,7 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `atomicrmw fminimum` or `fmaximum`,
+For LLVM 22 text or bitcode using `ptrtoaddr`, `atomicrmw fminimum`, or `fmaximum`,
 create a separate virtual environment, install the requirements below,
 then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
@@ -2558,6 +2558,12 @@ integer-encoded function tables. Non-default address spaces and non-integral poi
 remain unsupported. Fixed VP pointer casts and numeric comparisons use this same
 virtual address map and lane-local provenance; equality also works in opaque mode.
 `inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
+
+The LLVM 22 reader also supports scalar and fixed-vector `ptrtoaddr` and its
+constant-expression form. In the virtual pointer model it extracts the 64-bit
+address and preserves lane poison. The resulting integer carries no allocation
+authority, so converting those bits with `inttoptr` alone cannot authorize
+a load, store, or callback. [LLVM ptrtoaddr](https://releases.llvm.org/22.1.0/docs/LangRef.html#ptrtoaddr-to-instruction)
 
 Allocation authority travels alongside integer values and memory bytes.
 Arithmetic and byte reconstruction retain contributing origins; selections
