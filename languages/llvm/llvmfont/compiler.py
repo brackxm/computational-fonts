@@ -3613,7 +3613,7 @@ class Lowering:
                                 has_range = (self.metadata_contracts(inst)[0] or
                                              re.search(r'\brange\(',syntax_text(result_attributes)))
                                 demanded = self.demanded_result_lanes(
-                                    inst,result_use_map(),ignore_masked_comparison_bits=not has_range)
+                                    inst,result_use_map(),track_comparison_bits=not has_range)
                                 # All lanes can raise invalid independently of result demand.
                                 if not demanded:
                                     self.fcmp_modes[inst] = 'ieee'
@@ -4448,7 +4448,7 @@ class Lowering:
         return bool(re.search(r'\bnoundef\b',attributes) and (
             self.metadata_contracts(inst)[0] or nofpclass_mask(attributes) or re.search(r'\brange\(',attributes)))
 
-    def demanded_result_lanes(self, inst, users, *, ignore_masked_comparison_bits=False):
+    def demanded_result_lanes(self, inst, users, *, track_comparison_bits=False):
         """Find result lanes that can reach a use beyond lane and aggregate routing."""
         def lane_count(value):
             return len(self.vector_elements(value.type)) if value.type.is_vector else 1
@@ -4462,7 +4462,10 @@ class Lowering:
                 for lane in range(count):
                     yield lane,path
 
-        pending = [(inst,lane,lane,()) for lane in range(lane_count(inst))]
+        # Track the position of each comparison bit after integer lane regrouping.
+        # None keeps conservative whole-lane demand (including value-dependent poison).
+        comparison_bit = 0 if track_comparison_bits else None
+        pending = [(inst,lane,lane,(),comparison_bit) for lane in range(lane_count(inst))]
         seen = set()
         demanded = set()
         shuffle_sources = {}
@@ -4471,7 +4474,7 @@ class Lowering:
         while pending:
             item = pending.pop()
             # A lane embedded in an aggregate keeps its position within the field.
-            value,lane,origin,path = item
+            value,lane,origin,path,bit = item
             if origin in demanded or item in seen: continue
             seen.add(item)
             for user in users.get(value,()):
@@ -4482,17 +4485,17 @@ class Lowering:
                     indices = aggregate_paths[user]
                     if opcode=='extractvalue':
                         if path[:len(indices)]==indices:
-                            pending.append((user,lane,origin,path[len(indices):]))
+                            pending.append((user,lane,origin,path[len(indices):],bit))
                     else:
                         aggregate,inserted = user.operands
                         if value==inserted:
-                            pending.append((user,lane,origin,indices+path))
+                            pending.append((user,lane,origin,indices+path,bit))
                         if value==aggregate and path[:len(indices)]!=indices:
-                            pending.append((user,lane,origin,path))
+                            pending.append((user,lane,origin,path,bit))
                 elif opcode=='extractelement':
                     _,index = user.operands
                     if index.value_kind.name!='constant_int' or index.get_constant_value()==lane:
-                        pending.append((user,0,origin,path))
+                        pending.append((user,0,origin,path,None if value==index else bit))
                 elif opcode=='insertelement':
                     vector,_,index = user.operands
                     if index.value_kind.name!='constant_int':
@@ -4505,7 +4508,8 @@ class Lowering:
                             lanes = (lane,)
                         else:
                             lanes = (at,)
-                    pending.extend((user,output,origin,path) for output in lanes)
+                    out_bit = None if value==index else bit
+                    pending.extend((user,output,origin,path,out_bit) for output in lanes)
                 elif opcode=='shufflevector':
                     if user not in shuffle_sources:
                         sources = tuple(user.operands)
@@ -4518,7 +4522,7 @@ class Lowering:
                                 source,element = divmod(self.c.known(selection.value),size)
                                 projections.append((sources[source],element))
                         shuffle_sources[user] = projections
-                    pending.extend((user,output,origin,path) for output,source in enumerate(shuffle_sources[user])
+                    pending.extend((user,output,origin,path,bit) for output,source in enumerate(shuffle_sources[user])
                                    if source==(value,lane))
                 elif opcode=='select':
                     condition,on_true,on_false = user.operands
@@ -4533,7 +4537,7 @@ class Lowering:
                                     self.zero(typ)  # Apply the usual aggregate size and depth limits.
                                 select_lanes[typ] = tuple(lanes_at_paths(typ))
                             outputs = select_lanes[typ]
-                        pending.extend((user,output,origin,field) for output,field in outputs)
+                        pending.extend((user,output,origin,field,None) for output,field in outputs)
                         continue
                     if condition.value_kind.name in ('constant_int','constant_vector','constant_data_vector',
                                                      'constant_aggregate_zero','poison_value'):
@@ -4542,30 +4546,46 @@ class Lowering:
                         selected = self.c.known(control.value)
                         if control.poison==1 or (selected is not None and value!=(on_true if selected else on_false)):
                             continue
-                    pending.append((user,lane,origin,path))
+                    pending.append((user,lane,origin,path,bit))
                 elif opcode=='bitcast':
                     source = self.vector_elements(value.type)[0] if value.type.is_vector else value.type
                     target = self.vector_elements(user.type)[0] if user.type.is_vector else user.type
                     source_width,target_width = bit_width(source),bit_width(target)
-                    # Reversing both lane sequences leaves their overlaps unchanged.
-                    first = lane*source_width//target_width
-                    last = ((lane+1)*source_width-1)//target_width
-                    pending.extend((user,output,origin,path) for output in range(first,last+1))
-                elif (ignore_masked_comparison_bits and value==inst and opcode in ('and','or') and
-                      not integer_flags(user)):
+                    if bit is None:
+                        # Reversing both lane sequences leaves their overlaps unchanged.
+                        first = lane*source_width//target_width
+                        last = ((lane+1)*source_width-1)//target_width
+                        pending.extend((user,output,origin,path,None) for output in range(first,last+1))
+                    else:
+                        position = lane_count(value)-1-lane if self.big_endian else lane
+                        output,out_bit = divmod(position*source_width+bit,target_width)
+                        if self.big_endian: output = lane_count(user)-1-output
+                        pending.append((user,output,origin,path,out_bit))
+                elif bit is not None and opcode in ('and','or') and not integer_flags(user):
                     left,right = user.operands
                     mask = right if value==left else left
                     if mask.is_constant:
-                        bits = self.operand(mask,{})
-                        bits = bits[lane] if isinstance(bits,tuple) else bits
-                        # A decisive mask discards the comparison bit but may
-                        # propagate its poison, which is independent of denormals.
-                        if self.c.known(bits.value)==int(opcode=='or'):
+                        data = self.operand(mask,{})
+                        data = data[lane] if isinstance(data,tuple) else data
+                        # The discarded bit can still propagate denormal-independent poison.
+                        if data.value.bits[bit]==int(opcode=='or'):
                             continue
-                    pending.append((user,lane,origin,path))
-                elif opcode in ('phi','freeze','trunc','zext','sext'):
-                    # These operations keep each input lane in its original position.
-                    pending.append((user,lane,origin,path))
+                    pending.append((user,lane,origin,path,bit))
+                elif opcode in ('trunc','zext','sext'):
+                    out_bit = bit
+                    if bit is not None:
+                        source = self.vector_elements(value.type)[0] if value.type.is_vector else value.type
+                        target = self.vector_elements(user.type)[0] if user.type.is_vector else user.type
+                        sign_bit = integer_width(source)-1
+                        if (integer_flags(user) or opcode=='zext' and rhs_text(user).startswith('zext nneg ') or
+                                opcode=='sext' and bit==sign_bit):
+                            # A flag can introduce value-dependent poison, and sign extension can copy the bit.
+                            out_bit = None
+                        elif bit>=integer_width(target):
+                            continue
+                    pending.append((user,lane,origin,path,out_bit))
+                elif opcode in ('phi','freeze'):
+                    pending.append((user,lane,origin,path,bit))
                 else:
                     demanded.add(origin)
                     break

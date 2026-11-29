@@ -1034,8 +1034,9 @@ operand to be subnormal.
 A binary16 comparison with an unused result accepts dynamic input denormals
 because flushing preserves the NaN classes used to update exception flags.
 A scalar comparison used as a `select` condition controls every field of an
-aggregate result. A constant integer mask can discard comparison bits while
-preserving their poison and exception effects.
+aggregate result. Constant integer masks and unflagged truncations can discard
+comparison bits after packing, while preserving their poison and exception
+effects.
 Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.

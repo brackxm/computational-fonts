@@ -778,6 +778,80 @@ def test_dynamic_half_comparison_with_regrouped_mask(marker, first_mask, op, qui
         compile_ir(sensitive, optimize=True)
 
 
+@pytest.mark.parametrize('marker,safe_lane,poison_lane', [('e', 0, 1), ('E', 3, 2)])
+@pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
+@pytest.mark.parametrize('filter_result', ['mask', 'truncate'])
+def test_dynamic_half_comparison_discards_packed_bits(marker, safe_lane, poison_lane, op, quiet_invalid,
+                                                       filter_result, tmp_path):
+    right = ', '.join('half 1.0' if lane == safe_lane else 'half 0.0' for lane in range(4))
+    filtered = ('%masked = and i4 %packed, 1\n        %value = zext i4 %masked to i8' if filter_result == 'mask'
+                else '%low = trunc i4 %packed to i1\n        %value = zext i1 %low to i8')
+    intrinsic = f'@llvm.experimental.constrained.{op}.v4f16'
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    target datalayout = "{marker}-p:64:64"
+    declare i32 @fetestexcept(i32)
+    declare <4 x i1> {intrinsic}(<4 x half>, <4 x half>, metadata, metadata)
+    define i8 @compute(<4 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %values = bitcast <4 x i16> %bits to <4 x half>
+        %unused = extractelement <4 x half> %values, i32 {poison_lane}
+        %maybe_poison = select i1 %poison, half poison, half %unused
+        %input = insertelement <4 x half> %values, half %maybe_poison, i32 {poison_lane}
+        %cmp = call <4 x i1> {intrinsic}(<4 x half> %input, <4 x half> <{right}>,
+            metadata !"oeq", metadata !"fpexcept.strict") strictfp
+        %packed = bitcast <4 x i1> %cmp to i4
+        {filtered}
+        %status = call i32 @fetestexcept(i32 1)
+        %invalid = trunc i32 %status to i8
+        %flag = shl i8 %invalid, 1
+        %output = or i8 %value, %flag
+        ret i8 %output
+    }}
+    '''
+
+    def ir(text):
+        return bitcode(text) if op == 'fcmps' else text
+
+    payloads = [1] * 4
+    payloads[safe_lane] = 0x3c00
+    with font(tmp_path, ir(source), optimize=True) as machine:
+        assert machine.invoke(*payloads, 0) == 1
+        payloads[poison_lane] = 0x7e01
+        assert machine.invoke(*payloads, 0) == 1 | (quiet_invalid << 1)
+        payloads[poison_lane] = 0x7c01
+        assert machine.invoke(*payloads, 0) == 3
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(*payloads, 1)
+
+    observed = source.replace('and i4 %packed, 1', 'and i4 %packed, 3').replace(
+        'trunc i4 %packed to i1', 'trunc nuw i4 %packed to i1',
+    )
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(ir(observed), optimize=True)
+
+
+@pytest.mark.parametrize('use,mask', [
+    ('zext nneg i1 %cmp to i8', 0),
+    ('sext i1 %cmp to i8', 128),
+    ('select i1 %cmp, i8 2, i8 0', 2),
+    ('extractelement <2 x i8> <i8 0, i8 2>, i1 %cmp', 2),
+])
+def test_dynamic_half_comparison_tracks_indirect_bit_and_poison_dependencies(use, mask):
+    source = f'''
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    define i8 @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %input = bitcast i16 %bits to half
+        %cmp = call i1 @llvm.experimental.constrained.fcmp.f16(
+            half %input, half 0.0, metadata !"oeq", metadata !"fpexcept.ignore") strictfp
+        %wide = {use}
+        %masked = and i8 %wide, {mask}
+        ret i8 %masked
+    }}
+    '''
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(source, optimize=True)
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [
     ('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1), ('fcmp', 'ignore', 0),
 ])
