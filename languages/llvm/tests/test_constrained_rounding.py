@@ -220,6 +220,74 @@ def test_constrained_integer_rounding_ignores_irrelevant_denormal_mode(mode, tie
         assert machine.invoke(float_bits(-1.5, width)) == tie
 
 
+@pytest.mark.parametrize('operation', ['lrint', 'llrint'])
+@pytest.mark.parametrize('mode,negative_tie', [(None, 126), (0, 127), (1, 126), (4, 126)])
+def test_constrained_half_round_dynamic_uses_current_mode_in_denormal_proof(operation, mode, negative_tie, tmp_path):
+    source = rounding_ir(operation, 16, integer_width=7, rounding='round.dynamic',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    if mode is not None:
+        source = 'declare void @llvm.set.rounding(i32)\n' + source.replace(
+            '%value = bitcast', f'call void @llvm.set.rounding(i32 {mode})\n        %value = bitcast',
+        )
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x0001) == 0
+        assert machine.invoke(0x83ff) == 0
+        assert machine.invoke(0xbe00) == negative_tie
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('fpexcept.ignore', 'fpexcept.strict'))
+
+
+def test_constrained_half_round_dynamic_accepts_inward_runtime_modes(tmp_path):
+    source = 'declare void @llvm.set.rounding(i32)\n' + rounding_ir(
+        'lrint', 16, integer_width=7, rounding='round.dynamic',
+        attributes='strictfp "denormal-fp-math"="ieee,dynamic"',
+    ).replace('%value = bitcast', '''%negative = icmp slt i16 %bits, 0
+        %mode = select i1 %negative, i32 2, i32 3
+        call void @llvm.set.rounding(i32 %mode)
+        %value = bitcast''')
+    with font(tmp_path, source) as machine:
+        assert machine.invoke(0x0001) == 0
+        assert machine.invoke(0x8001) == 0
+        assert machine.invoke(0x3e00) == 1
+        assert machine.invoke(0xbe00) == 127
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('i32 2, i32 3', 'i32 3, i32 2'))
+
+
+def test_constrained_half_nearbyint_dynamic_checks_positive_and_negative_subnormal_results(tmp_path):
+    source = rounding_ir('nearbyint', 16, rounding='round.dynamic', exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source)
+    magnitude = source.replace('%value = bitcast i16 %bits to half', '''%positive = and i16 %bits, 32767
+        %value = bitcast i16 %positive to half''')
+    with font(tmp_path, magnitude) as machine:
+        assert machine.invoke(0x0001) == 0
+        assert machine.invoke(0x8001) == 0
+        assert machine.invoke(0xc100) == 0x4000
+    upward = 'declare void @llvm.set.rounding(i32)\n' + magnitude.replace(
+        '%positive = and', 'call void @llvm.set.rounding(i32 2)\n        %positive = and',
+    )
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(upward)
+
+
+@pytest.mark.parametrize('rounding', ['round.upward', 'round.dynamic'])
+def test_constrained_half_upward_i1_dynamic_denormal_returns_zero_for_overflow(rounding, tmp_path):
+    source = rounding_ir('lrint', 16, integer_width=1, rounding=rounding,
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    if rounding == 'round.dynamic':
+        source = 'declare void @llvm.set.rounding(i32)\n' + source.replace(
+            '%value = bitcast', 'call void @llvm.set.rounding(i32 2)\n        %value = bitcast',
+        )
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x0001) == 0
+        assert machine.invoke(0x8001) == 0
+        assert machine.invoke(0xbe00) == 1
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('fpexcept.ignore', 'fpexcept.strict'))
+
+
 @pytest.mark.parametrize('mode,expected', [('upward', 1), ('downward', 127)])
 @pytest.mark.parametrize('width', [16, 32])
 def test_constrained_directed_integer_rounding_uses_input_denormal_mode(mode, expected, width, tmp_path):
@@ -577,8 +645,6 @@ def test_exact_integer_source_can_bypass_dynamic_input_denormals(floating, suffi
 
 
 @pytest.mark.parametrize('operation,kwargs,error', [
-    ('lrint', dict(integer_width=32, rounding='round.dynamic', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
-     'dynamic input denormal mode'),
     ('lrint', dict(integer_width=32, rounding='round.downward', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
      'dynamic input denormal mode'),
     ('round', dict(attributes='strictfp "denormal-fp-math"="ieee,dynamic"'), 'dynamic input denormal mode'),
