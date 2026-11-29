@@ -1035,9 +1035,11 @@ the truncated value is unrepresentable. A subnormal raises inexact in IEEE
 input mode and converts exactly after flushing. Flushed inputs lose their
 virtual pointer origin. When a subnormal could affect inexact or pointer
 provenance, dynamic input denormals require a proof that it cannot do so in a
-defined, executing lane. A branch guarded by `llvm.is.fpclass` can establish
-this for a scalar or a fixed vector. Constrained `sitofp` and `uitofp` accept all
-five static rounding modes and `round.dynamic`, with all three exception behaviors.
+defined, executing lane. An `llvm.is.fpclass` guard can establish this for a
+scalar or a fixed vector. Two incoming paths can use separate class tests
+when each excludes subnormals before entering the block with the cast.
+Constrained `sitofp` and `uitofp` accept all five static rounding modes and
+`round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
 constant bit masks. At the upper binary32 boundary,

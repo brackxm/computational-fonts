@@ -450,6 +450,41 @@ def test_constrained_half_to_integer_uses_subnormal_control_guard(operation, exc
             assert machine.invoke(0x7e00, 0x3e00) == 33
 
 
+def test_constrained_half_to_integer_uses_subnormal_guards_on_all_incoming_edges(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32 immarg)
+    declare i8 @llvm.experimental.constrained.fptosi.i8.f16(half, metadata)
+    declare i32 @fetestexcept(i32)
+    define i32 @compute(i16 %bits, i1 %side) strictfp "denormal-fp-math"="ieee,dynamic" {
+    entry:
+        %input = bitcast i16 %bits to half
+        br i1 %side, label %left, label %right
+    left:
+        %subnormal = call i1 @llvm.is.fpclass.f16(half %input, i32 144)
+        br i1 %subnormal, label %done, label %cast
+    right:
+        %subnormal_or_nan = call i1 @llvm.is.fpclass.f16(half %input, i32 147)
+        br i1 %subnormal_or_nan, label %done, label %cast
+    cast:
+        %converted = call i8 @llvm.experimental.constrained.fptosi.i8.f16(
+            half %input, metadata !"fpexcept.strict") strictfp
+        br label %done
+    done:
+        %flags = call i32 @fetestexcept(i32 -1)
+        ret i32 %flags
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for side in (0, 1):
+            assert machine.invoke(0x0001, side) == 0
+            assert machine.invoke(0x8001, side) == 0
+            assert machine.invoke(0x3c00, side) == 0
+            assert machine.invoke(0x3e00, side) == 32
+        assert machine.invoke(0x7e00, 0) == 0
+        assert machine.invoke(0x7e00, 1) == 1
+    with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+        compile_ir(source.replace('i32 147', 'i32 3'), optimize=True)
+
+
 def test_constrained_half_to_integer_combines_known_input_classes(tmp_path):
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)

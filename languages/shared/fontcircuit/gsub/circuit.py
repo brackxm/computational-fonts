@@ -83,10 +83,11 @@ class Circuit:
             return sum(x << i for i, x in enumerate(value.bits))
         return None
 
-    def conflicting_requirements(self, *requirements: tuple[int, int]) -> bool:
-        """Prove a conflict by following forced inputs of each required gate."""
+    def conflicting_requirements(self, *requirements: tuple[int, int], split_disjunction: bool = True) -> bool:
+        """Prove a conflict by propagation and one disjunction split."""
         known = {0: 0, 1: 1}
         pending = []
+        disjunction = None
         for index, required in requirements:
             if index in known:
                 if known[index] != required:
@@ -106,6 +107,11 @@ class Circuit:
                     rows = [row for row in rows if (row >> shift & 1) == known[source]]
             if not rows:
                 return True
+            if (split_disjunction and len(inputs) > 1 and len(rows) == len(wire.table) - 1 and rows[0] == 1
+                    and (disjunction is None or index > disjunction)):
+                # Prefer a merged execution predicate over the gates that
+                # compute its branch conditions.
+                disjunction = index
             for source, shift in inputs:
                 if source in known:
                     continue
@@ -113,7 +119,10 @@ class Circuit:
                 if len(possible) == 1:
                     known[source] = possible.pop()
                     pending.append(source)
-        return False
+        if disjunction is None:
+            return False
+        return all(self.conflicting_requirements(*requirements, (source, 1), split_disjunction=False)
+                   for source in self.wires[disjunction].sources)
 
     def gate(self, sources: Iterable[int], fn: Callable[..., int]) -> int:
         original = tuple(sources)
