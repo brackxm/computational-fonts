@@ -939,12 +939,12 @@ is local to the font's modeled execution and is independent of the host.
 
 The C `fegetround` and `fesetround` library calls use the same state. Their
 `FE_*` values and failure returns follow the target libc ABI. The compiler
-supports glibc on Linux x86-64, AArch64, hard-float RV64, and hard-float
-LoongArch64, and musl on Linux x86-64. GNU RV64 and LoongArch64 triples
+supports glibc on Linux x86-64, AArch64, hard-float RV32 and RV64, and
+hard-float LoongArch64, and musl on Linux x86-64. GNU RISC-V and LoongArch64 triples
 without an explicit `target-abi` use the default hard-float profile.
 An invalid `fesetround` request returns the libc error value and preserves
 the current mode. If an LLVM
-intrinsic sets ties-away, `fegetround` returns the hardware code 4 on RV64
+intrinsic sets ties-away, `fegetround` returns the hardware code 4 on RISC-V
 and -1 on the other supported profiles. On targets where Clang supports
 dynamic rounding, it emits these calls from `<fenv.h>` alongside constrained
 arithmetic with `-frounding-math -ffp-exception-behavior=ignore`.
@@ -970,6 +970,16 @@ encodings round-trip through these intrinsics and report
 `unsupported_rounding_mode` if an executed operation uses dynamic rounding.
 [RISC-V FCSR](https://docs.riscv.org/reference/isa/v20240411/unpriv/f-st-ext.html#floating-point-control-and-status-register)
 [LLVM RISC-V lowering](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/Target/RISCV/RISCVISelLowering.cpp#L13573-L13631)
+
+On hard-float GNU RV32 and RV64, C environment calls share this state with the
+LLVM intrinsics. `fegetenv` and `fegetmode` store the complete FCSR in an aligned
+four-byte snapshot. `feholdexcept` stores the snapshot and then clears the flags.
+`fesetenv` restores both fields, `fesetmode` restores the control field, and
+`feupdateenv` restores the environment and merges the current flags into it.
+The all-ones `FE_DFL_ENV` and `FE_DFL_MODE` pointer constants work in both
+pointer models and require no memory read.
+[glibc RISC-V environment operations](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/rvf/fenv_private.h)
+[glibc RISC-V mode restore](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/rvf/fesetmode.c)
 
 Constrained arithmetic, precision and integer/float casts, comparisons,
 extrema, exponent scaling, integer powers, and integral rounders update these flags

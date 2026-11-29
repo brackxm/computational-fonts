@@ -10,7 +10,7 @@ from llvmlite import binding as llvm
 
 from test_bits_hints import bitcode
 from test_floating_integer import float_bits
-from test_llvm import compile_ir, evaluate, font
+from test_llvm import LLVMError, compile_ir, evaluate, font
 from test_vectors import native_vector
 
 
@@ -21,6 +21,7 @@ TEST_FLAGS = 'declare i32 @fetestexcept(i32)\n'
 @pytest.mark.parametrize('arch,flags,width,extra_inexact', [
     ('x86_64', (1, 4, 8, 16, 32), 16, False),
     ('aarch64', (1, 2, 4, 8, 16), 32, True),
+    ('riscv32', (16, 8, 4, 2, 1), 32, False),
     ('riscv64', (16, 8, 4, 2, 1), 32, False),
     ('loongarch64', (0x100000, 0x80000, 0x40000, 0x20000, 0x10000), 32, True),
 ])
@@ -81,6 +82,168 @@ def test_glibc_status_masks_save_restore_and_reset(arch, flags, width, extra_ine
         for reset in (0, 1):
             expected = (raised, saved, saved, (all_flags & ~mask) | saved, requested, 0 if reset else requested)
             assert evaluate(program, (requested | (1 << 30), mask, reset)) == (expected, set())
+
+
+@pytest.mark.parametrize('width,abi', [(32,'ilp32d'), (64,'lp64d')])
+@pytest.mark.parametrize('as_bitcode', [False,True])
+@pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
+def test_clang_riscv_environment_save_hold_update_and_restore(width, abi, as_bitcode, pointer_model, tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    # These declarations match the RISC-V glibc ABI without a cross sysroot.
+    source = '''
+    #pragma STDC FENV_ACCESS ON
+    typedef unsigned int fenv_t;
+    typedef unsigned int femode_t;
+    extern int fegetenv(fenv_t *);
+    extern int fesetenv(const fenv_t *);
+    extern int feholdexcept(fenv_t *);
+    extern int feupdateenv(const fenv_t *);
+    extern int fegetmode(femode_t *);
+    extern int fesetmode(const femode_t *);
+    extern int fetestexcept(int);
+    extern int feraiseexcept(int);
+    unsigned int compute(fenv_t raw, _Bool use_default) {
+        fenv_t saved, held, after_mode, merged, restored;
+        femode_t mode;
+        const fenv_t *default_env = (const fenv_t *) -1L;
+        const femode_t *default_mode = (const femode_t *) -1L;
+        if (fesetenv(&raw) || fegetenv(&saved) || fegetmode(&mode) ||
+                feholdexcept(&held) || fetestexcept(31) || mode != saved || held != saved)
+            return 0xffffffffu;
+        feraiseexcept(4);
+        fesetmode(use_default ? default_mode : &mode);
+        fegetenv(&after_mode);
+        feupdateenv(use_default ? default_env : &saved);
+        fegetenv(&merged);
+        fesetenv(use_default ? default_env : &held);
+        fegetenv(&restored);
+        return saved | (after_mode << 8) | (merged << 16) | (restored << 24);
+    }'''
+    format_option = '-c' if as_bitcode else '-S'
+    result = subprocess.run([
+        clang,f'--target=riscv{width}-unknown-linux-gnu',f'-march=rv{width}gc',f'-mabi={abi}',
+        '-O1' if as_bitcode else '-O0','-ffp-model=strict','-x','c','-','-emit-llvm',format_option,'-o','-',
+    ],input=source.encode(),capture_output=True)
+    assert result.returncode==0, result.stderr.decode()
+    with font(tmp_path,result.stdout,optimize=True,pointer_model=pointer_model) as machine:
+        assert machine.manifest['floating_exception_status']=='ieee-sticky-masked-v1'
+        for mode in range(8):
+            raw = (mode<<5) | (31 if mode%2 else 9)
+            for default in (0,1):
+                after_mode = ((0 if default else raw)&0xe0) | 4
+                restored = 0 if default else raw
+                expected = raw | (after_mode<<8) | ((restored|4)<<16) | (restored<<24)
+                assert machine.invoke(raw|0xffff0000,default)==expected
+
+
+@pytest.mark.parametrize('name,argument,trap', [
+    ('feholdexcept','null','invalid_memory'),
+    ('feholdexcept','@readonly','readonly_memory'),
+    ('feholdexcept','@short','invalid_memory'),
+    ('feholdexcept','getelementptr (i8, ptr @buffer, i32 1)','invalid_memory'),
+    ('feholdexcept','poison','undefined_behavior'),
+    ('fesetenv','null','invalid_memory'),
+    ('feupdateenv','@poisoned','undefined_behavior'),
+    ('fesetmode','@short','invalid_memory'),
+])
+def test_riscv_fenv_failed_access_does_not_change_state(name, argument, trap):
+    source = f'''target triple = "riscv32-unknown-linux-gnu"
+    @readonly = constant i32 0, align 4
+    @short = global i8 0, align 4
+    @buffer = global [8 x i8] zeroinitializer, align 4
+    @poisoned = global i32 poison, align 4
+    declare void @llvm.set.fpenv.i32(i32)
+    declare i32 @llvm.get.fpenv.i32()
+    declare i32 @{name}(ptr)
+    define i32 @compute(i1 %run) {{
+      call void @llvm.set.fpenv.i32(i32 149)
+      br i1 %run, label %attempt, label %exit
+    attempt:
+      call i32 @{name}(ptr {argument})
+      br label %exit
+    exit:
+      %out = call i32 @llvm.get.fpenv.i32()
+      ret i32 %out
+    }}'''
+    program = compile_ir(bitcode(source),optimize=True)
+    assert evaluate(program,(0,)) == ((149,),set())
+    assert evaluate(program,(1,)) == ((149,),{f'trap.{trap}'})
+
+
+@pytest.mark.parametrize('target,attributes', [
+    ('x86_64-unknown-linux-gnu',''),
+    ('riscv64-unknown-linux-musl',''),
+    ('riscv32-unknown-linux-gnu','!llvm.module.flags = !{!0}\n!0 = !{i32 1, !"target-abi", !"ilp32"}'),
+])
+def test_c_floating_environment_calls_check_the_libc_abi(target, attributes):
+    source = f'''target triple = "{target}"
+    declare i32 @fegetenv(ptr)
+    define i32 @compute() {{
+      %env = alloca i32, align 4
+      %status = call i32 @fegetenv(ptr %env)
+      ret i32 %status
+    }}
+    {attributes}'''
+    with pytest.raises(LLVMError,match='supported RISC-V glibc ABI'):
+        compile_ir(source)
+
+
+def test_indirect_riscv_fenv_restore_dispatch_and_default_pointer():
+    source = '''target triple = "riscv64-unknown-linux-gnu"
+    declare void @llvm.set.fpenv.i64(i64)
+    declare i64 @llvm.get.fpenv.i64()
+    declare i32 @fesetenv(ptr)
+    declare i32 @fesetmode(ptr)
+    define i64 @compute(i1 %only_mode) {
+      call void @llvm.set.fpenv.i64(i64 149)
+      %restore = select i1 %only_mode, ptr @fesetmode, ptr @fesetenv
+      %result = call i32 %restore(ptr inttoptr (i64 -1 to ptr))
+      %out = call i64 @llvm.get.fpenv.i64()
+      ret i64 %out
+    }'''
+    program = compile_ir(source,optimize=True)
+    assert evaluate(program,(0,)) == ((0,),set())
+    assert evaluate(program,(1,)) == ((21,),set())
+
+
+def test_riscv_c_environment_restore_controls_dynamic_rounding():
+    source = '''
+    target triple = "riscv32-unknown-linux-gnu"
+    declare i32 @fesetenv(ptr)
+    declare i32 @fegetround()
+    declare i32 @llvm.get.rounding()
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    define {i16,i32,i32} @compute(i32 %raw, i1 %round) strictfp {
+    entry:
+      %env = alloca i32, align 4
+      store i32 %raw, ptr %env, align 4
+      call i32 @fesetenv(ptr %env)
+      %c_mode = call i32 @fegetround()
+      %llvm_mode = call i32 @llvm.get.rounding()
+      br i1 %round, label %apply, label %read
+    apply:
+      %rounded = call half @llvm.experimental.constrained.rint.f16(half 0xH3800,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      br label %read
+    read:
+      %value = phi half [%rounded, %apply], [0xH4000, %entry]
+      %bits = bitcast half %value to i16
+      %r0 = insertvalue {i16,i32,i32} poison, i16 %bits, 0
+      %r1 = insertvalue {i16,i32,i32} %r0, i32 %c_mode, 1
+      %r = insertvalue {i16,i32,i32} %r1, i32 %llvm_mode, 2
+      ret {i16,i32,i32} %r
+    }'''
+    program = compile_ir(source,optimize=True)
+    for frm,llvm_mode in enumerate((1,0,3,2,4,0,0,0)):
+        assert evaluate(program,(frm<<5,0)) == ((0x4000,frm,llvm_mode),set())
+        values,flags = evaluate(program,(frm<<5,1))
+        if frm<5:
+            assert values == (0x3c00 if frm in (3,4) else 0,frm,llvm_mode)
+            assert not flags
+        else:
+            assert flags == {'trap.unsupported_rounding_mode'}
 
 
 @pytest.mark.parametrize('operation', ['fcmp', 'fcmps'])

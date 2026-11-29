@@ -346,6 +346,7 @@ LINUX_C_ROUNDING_ABIS = {
     ('x86_64','gnu'):((0xc00,0,0x800,0x400),1,-1),
     ('x86_64','musl'):((0xc00,0,0x800,0x400),-1,-1),
     ('aarch64','gnu'):((0xc00000,0,0x400000,0x800000),1,-1),
+    ('riscv32','gnu'):((1,0,3,2),None,4),
     ('riscv64','gnu'):((1,0,3,2),None,4),
     ('loongarch64','gnu'):((0x100,0,0x200,0x300),1,-1),
 }
@@ -356,11 +357,14 @@ C_FP_STATUS_LIBRARY = {
     **{name:('i32',('i32',)) for name in ('feclearexcept','fetestexcept','feraiseexcept','fesetexcept')},
     **{name:('i32',('ptr','i32')) for name in ('fegetexceptflag','fesetexceptflag','fetestexceptflag')},
 }
+C_FP_ENVIRONMENT_LIBRARY = {name:('i32',('ptr',)) for name in
+                            ('fegetenv','fesetenv','feholdexcept','feupdateenv','fegetmode','fesetmode')}
 # Bit positions in invalid, divide-by-zero, overflow, underflow, and inexact
 # order, the width of fexcept_t, and whether feraiseexcept raises extra inexact.
 GLIBC_FP_STATUS_ABIS = {
     'x86_64':((0,2,3,4,5),16,False),
     'aarch64':((0,1,2,3,4),32,True),
+    'riscv32':(RISCV_FP_STATUS_POSITIONS,32,False),
     'riscv64':(RISCV_FP_STATUS_POSITIONS,32,False),
     'loongarch64':((20,19,18,17,16),32,True),
 }
@@ -789,6 +793,7 @@ LIBRARY_SIGNATURES = {
     **BYTE_LIBRARY,
     **C_ROUNDING_LIBRARY,
     **C_FP_STATUS_LIBRARY,
+    **C_FP_ENVIRONMENT_LIBRARY,
     **{name:('ptr',('ptr','i32' if name=='__memset_chk' else 'ptr','i64','i64')) for name in CHECKED_MEMORY},
     **{name:('ptr',BYTE_LIBRARY[operation][1]+('i64',)) for name,operation in CHECKED_STRINGS.items()},
     **{name:(result,('ptr',)) for name,result in GUARD_LIBRARY.items()},
@@ -1685,8 +1690,11 @@ class Lowering:
                                if target.OS=='linux' else None)
         if target.Arch in ('riscv64','loongarch64') and target_abi not in (None,'lp64f','lp64d'):
             self.c_rounding_abi = None
+        if target.Arch=='riscv32' and target_abi not in (None,'ilp32f','ilp32d'):
+            self.c_rounding_abi = None
         self.c_fp_status_abi = (GLIBC_FP_STATUS_ABIS.get(target.Arch)
                                 if target.Env=='gnu' and self.c_rounding_abi is not None else None)
+        self.c_riscv_fenv = self.riscv_fcsr_width is not None and self.c_fp_status_abi is not None
         self.c_fenv_calls = set()
         self.float_exception_ops = set()
         self.fp_status = self.c.const(0,FP_STATUS_WIDTH)
@@ -2120,6 +2128,11 @@ class Lowering:
         cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
             if cast[1]!='trunc' and not self.virtual_pointers:
+                if self.c_riscv_fenv and cast[1]=='inttoptr' and str(typ)=='ptr':
+                    literal = re.fullmatch(r'i([1-9][0-9]*) (-?\d+)',cast[2].strip())
+                    mask = (1<<self.pointer_width)-1
+                    if literal and self.pointer_width<=int(literal[1])<=128 and (int(literal[2]) & mask)==mask:
+                        return self.riscv_default_fenv_pointer()
                 raise LLVMError("constant pointer casts require pointer_model='virtual'")
             value = self.typed_constant(cast[2],alias_path)
             if cast[1]=='trunc':
@@ -5673,7 +5686,9 @@ class Lowering:
     def floating_rounding_state(self, name, args, active):
         c = self.c
         if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
-            return self.riscv_floating_environment(environment[1],environment[2],args,active)
+            if environment[1]=='get': return self.read_riscv_fcsr(self.riscv_fcsr_width)
+            self.write_riscv_fcsr(args[0],active,status='keep' if environment[2]=='mode' else 'replace')
+            return ()
         if name=='llvm.get.rounding':
             state = self.rounding_state
             if self.riscv_fcsr_written:
@@ -5698,23 +5713,51 @@ class Lowering:
         low,mid,high = mode.bits
         return Value((self.c.XOR(low,self.c.NOT(high)),mid,high))
 
-    def riscv_floating_environment(self, operation, field, args, active):
+    def read_riscv_fcsr(self, width):
+        # Both environment and mode getters read the whole FCSR.
+        flags = self.encode_fp_status(self.fp_status,RISCV_FP_STATUS_POSITIONS,FP_STATUS_WIDTH)
+        mode = self.riscv_rounding_encoding(self.rounding_state)
+        return Scalar(self.resize(Value(flags.bits+mode.bits),width))
+
+    def write_riscv_fcsr(self, value, active, *, status):
         c = self.c
-        if operation=='get':
-            # LLVM reads the whole FCSR for either getter. The mode setter
-            # ignores the five accrued exception bits in that saved value.
-            flags = self.encode_fp_status(self.fp_status,RISCV_FP_STATUS_POSITIONS,FP_STATUS_WIDTH)
-            mode = self.riscv_rounding_encoding(self.rounding_state)
-            return Scalar(self.resize(Value(flags.bits+mode.bits),self.riscv_fcsr_width))
-        value, = args
         self.flag('trap.undefined_behavior',value.poison,active)
         write = c.AND(active,c.NOT(value.poison))
         mode = self.riscv_rounding_encoding(Value(value.value.bits[5:8]))
         self.rounding_state = c.mux(write,mode,self.rounding_state)
-        if field=='env':
+        if status!='keep':
             flags = Value(tuple(value.value.bits[position] for position in RISCV_FP_STATUS_POSITIONS))
+            if status=='merge': flags = c.bitwise('or',flags,self.fp_status)
             self.fp_status = c.mux(write,flags,self.fp_status)
-        return ()
+
+    def riscv_default_fenv_pointer(self):
+        # FE_DFL_ENV and FE_DFL_MODE use the same non-dereferenceable token.
+        return Pointer(self.c.const(0,32),self.c.const((1<<self.pointer_width)-1,64))
+
+    def c_fp_environment_library(self, function, args, active):
+        c = self.c
+        active = self.live(active)
+        argument, = function.arguments
+        pointer = self.call_argument(args[0],' '.join(a.decode() for a in argument.attributes),active)
+        self.flag('trap.undefined_behavior',pointer.poison,active)
+        active = c.AND(active,c.NOT(pointer.poison))
+        name = self.symbol_key(function)
+        typ = self.typed_source('i32')
+        if name in ('fegetenv','fegetmode','feholdexcept'):
+            hold = name=='feholdexcept'
+            saved = self.read_riscv_fcsr(32)
+            written = self.memory_access(pointer,typ,active,saved,alignment=4,report_write=hold)
+            if hold: self.fp_status = c.mux(written,c.const(0,FP_STATUS_WIDTH),self.fp_status)
+        else:
+            default = self.pointer_equal(pointer,self.riscv_default_fenv_pointer())
+            read = c.AND(active,c.NOT(default))
+            saved,readable = self.memory_access(pointer,typ,read,alignment=4,probe_load=True)
+            self.flag('trap.invalid_memory',c.NOT(readable),read)
+            value = self.mux(default,Scalar(c.const(0,32)),saved)
+            status = {'fesetenv':'replace','fesetmode':'keep','feupdateenv':'merge'}[name]
+            self.write_riscv_fcsr(value,c.AND(active,c.OR(default,readable)),status=status)
+        header = self.function_header(function)
+        return self.call_argument(Scalar(c.const(0,32)),header[:callee_span(header)[0]],active)
 
     def c_rounding_library(self, function, args, active):
         c = self.c
@@ -8397,6 +8440,14 @@ class Lowering:
                 raise LLVMError('C exception status calls require a supported target libc ABI')
             self.floating_bits_used = True
             self.c_fenv_calls.add(name)
+        elif name in C_FP_ENVIRONMENT_LIBRARY:
+            self.check_library_signature(function,inst,'C floating-point environment calls require their standard ccc signatures')
+            self.check_builtin_control(inst,function,'C floating-point environment')
+            if not self.c_riscv_fenv:
+                raise LLVMError('C floating-point environment calls require a supported RISC-V glibc ABI')
+            self.riscv_fcsr_written |= name in ('fesetenv','fesetmode','feupdateenv')
+            self.floating_bits_used = True
+            self.c_fenv_calls.add(name)
         elif name=='_ZSt11_Hash_bytesPKvmm':
             self.check_library_signature(function,inst,'libstdc++ byte hashing requires the standard size_t64 signature')
             self.check_builtin_control(inst,function,'libstdc++ byte hashing')
@@ -10938,12 +10989,13 @@ class Lowering:
         return self.add_poison(pointer,match.poison),match
 
     def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False, lifetime_load=False,
-                      probe_load=False):
-        """Select candidate bytes in bounded RAM. A probe also returns addressability."""
+                      probe_load=False, report_write=False):
+        """Access bounded RAM and optionally report readable or written paths."""
         c = self.c
         size = self.store_size(typ)
         if size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
         valid = 0
+        writable = 0
         dead = 0
         loaded = [Scalar(c.const(0,8)) for _ in range(size)]
         stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
@@ -10963,13 +11015,15 @@ class Lowering:
                     for i in range(size):
                         loaded[i] = self.mux(hit,cells[start+i],loaded[i])
             else:
+                if report_write and identity not in self.readonly: writable = c.OR(writable,hit)
                 self.write_memory_location(identity,start,hit,active,stored)
         if probe_load:
             readable = c.AND(c.NOT(pointer.poison),valid)
             active = c.AND(active,readable)
         else:
             self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
-        if stored is not None: return ()
+        if stored is not None:
+            return c.AND(active,c.AND(c.NOT(pointer.poison),writable)) if report_write else ()
         separate_pointers = self.exception_message_runtime_used and typ.is_pointer and len(locations)>1
         if len(locations)>16 or separate_pointers:
             # Relative exception dispatch follows vtables, RTTI proxies and
@@ -11310,6 +11364,7 @@ class Lowering:
             if name in BYTE_LIBRARY: return self.byte_library(function,args,active)
             if name in C_ROUNDING_LIBRARY: return self.c_rounding_library(function,args,active)
             if name in C_FP_STATUS_LIBRARY: return self.c_fp_status_library(function,args,active)
+            if name in C_FP_ENVIRONMENT_LIBRARY: return self.c_fp_environment_library(function,args,active)
             if name=='_ZSt11_Hash_bytesPKvmm': return self.hash_bytes(function,args,active)
             if name in GUARD_LIBRARY: return self.guard_library(function,args,active)
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
@@ -13881,6 +13936,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'fenv_library_calls':sorted(lowering.c_fenv_calls)} if lowering.c_fenv_calls else {}),
                     **({'floating_exception_status':'ieee-sticky-masked-v1'}
                        if (lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls or
+                           C_FP_ENVIRONMENT_LIBRARY.keys() & lowering.c_fenv_calls or
                            any(FP_ENVIRONMENT_INTRINSIC.fullmatch(name) for name in lowering.floating_bit_intrinsics))
                        else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
