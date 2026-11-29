@@ -365,6 +365,101 @@ def test_dynamic_half_comparison_uses_signed_subnormal_contracts(
         compile_ir(source.replace(f'nofpclass({forbidden})', f'nofpclass({opposite})'), optimize=True)
 
 
+@pytest.mark.parametrize('op,behavior,vector', [
+    ('fcmp', 'strict', False),
+    ('fcmp', 'ignore', False),
+    ('fcmps', 'maytrap', True),
+])
+def test_dynamic_half_comparison_uses_subnormal_control_guard(op, behavior, vector, tmp_path):
+    floating = '<2 x half>' if vector else 'half'
+    bits = '<2 x i16>' if vector else 'i16'
+    predicate = '<2 x i1>' if vector else 'i1'
+    suffix = 'v2f16' if vector else 'f16'
+    reducer = 'declare i1 @llvm.vector.reduce.or.v2i1(<2 x i1>)' if vector else ''
+    reduction = ('%skip = call i1 @llvm.vector.reduce.or.v2i1(<2 x i1> %subnormal)'
+                 if vector else '%skip = or i1 %subnormal, false')
+    lane = ('%equal = extractelement <2 x i1> %cmp, i1 %lane'
+            if vector else '%equal = or i1 %cmp, false')
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    {reducer}
+    declare i32 @fetestexcept(i32)
+    declare {predicate} @llvm.is.fpclass.{suffix}({floating}, i32 immarg)
+    declare {predicate} @llvm.experimental.constrained.{op}.{suffix}(
+        {floating}, {floating}, metadata, metadata)
+    define i8 @compute({bits} %left, {bits} %right{', i1 %lane' if vector else ''})
+        strictfp "denormal-fp-math"="dynamic" {{
+    entry:
+        %a = bitcast {bits} %left to {floating}
+        %b = bitcast {bits} %right to {floating}
+        %a_subnormal = call {predicate} @llvm.is.fpclass.{suffix}({floating} %a, i32 144)
+        %b_subnormal = call {predicate} @llvm.is.fpclass.{suffix}({floating} %b, i32 144)
+        %subnormal = or {predicate} %a_subnormal, %b_subnormal
+        {reduction}
+        br i1 %skip, label %read, label %compare
+    compare:
+        %cmp = call {predicate} @llvm.experimental.constrained.{op}.{suffix}(
+            {floating} %a, {floating} %b, metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
+        {lane}
+        br label %read
+    read:
+        %value = phi i1 [ false, %entry ], [ %equal, %compare ]
+        %result = zext i1 %value to i8
+        %status = call i32 @fetestexcept(i32 1)
+        %invalid = trunc i32 %status to i8
+        %flag = shl i8 %invalid, 1
+        %output = or i8 %result, %flag
+        ret i8 %output
+    }}
+    '''
+    with font(tmp_path, bitcode(source) if vector else source, optimize=True) as machine:
+        for left, right, output in (
+            (0x8000, 0, 1),
+            (0x3C00, 0x3C00, 1),
+            (0x3C00, 0x4000, 0),
+            (0x0001, 0x0001, 0),
+            (0x8001, 0x7C01, 0),
+            (0x7C01, 0x3C00, 0 if behavior == 'ignore' else 2),
+            (0x7E01, 0x3C00, 2 if op == 'fcmps' else 0),
+        ):
+            inputs = (left, 0, right, 0, 0) if vector else (left, right)
+            assert machine.invoke(*inputs) == output
+        if vector:
+            assert machine.invoke(0x3C00, 0x7C01, 0x3C00, 0x4000, 0) == 3
+            assert machine.invoke(0x3C00, 0x8001, 0x3C00, 0x4000, 0) == 0
+
+    # The reversed guard permits comparisons of a subnormal with a zero.
+    unguarded = source.replace('label %read, label %compare', 'label %compare, label %read')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(unguarded, optimize=True)
+
+
+def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_path):
+    source = '''
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    define i1 @compute(i16 %left, i16 %right) strictfp "denormal-fp-math"="dynamic" {
+    entry:
+        %exponent = and i16 %right, 31744
+        %nonzero = icmp ne i16 %exponent, 0
+        br i1 %nonzero, label %compare, label %skip
+    compare:
+        %a = bitcast i16 %left to half
+        %b = bitcast i16 %right to half
+        %cmp = call i1 @llvm.experimental.constrained.fcmp.f16(
+            half %a, half %b, metadata !"ogt", metadata !"fpexcept.ignore") strictfp
+        ret i1 %cmp
+    skip:
+        ret i1 false
+    }
+    '''
+    with font(tmp_path, source, optimize=True) as machine:
+        assert machine.invoke(0x8001, 0x8400) == 1
+        assert machine.invoke(0x0001, 0x0400) == 0
+        assert machine.invoke(0x8000, 0xFC00) == 1
+        assert machine.invoke(0x3C00, 0x7E00) == 0
+        assert machine.invoke(0x3C00, 0x0001) == 0
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
 def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.f16'

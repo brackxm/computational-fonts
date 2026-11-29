@@ -3941,10 +3941,11 @@ class Lowering:
             direction = c.NOT(direction)
         return c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
 
-    def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0, exceptions=0, signaling=False):
+    def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0, exceptions=0, signaling=False,
+                         active=1):
         if isinstance(a,tuple):
             return tuple(self.floating_compare(predicate,left,right,input_mode,class_mask=class_mask,
-                                               exceptions=exceptions,signaling=signaling)
+                                               exceptions=exceptions,signaling=signaling,active=active)
                          for left,right in zip(a,b))
         c = self.c
         constant = predicate in ('true','false')
@@ -3995,8 +3996,17 @@ class Lowering:
         if input_mode=='dynamic' and (a_mag,b_mag)!=original:
             ieee = self.floating_numeric_compare(relation,a_sign,b_sign,*original)
             if c.AND(c.XOR(ieee,numeric),c.NOT(c.OR(unordered,poison)))!=0:
-                raise LLVMError('dynamic input denormal mode is unsupported for constrained comparisons '
-                                'unless the result is provably mode-independent')
+                # Only a defined comparison of two values with zero exponents
+                # can be affected. At least one must be subnormal and the IEEE
+                # predicate must disagree with the predicate for equal values.
+                equal_result = int(relation in ('eq','ge','le'))
+                exponents = tuple((c.nonzero(Value(magnitude.bits[fraction_width:])),0)
+                                  for magnitude in original)
+                requirements = ((active,1),(poison,0),(ieee,1-equal_result),*exponents)
+                if any(not c.conflicting_requirements(*requirements,(self.floating_is_subnormal(lane.value),1))
+                       for lane in (a,b)):
+                    raise LLVMError('dynamic input denormal mode is unsupported for constrained comparisons '
+                                    'unless the result is provably mode-independent')
         result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
         return Scalar(Value((result,)),poison)
 
@@ -9831,7 +9841,8 @@ class Lowering:
                                                       exceptions=exceptions)
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
-                                                   exceptions=exceptions,signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
+                                                   exceptions=exceptions,active=self.live(active),
+                                                   signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
