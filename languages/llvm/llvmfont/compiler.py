@@ -3534,6 +3534,32 @@ class Lowering:
         if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
             self.check_float_class_type(typ,'nofpclass')
 
+    def float_value_class_mask(self, operand, function, instruction_map):
+        """Return classes excluded from every defined lane of a floating operand."""
+        if operand.value_kind.name=='argument':
+            argument = next(arg for arg in function.arguments if arg==operand)
+            return nofpclass_mask(' '.join(attr.decode() for attr in argument.attributes))
+        producer = instruction_map.get(operand)
+        if producer is None: return 0
+        if producer.opcode in ('sitofp','uitofp'):
+            return FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['nan']
+        if producer.opcode not in ('call','invoke'): return 0
+
+        prefix,_,_ = call_parts(producer)
+        mask = nofpclass_mask(syntax_text(prefix))
+        callee = list(producer.operands)[-1]
+        if callee.value_kind.name=='function':
+            definition = self.functions[self.symbol_key(callee)]
+            if not definition.is_declaration:
+                header = self.function_header(definition)
+                mask |= nofpclass_mask(syntax_text(header[:callee_span(header)[0]]))
+            kind = intrinsic_kind(callee.name)
+            if kind=='constrained_cast' and callee.name.split('.')[3] in ('sitofp','uitofp'):
+                mask |= FLOAT_CLASS_MASKS['sub'] | FLOAT_CLASS_MASKS['nan']
+            if kind in ('float_round','constrained_round'):
+                mask |= FLOAT_CLASS_MASKS['sub']
+        return mask
+
     def poison_float_classes(self, data, mask):
         if not mask: return data
         if isinstance(data,tuple): return tuple(self.poison_float_classes(lane,mask) for lane in data)
