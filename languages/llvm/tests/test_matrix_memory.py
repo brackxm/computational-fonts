@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
@@ -27,7 +28,7 @@ def memory_source(op='load',width=8,rows=2,columns=2,*,stride_width=64,
     initial='['+','.join(f'i8 {i%256}' for i in range(size))+']'
     if op=='store':signature=typ+','+signature;arguments=typ+' %values,'+arguments
     result=typ if op=='load' else array
-    restrict=(f'%low=and i{stride_width} %raw_stride,1\n%stride=or i{stride_width} %low,2\n'
+    restrict=(f'%low=and i{stride_width} %raw_stride,1\n%stride=or i{stride_width} %low,{rows}\n'
               '%offset=and i32 %raw_offset,1\n') if bounded else ''
     return f'''@data=global {array} {initial},align 16
 declare {typ if op=='load' else 'void'} @{name}({signature})
@@ -41,8 +42,10 @@ store {array} {initial},ptr @data,align 16
 
 def expected_memory(op,width,rows,columns,stride,offset,size,values,stride_width=64):
     # Scalar GEP allocation stride separates columns; vector rows are packed.
-    element_bytes=width//8
+    element_bytes=(width+7)//8
     allocation_bytes=1<<(element_bytes-1).bit_length()
+    column_bytes=(rows*width+7)//8
+    mask=(1<<width)-1
     memory=list(range(size));loaded=[]
     for column in range(columns):
         index=(column*stride)&((1<<stride_width)-1)
@@ -50,23 +53,26 @@ def expected_memory(op,width,rows,columns,stride,offset,size,values,stride_width
         index&=(1<<64)-1
         if index>>63:index-=1<<64
         start=offset+index*allocation_bytes
-        for row in range(rows):
-            address=start+row*element_bytes
-            if op=='load':loaded.append(int.from_bytes(bytes(memory[address:address+element_bytes]),'little'))
-            else:memory[address:address+element_bytes]=values[column*rows+row].to_bytes(element_bytes,'little')
+        if op=='load':
+            packed=int.from_bytes(bytes(memory[start:start+column_bytes]),'little')
+            loaded.extend((packed>>(row*width))&mask for row in range(rows))
+        else:
+            packed=sum(values[column*rows+row]<<(row*width) for row in range(rows))
+            memory[start:start+column_bytes]=packed.to_bytes(column_bytes,'little')
     return tuple(encode(loaded,width)) if op=='load' else tuple(memory)
 
 
 @pytest.mark.parametrize('op',['load','store'])
-@pytest.mark.parametrize('width',[8,16,24,40,64,128])
+@pytest.mark.parametrize('width,rows',[(3,8),(9,8),(8,2),(16,2),(24,2),(40,2),(64,2),(128,2)])
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
-def test_matrix_memory_native_padded_columns(op,width,binary,optimize,tmp_path):
-    allocation=1<<((width//8)-1).bit_length()
-    size=3*allocation+2*(width//8)+1;rows=2;columns=2
-    source=memory_source(op,width,size=size,bounded=True)
-    values=[((1<<width)-1)-i for i in range(4)]
+def test_matrix_memory_native_padded_columns(op,width,rows,binary,optimize,tmp_path):
+    allocation=1<<(((width+7)//8)-1).bit_length()
+    size=(rows+1)*allocation+(rows*width+7)//8+1;columns=2
+    source=memory_source(op,width,rows,columns,size=size,bounded=True)
+    mask=(1<<width)-1
+    values=[mask^(i&mask) for i in range(rows*columns)]
     with native_matrix(tmp_path,source) as native,font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize,limits=Limits(max_memory_bytes=128)) as machine:
-        for stride,offset in [(2,0),(3,0),(3,1)]:
+        for stride,offset in [(rows,0),(rows+1,0),(rows+1,1)]:
             args=encode(values,width)+[stride,offset]
             assert machine.invoke(*args)==native(*args)==expected_memory(op,width,rows,columns,stride,offset,size,values)
 
@@ -134,7 +140,7 @@ def test_matrix_memory_pointer_bytes_and_opaque_views(binary,optimize,tmp_path):
 
 @pytest.mark.parametrize('op',['load','store'])
 @pytest.mark.parametrize('optimize',[False,True])
-@pytest.mark.parametrize('invalid',['stride','volatile','dynamic_volatile','zero','shape','dynamic','nonbyte','abi'])
+@pytest.mark.parametrize('invalid',['stride','volatile','dynamic_volatile','zero','shape','dynamic','abi'])
 def test_malformed_matrix_memory_rejected_before_optimization(op,optimize,invalid):
     source=memory_source(op,constant=1 if invalid=='stride' else 2,size=16)
     if invalid=='volatile':source=source.replace('i1 false','i1 true')
@@ -142,7 +148,6 @@ def test_malformed_matrix_memory_rejected_before_optimization(op,optimize,invali
     if invalid=='zero':source=source.replace('i32 2,i32 2','i32 0,i32 2')
     if invalid=='shape':source=source.replace('i32 2,i32 2','i32 1,i32 2')
     if invalid=='dynamic':source=source.replace('i32 2,i32 2','i32 %offset,i32 2')
-    if invalid=='nonbyte':source=source.replace('i8>','i3>').replace('v4i8','v4i3')
     if invalid=='abi':source=source.replace('ptr align 1 %p','ptr byval(i8) align 1 %p')
     with pytest.raises(LLVMError):compile_ir(source,function='compute',optimize=optimize)
 
@@ -234,6 +239,10 @@ done:
 %r=load i8,ptr @data,align 1
 ret i8 %r}}'''
     data=bitcode(source) if binary else source
+    if llvm.llvm_version_info >= (21,) and control in ('volatile','rows','columns'):
+        with pytest.raises(LLVMError,match=r'immarg value .* out of range'):
+            compile_ir(data,function='compute')
+        return
     program=compile_ir(data,function='compute')
     flag='trap.invalid_memory' if control=='pointer' else 'trap.undefined_behavior'
     assert evaluate(program,[0])==((11,),set())

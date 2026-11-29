@@ -284,7 +284,6 @@ ret void}'''
     'define <vscale x 4 x i32> @f(<vscale x 4 x i32> %v){ret <vscale x 4 x i32> %v}',
     'define <4 x float> @f(<4 x float> %v){ret <4 x float> %v}',
     'define <4 x ptr> @f(<4 x ptr> %v){ret <4 x ptr> %v}',
-    'define <4 x i3> @f(){%p=alloca <4 x i3>\n%v=load <4 x i3>,ptr %p\nret <4 x i3> %v}',
     'define i64 @f(ptr %p){%v=ptrtoint ptr %p to i64\nret i64 %v}',
     'define i64 @f(ptr %p){%v=bitcast ptr %p to i64\nret i64 %v}',
 ])

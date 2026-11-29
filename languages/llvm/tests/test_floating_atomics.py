@@ -29,7 +29,8 @@ def atomic_ir(operation, width, *, lanes=0, attributes='', alignment=None):
     release = ' release'
     if lanes:
         floating, integer = f'<{lanes} x {floating}>', f'<{lanes} x {integer}>'
-        atomic = ordering = release = ''
+        if llvm.llvm_version_info[0] < 22:
+            atomic = ordering = release = ''
     paired = f'{{{integer},{integer}}}'
     size = (lanes or 1) * width // 8
     if alignment is None:

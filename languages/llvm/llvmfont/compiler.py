@@ -58,6 +58,7 @@ class Scalar:
     poison: int = 0
     provenance: PointerByte | None = None
     origins: tuple[PointerOrigin,...] = ()
+    byte_parts: tuple[Scalar,...] = ()  # Per-bit state for bytes shared by packed lanes.
 
 
 @dataclass(frozen=True)
@@ -940,6 +941,7 @@ class Lowering:
         self.thread_local_globals = {}
         self.pointer_memory_used = False
         self.pointer_storage_used = False
+        self.packed_vector_memory_used = False
         self.heap_objects = set()
         self.heap_runtime_used = False
         self.cxx_allocations = {}
@@ -1149,7 +1151,10 @@ class Lowering:
                                      c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid))
         origins = (self.merge_origins(self.guard_origins(yes.origins,condition),
                                       self.guard_origins(no.origins,c.NOT(condition))) if self.virtual_pointers else ())
-        return Scalar(c.mux(condition, yes.value, no.value), poison,provenance,origins)
+        parts = ()
+        if yes.byte_parts or no.byte_parts:
+            parts = tuple(self.mux(condition,a,b) for a,b in zip(self.byte_parts(yes),self.byte_parts(no)))
+        return Scalar(c.mux(condition, yes.value, no.value),poison,provenance,origins,parts)
 
     def merge_origins(self, *groups):
         merged = {}
@@ -2466,7 +2471,8 @@ class Lowering:
                     if flagged_call or inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
                     self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
-                if is_atomic(inst): self.check_atomic(inst,operands,function)
+                atomic = is_atomic(inst)
+                if atomic: self.check_atomic(inst,operands,function)
                 if inst.opcode=='switch':
                     if len(operands)>2 and operands[2].value_kind.name=='basic_block':
                         # LLVM 22 exposes the destinations as operands and
@@ -2523,7 +2529,7 @@ class Lowering:
                         if lane.is_pointer:
                             if str(lane)!='ptr': raise LLVMError('only default-space pointer casts are supported')
                         else: integer_width(lane)
-                if inst.opcode in ('load','store'):
+                if inst.opcode in ('load','store') and not atomic:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg':
                     self.check_va_list(operands[0])
@@ -3114,15 +3120,17 @@ class Lowering:
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
         typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
         if typ.is_vector:
-            if operation not in ATOMIC_FLOAT_RMW:
-                raise LLVMError('atomic vectors require a floating read-modify-write operation')
+            if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
+                raise LLVMError('atomic vectors require a load, store, or floating read-modify-write operation')
             lanes = vector_elements(typ)
-            width = len(lanes)*bit_width(lanes[0])
+            lane_width = 64 if lanes[0].is_pointer else bit_width(lanes[0])
+            width = len(lanes)*lane_width
         else:
             width = 64 if str(typ)=='ptr' else bit_width(typ)
         alignment = re.search(r'\balign (\d+)',syntax_text(text))
         if width<8 or (width&(width-1)) or alignment is None or int(alignment[1])<width//8:
             raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
+        if inst.opcode in ('load','store'): self.validate_memory_type(typ)
         if operation in ATOMIC_FLOAT_RMW:
             self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,allow_half=True)
             attributes = self.function_attributes.get(function,'')
@@ -8595,8 +8603,7 @@ class Lowering:
         elif typ.is_vector:
             element = vector_elements(typ)[0]
             if element.is_pointer: self.pointer_storage_used = True
-            if not element.is_pointer and bit_width(element)%8:
-                raise LLVMError('vector memory requires byte-aligned integer lanes')
+            elif bit_width(element)%8: self.packed_vector_memory_used = True
         elif typ.is_struct or typ.is_array:
             for t in aggregate_elements(typ): self.validate_memory_type(t)
 
@@ -8613,7 +8620,9 @@ class Lowering:
                 size = 8
             elif typ.is_vector:
                 self.validate_memory_type(typ)
-                size = len(vector_elements(typ))*self.store_size(vector_elements(typ)[0])
+                lanes = vector_elements(typ)
+                width = 64 if lanes[0].is_pointer else bit_width(lanes[0])
+                size = (len(lanes)*width+7)//8
             elif typ.is_array:
                 size = array_length(typ)*self.layout.get_abi_size(next(iter(typ.elements)))
             elif typ.is_struct:
@@ -8749,6 +8758,12 @@ class Lowering:
 
     def load_virtual_byte(self, choices):
         c = self.c
+        choices = tuple(choices)
+        if any(cell.byte_parts for _,cell in choices):
+            result = Scalar(c.const(0,8))
+            for hit,cell in choices:
+                result = self.mux(hit,cell,result)
+            return result
         value = c.const(0,8)
         poison = 0
         origins = []
@@ -8775,6 +8790,37 @@ class Lowering:
             origins.append(self.guard_origins(self.pointer_origins(pointer),hit))
         return Pointer(identity,offset,poison,self.merge_origins(*origins))
 
+    @staticmethod
+    def byte_parts(cell):
+        return cell.byte_parts or tuple(Scalar(Value((bit,)),cell.poison,origins=cell.origins)
+                                        for bit in cell.value.bits)
+
+    def pack_bit_fields(self, lanes, size):
+        bits = [Scalar(Value((bit,)),lane.poison,origins=lane.origins) for lane in lanes for bit in lane.value.bits]
+        bits.extend([Scalar(Value((0,)))]*(size*8-len(bits)))
+        packed = []
+        for start in range(0,len(bits),8):
+            parts = tuple(bits[start:start+8])
+            byte = Value(tuple(part.value.bits[0] for part in parts))
+            packed.append(Scalar(byte,self.any_poison(parts),origins=self.value_origins(parts),byte_parts=parts))
+        return packed
+
+    def unpack_bit_fields(self, cells, width, count, active):
+        c = self.c
+        bits = tuple(part for cell in cells for part in self.byte_parts(cell))
+        unpacked = []
+        for start in range(0,width*count,width):
+            end = start+width
+            parts = bits[start:end]
+            poison = self.any_poison(parts)
+            if not self.virtual_pointers:
+                tagged = c.nonzero(Value(tuple(cell.provenance.valid for cell in cells[start//8:(end+7)//8]
+                                                if cell.provenance is not None)))
+                if tagged!=0: self.flag('trap.pointer_as_integer',c.AND(tagged,c.NOT(poison)),active)
+            unpacked.append(Scalar(Value(tuple(part.value.bits[0] for part in parts)),poison,
+                                   origins=self.value_origins(parts)))
+        return tuple(unpacked)
+
     def pack(self, data, typ):
         c = self.c
         size = self.store_size(typ)
@@ -8793,8 +8839,10 @@ class Lowering:
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
                            PointerByte(data,c.const(i,3))) for i in range(8)]
         if typ.is_vector:
-            self.validate_memory_type(typ)
-            return [cell for lane,t in zip(data,vector_elements(typ)) for cell in self.pack(lane,t)]
+            element = vector_elements(typ)[0]
+            if not element.is_pointer and bit_width(element)%8:
+                return self.pack_bit_fields(data,size)
+            return [cell for lane in data for cell in self.pack(lane,element)]
         if typ.is_struct or typ.is_array:
             out = [None]*size
             elements = aggregate_elements(typ)
@@ -8811,9 +8859,12 @@ class Lowering:
         c = self.c
         if typ.is_vector:
             self.validate_memory_type(typ)
-            element = vector_elements(typ)[0]
+            lanes = vector_elements(typ)
+            element = lanes[0]
+            if not element.is_pointer and bit_width(element)%8:
+                return self.unpack_bit_fields(cells,bit_width(element),len(lanes),active)
             stride = self.store_size(element)
-            return tuple(self.unpack(cells[i*stride:(i+1)*stride],element,active) for i in range(len(vector_elements(typ))))
+            return tuple(self.unpack(cells[i*stride:(i+1)*stride],element,active) for i in range(len(lanes)))
         if typ.is_struct or typ.is_array:
             elements = aggregate_elements(typ)
             out = []
@@ -8821,6 +8872,8 @@ class Lowering:
                 offset = self.layout.get_element_offset(typ,i) if typ.is_struct else self.layout.get_abi_size(t)*i
                 out.append(self.unpack(cells[offset:offset+self.store_size(t)],t,active))
             return tuple(out)
+        if not typ.is_pointer and any(cell.byte_parts for cell in cells):
+            return self.unpack_bit_fields(cells,bit_width(typ),1,active)[0]
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         poison = self.any_poison(tuple(cells))
         if self.virtual_pointers:
@@ -8868,6 +8921,8 @@ class Lowering:
     def vector_gep_stride(self, typ):
         self.validate_memory_type(typ)
         element = vector_elements(typ)[0]
+        if not element.is_pointer and bit_width(element)%8:
+            raise LLVMError('vector element GEP requires byte-aligned lanes')
         stride = self.store_size(element)
         # LLVM 20 InstCombine can misfold an indexed vector load if scalar
         # allocation padding differs from the packed lane stride. Preserve the
@@ -10152,6 +10207,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
     # SROA can expose atomic-copy or annotated pointer payloads as integer views
     # in opaque mode. Numeric byte representations are available in virtual mode.
+    # A scalar load/store in place of a byte copy of packed vector memory
+    # merges poison and pointer origins from otherwise independent lanes.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
@@ -10160,7 +10217,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
-                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'variadic-calls'}
+                               (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
+                            if lowering.packed_vector_memory_used else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}

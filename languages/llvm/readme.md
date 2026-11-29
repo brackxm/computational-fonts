@@ -18,9 +18,9 @@ A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
 For LLVM 22 text or bitcode using `ptrtoaddr`, masked-memory alignment
-attributes, or `atomicrmw fminimum` and `fmaximum`, create a separate virtual
-environment, install the requirements below,
-then install `llvmlite==0.50.0` in that environment. This wheel supplies
+attributes, fixed-vector atomic loads and stores, or `atomicrmw fminimum`
+and `fmaximum`, create a separate virtual environment, install the requirements
+below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode and preserves the original size operands of legacy lifetime markers.
 LLVM 22 auto-upgrades those markers to its current lifetime model.
@@ -273,7 +273,7 @@ tests and further backend work.
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
 | Nothrow/placement | Nothrow scalar/array and aligned operators with bounded null failure; imported non-allocating placement new/delete; readonly `std::nothrow` tag |
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
-| Atomic memory | Scalar atomic load/store and exchange, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
+| Atomic memory | Scalar atomic load/store and exchange, fixed-vector atomic load/store with LLVM 22, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
 | Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
@@ -381,15 +381,16 @@ factors that contribute to each output. Reinterpreting pointer bytes still
 requires virtual-pointer mode.
 
 `llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
-byte-aligned integers or binary16, binary32, and binary64 with nonvolatile
+i1–i128 or binary16, binary32, and binary64 with nonvolatile
 accesses in the default pointer address space. Floating memory preserves the
 stored payload bits. These intrinsics read/write packed vectors of R rows, with
 each column starting `stride` scalar allocation units from the preceding column. This
-distinction matters for padded integer types: i24 columns advance in four-byte
-units, while rows inside a column occupy three bytes each. Stores preserve
-the gaps between columns. Alignment defaults to the scalar element's ABI
-alignment; an explicit pointer `align` promise applies to the base, with
-weaker derived alignment for subsequent columns.
+distinction matters for padded integer types. An i24 scalar occupies four
+allocation bytes and contributes three stored bytes to its column. Eight i3
+rows occupy three packed bytes, and column strides count one byte per scalar
+allocation unit. Stores preserve the gaps between columns. Alignment defaults
+to the scalar element's ABI alignment. An explicit pointer `align` promise
+applies to the base, with weaker derived alignment for subsequent columns.
 
 Strides may be constant or runtime integers through i128 and must be at least
 R when interpreted as unsigned. The column index multiplication wraps at the
@@ -1510,10 +1511,9 @@ as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
-Vectors above 16 lanes exceed the resource limit. Vector memory accesses require
-byte-aligned integer lanes, pointers or supported floating payloads; sub-byte/odd-bit-width vector loads and stores,
-unlisted intrinsics and target-specific SIMD intrinsics remain
-unsupported. Unlisted floating arithmetic, other
+Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
+within a vector requires byte-addressable lanes. Unlisted intrinsics and
+target-specific SIMD intrinsics remain unsupported. Unlisted floating arithmetic, other
 floating formats, other fast-math flags and floating entry values without
 `--float-entry` remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
@@ -1631,11 +1631,15 @@ even when only another lane of the result is consumed. An untaken block does
 not execute its vector operations. Integer reductions wrap at lane width and
 propagate poison from any input lane.
 Integer/vector bitcasts concatenate lane bits in little-endian order and pass
-poison to each destination lane that overlaps a poison source lane. Byte-aligned
-vector memory stores lanes contiguously, preserving their individual poison
-state; vector allocation stride/alignment and padding still follow LLVM's data
-layout. Non-byte-aligned vector memory is rejected before lowering. Scalable
-source types are rejected before LLVM's fixed-size layout APIs are called.
+poison to each destination lane that overlaps a poison source lane. Fixed-vector
+loads and stores use the same bit order for integer lanes, including lanes
+that share a byte. The accessed span rounds up to a whole byte. Vector allocation
+stride and alignment follow LLVM's data layout. Raw byte copies preserve the
+poison and virtual pointer provenance of each contributing lane. When packed
+vector memory is used, the compiler skips the optional LLVM passes because they
+can widen a byte copy and merge the state of independent lanes. The manifest
+records `packed-vector-memory`. Scalable source types are rejected before
+LLVM's fixed-size layout APIs are called.
 See the [LLVM 20 vector rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#vector-operations).
 
 Internal pointer vectors carry finite object identities, byte offsets and poison
@@ -1661,7 +1665,10 @@ model with `atomic_memory_model: "single-thread-per-shape"`.
 Atomic scalar loads, stores, and exchange support i8/i16/i32/i64/i128,
 default-space pointers, and binary16, binary32, and binary64. Bitwise
 floating atomic loads, stores, and exchange preserve signed zeros and
-NaN payloads. Atomic values require alignment at least their store size.
+NaN payloads. With the LLVM 22 reader, atomic loads and stores also accept
+fixed vectors of these scalar types and packed integer lanes. The total
+vector width must be a power of two and at least eight bits.
+Atomic values require alignment at least their store size.
 Runtime addresses must satisfy
 the stated alignment and ordinary bounds/lifetime checks. Integer RMWs support
 `xchg`, `add/sub`, `and/nand/or/xor`, signed/unsigned `min/max`, `uinc_wrap`,
@@ -1675,6 +1682,8 @@ Executed atomic data operands and observed memory values must be non-poison;
 otherwise shaping reports the support diagnostic `unsupported_poison_atomic`.
 Untaken operations do not access memory or report that diagnostic. Atomic-load
 result metadata still uses the existing promise/poison rules.
+[LLVM 22 atomic loads](https://releases.llvm.org/22.1.0/docs/LangRef.html#load-instruction)
+[LLVM 22 atomic stores](https://releases.llvm.org/22.1.0/docs/LangRef.html#store-instruction)
 
 Floating `atomicrmw fadd`, `fsub`, `fmin`, and `fmax` support binary16,
 binary32, and binary64 scalars and fixed vectors of power-of-two total width.

@@ -105,4 +105,5 @@ def test_nonbyte_vector_gep_rejects_before_llvm_optimization(width,optimize):
  %q=getelementptr <4 x i{width}>,ptr %p,i64 0,i32 %index
  %r=load i8,ptr %q,align 1
  ret i8 %r}}'''
-    with pytest.raises(LLVMError,match='byte-aligned integer lanes'): compile_ir(source,optimize=optimize)
+    with pytest.raises(LLVMError,match='vector element GEP requires byte-aligned lanes'):
+        compile_ir(source,optimize=optimize)
