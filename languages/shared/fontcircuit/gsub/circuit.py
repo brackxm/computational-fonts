@@ -83,6 +83,38 @@ class Circuit:
             return sum(x << i for i, x in enumerate(value.bits))
         return None
 
+    def conflicting_requirements(self, *requirements: tuple[int, int]) -> bool:
+        """Prove a conflict by following forced inputs of each required gate."""
+        known = {0: 0, 1: 1}
+        pending = []
+        for index, required in requirements:
+            if index in known:
+                if known[index] != required:
+                    return True
+                continue
+            known[index] = required
+            pending.append(index)
+        while pending:
+            index = pending.pop()
+            wire = self.wires[index]
+            if wire.kind != 'gate':
+                continue
+            inputs = [(source, len(wire.sources) - i - 1) for i, source in enumerate(wire.sources)]
+            rows = [row for row, result in enumerate(wire.table) if result == known[index]]
+            for source, shift in inputs:
+                if source in known:
+                    rows = [row for row in rows if (row >> shift & 1) == known[source]]
+            if not rows:
+                return True
+            for source, shift in inputs:
+                if source in known:
+                    continue
+                possible = {row >> shift & 1 for row in rows}
+                if len(possible) == 1:
+                    known[source] = possible.pop()
+                    pending.append(source)
+        return False
+
     def gate(self, sources: Iterable[int], fn: Callable[..., int]) -> int:
         original = tuple(sources)
         unique = tuple(sorted(set(original) - {0, 1}))

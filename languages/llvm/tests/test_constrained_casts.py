@@ -408,6 +408,48 @@ def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_inp
         assert machine.invoke(0x3e00, 0x7e00, 0) == 0
 
 
+@pytest.mark.parametrize('operation,exception,vector', [
+    ('fptosi', 'strict', False), ('fptoui', 'maytrap', True),
+])
+def test_constrained_half_to_integer_uses_subnormal_control_guard(operation, exception, vector, tmp_path):
+    bits = '<2 x i16>' if vector else 'i16'
+    floating = '<2 x half>' if vector else 'half'
+    predicate = '<2 x i1>' if vector else 'i1'
+    integers = '<2 x i8>' if vector else 'i8'
+    overload = 'v2i8.v2f16' if vector else 'i8.f16'
+    classifier = 'v2f16' if vector else 'f16'
+    declarations = 'declare i1 @llvm.vector.reduce.or.v2i1(<2 x i1>)' if vector else ''
+    reduction = ('%is_subnormal = call i1 @llvm.vector.reduce.or.v2i1(<2 x i1> %classes)'
+                 if vector else '')
+    condition = '%is_subnormal' if vector else '%classes'
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    {declarations}
+    declare {predicate} @llvm.is.fpclass.{classifier}({floating}, i32 immarg)
+    declare {integers} @llvm.experimental.constrained.{operation}.{overload}({floating}, metadata)
+    declare i32 @fetestexcept(i32)
+    define i32 @compute({bits} %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+    entry:
+        %input = bitcast {bits} %bits to {floating}
+        %classes = call {predicate} @llvm.is.fpclass.{classifier}({floating} %input, i32 144)
+        {reduction}
+        br i1 {condition}, label %read, label %convert
+    convert:
+        %converted = call {integers} @llvm.experimental.constrained.{operation}.{overload}(
+            {floating} %input, metadata !"fpexcept.{exception}") strictfp
+        br label %read
+    read:
+        %flags = call i32 @fetestexcept(i32 -1)
+        ret i32 %flags
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for value, flags in ((0, 0), (1, 0), (0x8001, 0), (0x3c00, 0), (0x3e00, 32), (0x7e00, 1)):
+            inputs = (value, 0x3c00) if vector else (value,)
+            assert machine.invoke(*inputs) == flags
+        if vector:
+            assert machine.invoke(0x7e00, 0x8001) == 0
+            assert machine.invoke(0x7e00, 0x3e00) == 33
+
+
 def test_constrained_half_to_integer_combines_known_input_classes(tmp_path):
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)
@@ -552,6 +594,39 @@ def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(mode, tmp_p
     }'''
     with font(tmp_path, source.replace('round.tonearest', f'round.{mode}'), pointer_model='virtual') as machine:
         assert machine.invoke(42) == 42
+
+
+@pytest.mark.parametrize('operation,exception', [('fptosi', 'strict'), ('fptoui', 'ignore')])
+@pytest.mark.parametrize('mode', ['ieee', 'ieee,positive-zero', 'preserve-sign', 'dynamic'])
+def test_constrained_half_to_integer_pointer_origin_depends_on_input_mode(operation, exception, mode, tmp_path):
+    source = f'''declare i64 @llvm.experimental.constrained.{operation}.i64.f16(half, metadata)
+    define i32 @compute(i32 %stored, i1 %normal) strictfp "denormal-fp-math"="{mode}" {{
+        %base = alloca i32
+        store i32 %stored, ptr %base
+        %low = ptrtoint ptr %base to i16
+        %subnormal = or i16 %low, 1
+        %normal_bits = or i16 %subnormal, 1024
+        %bits = select i1 %normal, i16 %normal_bits, i16 %subnormal
+        %half = bitcast i16 %bits to half
+        %converted = call i64 @llvm.experimental.constrained.{operation}.i64.f16(
+            half %half, metadata !"fpexcept.{exception}") strictfp
+        %address = add i64 %converted, 4294967296
+        %pointer = inttoptr i64 %address to ptr
+        %result = load i32, ptr %pointer
+        ret i32 %result
+    }}'''
+    if mode == 'dynamic':
+        effect = 'inexact' if exception == 'strict' else 'pointer origins'
+        with pytest.raises(LLVMError, match=f'{effect} may depend on subnormal inputs'):
+            compile_ir(source, pointer_model='virtual')
+        source = source.replace('select i1 %normal, i16 %normal_bits, i16 %subnormal', 'or i16 %normal_bits, 0')
+    with font(tmp_path, source, pointer_model='virtual', optimize=True) as machine:
+        assert machine.invoke(42, 1) == 42
+        if mode in ('ieee', 'dynamic'):
+            assert machine.invoke(42, 0) == 42
+        else:
+            with pytest.raises(WasmTrap, match='invalid_memory'):
+                machine.invoke(42, 0)
 
 
 @pytest.mark.parametrize('attributes,expected', [

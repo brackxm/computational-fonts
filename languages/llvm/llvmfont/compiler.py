@@ -3638,12 +3638,14 @@ class Lowering:
             raise LLVMError(f'unsupported ABI attribute on constrained {op}')
         exceptions = str(operands[-2])
         observes_exceptions = exceptions in FP_OBSERVABLE_EXCEPTIONS
+        if not observes_exceptions and exceptions!='!"fpexcept.ignore"':
+            raise LLVMError(f'constrained {op} requires fpexcept.ignore')
         dynamic_rounding = rounding_required and str(operands[1])=='!"round.dynamic"'
         # Exact integer-to-float casts have the same bits in all rounding modes
         # and leave the floating-point exception state untouched.
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
                  self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
-        if op in ('fptosi','fptoui') and observes_exceptions:
+        if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
                 allow_dynamic_input=True)
@@ -3654,13 +3656,8 @@ class Lowering:
                 if excluded & subnormal == subnormal:
                     input_mode = 'ieee'
             self.float_conversion_modes[inst] = output_mode,input_mode
+        if observes_exceptions and not exact:
             self.float_exception_ops.add(inst)
-        elif integer_to_float and observes_exceptions:
-            if not exact: self.float_exception_ops.add(inst)
-        elif op=='fptrunc' and observes_exceptions:
-            self.float_exception_ops.add(inst)
-        elif exceptions!='!"fpexcept.ignore"':
-            raise LLVMError(f'constrained {op} requires fpexcept.ignore')
         if op=='fptrunc':
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
             if observes_exceptions and self.float_conversion_modes[inst][0]!='ieee':
@@ -3681,6 +3678,13 @@ class Lowering:
     def floating_is_snan(self, magnitude, nan):
         quiet_bit = FLOAT_FRACTION_WIDTHS[magnitude.width+1]-1
         return self.c.AND(nan,self.c.NOT(magnitude.bits[quiet_bit]))
+
+    def floating_is_subnormal(self, value):
+        c = self.c
+        fraction_width = FLOAT_FRACTION_WIDTHS[value.width]
+        exponent = Value(value.bits[fraction_width:-1])
+        fraction = Value(value.bits[:fraction_width])
+        return c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(fraction))
 
     def floating_sign(self, value, *, negate):
         sign = self.c.NOT(value.value.bits[-1]) if negate else 0
@@ -4953,7 +4957,8 @@ class Lowering:
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0, input_mode='ieee'):
+    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0,
+                           input_mode='ieee', active=1):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         if op in ('sitofp','uitofp'):
@@ -4962,8 +4967,23 @@ class Lowering:
                                              exceptions=exceptions)
         else:
             def convert(lane):
+                mode = input_mode
+                if mode=='dynamic':
+                    c = self.c
+                    # A subnormal can affect the status or the result's pointer origins.
+                    sensitive = exceptions
+                    if sensitive==0 and lane.origins:
+                        authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
+                        sensitive = c.AND(active,authority)
+                    if sensitive!=0:
+                        subnormal = self.floating_is_subnormal(lane.value)
+                        if not c.conflicting_requirements((lane.poison,0),(subnormal,1),(sensitive,1)):
+                            effect = 'inexact' if exceptions!=0 else 'pointer origins'
+                            raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
+                                            f'when {effect} may depend on subnormal inputs')
+                    mode = 'ieee'
                 return self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
-                                             input_mode=input_mode)
+                                             input_mode=mode)
         return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
 
     def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0):
@@ -5080,29 +5100,26 @@ class Lowering:
             result = magnitude
         if exceptions!=0:
             if discarded_fraction is None:
-                if input_mode=='dynamic':
-                    # Flushing only changes inexact for a defined subnormal input.
-                    subnormal = c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(Value(bits[:fraction_width])))
-                    if c.AND(subnormal,c.AND(exceptions,c.NOT(data.poison)))!=0:
-                        raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
-                                        'when inexact may depend on subnormal inputs')
                 # A nonzero magnitude below one truncates to zero. A flushed
                 # subnormal also produces zero, with no fractional bits to lose.
                 nonzero = c.nonzero(Value(bits[:-1]) if input_mode=='ieee' else exponent)
                 discarded_fraction = c.MUX(below_one,nonzero,discarded)
             self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,
                                             inexact=c.AND(c.NOT(invalid),discarded_fraction))
+        origins = data.origins
+        if origins and input_mode!='ieee':
+            origins = self.guard_origins(origins,c.NOT(self.floating_is_subnormal(data.value)))
         # NaN and infinity exponents exceed both finite range limits.
         if invalid_to_zero:
-            return self.mux(invalid,Scalar(zero,data.poison),Scalar(result,data.poison,origins=data.origins))
+            return self.mux(invalid,Scalar(zero,data.poison),Scalar(result,data.poison,origins=origins))
         if not saturating:
-            return Scalar(result,c.OR(data.poison,invalid),origins=data.origins)
+            return Scalar(result,c.OR(data.poison,invalid),origins=origins)
         low = c.const(1<<(width-1),width) if signed else zero
         high = c.const((1<<(width-int(signed)))-1,width)
         bound = c.mux(sign,low,high)
         nan = self.floating_is_nan(Value(bits[:-1]))
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
-        return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
+        return self.mux(invalid,replacement,Scalar(result,data.poison,origins=origins))
 
     def half_round_to_integer(self, policy, data, width, input_mode, *, exceptions=0, signal_inexact=False):
         c = self.c
@@ -9584,7 +9601,7 @@ class Lowering:
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
                     input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
                     result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions,
-                                                     input_mode=input_mode)
+                                                     input_mode=input_mode,active=self.live(active))
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,
