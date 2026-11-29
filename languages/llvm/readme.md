@@ -269,7 +269,7 @@ tests and further backend work.
 | Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened results |
 | Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened entry adapters |
-| Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
+| Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, zero-byte allocations, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
 | Nothrow/placement | Nothrow scalar/array and aligned operators with bounded null failure; imported non-allocating placement new/delete; readonly `std::nothrow` tag |
@@ -1514,8 +1514,7 @@ module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
-zero-sized allocation element types/static zero-byte allocations, cross-thread
-atomic communication, target-specific synchronization scopes,
+cross-thread atomic communication, target-specific synchronization scopes,
 volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
@@ -1905,9 +1904,9 @@ records `target-unavailable` and circuit lowering proceeds directly.
 
 Memory uses disjoint finite allocation identities and signed 64-bit byte
 offsets. Loads/stores compare addresses against candidate slots and multiplex
-bytes; no host memory interpreter runs. Only little-endian layouts with 64-bit
-default pointers/indices are supported. Non-default spaces are rejected when
-used. One-past pointers cannot be dereferenced. Frames release their allocations
+bytes in the circuit. The supported layouts are little-endian with 64-bit
+default-space pointers and index widths from 1 to 64 bits. Nonempty accesses
+through one-past pointers are invalid. Frames release their allocations
 at return. Internal calls may return pointers to caller/global storage; returning
 a pointer to an expired local does not keep that allocation alive. Dereferencing
 it reports `trap.invalid_memory`. Object sizes remain available for permitted
@@ -1918,7 +1917,11 @@ GEP stride. For example, an `i32` still writes four bytes when its ABI allocatio
 spacing is eight bytes. Scalar and pointer accesses exclude alignment padding;
 aggregate fields retain LLVM's offsets/strides, and padding does not contribute
 poison to a loaded field. Global initializers preserve the complete allocation,
-including padding outside the typed store span.
+including padding outside the typed store span. Zero-byte globals and stack
+allocations have an aligned base and an extent of zero. They consume no byte
+capacity, including when the element stride is zero and the allocation count
+is supplied at runtime. Empty aggregate accesses still check the address and
+the object's lifetime.
 
 Modules without an explicit data layout use
 `e-p:64:64-i64:64-n8:16:32:64` for both circuit lowering and optional LLVM
@@ -1935,10 +1938,11 @@ Entry `byval` storage is constructed directly from the flattened input fields an
 already private. Other pointer entry parameters remain unsupported.
 
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
-memory. Calls check that the result span is live, writable and properly aligned,
-even if the callee never writes it. The ordinary direct/indirect signature checks
-also compare `byval`/`sret` pointee types and declared `byval` alignment; mismatched
-direct calls fail compilation and incompatible indirect targets cannot dispatch.
+memory. Calls check that the result span is live and properly aligned, even if
+the callee never writes it. A nonempty result span must be writable. Direct and
+indirect signature checks compare `byval`/`sret` pointee types and declared
+`byval` alignment. Mismatched direct calls fail compilation, and incompatible
+indirect targets cannot dispatch.
 
 For an `sret` entry, the adapter allocates result storage before execution,
 passes its hidden pointer, then reads its scalar leaves after return. For a
@@ -1948,7 +1952,8 @@ the LLVM storage type: Rust often emits `sret([24 x i8])` for a three-word struc
 so that entry returns 24 byte outputs rather than three inferred 64-bit fields.
 The Clang example emits a named three-`i64` struct and returns three fields.
 Internal ABI storage can contain pointers. Entry adapters accept integer leaves
-and opt-in floating leaves. Zero-sized and oversized ABI storage is rejected explicitly.
+and opt-in floating leaves. Empty `byval` and `sret` storage contributes
+zero input or output registers. ABI storage must fit within the byte budget.
 
 Globals occupy byte objects with LLVM ABI padding. Initial
 data is parsed from LLVM-verified constants, never from program input/output
@@ -2727,7 +2732,8 @@ object poisons its contents. Ending a lifetime makes the object inaccessible;
 ending an already-dead object is a no-op. Lifetimes are predicated and work
 across bounded loop iterations. Markers must refer directly to a local alloca
 or an all-zero GEP to it. Constant-count allocas accept their complete byte size
-or `-1`; variable-count allocas require the constant `-1` size. Partial objects,
+or `-1`. Variable-count allocas with a zero element stride also accept an
+explicit size of zero. Other variable-count allocas require `-1`. Partial objects,
 pointer parameters/globals, select/phi-derived bases and runtime marker sizes
 remain outside this profile. These rules follow the LLVM 20
 [lifetime markers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-lifetime-start-intrinsic).

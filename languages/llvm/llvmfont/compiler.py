@@ -1086,7 +1086,7 @@ class Lowering:
         self.sizeless_lifetime_allocas = set()
         self.sizeless_lifetime_objects = set()
         self.dynamic_lifetime_used = False
-        self.alloca_sizes = {}
+        self.alloca_strides = {}
         self.next_object = 1
         self.lowered = 0
         self.validated = set()
@@ -1515,7 +1515,6 @@ class Lowering:
             typ = self.typed_source(attribute[1])
             self.zero(typ)
             size = self.layout.get_abi_size(typ)
-            if not size: raise LLVMError('zero-sized byval/sret storage is unsupported')
             if size>self.limits.max_memory_bytes: raise ResourceLimit('byval/sret type exceeds byte budget')
             self.abi_types[attribute[1]] = typ
         return self.abi_types[attribute[1]]
@@ -2104,10 +2103,9 @@ class Lowering:
         return pointer
 
     def reserve_memory(self, size):
-        if size < 1: raise LLVMError('zero-sized allocations/globals are unsupported')
         if size > self.max_index_extent:
             raise ResourceLimit('allocation exceeds the signed pointer index range')
-        if sum(len(x) for x in self.memory.values())+size > self.limits.max_memory_bytes:
+        if size and sum(len(x) for x in self.memory.values())+size > self.limits.max_memory_bytes:
             raise ResourceLimit(f'allocations exceed max_memory_bytes={self.limits.max_memory_bytes}')
 
     def resize(self, value, width, signed=False):
@@ -2598,7 +2596,7 @@ class Lowering:
                 if inst.opcode in ('load','call','invoke','inttoptr'): self.metadata_contracts(inst)
                 if inst.opcode == 'alloca':
                     integer_width(operands[0].type)
-                    self.zero(self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0]))
+                    self.allocation_stride(inst)
                 if inst.opcode=='shufflevector': self.shuffle_mask(inst)
                 if inst.opcode=='bitcast':
                     for typ in (inst.type,operands[0].type):
@@ -3182,7 +3180,11 @@ class Lowering:
             size = operands[0]
             count = next(root.operands)
             lifetime_sizes = {(1<<64)-1}
-            if count.value_kind.name=='constant_int': lifetime_sizes.add(self.allocation_size(root))
+            stride = self.allocation_stride(root)
+            if not stride:
+                lifetime_sizes.add(0)
+            elif count.value_kind.name=='constant_int':
+                lifetime_sizes.add(stride*count.get_constant_value())
             if size.value_kind.name!='constant_int' or size.get_constant_value() not in lifetime_sizes:
                 raise LLVMError('lifetime markers require the complete allocation size or -1')
         if root not in static_allocas: self.dynamic_lifetime_used = True
@@ -3295,15 +3297,13 @@ class Lowering:
         self.memory_access(pointer,typ,active,new,alignment)
         return old
 
-    def allocation_size(self, inst):
-        if inst not in self.alloca_sizes:
+    def allocation_stride(self, inst):
+        if inst not in self.alloca_strides:
             parts = split_top(rhs_text(inst)[len('alloca '):])
             typ = self.typed_source(parts[0])
             self.zero(typ)
-            count = list(inst.operands)[0]
-            if count.value_kind.name!='constant_int': raise LLVMError('dynamic alloca is unsupported')
-            self.alloca_sizes[inst] = self.layout.get_abi_size(typ)*count.get_constant_value()
-        return self.alloca_sizes[inst]
+            self.alloca_strides[inst] = self.layout.get_abi_size(typ)
+        return self.alloca_strides[inst]
 
     def floating_type(self, typ, operation, *, allow_half=False):
         element = str(vector_elements(typ)[0] if typ.is_vector else typ)
@@ -7153,7 +7153,8 @@ class Lowering:
         return original_dest
 
     def allocate(self, inst):
-        return self.allocate_stack_bytes(inst,self.allocation_size(inst))
+        count = next(inst.operands).get_constant_value()
+        return self.allocate_stack_bytes(inst,self.allocation_stride(inst)*count)
 
     def heap_library(self, function, args, active):
         """Bounded, fresh allocation identities independent of stack frames."""
@@ -8418,21 +8419,20 @@ class Lowering:
 
     def dynamic_allocate(self, inst, count, active):
         c = self.c
-        typ = self.typed_source(split_top(rhs_text(inst)[len('alloca '):])[0])
-        self.zero(typ)  # Check aggregate/type bounds before asking LLVM for size.
-        stride = self.layout.get_abi_size(typ)
-        if not stride: raise LLVMError('zero-sized dynamic alloca elements are unsupported')
+        stride = self.allocation_stride(inst)
         # Constant high zero bits can reduce the bank, independently of inputs.
         upper = sum((bit!=0)<<i for i,bit in enumerate(count.value.bits))
-        capacity = max(1,min(self.limits.max_dynamic_alloca_bytes,self.max_index_extent,upper*stride))
-        allowed = capacity//stride
-        too_large = (c.lt(c.const(allowed,count.value.width),count.value)
-                     if allowed<(1<<count.value.width) else 0)
-        self.flag('limit.dynamic_alloca_bytes',too_large,active)
+        capacity = min(self.limits.max_dynamic_alloca_bytes,self.max_index_extent,upper*stride)
+        if stride:
+            allowed = capacity//stride
+            too_large = (c.lt(c.const(allowed,count.value.width),count.value)
+                         if allowed<(1<<count.value.width) else 0)
+            self.flag('limit.dynamic_alloca_bytes',too_large,active)
         self.flag('trap.undefined_behavior',count.poison,active)
         pointer = self.allocate_stack_bytes(inst,capacity,active)
         identity = c.known(pointer.object)
-        self.object_sizes[identity] = c.mul(self.resize(count.value,64),c.const(stride,64))
+        if stride:
+            self.object_sizes[identity] = c.mul(self.resize(count.value,64),c.const(stride,64))
         self.stack_live[identity] = active
         self.frames[-1].append(identity)
         return pointer
@@ -8475,12 +8475,14 @@ class Lowering:
 
     def sret_contract(self, pointer, typ, attributes, active):
         c = self.c
-        valid = self.valid_span(pointer,c.const(self.store_size(typ),64))
+        size = self.store_size(typ)
+        valid = self.valid_span(pointer,c.const(size,64))
         alignment = re.search(r'\balign (\d+)\b',attributes)
         align = int(alignment[1]) if alignment else self.layout.get_abi_alignment(typ)
         valid = c.AND(valid,c.NOT(c.nonzero(Value(pointer.offset.bits[:align.bit_length()-1]))))
-        for identity in self.readonly:
-            valid = c.AND(valid,c.NOT(c.eq(pointer.object,c.const(identity,32))))
+        if size:
+            for identity in self.readonly:
+                valid = c.AND(valid,c.NOT(c.eq(pointer.object,c.const(identity,32))))
         self.flag('trap.undefined_behavior',c.OR(pointer.poison,c.NOT(valid)),active)
 
     def entry_arguments(self, entry, *, float_entry=False):

@@ -168,11 +168,30 @@ define i32 @f(i1 %which,i32 %x){%p=alloca i32,align 4
     with pytest.raises(LLVMError,match='signature mismatch'): compile_ir(source,function='f')
 
 
+@pytest.mark.parametrize('optimize', [False, True])
+def test_zero_byte_byval_and_sret_entry_and_internal_call(optimize,tmp_path):
+    source='''%Empty = type { [0 x i64], {} }
+    @empty = constant %Empty zeroinitializer, align 8
+    define void @copy(ptr sret(%Empty) align 8 %output, ptr byval(%Empty) align 8 %input) {
+      %value = load %Empty, ptr %input, align 8
+      store %Empty %value, ptr %output, align 8
+      ret void
+    }
+    define void @entry(ptr sret(%Empty) align 8 %output, ptr byval(%Empty) align 8 %input) {
+      call void @copy(ptr sret(%Empty) align 8 %output, ptr byval(%Empty) align 8 %input)
+      call void @copy(ptr sret(%Empty) align 8 @empty, ptr byval(%Empty) align 8 %input)
+      ret void
+    }'''
+    with font(tmp_path,source,function='entry',optimize=optimize,limits=Limits(max_memory_bytes=1)) as machine:
+        assert machine.invoke()==()
+        assert machine.manifest['entry_abi']['byval'][0]['bytes']==0
+        assert machine.manifest['entry_abi']['byval'][0]['fields']==[]
+        assert machine.manifest['entry_abi']['sret']['bytes']==0
+
+
 def test_abi_rejections_and_memory_limits():
     with pytest.raises(LLVMError,match='integer type'):
         compile_ir('define void @f(ptr sret({ptr}) %p){ret void}')
-    with pytest.raises(LLVMError,match='zero-sized'):
-        compile_ir('define void @f(ptr sret({}) %p){ret void}')
     with pytest.raises(ResourceLimit,match='byte budget'):
         compile_ir('define void @f(ptr sret([65 x i8]) %p){ret void}')
     with pytest.raises(LLVMError,match='ABI'):
