@@ -2917,17 +2917,22 @@ class Lowering:
 
     def check_asm_goto(self, inst, operands, entry):
         callee = operands[-1]
-        if str(inst.type)!='void' or callee.value_kind.name!='inline_asm':
-            raise LLVMError('callbr requires void inline asm goto without outputs')
+        if callee.value_kind.name!='inline_asm':
+            raise LLVMError('callbr requires inline asm goto')
+        result_type = str(inst.type)
+        output = re.fullmatch(r'i(8|16|32|64)',result_type)
+        if result_type!='void' and not output:
+            raise LLVMError('asm goto supports void or one integer register-width result')
+        output_width = int(output[1]) if output else None
         rendered = str(callee)
         literal = re.fullmatch(r'ptr asm(?: sideeffect)? "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
         if not literal:
             raise LLVMError('unsupported asm goto dialect or modifier')
-        prefix = 'callbr void '+rendered[len('ptr '):]
         text = rhs_text(inst)
-        if not text.startswith(prefix):
+        prefix = re.match(r'callbr (noundef )?'+re.escape(result_type+' '+rendered[len('ptr '):]),text)
+        if not prefix:
             raise LLVMError('unsupported asm goto calling convention or attributes')
-        arguments = re.match(r'\((.*?)\)(?: #\d+)?\s+to label\b',text[len(prefix):],re.S)
+        arguments = re.match(r'\((.*?)\)(?: #\d+)?\s+to label\b',text[prefix.end():],re.S)
         attributes = ' '.join(attribute.decode() for attribute in inst.attributes)
         if (not arguments or metadata_tags(inst)-{'!srcloc','!dbg','!prof','!llvm.loop'} or
                 re.search(r'\b(?:noreturn|returns_twice)\b',attributes)):
@@ -2958,31 +2963,51 @@ class Lowering:
         target = llvm.get_triple_parts(self.module.triple or llvm.get_default_triple())
         try:
             template,constraints = (self.llvm_bytes(group).decode('ascii') for group in literal.groups())
-            steps = asm_goto.decode(template,constraints,widths,constants,len(labels)-1,arch=target.Arch)
+            decoded = asm_goto.decode(template,constraints,widths,constants,len(labels)-1,
+                                      arch=target.Arch,output_width=output_width)
         except ValueError as error:
             raise LLVMError(str(error)) from None
-        self.asm_gotos[inst] = inputs,labels,tuple(noundef),steps
+        self.asm_gotos[inst] = inputs,labels,tuple(noundef),bool(prefix[1]),decoded
 
-    def asm_goto_edges(self, inst, env, active):
-        inputs,labels,noundef,steps = self.asm_gotos[inst]
+    def lower_asm_goto(self, inst, env, active):
+        inputs,labels,noundef,noundef_result,template = self.asm_gotos[inst]
         values = [self.operand(operand,env) for operand in inputs]
-        self.lowered += len(steps)
+        self.lowered += len(template.steps)
         if self.lowered>self.limits.max_lowered_instructions:
             raise ResourceLimit('max_lowered_instructions exceeded')
         c = self.c
         invalid = c.nonzero(Value(tuple(values[i].poison for i in noundef)))
         self.flag('trap.undefined_behavior',invalid,active)
         remaining = c.NOT(invalid)
+        result = self.zero(inst.type,1) if template.output is not None else None
         edges = []
-        for step in steps:
+
+        def successor(label, predicate):
+            nonlocal result
+            if template.output is not None:
+                value = values[template.output]
+                if noundef_result:
+                    self.flag('trap.undefined_behavior',value.poison,c.AND(active,predicate))
+                    predicate = c.AND(predicate,c.NOT(value.poison))
+                result = self.mux(predicate,value,result)
+            edges.append((label,predicate))
+
+        for step in template.steps:
             if remaining==0: break
-            if isinstance(step,asm_goto.Comparison):
+            if isinstance(step,asm_goto.RegisterOperation):
                 dest = values[step.destination]
                 source = (Scalar(c.const(step.source_immediate,step.width)) if step.source_register is None
                           else values[step.source_register])
-                flags = asm_goto.condition_flags(c,step.operation,self.resize(dest.value,step.width),
-                                                 self.resize(source.value,step.width))
-                poison = c.OR(dest.poison,source.poison)
+                value,updated_flags = asm_goto.x86_operation(c,step.operation,self.resize(dest.value,step.width),
+                                                            self.resize(source.value,step.width))
+                if updated_flags is not None:
+                    flags = updated_flags
+                    poison = c.OR(dest.poison,source.poison)
+                if step.operation=='mov':
+                    values[step.destination] = Scalar(value,source.poison,origins=source.origins)
+                elif step.operation in ('add','sub'):
+                    origins = self.merge_origins(dest.origins,source.origins)
+                    values[step.destination] = Scalar(value,poison,origins=origins)
             else:
                 tested_poison = 0
                 if isinstance(step,asm_goto.RegisterJump):
@@ -3000,10 +3025,10 @@ class Lowering:
                 if tested_poison!=0:
                     self.flag('trap.undefined_behavior',tested_poison,c.AND(active,remaining))
                     remaining = c.AND(remaining,c.NOT(tested_poison))
-                edges.append((labels[step.destination+1],c.AND(remaining,taken)))
+                successor(labels[step.destination+1],c.AND(remaining,taken))
                 remaining = c.AND(remaining,c.NOT(taken))
-        edges.append((labels[0],remaining))
-        return edges
+        successor(labels[0],remaining)
+        return result,edges
 
     def check_lifetime(self, definition, operands, instructions, static_allocas):
         name = definition.name
@@ -9884,8 +9909,9 @@ class Lowering:
                             edge(dst,hit); taken = c.OR(taken,hit)
                         edge(operands[1],c.NOT(taken))
                     elif op=='callbr':
-                        for dst,predicate in self.asm_goto_edges(inst,local,enabled):
-                            edge(dst,predicate)
+                        value,successors = self.lower_asm_goto(inst,local,enabled)
+                        if value is not None: local[inst] = value
+                        for dst,predicate in successors: edge(dst,predicate)
                     elif op=='indirectbr':
                         pointer = self.operand(operands[0],local)
                         targets = self.indirect_branches[inst]

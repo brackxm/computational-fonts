@@ -2245,18 +2245,22 @@ python languages/llvm/run.py languages/llvm/fonts/llvm_indirect_loop.ttf 5
 # 10
 ~~~
 
-`callbr` supports branch-only `asm goto` templates with void results,
-integer register inputs, and declared indirect labels. The compiler evaluates
+`callbr` supports `asm goto` templates with integer register inputs,
+declared indirect labels, and either a void result or a single output tied to
+an input register of the same width. The compiler evaluates
 the template in order. The first taken jump selects its LLVM successor.
 Otherwise execution continues along the fallthrough edge. Both kinds of edges
-support ordinary SSA joins and loops. Poison consumed by a branch test or a
-`noundef` input reports undefined behavior and enables no successor.
+carry the output value at the point where the template exits and support
+ordinary SSA joins and loops. Poison consumed by a branch test or a
+`noundef` operand reports undefined behavior and suppresses the affected edge.
 Jump targets and modeled assembly steps respect the indirect-target and
 lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/LangRef.html#callbr-instruction)
 
 On x86-64 the supported AT&T instructions are width-qualified `cmp` and
 `test` with register or immediate sources, `jmp`, the sixteen condition codes
-and their aliases, and `nop`. AArch64 supports register tests with `cbz`,
+and their aliases, and `nop`. Width-qualified `mov`, `add`, and `sub` can
+update a full tied output register. An output must use the early-clobber
+constraint if later instructions read other registers. AArch64 supports register tests with `cbz`,
 `cbnz`, `tbz`, and `tbnz`, plus `b` and `nop`. These templates have no
 memory accesses. [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 [Arm A64 instruction set guide](https://documentation-service.arm.com/static/674d8b61c7fc0d1f211dc776)

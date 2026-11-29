@@ -1,13 +1,15 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Decode branch-only asm goto templates from verified LLVM IR."""
+"""Decode register-only asm goto templates from verified LLVM IR."""
 
 from dataclasses import dataclass
 import re
 
 
 @dataclass(frozen=True)
-class Comparison:
+class RegisterOperation:
+    """An x86 instruction that reads or updates its destination register."""
+
     operation: str
     width: int
     destination: int
@@ -30,6 +32,12 @@ class RegisterJump:
     destination: int
 
 
+@dataclass(frozen=True)
+class Template:
+    steps: tuple[RegisterOperation | Jump | RegisterJump, ...]
+    output: int | None
+
+
 # x86 Jcc encodings, including the alternate spellings accepted by GAS.
 CONDITIONS = {
     'jo': 0, 'jno': 1, 'jb': 2, 'jc': 2, 'jnae': 2, 'jae': 3, 'jnb': 3, 'jnc': 3,
@@ -42,17 +50,38 @@ MODIFIER_WIDTHS = {'b': 8, 'w': 16, 'k': 32, 'q': 64}
 OPERAND = re.compile(r'\$(?:([0-9]+)|\{([0-9]+)(?::([a-z]))?\})')
 
 
-def decode(template, constraints, widths, constants, destination_count, *, arch):
+def decode(template, constraints, widths, constants, destination_count, *, arch, output_width):
     fields = constraints.split(',') if constraints else []
+    output = None
+    earlyclobber = False
+    if output_width is not None:
+        if not fields or fields[0] not in ('=r', '=&r'):
+            raise ValueError('asm goto output requires a tied integer register')
+        earlyclobber = fields.pop(0) == '=&r'
     count = len(widths)
     inputs, rest = fields[:count], fields[count:]
     labels, clobbers = rest[:destination_count], rest[destination_count:]
+    if output_width is not None:
+        tied = [index for index, item in enumerate(inputs) if item == '0']
+        if len(tied) != 1 or widths[tied[0]] != output_width:
+            raise ValueError('asm goto output requires one matching tied register input')
+        output, = tied
+        inputs[output] = 'r'
+    slots = tuple(range(count))
+    if output is not None:
+        slots = (output,) + slots
     if (len(inputs) != count or any(item not in ('r', 'i') for item in inputs)
             or labels != ['!i'] * destination_count
             or any(not re.fullmatch(r'~\{[a-zA-Z0-9_.]+\}', item) for item in clobbers)):
         raise ValueError('asm goto requires register or constant inputs, label constraints, and optional clobbers')
     if any(kind == 'i' and constant is None for kind, constant in zip(inputs, constants)):
         raise ValueError('asm goto immediate constraints require integer constants')
+
+    def register_index(reference):
+        if reference is None:
+            return None
+        index = int(reference[1] or reference[2])
+        return slots[index] if index < len(slots) else None
 
     def operand(token, width, *, destination=False):
         literal = re.fullmatch(r'\$\$([+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+))', token)
@@ -61,8 +90,8 @@ def decode(template, constraints, widths, constants, destination_count, *, arch)
             spelling = literal[1]
             value = int(spelling, 16 if 'x' in spelling.lower() else 10)
         elif reference:
-            index = int(reference[1] or reference[2])
-            if index >= count:
+            index = register_index(reference)
+            if index is None:
                 raise ValueError(f'invalid asm goto input operand {token}')
             modifier = reference[3]
             if inputs[index] == 'r':
@@ -85,7 +114,7 @@ def decode(template, constraints, widths, constants, destination_count, *, arch)
 
     def label(token):
         reference = re.fullmatch(r'\$\{([0-9]+):l\}', token)
-        index = int(reference[1]) - count if reference else -1
+        index = int(reference[1]) - len(slots) if reference else -1
         if not 0 <= index < destination_count:
             raise ValueError('asm goto jump requires a declared indirect label operand')
         return index
@@ -100,8 +129,8 @@ def decode(template, constraints, widths, constants, destination_count, *, arch)
         if len(operands) != (3 if test_bit else 2):
             raise ValueError(f'asm goto {name} operand count is invalid')
         register = OPERAND.fullmatch(operands[0])
-        index = int(register[1] or register[2]) if register else count
-        if index >= count or inputs[index] != 'r' or register[3] not in (None, 'w', 'x'):
+        index = register_index(register)
+        if index is None or inputs[index] != 'r' or register[3] not in (None, 'w', 'x'):
             raise ValueError('asm goto register test requires a register input')
         width = 32 if register[3] == 'w' else 64
         bit = None
@@ -117,7 +146,8 @@ def decode(template, constraints, widths, constants, destination_count, *, arch)
         return RegisterJump(index, width, bit, name.endswith('nz'), label(operands[-1]))
 
     steps = []
-    compared = False
+    has_flags = False
+    output_written = False
     comment = '#' if arch == 'x86_64' else '//'
     for line in template.splitlines():
         for statement in line.partition(comment)[0].split(';'):
@@ -133,32 +163,49 @@ def decode(template, constraints, widths, constants, destination_count, *, arch)
             if arch == 'aarch64':
                 steps.append(aarch64_jump(name, args))
                 continue
-            comparison = re.fullmatch(r'(cmp|test)([bwlq])', name)
-            if comparison:
+            operation = re.fullmatch(r'(cmp|test|mov|add|sub)([bwlq])', name)
+            if operation:
                 operands = args.split(',')
                 if len(operands) != 2:
                     raise ValueError(f'asm goto {name} requires two operands')
-                width = WIDTHS[comparison[2]]
+                width = WIDTHS[operation[2]]
                 source, immediate = operand(operands[0].strip(), width)
                 dest, _ = operand(operands[1].strip(), width, destination=True)
-                steps.append(Comparison(comparison[1], width, dest, source, immediate))
-                compared = True
+                mnemonic = operation[1]
+                writes = mnemonic in ('mov', 'add', 'sub')
+                if writes and output is None:
+                    raise ValueError(f'unsupported asm goto instruction {name} without a tied output')
+                if writes and (dest != output or width != output_width):
+                    raise ValueError('asm goto register writes require the full tied output register')
+                if (output_written and not earlyclobber and
+                        (dest != output or source not in (None, output))):
+                    raise ValueError('asm goto requires an early-clobber output before reading other registers')
+                steps.append(RegisterOperation(mnemonic, width, dest, source, immediate))
+                output_written |= writes
+                has_flags |= mnemonic != 'mov'
             elif name == 'jmp' or name in CONDITIONS:
                 target = label(args)
-                if name != 'jmp' and not compared:
-                    raise ValueError('asm goto conditional jump requires a preceding cmp or test')
+                if name != 'jmp' and not has_flags:
+                    raise ValueError('asm goto conditional jump requires a preceding cmp or test, add, or sub')
                 steps.append(Jump(CONDITIONS.get(name), target))
             else:
                 raise ValueError(f'unsupported asm goto instruction {name}')
-    return tuple(steps)
+    return Template(tuple(steps), output)
 
 
-def condition_flags(circuit, operation, dest, source):
-    if operation == 'cmp':
+def x86_operation(circuit, operation, dest, source):
+    if operation == 'mov':
+        return source, None
+    if operation in ('cmp', 'sub'):
         result = circuit.add(dest, source, True)
         carry = circuit.lt(dest, source)
-        overflow = circuit.AND(circuit.XOR(dest.bits[-1], source.bits[-1]),
-                               circuit.XOR(dest.bits[-1], result.bits[-1]))
+        different_signs = circuit.XOR(dest.bits[-1], source.bits[-1])
+        overflow = circuit.AND(different_signs, circuit.XOR(dest.bits[-1], result.bits[-1]))
+    elif operation == 'add':
+        result = circuit.add(dest, source)
+        carry = circuit.lt(result, dest)
+        different_signs = circuit.XOR(dest.bits[-1], source.bits[-1])
+        overflow = circuit.AND(circuit.NOT(different_signs), circuit.XOR(dest.bits[-1], result.bits[-1]))
     else:
         result = circuit.bitwise('and', dest, source)
         carry = overflow = 0
@@ -168,5 +215,5 @@ def condition_flags(circuit, operation, dest, source):
     for bit in result.bits[:8]:
         odd = circuit.XOR(odd, bit)
     signed_less = circuit.XOR(sign, overflow)
-    return (overflow, carry, zero, circuit.OR(carry, zero),
-            sign, circuit.NOT(odd), signed_less, circuit.OR(signed_less, zero))
+    return result, (overflow, carry, zero, circuit.OR(carry, zero),
+                    sign, circuit.NOT(odd), signed_less, circuit.OR(signed_less, zero))
