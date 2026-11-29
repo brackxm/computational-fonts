@@ -4814,6 +4814,24 @@ class Lowering:
                         if data.value.bits[bit]==int(opcode=='or'):
                             continue
                     pending.append((user,lane,origin,path,bit))
+                elif bit is not None and opcode in ('shl','lshr','ashr') and not integer_flags(user):
+                    shifted,amount = user.operands
+                    if value!=shifted or not amount.is_constant:
+                        demanded.add(origin)
+                        break
+                    data = self.operand(amount,{})
+                    data = data[lane] if isinstance(data,tuple) else data
+                    width = data.value.width
+                    count = self.c.known(data.value)
+                    if data.poison==1 or count is not None and count>=width:
+                        continue
+                    if count is None:
+                        pending.append((user,lane,origin,path,None))
+                        continue
+                    out_bit = bit+count if opcode=='shl' else bit-count
+                    if 0<=out_bit<width:
+                        bits = range(out_bit,width) if opcode=='ashr' and bit==width-1 else (out_bit,)
+                        pending.extend((user,lane,origin,path,output) for output in bits)
                 elif opcode in ('trunc','zext','sext'):
                     out_bit = bit
                     if bit is not None:
@@ -5084,6 +5102,12 @@ class Lowering:
                         value_classes &= observable_outward & directed
                         outward_classes &= observable_outward
                         origin_classes = 0
+                    positive_results = FLOAT_CLASS_MASKS['pzero'] | FLOAT_CLASS_MASKS['pnorm']
+                    if forbidden & positive_results == positive_results:
+                        # A positive subnormal can only round to +0 or +1.
+                        value_classes &= ~psub
+                        outward_classes &= ~psub
+                        origin_classes &= ~psub
                 checked = excluded|value_classes
                 denormal_classes = (value_classes & ~excluded,outward_classes & ~checked,
                                     origin_classes & ~checked,status_classes & ~excluded)
@@ -5203,6 +5227,41 @@ class Lowering:
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
 
+        def exact_clamped_range(producer, lane, width, signed, scale):
+            clamps = []
+            clamp_sign = None
+            modulus = 1<<width
+            while producer is not None and producer.opcode=='call':
+                *args,callee = call_operands(producer)
+                if callee.value_kind.name!='function': break
+                operation = callee.name.split('.')[1] if callee.name.startswith('llvm.') else ''
+                if operation not in ('smin','smax','umin','umax') or intrinsic_kind(callee.name) not in ('scalar','vector'):
+                    break
+                source_signed = operation.startswith('s')
+                if clamp_sign is not None and source_signed!=clamp_sign: break
+                if len(args)!=2: break
+                lhs,rhs = args
+                if rhs.value_kind.name not in constant_kinds:
+                    lhs,rhs = rhs,lhs
+                if rhs.value_kind.name not in constant_kinds: break
+                limit = constant_lane(rhs,lane)
+                if limit.poison==1: return True
+                bound = self.c.known(limit.value)
+                if bound is None: break
+                if source_signed and bound>=modulus//2: bound -= modulus
+                clamp_sign = source_signed
+                clamps.append((min if operation.endswith('min') else max,bound))
+                producer = instruction_map.get(lhs)
+            if not clamps: return False
+            lo = -(modulus//2) if clamp_sign else 0
+            hi = lo+modulus-1
+            # Each min/max with a constant is monotone, so applying the
+            # original sequence to both endpoints yields a range.
+            for clamp,bound in reversed(clamps):
+                lo,hi = clamp(lo,bound),clamp(hi,bound)
+            if hi-lo+1==modulus: return False
+            return exact_interval(width,lo%modulus,(hi+1)%modulus,signed,scale)
+
         source_width = lane_width(operand)
         if exact_range_attribute(parameter,source_width,signed,0): return True
 
@@ -5245,6 +5304,8 @@ class Lowering:
                 intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
                 if intervals and all(lo!=hi and exact_interval(width,lo,hi,signed,scale) for lo,hi in intervals):
                     continue
+            if width==value_width and exact_clamped_range(producer,lane,width,signed,scale):
+                continue
             if opcode in ('zext','sext','trunc'):
                 incoming = next(producer.operands)
                 incoming_width = lane_width(incoming)

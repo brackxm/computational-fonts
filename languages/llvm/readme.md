@@ -1078,9 +1078,9 @@ operand to be subnormal.
 A binary16 comparison with an unused result accepts dynamic input denormals
 because flushing preserves the NaN classes used to update exception flags.
 A scalar comparison used as a `select` condition controls every field of an
-aggregate result. Constant integer masks and unflagged truncations can discard
-comparison bits after packing, while preserving their poison and exception
-effects.
+aggregate result. Constant integer masks, unflagged constant shifts, and
+unflagged truncations can discard comparison bits after packing, while
+preserving their poison and exception effects.
 Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
@@ -1119,8 +1119,9 @@ constant bit masks through `phi` and `select` merges. It follows the source
 lanes of vector insertions, extractions, and shuffles. The proof accounts for
 the alignment of constant left shifts and the reduced range of constant right
 shifts, including shifts of extended inputs. Poison lanes can be excluded from
-the exactness proof. The proof also uses `range` attributes and
-`!range` metadata on loads and call results. At the upper binary32 boundary,
+the exactness proof. The proof also uses signed and unsigned integer min/max
+clamps with constant bounds, `range` attributes, and `!range` metadata on loads
+and call results. At the upper binary32 boundary,
 unsigned i128 values can round to the largest finite value or positive
 infinity, depending on the mode.
 These casts support scalars and vectors. The integer conversions pair
@@ -1223,7 +1224,9 @@ still needs a proof that flushing preserves its inexact status.
 For floating results, a return `nofpclass` contract can also establish that
 IEEE and flushed subnormal inputs both produce poison. When outward rounding
 could produce `1` or `-1`, the proof checks whether that result is forbidden
-too. Exception flags are checked independently.
+too. A positive subnormal can only round to `+0` or `+1`, so a contract
+excluding both positive zeros and positive normals covers that input.
+Exception flags are checked independently.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

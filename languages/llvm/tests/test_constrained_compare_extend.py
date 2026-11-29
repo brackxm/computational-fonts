@@ -830,6 +830,75 @@ def test_dynamic_half_comparison_discards_packed_bits(marker, safe_lane, poison_
         compile_ir(ir(observed), optimize=True)
 
 
+@pytest.mark.parametrize('marker,op,quiet_invalid', [('e', 'fcmp', 0), ('E', 'fcmps', 1)])
+@pytest.mark.parametrize('shift,vector,output', [
+    ('shl', False, 8), ('lshr', False, 1), ('ashr', False, 15), ('shl', True, 2),
+])
+def test_dynamic_half_comparison_discards_shifted_bits(marker, op, quiet_invalid, shift, vector, output, tmp_path):
+    if vector:
+        safe_lane = 0 if marker == 'e' else 1
+        poison_lane = 1 - safe_lane
+        packed_type, amount = '<2 x i2>', '<i2 1, i2 2>'
+        result = '%kept = extractelement <2 x i2> %shifted, i32 0\n        %value = zext i2 %kept to i8'
+    else:
+        safe_lane = 0 if (shift == 'shl') == (marker == 'e') else 3
+        poison_lane = 1
+        packed_type, amount = 'i4', '3'
+        result = '%value = zext i4 %shifted to i8'
+    right = ', '.join('half 1.0' if lane == safe_lane else 'half 0.0' for lane in range(4))
+    intrinsic = f'@llvm.experimental.constrained.{op}.v4f16'
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    target datalayout = "{marker}-p:64:64"
+    declare i32 @fetestexcept(i32)
+    declare <4 x i1> {intrinsic}(<4 x half>, <4 x half>, metadata, metadata)
+    define i8 @compute(<4 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %a = bitcast <4 x i16> %bits to <4 x half>
+        %lane = extractelement <4 x half> %a, i32 {poison_lane}
+        %chosen = select i1 %poison, half poison, half %lane
+        %input = insertelement <4 x half> %a, half %chosen, i32 {poison_lane}
+        %cmp = call <4 x i1> {intrinsic}(<4 x half> %input, <4 x half> <{right}>,
+            metadata !"oeq", metadata !"fpexcept.strict") strictfp
+        %packed = bitcast <4 x i1> %cmp to {packed_type}
+        %shifted = {shift} {packed_type} %packed, {amount}
+        {result}
+        %status = call i32 @fetestexcept(i32 1)
+        %invalid = trunc i32 %status to i8
+        %flag = shl i8 %invalid, 4
+        %output = or i8 %value, %flag
+        ret i8 %output
+    }}
+    '''
+
+    def ir(text):
+        return bitcode(text) if marker == 'E' else text
+
+    inputs = [1] * 4
+    inputs[safe_lane] = 0x3c00
+    with font(tmp_path, ir(source), optimize=True) as machine:
+        assert machine.invoke(*inputs, 0) == output
+        inputs[poison_lane] = 0x7e01
+        assert machine.invoke(*inputs, 0) == output | (quiet_invalid << 4)
+        inputs[poison_lane] = 0x7c01
+        assert machine.invoke(*inputs, 0) == output | 16
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(*inputs, 1)
+
+    # Bits lost by these shifts can still affect poison when a flag is present.
+    flag = 'nuw' if shift == 'shl' else 'exact'
+    flagged = source.replace(f'{shift} {packed_type}', f'{shift} {flag} {packed_type}')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(ir(flagged), optimize=True)
+
+    if shift == 'ashr':
+        # A sign bit that reached the result by replication is still demanded.
+        observed = source.replace('half 1.0', 'half 0.0').replace(
+            '%value = zext i4 %shifted', '%sign = and i4 %shifted, -8\n        %value = zext i4 %sign',
+        )
+        with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+            compile_ir(ir(observed), optimize=True)
+
+
 @pytest.mark.parametrize('use,mask', [
     ('zext nneg i1 %cmp to i8', 0),
     ('sext i1 %cmp to i8', 128),

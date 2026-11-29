@@ -383,6 +383,61 @@ def test_constrained_integer_to_half_proves_exact_range_attributes(site, op, bou
         assert 'floating_exception_status' in compile_ir(unsigned, function='compute', optimize=True).metadata
 
 
+@pytest.mark.parametrize('op,clamps,bounds,inputs,results', [
+    ('uitofp', ('umin',), (2048,), (0, 2047, 2049, 0xffffffff), (0, 2047, 2048, 2048)),
+    ('sitofp', ('smax', 'smin'), (-2048, 2048), (-2049, -2047, 1, 2049), (-2048, -2047, 1, 2048)),
+    ('uitofp', ('umax', 'umin'), (65504, 65504), (0, 65505), (65504, 65504)),
+])
+def test_constrained_integer_to_half_proves_clamped_range(op, clamps, bounds, inputs, results):
+    source = cast_ir(op, 32, 16, rounding='dynamic', exceptions='strict')
+    declarations = '\n'.join(f'declare i32 @llvm.{clamp}.i32(i32, i32)' for clamp in clamps)
+
+    def with_clamp(limits):
+        value = '%bits'
+        instructions = []
+        for index, (clamp, bound) in enumerate(zip(clamps, limits)):
+            # Intrinsic constants can appear on either side.
+            arguments = f'i32 {bound}, i32 {value}' if index else f'i32 {value}, i32 {bound}'
+            value = f'%clamped{index}'
+            instructions.append(f'{value} = call i32 @llvm.{clamp}.i32({arguments})')
+        return declarations + '\n' + source.replace(
+            '%value = bitcast i32 %bits to i32', '\n'.join(instructions)
+        ).replace('i32 %value, metadata', f'i32 {value}, metadata')
+
+    program = compile_ir(bitcode(with_clamp(bounds)), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for value, expected in zip(inputs, results):
+        assert evaluate(program, [value & 0xffffffff]) == ((float_bits(expected, 16),), set())
+
+    # One more possible value can lose precision, including near overflow.
+    changed = with_clamp((*bounds[:-1], bounds[-1] + 1))
+    assert 'floating_exception_status' in compile_ir(changed, optimize=True).metadata
+    if clamps == ('umin',):
+        assert 'floating_exception_status' in compile_ir(with_clamp((-1,))).metadata
+    if op == 'sitofp':
+        unsigned = with_clamp(bounds).replace('.sitofp.', '.uitofp.')
+        assert 'floating_exception_status' in compile_ir(unsigned).metadata
+
+
+def test_constrained_integer_to_half_proves_each_scaled_clamp_lane():
+    source = '''declare <2 x i32> @llvm.umin.v2i32(<2 x i32>, <2 x i32>)
+    declare <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i37(<2 x i37>, metadata, metadata)
+    define <2 x i16> @compute(<2 x i32> %bits) strictfp {
+        %clamped = call <2 x i32> @llvm.umin.v2i32(<2 x i32> %bits, <2 x i32> <i32 2047, i32 1024>)
+        %wide = zext <2 x i32> %clamped to <2 x i37>
+        %value = shl <2 x i37> %wide, <i37 5, i37 3>
+        %converted = call <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i37(
+            <2 x i37> %value, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %r = bitcast <2 x half> %converted to <2 x i16>
+        ret <2 x i16> %r
+    }'''
+
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, [0xffffffff, 8192]) == ((float_bits(65504, 16), float_bits(8192, 16)), set())
+    assert 'floating_exception_status' in compile_ir(source.replace('i32 2047', 'i32 2048')).metadata
+
+
 def test_constrained_integer_to_half_proves_vector_range_contract_and_lane_poison():
     source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
     source = source.replace('define <3 x i16> @compute(<3 x i32> %bits)',

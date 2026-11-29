@@ -952,6 +952,42 @@ def test_constrained_half_rounding_proves_poisoned_denormal_results(
 
 
 @pytest.mark.parametrize('operation,rounding', [
+    ('ceil', 'round.tonearest'),
+    ('nearbyint', 'round.upward'),
+    ('nearbyint', 'round.dynamic'),
+    ('rint', 'round.upward'),
+])
+def test_constrained_half_rounding_proves_positive_subnormal_results_poisoned(operation, rounding, tmp_path):
+    exceptions = 'fpexcept.ignore' if operation == 'rint' else 'fpexcept.strict'
+    source = rounding_ir(operation, 16, rounding=rounding, exceptions=exceptions,
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('half %value,', 'half nofpclass(nsub) %value,')
+    source = source.replace('call half', 'call noundef nofpclass(pzero pnorm) half')
+    if rounding == 'round.dynamic':
+        source = 'declare void @llvm.set.rounding(i32)\n' + source.replace(
+            '%value = bitcast', 'call void @llvm.set.rounding(i32 2)\n        %value = bitcast',
+        )
+    with font(tmp_path, bitcode(source), pointer_model='virtual') as machine:
+        assert machine.invoke(0xc000) == 0xc000
+        with pytest.raises(WasmTrap, match='undefined_behavior'):
+            machine.invoke(0x0001)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace('nofpclass(pzero pnorm)', 'nofpclass(pzero)'))
+    if operation == 'rint':
+        strict = source.replace('fpexcept.ignore', 'fpexcept.strict')
+        with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+            compile_ir(strict)
+        sticky = '''target triple = "x86_64-unknown-linux-gnu"
+        declare i32 @fesetexcept(i32)
+        ''' + strict.replace('%value = bitcast', '''
+        call i32 @fesetexcept(i32 32)
+        %value = bitcast''')
+        program = compile_ir(sticky)
+        assert evaluate(program, (0xc000,)) == ((0xc000,), set())
+        assert 'trap.undefined_behavior' in evaluate(program, (0x0001,))[1]
+
+
+@pytest.mark.parametrize('operation,rounding', [
     ('nearbyint', 'round.tonearest'),
     ('nearbyint', 'round.towardzero'),
     ('nearbyint', 'round.dynamic'),
