@@ -996,8 +996,11 @@ binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in every defined lane.
 This includes comparisons of identical operands, comparisons against a known
-normal value, and calls whose `nofpclass` contracts exclude classes that could
-change the result. A binary16 comparison whose result is unused can also
+normal value, and comparisons whose operand classes exclude values that could
+change the result. For example, the compiler uses `nofpclass` on function
+parameters and producing calls, and knows that integer-to-float casts and
+integral rounders produce values outside the subnormal range.
+A binary16 comparison whose result is unused can also
 update exception flags with dynamic input denormals because flushing
 preserves NaN classes. Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
@@ -1013,10 +1016,11 @@ Constrained `fptrunc` supports the same format pairs and five static modes as
 `llvm.fptrunc.round`. The `half-directed-casts.ll` demo narrows a binary64
 input in two directions and widens the upward-rounded half to binary32.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison when
-the truncated value is unrepresentable. When they update exception flags,
-they use the static input denormal mode to determine whether a subnormal
-truncation raises inexact. Constrained `sitofp` and `uitofp` accept all five
-static rounding modes and `round.dynamic`, with all three exception behaviors.
+the truncated value is unrepresentable. A subnormal raises inexact in IEEE
+input mode and converts exactly after flushing. With observable exceptions,
+dynamic input denormals are accepted when the compiler can rule out subnormals
+in every executing, defined lane. Constrained `sitofp` and `uitofp` accept all
+five static rounding modes and `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
 constant bit masks. At the upper binary32 boundary,
@@ -1096,6 +1100,9 @@ modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. Accepted proofs include
 integral literals and casts from integer types whose full range fits exactly
 in the floating format and destination integer type.
+With dynamic input denormals, constrained rounding accepts operands whose
+possible classes and rounding policy make both the result and any observable
+exception flags independent of flushing.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

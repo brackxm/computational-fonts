@@ -127,18 +127,68 @@ def test_constrained_half_closed_fp_proofs_compose(tmp_path):
         assert machine.invoke(0x81, 0x7C01) == 0x081
 
 
+def test_strict_half_mode_independent_denormals_compose(tmp_path):
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fesetround(i32)
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    declare half @llvm.experimental.constrained.sitofp.f16.i32(i32, metadata, metadata)
+    declare i1 @llvm.experimental.constrained.fcmps.f16(half, half, metadata, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    define {i16, i1, i16, i32} @compute(half nofpclass(sub) %input, i32 %integer, i32 %mode)
+        strictfp "denormal-fp-math"="dynamic" {
+      call i32 @fesetround(i32 %mode) strictfp
+      %rounded = call half @llvm.experimental.constrained.rint.f16(half %input,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %converted = call half @llvm.experimental.constrained.sitofp.f16.i32(i32 %integer,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %greater = call i1 @llvm.experimental.constrained.fcmps.f16(half %converted, half %rounded,
+          metadata !"ogt", metadata !"fpexcept.strict") strictfp
+      %truncated = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %input,
+          metadata !"fpexcept.strict") strictfp
+      %flags = call i32 @fetestexcept(i32 33) strictfp
+      %bits = bitcast half %rounded to i16
+      %r0 = insertvalue {i16, i1, i16, i32} poison, i16 %bits, 0
+      %r1 = insertvalue {i16, i1, i16, i32} %r0, i1 %greater, 1
+      %r2 = insertvalue {i16, i1, i16, i32} %r1, i16 %truncated, 2
+      %result = insertvalue {i16, i1, i16, i32} %r2, i32 %flags, 3
+      ret {i16, i1, i16, i32} %result
+    }
+    '''
+    with font(tmp_path, bitcode(source), float_entry=True, optimize=True) as machine:
+        assert machine.invoke(0x6800, 2048, 0) == (0x6800, 0, 2048, 0)
+        assert machine.invoke(0x6800, 2049, 0) == (0x6800, 0, 2048, 32)
+        assert machine.invoke(0x6800, 2049, 0x800) == (0x6800, 1, 2048, 32)
+        assert machine.invoke(0xBE00, 0, 0x400) == (0xC000, 1, 0xFFFF, 32)
+
+
 @pytest.mark.parametrize("level", [0, 1])
-def test_clang_strict_half_operations_share_status_and_rounding(level, tmp_path):
+@pytest.mark.parametrize(("arch", "fp16_flag", "round_up", "inexact"), [
+    ("x86_64", "-mavx512fp16", 0x800, 32),
+    ("aarch64", "-march=armv8.2-a+fp16", 0x400000, 16),
+])
+def test_clang_strict_half_operations_share_status_and_rounding(
+    level, arch, fp16_flag, round_up, inexact, tmp_path
+):
     clang = shutil.which("clang")
     if clang is None:
         pytest.skip("Clang unavailable")
 
+    # The AArch64 GNU ABI can be exercised without a cross sysroot.
+    fenv = "#include <fenv.h>\n" if arch == "x86_64" else """
+        #define FE_ALL_EXCEPT 31
+        int feclearexcept(int);
+        int fetestexcept(int);
+        int fesetround(int);
+    """
+    output_flag = "-c" if level else "-S"
     frontend = subprocess.run(
         [
-            clang, "--target=x86_64-unknown-linux-gnu", "-mavx512fp16", f"-O{level}",
-            "-fno-math-errno", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-",
+            clang, f"--target={arch}-unknown-linux-gnu", fp16_flag, f"-O{level}",
+            "-fno-math-errno", "-x", "c", output_flag, "-emit-llvm", "-o", "-", "-",
         ],
-        input="""#include <fenv.h>
+        input=(fenv + """
         #pragma STDC FENV_ACCESS ON
         unsigned long long compute(unsigned short round_bits, unsigned short compare_bits,
                                    unsigned short cast_bits, int integer, int mode) {
@@ -152,28 +202,26 @@ def test_clang_strict_half_operations_share_status_and_rounding(level, tmp_path)
             unsigned rounded_class = __builtin_bit_cast(unsigned short, rounded) & 0x7e00;
             return ((unsigned long long)flags << 48) | ((unsigned long long)rounded_class << 32)
                 | ((unsigned)less << 31) | ((unsigned)truncated & 0xffff);
-        }""",
+        }""").encode(),
         capture_output=True,
-        text=True,
     )
     if frontend.returncode:
-        pytest.skip(f"Clang with GNU x86 binary16 and fenv unavailable: {frontend.stderr.strip()}")
-    source = frontend.stdout
+        pytest.skip(f"Clang with GNU {arch} binary16 and fenv unavailable: {frontend.stderr.decode().strip()}")
+    source = frontend.stdout if level else frontend.stdout.decode()
     names = {"llvm.experimental.constrained." + name for name in (
         "floor.f16", "sitofp.f16.i32", "fcmps.f16", "fptosi.i32.f16",
     )}
-    assert 'metadata !"fpexcept.strict"' in source
-    with font(tmp_path, bitcode(source) if level else source, optimize=True) as machine:
+    with font(tmp_path, source, optimize=True) as machine:
         assert set(machine.manifest["floating_bit_intrinsics"]) == names
         # The comparison distinguishes 2049 rounded to 2048 and to 2050.
         # Keep the NaN class and omit its unspecified payload bits.
         for args, (rounded, less, integer, flags) in (
             ((0x4200, 0x6800, 0xC400, 2050, 0), (0x4200, 1, -4, 0)),
-            ((0x3E00, 0x6800, 0x3C00, 2049, 0), (0x3C00, 0, 1, 32)),
-            ((0x3E00, 0x6800, 0x3C00, 2049, 0x800), (0x3C00, 1, 1, 32)),
-            ((0x4000, 0x7E01, 0xBE00, 0, 0), (0x4000, 0, -1, 33)),
+            ((0x3E00, 0x6800, 0x3C00, 2049, 0), (0x3C00, 0, 1, inexact)),
+            ((0x3E00, 0x6800, 0x3C00, 2049, round_up), (0x3C00, 1, 1, inexact)),
+            ((0x4000, 0x7E01, 0xBE00, 0, 0), (0x4000, 0, -1, inexact | 1)),
             ((0x7C01, 0x3C00, 0x8000, 1, 0), (0x7E00, 0, 0, 1)),
-            ((0x3E00, 0x3C00, 0x0001, 1, 0), (0x3C00, 0, 0, 32)),
+            ((0x3E00, 0x3C00, 0x0001, 1, 0), (0x3C00, 0, 0, inexact)),
             ((0x3E00, 0x3C00, 0x3C00, 1, 0), (0x3C00, 0, 1, 0)),
         ):
             expected = (flags << 48) | (rounded << 32) | (less << 31) | (integer & 0xFFFF)
