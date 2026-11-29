@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, Apple arm64, Linux i386, Windows x86, wasm32, little-endian Arm AAPCS32, and RV32 ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, Apple arm64, Linux i386, Windows x86, wasm32, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1529,7 +1529,7 @@ inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32,
-little-endian Arm AAPCS32, and RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, calling
+little-endian Arm AAPCS32, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
 Windows ARM64 `sret` and Windows x86 variadic vector conventions,
 unsupported semantic metadata,
@@ -2393,6 +2393,19 @@ arguments, and passes raw integers wider than 64 bits through caller-owned
 storage. Cursor alignment through `llvm.ptrmask` uses
 `--pointer-model virtual`.
 [RISC-V ELF psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#calling-convention)
+
+LoongArch32 and LoongArch64 ELF use pointers into the remaining integer
+register save slots and incoming stack. Each slot is one general-purpose
+register wide. A two-word integer-array carrier can split across the last
+register and the stack. A two-word carrier with double-word alignment
+starts in an even register pair or on the stack. The compiler accounts for
+result pointers and for named floating-point arguments allocated by LLVM to
+floating-point registers. The module ABI flag, the triple's soft-float
+environment, and the callee's FPU features determine that allocation.
+Clang lowers aggregate and fixed-vector arguments to scalar, array, or
+pointer carriers. Explicit `byval` slots point to caller-owned copies.
+[LoongArch procedure calling standard](https://github.com/loongson/la-abi-specs/blob/release/lapcs.adoc)
+[LLVM LoongArch argument lowering](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/LoongArch/LoongArchISelLowering.cpp)
 
 Apple arm64 uses a pointer cursor over unnamed stack arguments. The compiler
 accounts for packed named spills, odd register pairs for named `i128`, and the

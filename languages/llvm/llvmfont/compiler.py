@@ -262,8 +262,10 @@ CLOSED_CALLING_CONVENTIONS = ARM32_AAPCS_CONVENTIONS | {
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
 STACK32_VA_LIST_ABIS = frozenset(('i386','win32','wasm32','aapcs32'))
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
-VARIADIC_BYVAL_ABIS = STACK32_VA_LIST_ABIS | RISCV_VA_LIST_ABIS | {'sysv','windows_arm64'}
-POINTER_VA_LIST_ABIS = STACK32_VA_LIST_ABIS | RISCV_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64'}
+LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
+REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
+VARIADIC_BYVAL_ABIS = STACK32_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'sysv','windows_arm64'}
+POINTER_VA_LIST_ABIS = STACK32_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64'}
 
 
 def calling_convention(text):
@@ -355,6 +357,9 @@ AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
 AARCH64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
 RISCV_ABI_FLOAT_WIDTHS = {'riscv32':{'ilp32':0,'ilp32f':32,'ilp32d':64,'ilp32e':0},
                           'riscv64':{'lp64':0,'lp64f':32,'lp64d':64}}
+LOONGARCH_ABI_NAMES = {'loongarch32':('ilp32s','ilp32f','ilp32d'),
+                       'loongarch64':('lp64s','lp64f','lp64d')}
+REGISTER_SAVE_ABI_NAMES = RISCV_ABI_FLOAT_WIDTHS | LOONGARCH_ABI_NAMES
 
 
 def vp_memory_parts(name):
@@ -986,14 +991,14 @@ class Lowering:
                 re.fullmatch(r'(?:darwin|macosx?|ios|tvos|watchos|xros)[\d.]*',part) for part in triple[1:]):
             self.va_list_abi = 'darwin_arm64'
         target_abi = None
-        if triple[0]=='riscv32' or (triple[0] in ('riscv64','loongarch64') and 'linux' in triple):
+        if triple[0] in ('riscv32','loongarch32','loongarch64') or (triple[0]=='riscv64' and 'linux' in triple):
             flags = re.search(r'^!llvm\.module\.flags = !\{([^}]*)\}$',module_text,re.M)
             for slot in re.findall(r'!(\d+)',flags[1] if flags else ''):
                 node = self.metadata_nodes.get(slot,())
                 if len(node)==3 and node[1]=='!"target-abi"':
                     target_abi = node[2].removeprefix('!"').removesuffix('"')
                     break
-        self.riscv_abi = target_abi
+        self.target_abi = target_abi
         if triple[0]=='riscv64' and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'riscv64'
         self.abi_va_start_functions = set()
@@ -1179,18 +1184,23 @@ class Lowering:
         self.validated = set()
         self.type_modules = []
         stack32_abi = None
+        self.loongarch_soft_float = target.Env in ('gnusf','muslsf')
         if target.Arch=='i386':
             stack32_abi = {'linux':'i386','windows':'win32'}.get(target.OS)
         elif target.Arch=='wasm32':
             stack32_abi = 'wasm32'
         elif target.Arch=='riscv32' and target.ObjectFormat=='ELF':
             stack32_abi = 'riscv32'
-            if self.riscv_abi is None and any('+e' in self.riscv_features(f) for f in self.function_attributes):
-                self.riscv_abi = 'ilp32e'
+            if self.target_abi is None and any('+e' in self.target_features(f) for f in self.function_attributes):
+                self.target_abi = 'ilp32e'
+        elif target.Arch=='loongarch32' and target.ObjectFormat=='ELF':
+            stack32_abi = 'loongarch32'
+        elif target.Arch=='loongarch64' and target.ObjectFormat=='ELF':
+            self.va_list_abi = 'loongarch64'
         elif target.Arch in ('arm','thumb') and (
                 target.OS in ('linux','freebsd','windows') or target.Env in ARM32_AAPCS_ENVS):
             stack32_abi = 'aapcs32'
-        default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi=='riscv64'
+        default_layout = ('e-m:e-p:64:64-i64:64-i128:128-n32:64-S128' if self.va_list_abi in ('riscv64','loongarch64')
                           else 'e-p:64:64-i64:64-n8:16:32:64')
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
         if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
@@ -1199,8 +1209,8 @@ class Lowering:
             f80_alignment = 128 if target.Env=='msvc' else 32
             default_layout = f'e-m:x-p:32:32-i64:64-i128:128-f80:{f80_alignment}-n8:16:32-a:0:32-S32'
         if stack32_abi=='wasm32': default_layout = 'e-m:e-p:32:32-i64:64-i128:128-n32:64-S128'
-        if stack32_abi=='riscv32':
-            stack_alignment = 32 if self.riscv_abi=='ilp32e' else 128
+        if stack32_abi in ('riscv32','loongarch32'):
+            stack_alignment = 32 if stack32_abi=='riscv32' and self.target_abi=='ilp32e' else 128
             default_layout = f'e-m:e-p:32:32-i64:64-n32-S{stack_alignment}'
         if stack32_abi=='aapcs32':
             mangling = 'w' if target.ObjectFormat=='COFF' else 'e'
@@ -1653,9 +1663,9 @@ class Lowering:
             raise LLVMError('va_list storage requires a default-space pointer')
         if abi is None:
             raise LLVMError('target-specific va_list layouts are unsupported')
-        if abi in RISCV_VA_LIST_ABIS and self.riscv_abi is not None and self.riscv_abi not in RISCV_ABI_FLOAT_WIDTHS[abi]:
-            platform = 'Linux RISC-V' if abi=='riscv64' else 'RV32'
-            raise LLVMError(f'unsupported {platform} variadic ABI: {self.riscv_abi}')
+        if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
+                self.target_abi not in REGISTER_SAVE_ABI_NAMES[abi]):
+            raise LLVMError(f'unsupported {self.register_save_platform()} variadic ABI: {self.target_abi}')
         self.variadic_ir_used = True
 
     def abi_type(self, attribute):
@@ -2826,7 +2836,7 @@ class Lowering:
                     if va_list_abi=='sysv': self.sysv_argument_class(inst.type)
                     elif va_list_abi=='win64': self.win64_argument_layout(inst.type)
                     elif va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
-                    elif va_list_abi in RISCV_VA_LIST_ABIS: self.riscv_argument_layout(inst.type)
+                    elif va_list_abi in REGISTER_SAVE_VA_LIST_ABIS: self.register_save_argument_layout(inst.type)
                     elif va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
                     elif va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
                     elif va_list_abi in STACK32_VA_LIST_ABIS:
@@ -10071,56 +10081,72 @@ class Lowering:
             return self.floating_convert(wide,('ieee','ieee'),result_width=bit_width(typ))
         return self.stack_va_arg(pointer,typ,active,size,alignment)
 
-    def riscv_features(self, function):
+    def target_features(self, function):
         features = re.search(r'"target-features"="([^"]*)"',self.function_attributes.get(function,''))
         return set(features[1].split(',')) if features else set()
 
-    def riscv_argument_layout(self, typ):
+    def register_save_platform(self):
+        return {'riscv32':'RV32','riscv64':'Linux RISC-V',
+                'loongarch32':'LoongArch32','loongarch64':'LoongArch64'}[self.va_list_abi]
+
+    def register_save_float_widths(self, function):
+        features = self.target_features(function)
+        abi = self.va_list_abi
+        hardware = 64 if '+d' in features else 32 if '+f' in features else 0
+        if abi in RISCV_VA_LIST_ABIS:
+            flen = RISCV_ABI_FLOAT_WIDTHS[abi].get(self.target_abi,hardware)
+            return flen, max(flen,hardware)==64
+
+        if abi=='loongarch64':
+            # LoongArch64's generic CPU enables D and F by default.
+            hardware = 0 if '-f' in features else 32 if '-d' in features else 64
+        if self.target_abi is not None:
+            soft = self.target_abi.endswith('s')
+        else:
+            soft = self.loongarch_soft_float
+        # LLVM uses either hard-float ABI's register bank for legal named
+        # FP operands. A double becomes an integer when the ISA lacks D.
+        return (0 if soft else hardware),hardware==64
+
+    def register_save_argument_layout(self, typ):
         word = self.pointer_size
         spelling = str(typ)
         if (spelling not in ('ptr',f'[2 x i{self.pointer_width}]') and spelling not in FLOAT_BIT_WIDTHS
                 and not re.fullmatch(r'i[0-9]+',spelling)):
-            platform = 'RV32' if word==4 else 'Linux RISC-V'
-            raise LLVMError(f'unsupported {platform} variadic ABI argument type: {typ}')
+            raise LLVMError(f'unsupported {self.register_save_platform()} variadic ABI argument type: {typ}')
         size = (self.store_size(typ)+word-1)&-word
         if word==4 and size>2*word:
             return self.typed_source('ptr'),word,word
-        limit = word if self.riscv_abi=='ilp32e' else 2*word
+        limit = word if self.target_abi=='ilp32e' else 2*word
         alignment = min(limit,max(word,self.layout.get_abi_alignment(typ)))
         return typ,size,alignment
 
-    def riscv_return_pieces(self, typ, native_double):
+    def register_save_return_pieces(self, typ, native_double):
         if str(typ)=='void': return 0
         if typ.is_struct or typ.is_array:
-            return sum(self.riscv_return_pieces(element,native_double) for element in aggregate_elements(typ))
+            return sum(self.register_save_return_pieces(element,native_double) for element in aggregate_elements(typ))
         if typ.is_vector:
-            platform = 'RV32' if self.pointer_size==4 else 'Linux RISC-V'
-            raise LLVMError(f'{platform} variadic calls require ABI-lowered vector results')
+            raise LLVMError(f'{self.register_save_platform()} variadic calls require ABI-lowered vector results')
         if native_double and str(typ)=='double': return 1
         word = self.pointer_size
         return (self.store_size(typ)+word-1)//word
 
-    def riscv_argument_area(self, function, args, variadic_types, parameters, active, owned, abi):
+    def register_save_argument_area(self, function, args, variadic_types, parameters, active, owned):
         """Lay out the integer register save slots immediately below the incoming stack."""
         c = self.c
         result,fixed_types,_,_,_ = self.function_signature(function)
-        features = self.riscv_features(function)
         word = self.pointer_size
-        embedded = self.riscv_abi=='ilp32e'
+        embedded = self.target_abi=='ilp32e'
         register_end = (6 if embedded else 8)*word
-        if self.riscv_abi is not None:
-            flen = RISCV_ABI_FLOAT_WIDTHS[abi][self.riscv_abi]
-        else:
-            flen = 64 if '+d' in features else 32 if '+f' in features else 0
+        flen,native_double = self.register_save_float_widths(function)
         fp_used = 0
         # The backend demotes results with more than two legalized pieces.
-        native_double = '+d' in features or flen==64
-        cursor = word if self.riscv_return_pieces(result,native_double)>2 else 0
+        cursor = word if self.register_save_return_pieces(result,native_double)>2 else 0
         for typ in fixed_types:
             if fp_used<8 and 0<FLOAT_BIT_WIDTHS.get(str(typ),0)<=flen:
                 fp_used += 1
                 continue
-            _,size,alignment = self.riscv_argument_layout(typ)
+            _,size,alignment = self.register_save_argument_layout(typ)
             if cursor>=register_end:
                 cursor = (cursor+alignment-1)&-alignment
             # Named two-slot arguments may straddle the last GPR and stack.
@@ -10132,7 +10158,7 @@ class Lowering:
         stores = []
         count = len(fixed_types)
         for typ,value,parameter in zip(variadic_types,args[count:],parameters[count:]):
-            carrier,size,alignment = self.riscv_argument_layout(typ)
+            carrier,size,alignment = self.register_save_argument_layout(typ)
             if carrier!=typ:
                 copy = self.allocate_bytes(self.layout.get_abi_size(typ),active)
                 self.frames[-2].append(c.known(copy.object))
@@ -10140,7 +10166,8 @@ class Lowering:
                 value = copy
             elif (attribute := abi_attribute(parameter)) and c.known(value.object) not in owned:
                 value = self.byval_copy(value,self.abi_type(attribute),active,self.frames[-2])
-            elif word==4 and re.fullmatch(r'i\d+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter)):
+            elif ((word==4 or self.va_list_abi in LOONGARCH_VA_LIST_ABIS) and
+                  re.fullmatch(r'i\d+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter))):
                 carrier = self.typed_source(f'i{size*8}')
                 value = Scalar(self.resize(value.value,size*8,True),value.poison,origins=value.origins)
             # Even register pairs and aligned stack arguments use the same
@@ -10400,8 +10427,8 @@ class Lowering:
         if abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
         if abi=='win64': return self.win64_va_arg(pointer,typ,active)
         if abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
-        if abi in RISCV_VA_LIST_ABIS:
-            carrier,size,alignment = self.riscv_argument_layout(typ)
+        if abi in REGISTER_SAVE_VA_LIST_ABIS:
+            carrier,size,alignment = self.register_save_argument_layout(typ)
             value = self.stack_va_arg(pointer,carrier,active,size,alignment)
             return value if carrier==typ else self.memory_access(value,typ,active)
         if abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
@@ -11040,9 +11067,9 @@ class Lowering:
                 elif abi=='aapcs64':
                     self.variadic_frames[variadic_frame] = self.aapcs64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
-                elif abi in RISCV_VA_LIST_ABIS:
-                    self.variadic_frames[variadic_frame] = self.riscv_argument_area(
-                        function,args,variadic_types,call_parameters,active,owned,abi)
+                elif abi in REGISTER_SAVE_VA_LIST_ABIS:
+                    self.variadic_frames[variadic_frame] = self.register_save_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
                 elif abi=='darwin_arm64':
                     self.variadic_frames[variadic_frame] = self.darwin_arm64_argument_area(
                         function,args,variadic_types,active,owned)
