@@ -3443,10 +3443,15 @@ class Lowering:
                         if kind in ('constrained_compare','constrained_fpext'):
                             self.check_constrained_compare_extend(
                                 inst,definition,operands,function,parameters,kind,instruction_map)
+                            result_attributes = prefix+' '+declaration
                             if (self.fcmp_modes.get(inst)=='dynamic' and
                                     self.constrained_fcmp_predicates[inst] not in ('ord','uno') and
-                                    not self.result_contract_observes_value(inst,prefix+' '+declaration)):
-                                demanded = self.demanded_result_lanes(inst,result_use_map())
+                                    not self.result_contract_observes_value(inst,result_attributes)):
+                                # A return range can turn a masked bit into observable poison.
+                                has_range = (self.metadata_contracts(inst)[0] or
+                                             re.search(r'\brange\(',syntax_text(result_attributes)))
+                                demanded = self.demanded_result_lanes(
+                                    inst,result_use_map(),ignore_masked_comparison_bits=not has_range)
                                 # All lanes can raise invalid independently of result demand.
                                 if not demanded:
                                     self.fcmp_modes[inst] = 'ieee'
@@ -4282,16 +4287,26 @@ class Lowering:
         return bool(re.search(r'\bnoundef\b',attributes) and (
             self.metadata_contracts(inst)[0] or nofpclass_mask(attributes) or re.search(r'\brange\(',attributes)))
 
-    def demanded_result_lanes(self, inst, users):
+    def demanded_result_lanes(self, inst, users, *, ignore_masked_comparison_bits=False):
         """Find result lanes that can reach a use beyond lane and aggregate routing."""
         def lane_count(value):
             return len(self.vector_elements(value.type)) if value.type.is_vector else 1
+
+        def lanes_at_paths(typ, path=()):
+            if typ.is_struct or typ.is_array:
+                for index,member in enumerate(self.aggregate_elements(typ)):
+                    yield from lanes_at_paths(member,path+(index,))
+            else:
+                count = len(self.vector_elements(typ)) if typ.is_vector else 1
+                for lane in range(count):
+                    yield lane,path
 
         pending = [(inst,lane,lane,()) for lane in range(lane_count(inst))]
         seen = set()
         demanded = set()
         shuffle_sources = {}
         aggregate_paths = {}
+        select_lanes = {}
         while pending:
             item = pending.pop()
             # A lane embedded in an aggregate keeps its position within the field.
@@ -4347,9 +4362,17 @@ class Lowering:
                 elif opcode=='select':
                     condition,on_true,on_false = user.operands
                     if value==condition:
-                        # A scalar select condition controls the entire result.
-                        lanes = (lane,) if condition.type.is_vector else range(lane_count(user))
-                        pending.extend((user,output,origin,path) for output in lanes)
+                        # A scalar condition controls every leaf of an aggregate, too.
+                        typ = user.type
+                        if condition.type.is_vector:
+                            outputs = ((lane,()),)
+                        else:
+                            if typ not in select_lanes:
+                                if typ.is_struct or typ.is_array:
+                                    self.zero(typ)  # Apply the usual aggregate size and depth limits.
+                                select_lanes[typ] = tuple(lanes_at_paths(typ))
+                            outputs = select_lanes[typ]
+                        pending.extend((user,output,origin,field) for output,field in outputs)
                         continue
                     if condition.value_kind.name in ('constant_int','constant_vector','constant_data_vector',
                                                      'constant_aggregate_zero','poison_value'):
@@ -4367,6 +4390,18 @@ class Lowering:
                     first = lane*source_width//target_width
                     last = ((lane+1)*source_width-1)//target_width
                     pending.extend((user,output,origin,path) for output in range(first,last+1))
+                elif (ignore_masked_comparison_bits and value==inst and opcode in ('and','or') and
+                      not integer_flags(user)):
+                    left,right = user.operands
+                    mask = right if value==left else left
+                    if mask.is_constant:
+                        bits = self.operand(mask,{})
+                        bits = bits[lane] if isinstance(bits,tuple) else bits
+                        # A decisive mask discards the comparison bit but may
+                        # propagate its poison, which is independent of denormals.
+                        if self.c.known(bits.value)==int(opcode=='or'):
+                            continue
+                    pending.append((user,lane,origin,path))
                 elif opcode in ('phi','freeze','trunc','zext','sext'):
                     # These operations keep each input lane in its original position.
                     pending.append((user,lane,origin,path))

@@ -625,6 +625,120 @@ def test_dynamic_half_comparison_routes_demand_through_aggregate(op, behavior, q
             assert machine.invoke(0x3C00, 0x0001, 1, 1) == 0
 
 
+@pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
+def test_dynamic_half_comparison_controlling_nested_aggregate(op, quiet_invalid, tmp_path):
+    aggregate = '{i8, [2 x {<2 x i8>}]}'
+    true_value = '{i8 1, [2 x {<2 x i8>}] [{<2 x i8>} {<2 x i8> <i8 3, i8 5>}, {<2 x i8>} zeroinitializer]}'
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare i1 @llvm.experimental.constrained.{op}.f16(half, half, metadata, metadata)
+    define i8 @compute(i16 %bits, i1 %poison) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %value = bitcast i16 %bits to half
+      %input = select i1 %poison, half poison, half %value
+      %cmp = call i1 @llvm.experimental.constrained.{op}.f16(
+          half %input, half 0.0, metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      %selected = select i1 %cmp, {aggregate} {true_value}, {aggregate} zeroinitializer
+      %updated = insertvalue {aggregate} %selected, <2 x i8> <i8 6, i8 8>, 1, 1, 0
+      %field = extractvalue {aggregate} %updated, 1, 0, 0
+      %value_out = extractelement <2 x i8> %field, i32 1
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 6
+      %output = or i8 %flag, %value_out
+      ret i8 %output
+    }}
+    '''
+
+    def ir(text):
+        return bitcode(text) if op == 'fcmps' else text
+
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(ir(source), optimize=True)
+    for mode, expected in [('ieee', 0), ('positive-zero', 5)]:
+        with font(tmp_path, ir(source.replace('ieee,dynamic', f'ieee,{mode}')), optimize=True) as machine:
+            assert machine.invoke(1, 0) == expected
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(1, 1)
+
+    overwritten = source.replace('%updated, 1, 0, 0', '%updated, 1, 1, 0')
+    with font(tmp_path, ir(overwritten), optimize=True) as machine:
+        assert machine.invoke(1, 0) == 8
+        assert machine.invoke(0x7e01, 0) == 8 | (quiet_invalid << 6)
+        assert machine.invoke(0x7c01, 0) == 72
+        assert machine.invoke(0x7c01, 1) == 8
+
+
+@pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
+@pytest.mark.parametrize('bitwise,decisive,neutral', [('and', 'false', 'true'), ('or', 'true', 'false')])
+def test_dynamic_half_comparison_with_constant_boolean_mask(op, quiet_invalid, bitwise, decisive, neutral, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.v3f16'
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <3 x i1> {intrinsic}(<3 x half>, <3 x half>, metadata, metadata)
+    define i8 @compute(<3 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %values = bitcast <3 x i16> %bits to <3 x half>
+      %middle = extractelement <3 x half> %values, i32 1
+      %maybe_poison = select i1 %poison, half poison, half %middle
+      %input = insertelement <3 x half> %values, half %maybe_poison, i32 1
+      %cmp = call <3 x i1> {intrinsic}(
+          <3 x half> %input, <3 x half> <half 1.0, half 0.0, half 0.0>,
+          metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      %masked = {bitwise} <3 x i1> %cmp, <i1 {neutral}, i1 {decisive}, i1 {decisive}>
+      %fields = bitcast <3 x i1> %masked to i3
+      %value = zext i3 %fields to i8
+      %status = call i32 @fetestexcept(i32 1)
+      %invalid = trunc i32 %status to i8
+      %flag = shl i8 %invalid, 3
+      %output = or i8 %value, %flag
+      ret i8 %output
+    }}
+    '''
+
+    def ir(text):
+        return bitcode(text) if op == 'fcmps' else text
+
+    expected = 1 if bitwise == 'and' else 7
+    with font(tmp_path, ir(source), optimize=True) as machine:
+        assert machine.invoke(0x3c00, 1, 0x8001, 0) == expected
+        assert machine.invoke(0x3c00, 1, 0x7e01, 0) == expected | (quiet_invalid << 3)
+        assert machine.invoke(0x3c00, 1, 0x7c01, 0) == expected | 8
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x3c00, 1, 0x7c01, 1)
+
+    live = source.replace(f'i1 {decisive}, i1 {decisive}', f'i1 {neutral}, i1 {decisive}')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(ir(live), optimize=True)
+    if bitwise == 'or':
+        disjoint = source.replace('%masked = or ', '%masked = or disjoint ')
+        with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+            compile_ir(ir(disjoint), optimize=True)
+
+
+@pytest.mark.parametrize('placement', ['call', 'metadata'])
+def test_dynamic_half_comparison_mask_preserves_range_poison(placement, tmp_path):
+    call = ' range(i1 0, 1)' if placement == 'call' else ''
+    metadata = ', !range !0' if placement == 'metadata' else ''
+    source = f'''
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    define i1 @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %input = bitcast i16 %bits to half
+      %cmp = call{call} i1 @llvm.experimental.constrained.fcmp.f16(
+          half %input, half 0.0, metadata !"oeq", metadata !"fpexcept.ignore") strictfp{metadata}
+      %masked = and i1 %cmp, false
+      ret i1 %masked
+    }}
+    !0 = !{{i1 false, i1 true}}
+    '''
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(source, optimize=True)
+    with font(tmp_path, source.replace('ieee,dynamic', 'ieee,positive-zero'), optimize=True) as machine:
+        assert machine.invoke(0x3c00) == 0
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
 @pytest.mark.parametrize('marker,first_mask', [('e', 1), ('E', 2)])
 @pytest.mark.parametrize('op,quiet_invalid', [('fcmp', 0), ('fcmps', 1)])
 def test_dynamic_half_comparison_with_regrouped_mask(marker, first_mask, op, quiet_invalid, tmp_path):
