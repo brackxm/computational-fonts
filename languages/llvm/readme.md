@@ -2347,9 +2347,9 @@ python languages/llvm/run.py /tmp/tagged-data.ttf 100 1
 The supported casts and masks follow the
 [LLVM 20 conversion](https://releases.llvm.org/20.1.0/docs/LangRef.html#conversion-operations)
 and [pointer mask](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ptrmask-intrinsic)
-contracts within this finite model. Virtual addresses are 64-bit, little-endian values computed as
-`(object_identity << 32) + byte_offset` modulo 2^64. Null is zero; defined
-data objects and function targets have distinct identities. These values are
+contracts within this finite model. Virtual addresses are 64-bit, little-endian values. The
+default layout uses `(object_identity << 32) + byte_offset` modulo 2^64.
+Null is zero. Defined data objects and function targets have distinct identities. These values are
 chosen by the compiler and do not expose native process addresses. Alignment,
 relative offsets and portable callback behavior can be compared with native
 execution; absolute addresses and ordering between unrelated objects depend
@@ -2360,8 +2360,8 @@ Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation o
 zero extension at the 64-bit pointer boundary. All integer-style pointer
 `icmp` predicates compare address bits. Scalar/fixed-vector `llvm.ptrmask`
 supports 64-bit masks. Global initializers accept pointer casts and the supported
-`add`, `sub`, `and`, `or`, `xor` constant expressions, including integer-encoded
-function tables. Non-default address spaces and non-integral pointer layouts
+`add`, `sub`, `and`, `or`, `xor`, and `trunc` constant expressions, including
+integer-encoded function tables. Non-default address spaces and non-integral pointer layouts
 remain unsupported. Fixed VP pointer casts and numeric comparisons use this same
 virtual address map and lane-local provenance; equality also works in opaque mode.
 `inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
@@ -2381,8 +2381,18 @@ space or a promise to support every integer-forged pointer program.
 
 Each value is limited to 256 provenance origins. Cast resolution is charged
 to the lowered-instruction budget; the existing gate and memory limits also
-apply. Manifests record `pointer_model: "virtual-provenance-v1"`,
+apply. For the default layout, manifests record `pointer_model: "virtual-provenance-v1"`,
 `virtual_address_shift: 32`, and `pointer_origin_limit: 256`.
+
+`llvm.load.relative` reads an aligned signed i32 displacement and adds it to
+the address point. The integer index selects the slot in bytes. Numeric
+displacements within one allocation work with both pointer models. Symbolic
+displacements between allocations use `--pointer-model virtual` and retain the
+origins of the relocated pointers. Modules using relative loads or 32-bit
+symbolic relocations use 8 KiB virtual address slots, with region bits starting
+at bit 27 and at most 16,383 nonzero indices per region. In this layout,
+manifests report `virtual_address_shift: 13` and `virtual_address_region_shift: 27`.
+[LLVM relative-load lowering](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/llvm/lib/CodeGen/PreISelIntrinsicLowering.cpp#L89-L112)
 
 Seven Clang examples in `pointers.c` cover tagged data/callbacks, pointer-byte
 reconstruction and editing, pointer distance/alignment and numeric round trips.
@@ -3177,10 +3187,13 @@ reconstruction with changed dynamic type. Their two demo fonts use a 128-byte
 memory bank for vtables and stack storage; the other demos retain 64 bytes.
 These demonstrations cover 64-bit Itanium single-inheritance vtables and
 trivial destruction. Integer-encoded vtable offsets require the opt-in virtual
-pointer model; these demonstrations retain the default opaque model. RTTI,
-exceptions and general C++ library runtimes remain outside this subset. Bounded
-C++ allocation is described above. Destructor
-registration is covered by the bounded lifecycle profile above.
+pointer model. Clang's `-fexperimental-relative-c++-abi-vtables` uses signed
+i32 entries, including references to RTTI proxies and closed function targets
+spelled `dso_local_equivalent`. Virtual calls through these tables include
+calls through member-function pointers. Clang's `typeid` lookup through the
+RTTI proxy can retrieve the dynamic type's RTTI address. Bounded C++ allocation
+and destructor registration are described above.
+[Clang relative vtable generation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/clang/lib/CodeGen/CGVTables.cpp#L584)
 
 Regenerate the runtime-check and strict-vtable examples:
 
@@ -3271,8 +3284,9 @@ RTTI for pointers involving incomplete classes can be duplicated in linked IR.
 The matcher compares emitted mangled names when the runtime permits name-based
 comparison, while each landing-pad clause retains its own selector.
 The search phase adjusts base pointers before unwinding runs cleanups.
-Virtual-base offsets come from classic Itanium vtables. Clang's
-pointer-encoded vtable offsets use `--pointer-model virtual`. Catch-all,
+Virtual-base adjustments read pointer-width offsets from classic Itanium
+vtables and signed i32 offsets from relative Itanium vtables. Clang's
+relative and pointer-encoded vtable offsets use `--pointer-model virtual`. Catch-all,
 nested handlers, bare rethrow, and defined `void(ptr)` exception-object
 destructors use the bounded exception runtime. Apple arm64 exception
 destructors can return `this` as `ptr(ptr)`. An exception that escapes the
@@ -3285,7 +3299,7 @@ produces a negative selector, including when its list is empty.
 `__cxa_call_unexpected` uses the handler saved when the exception was thrown.
 Closed `std::set_unexpected` callbacks can throw an allowed replacement. A
 rejected replacement becomes `std::bad_exception` when the filter permits it,
-including a `what()` message through the standard vtable slot. Otherwise the
+including a `what()` message through either Itanium vtable layout. Otherwise the
 runtime terminates. An optimized throw may select its destructor from the
 closed callback set as well as selecting its RTTI.
 [LLVM throw filters](https://releases.llvm.org/20.1.0/docs/ExceptionHandling.html#throw-filters)
@@ -3304,7 +3318,7 @@ libc++abi C entry points can be used directly.
 [libstdc++ exception-pointer implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/libsupc%2B%2B/eh_ptr.cc)
 [libc++abi exception runtime](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libcxxabi/src/cxa_exception.cpp)
 
-Foreign personalities, funclets, and relative vtables remain
+Foreign personalities and funclets remain
 outside this profile. Manifests record `itanium-cxx` under
 `exception_handling`, and optional LLVM optimization skips exception modules.
 [Itanium exception ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html)

@@ -309,6 +309,7 @@ def overloaded_type(overload):
 
 def intrinsic_kind(name):
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
+    if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.(?:v[1-9][0-9]*)?f(?:16|32|64)',name):
         return 'constrained_compare'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.(v[1-9][0-9]*|)(?:f(?:32|64)\.\1f16|f64\.\1f32)',name):
@@ -534,6 +535,14 @@ EH_UNWIND_HEADER_BYTES = 32
 EH_DEFAULT_UNEXPECTED = 0x50000000
 EH_BAD_EXCEPTION_WHAT = 0x50000001
 EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
+# Relative relocations need the whole address space within signed i32 reach.
+# Preserve the logical identity banks and give each object an 8 KiB slot.
+RELATIVE_ADDRESS_SHIFT = 13
+RELATIVE_IDENTITY_BITS = 14
+RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
+# Clang addresses the RTTI runtime vtable past two four-byte header entries.
+RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
+                                  r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
 EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception'}
 EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
                                 '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
@@ -613,7 +622,7 @@ def parse(source):
 
 
 class Lowering:
-    def __init__(self, module, limits, pointer_model='opaque'):
+    def __init__(self, module, limits, pointer_model='opaque', *, relative_addresses=False):
         self.module, self.limits = module, limits
         self.virtual_pointers = pointer_model=='virtual'
         self.c = Circuit(limits.max_gates)
@@ -632,6 +641,17 @@ class Lowering:
         self.function_attributes = {}
         attribute_groups = {}
         module_text = str(module)
+        relative_vtables = any(name.startswith('_ZTV') and not value.is_declaration and
+                               RELATIVE_VTABLE_TYPE.fullmatch(str(value.global_value_type))
+                               for name,value in self.globals.items())
+        relative_load = any(name.startswith('llvm.load.relative.') for name in self.functions)
+        syntax = mask_strings(module_text)
+        self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
+                                         relative_load and '__cxa_call_unexpected' in self.functions)
+        self.relative_addresses = self.virtual_pointers and (
+            relative_addresses or self.relative_runtime_vtables or relative_load or
+            bool(re.search(r'\bi32 trunc \(i64 sub \(i64 ptrtoint \(',syntax)))
+        self.address_shift = RELATIVE_ADDRESS_SHIFT if self.relative_addresses else 32
         for line in module_text.splitlines():
             comdat = re.fullmatch(r'(\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = comdat (\w+)',line)
             if comdat: self.comdats[comdat[1]] = comdat[2]
@@ -938,9 +958,23 @@ class Lowering:
         if isinstance(data,Pointer): return data
         return Scalar(data.value,data.poison,data.provenance,self.merge_origins(data.origins,origins))
 
+    def address_bank(self, identity):
+        if not self.relative_addresses: return identity
+        bits = identity.bits[:RELATIVE_IDENTITY_BITS]+identity.bits[28:]
+        return Value(bits+(0,)*(64-self.address_shift-len(bits)))
+
+    def pointer_base(self, identity):
+        return Value((0,)*self.address_shift+self.address_bank(identity).bits)
+
     def pointer_address(self, pointer):
-        base = Value((0,)*32+pointer.object.bits)
-        return self.c.add(base,pointer.offset)
+        return self.c.add(self.pointer_base(pointer.object),pointer.offset)
+
+    def check_relative_address_space(self):
+        # Each counter represents indices in a distinct logical identity bank.
+        if self.relative_addresses and max(
+                self.next_object-1,len(self.function_ids),len(self.block_ids),len(self.exception_types),
+                len(self.stack_saves)-1,self.next_invariant_token-0x60000000-1)>=1<<RELATIVE_IDENTITY_BITS:
+            raise ResourceLimit('relative virtual address space exceeds its per-bank identity limit')
 
     def pointer_equal(self, a, b):
         if self.virtual_pointers: return self.c.eq(self.pointer_address(a),self.pointer_address(b))
@@ -971,12 +1005,13 @@ class Lowering:
             take = c.AND(origin.valid,c.NOT(seen))
             identity = c.mux(take,origin.object,identity)
             seen = c.OR(seen,origin.valid)
+        bank = Value(address.bits[self.address_shift:])
         for origin in origins:
-            take = c.AND(origin.valid,c.eq(Value(address.bits[32:]),origin.object))
+            take = c.AND(origin.valid,c.eq(bank,self.address_bank(origin.object)))
             identity = c.mux(take,origin.object,identity)
         nonnull = c.nonzero(address)
         identity = c.mux(nonnull,identity,c.const(0,32))
-        offset = c.add(address,Value((0,)*32+identity.bits),True)
+        offset = c.add(address,self.pointer_base(identity),True)
         return Pointer(identity,offset,data.poison,self.guard_origins(origins,nonnull))
 
     def pointer_facts(self, pointer):
@@ -1017,7 +1052,9 @@ class Lowering:
         if kind == 'constant_fp': return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         if kind == 'global_variable': return self.global_pointer(self.symbol_key(operand))
         if kind == 'global_alias': return self.symbol_pointer(self.symbol_key(operand))
-        if kind in ('block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'):
+        if (kind in ('block_address','constant_expr','constant_array','constant_data_array','constant_struct',
+                     'constant_vector','constant_data_vector') or kind=='instruction' and operand.is_constant):
+            # LLVM's C API reports dso_local_equivalent as an instruction.
             return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({kind})')
 
@@ -1032,12 +1069,19 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
-        cast = re.fullmatch(r'(ptrtoint|inttoptr)\s*\((.*) to ([^()]*)\)',text,re.S)
-        if cast and self.virtual_pointers:
+        cast = re.fullmatch(r'(ptrtoint|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
+        if cast:
+            if not self.virtual_pointers: raise LLVMError("constant pointer casts require pointer_model='virtual'")
             source_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',cast[2])
             if not source_type: raise LLVMError('unsupported constant pointer cast')
             source = self.typed_source(source_type[1])
             value = self.constant(source,cast[2][source_type.end():],alias_path)
+            if cast[1]=='trunc':
+                target = vector_elements(typ)[0] if typ.is_vector else typ
+                width = integer_width(target)
+                def truncate(lane):
+                    return Scalar(self.resize(lane.value,width),lane.poison,origins=lane.origins)
+                return tuple(map(truncate,value)) if typ.is_vector else truncate(value)
             return self.pointer_cast(value,typ)
         operation = re.fullmatch(r'(add|sub|and|or|xor)\s*\((.*)\)',text,re.S)
         if operation and self.virtual_pointers:
@@ -1050,6 +1094,8 @@ class Lowering:
         if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
             if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
+            if typ.is_pointer and text.startswith('dso_local_equivalent '):
+                return self.symbol_pointer(self.global_name(text.removeprefix('dso_local_equivalent ')),alias_path)
             address = re.fullmatch(r'blockaddress\((.*)\)',text,re.S)
             if typ.is_pointer and address:
                 fields = split_top(address[1])
@@ -1780,11 +1826,12 @@ class Lowering:
             else:
                 raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
         records = []
+        relative = bool(fields and RELATIVE_RTTI_ADDRESS.fullmatch(fields[0]))
         for base,offset,virtual,public in bases:
             if not base.startswith('ptr @'):
                 raise LLVMError(f'unsupported Itanium exception base RTTI: {base}')
             target = self.exception_type_id(self.global_name(base[4:]),parents+(name,))
-            records.append(ExceptionBase(target,offset,virtual,public))
+            records.append(ExceptionBase(target,offset,virtual,public,relative))
         identity = len(self.exception_types)+1
         self.exception_types[name] = identity
         self.exception_bases[identity] = tuple(records)
@@ -1994,9 +2041,10 @@ class Lowering:
                                operands[-1].value_kind.name=='function' else '')
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
+                    operand_kind = operand.value_kind.name
                     if (kind=='eh_typeid' and index==0) or (callee_name in EXCEPTION_INITIALIZERS and index==1 and
                             self.functions[callee_name].is_declaration and
-                            operand.value_kind.name in ('global_variable','constant_pointer_null')):
+                            operand_kind in ('global_variable','constant_pointer_null')):
                         self.exception_type_uses[inst] = self.exception_type(operand)
                         continue
                     if operand in invariant_starts and not (kind=='invariant' and
@@ -2023,21 +2071,21 @@ class Lowering:
                     if kind in FLOAT_METADATA_CONTROLS and str(operand.type)=='metadata':
                         continue  # The intrinsic checks the number and values of the compile-time controls.
                     if kind=='expect_probability' and index==2:
-                        if (operand.value_kind.name!='constant_fp' or str(operand.type)!='double' or
+                        if (operand_kind!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
                             raise LLVMError('expect probability must be a constant double between zero and one')
                         continue  # Compile-time branch hint, never a floating-point runtime value.
-                    if operand.value_kind.name=='function' and not (is_call and index==len(operands)-1):
+                    if operand_kind=='function' and not (is_call and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
-                    if operand.value_kind.name=='constant_fp':
+                    if (operand_kind in {'global_variable','global_alias','block_address','constant_expr','constant_fp',
+                                         'constant_array','constant_data_array','constant_struct',
+                                         'constant_vector','constant_data_vector'} or
+                            operand_kind=='instruction' and operand.is_constant):
                         self.operand(operand,{})
                         continue
-                    if operand.value_kind.name in {'global_variable','global_alias','block_address','constant_expr','constant_array','constant_data_array','constant_struct','constant_vector','constant_data_vector'}:
-                        self.operand(operand,{})
-                        continue
-                    if operand.value_kind.name not in {'argument','instruction','constant_int','poison_value',
+                    if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
-                        raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand.value_kind.name})')
+                        raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
                 if re.search(r'\b(?:volatile|musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
@@ -2186,6 +2234,7 @@ class Lowering:
                         if kind=='eh_typeid': self.exceptions_used = True
                         if kind=='ptrmask' and not self.virtual_pointers:
                             raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
+                        if kind=='load_relative': integer_width(operands[1].type)
                         if kind=='va_list':
                             if any(abi_attribute(parameter) for parameter in parameters):
                                 raise LLVMError('unsupported ABI attribute on va_list intrinsic')
@@ -4060,6 +4109,18 @@ class Lowering:
     def intrinsic_value(self, name, args, active):
         c = self.c
         kind = intrinsic_kind(name)
+        if kind=='load_relative':
+            base,index = args
+            slot = Pointer(base.object,c.add(base.offset,self.resize(index.value,64,signed=True)),
+                           c.OR(base.poison,index.poison))
+            delta = self.memory_access(slot,self.typed_source('i32'),active,alignment=4)
+            displacement = self.resize(delta.value,64,signed=True)
+            poison = c.OR(slot.poison,delta.poison)
+            if not delta.origins:
+                return Pointer(base.object,c.add(base.offset,displacement),poison,base.origins)
+            address = c.add(self.pointer_address(base),displacement)
+            origins = self.merge_origins(self.pointer_origins(base),delta.origins)
+            return self.pointer_cast(Scalar(address,poison,origins=origins),self.typed_source('ptr'))
         if kind=='float_saturating':
             width = int(name.rsplit('.',2)[1].partition('i')[2])
             signed = name.startswith('llvm.fptosi.')
@@ -5789,8 +5850,9 @@ class Lowering:
                 subobject = Pointer(pointer.object,offset,poison)
                 vtable = self.memory_access(subobject,self.typed_source('ptr'),active,alignment=8)
                 slot = Pointer(vtable.object,c.add(vtable.offset,c.const(base.offset,64)),vtable.poison)
-                delta = self.memory_access(slot,self.typed_source('i64'),active,alignment=8)
-                offset = c.add(offset,delta.value)
+                slot_type = self.typed_source('i32' if base.relative else 'i64')
+                delta = self.memory_access(slot,slot_type,active,alignment=self.store_size(slot_type))
+                offset = c.add(offset,self.resize(delta.value,64,signed=True))
                 poison = c.OR(poison,delta.poison)
             else:
                 offset = c.add(offset,c.const(base.offset,64))
@@ -5943,15 +6005,28 @@ class Lowering:
     def bad_exception_address_point(self, type_id):
         if self.bad_exception_vtable is None:
             c = self.c
-            table = self.allocate_bytes(40)
             storage = self.typed_source('ptr')
             rtti = Pointer(c.const(0x30000000+type_id,32),c.const(0,64))
             what = Pointer(c.const(EH_BAD_EXCEPTION_WHAT,32),c.const(0,64))
-            self.memory_access(Pointer(table.object,c.const(8,64)),storage,1,rtti,alignment=8)
-            self.memory_access(Pointer(table.object,c.const(32,64)),storage,1,what,alignment=8)
-            self.readonly.add(c.known(table.object))
+            slot_size = 4 if self.relative_runtime_vtables else 8
+            table = self.allocate_bytes(5*slot_size)
             # Offset-to-top, RTTI, two destructor slots, then what().
-            self.bad_exception_vtable = Pointer(table.object,c.const(16,64))
+            address_point = Pointer(table.object,c.const(2*slot_size,64))
+            if self.relative_runtime_vtables:
+                if not self.relative_addresses:
+                    raise LLVMError("relative runtime vtables require pointer_model='virtual'")
+                proxy = self.allocate_bytes(8)
+                self.memory_access(proxy,storage,1,rtti,alignment=8)
+                self.readonly.add(c.known(proxy.object))
+                storage = self.typed_source('i32')
+                def relocate(target):
+                    delta = c.add(self.pointer_address(target),self.pointer_address(address_point),True)
+                    return Scalar(self.resize(delta,32),origins=self.pointer_origins(target))
+                rtti,what = relocate(proxy),relocate(what)
+            self.memory_access(Pointer(table.object,c.const(slot_size,64)),storage,1,rtti,alignment=slot_size)
+            self.memory_access(Pointer(table.object,c.const(4*slot_size,64)),storage,1,what,alignment=slot_size)
+            self.readonly.add(c.known(table.object))
+            self.bad_exception_vtable = address_point
         return self.bad_exception_vtable
 
     def call_unexpected(self, handle, active, depth):
@@ -7857,6 +7932,7 @@ class ExceptionBase:
     offset: int
     virtual: bool
     public: bool
+    relative: bool
 
 
 @dataclass(frozen=True)
@@ -7964,7 +8040,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                         passes.add_simplify_cfg_pass()
                         passes.run(module,builder)
         module.verify()
-        lowering = Lowering(module,limits,pointer_model)
+        lowering = Lowering(module,limits,pointer_model,relative_addresses=lowering.relative_addresses)
         lowerings.append(lowering)
         entry = lowering.function_symbol(function)
         lowering.prepare(entry)
@@ -7979,6 +8055,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
         result = lowering.memory_access(pointer,typ,lowering.live(1))
     lowering.finish_module()
     lowering.stop_unwinding(1,'uncaught_exception')
+    lowering.check_relative_address_space()
     lowering.flag('trap.poison_result',lowering.any_poison(result),lowering.live(1))
     results = []
     entry_width = bit_width if float_entry else integer_width
@@ -8028,8 +8105,10 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                        if lowering.mutable_globals else {}),
                     **({'thread_local_storage':'fresh-per-shape','thread_local_globals':dict(sorted(lowering.thread_local_globals.items()))}
                        if lowering.thread_local_globals else {}),
-                    **({'pointer_model':'virtual-provenance-v1','virtual_address_shift':32,
+                    **({'pointer_model':'virtual-provenance-v1','virtual_address_shift':lowering.address_shift,
                         'pointer_origin_limit':256} if lowering.virtual_pointers else {}),
+                    **({'virtual_address_region_shift':RELATIVE_ADDRESS_SHIFT+RELATIVE_IDENTITY_BITS}
+                       if lowering.relative_addresses else {}),
                     **({'pointer_memory':'virtual-provenance-v1' if lowering.virtual_pointers else 'opaque-provenance-v1'}
                        if lowering.pointer_memory_used else {}),
                     **({'atomic_memory_model':'single-thread-per-shape'} if lowering.atomic_memory_used else {}),
