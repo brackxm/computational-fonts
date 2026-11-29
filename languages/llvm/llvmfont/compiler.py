@@ -343,11 +343,22 @@ X86_MXCSR_MASKED = 0x1f80
 X86_MXCSR_MODELED_STATUS_ROUNDING = 0x603f
 X86_FP_STATUS_POSITIONS = (0,2,3,4,5)
 X86_X87_DEFAULT_CONTROL = 0x037f
-X86_X87_CONTROL_CONTEXT = 0x1300
+X86_X87_PRECISION_CONTROL = 0x0300
+X86_X87_CONTROL_CONTEXT = 0x1000 | X86_X87_PRECISION_CONTROL
 X86_X87_STATUS_CONTEXT = 0x7f42
-# The seven x87 dwords of FNSTENV followed by the SSE MXCSR word.
-X86_FP_ENV_TYPE = ('{ { i16, i16 }, { i16, i16 }, { i16, i16 }, i32, '
-                   '{ i16, i16 }, i32, { i16, i16 }, i32 }')
+# The seven x87 dwords of FNSTENV. LLVM and x86-64 glibc append MXCSR.
+X86_X87_ENV_FIELDS = '{ i16, i16 }, { i16, i16 }, { i16, i16 }, i32, { i16, i16 }, i32, { i16, i16 }'
+X86_32_C_FP_ENV_TYPE = '{ '+X86_X87_ENV_FIELDS+' }'
+X86_FP_ENV_TYPE = '{ '+X86_X87_ENV_FIELDS+', i32 }'
+X86_CPUS_WITHOUT_SSE = frozenset((
+    'i386','i486','i586','i686','pentium','pentium-mmx','pentium_mmx',
+    'pentiumpro','pentium_pro','pentium2','pentium_ii',
+    'winchip-c6','winchip2','c3','k6','k6-2','k6-3','athlon','athlon-tbird','geode','lakemont',
+))
+X86_SSE_ENABLE = re.compile(
+    r'\+(?:sse(?:2|3|4\.[12]|4a)?|ssse3|avx\w*|avx10\.[12](?:-256|-512)?|'
+    r'aes|pclmul|sha|sha512|sm3|sm4|gfni|vaes|vpclmulqdq|fma4?|f16c|xop)'
+)
 X86_FP_MODE_LIBRARY = frozenset(('fegetmode','fesetmode'))
 LOONGARCH_FCSR_INTRINSICS = {
     'llvm.loongarch.movfcsr2gr':('i32',('i32',)),
@@ -387,11 +398,14 @@ ARM_FPSCR_STATUS = ARM_FP_STATUS_CONTEXT | 0x1f
 # Alternate half precision, default NaN, flushing and legacy vector controls.
 ARM_FPSCR_UNSUPPORTED = (7<<24) | (3<<20) | (1<<19) | (7<<16)
 ARM_C_ROUNDING_ABI = ((0xc00000,0,0x400000,0x800000),1,-1)
+X86_C_ROUNDING_ABI = ((0xc00,0,0x800,0x400),1,-1)
 C_ROUNDING_LIBRARY = {'fegetround':('i32',()), 'fesetround':('i32',('i32',))}
 # C FE_* values in LLVM mode order, followed by the failure return and the
 # getter's representation of ties-away. None means return the rejected input.
 LINUX_C_ROUNDING_ABIS = {
-    ('x86_64','gnu'):((0xc00,0,0x800,0x400),1,-1),
+    ('i386','gnu'):X86_C_ROUNDING_ABI,
+    ('x86_64','gnu'):X86_C_ROUNDING_ABI,
+    ('x86_64','gnux32'):X86_C_ROUNDING_ABI,
     ('x86_64','musl'):((0xc00,0,0x800,0x400),-1,-1),
     ('aarch64','gnu'):ARM_C_ROUNDING_ABI,
     ('arm','gnueabihf'):ARM_C_ROUNDING_ABI,
@@ -411,6 +425,7 @@ C_FP_ENVIRONMENT_LIBRARY = {name:('i32',('ptr',)) for name in
 # Bit positions in invalid, divide-by-zero, overflow, underflow, and inexact
 # order, the width of fexcept_t, and whether feraiseexcept raises extra inexact.
 GLIBC_FP_STATUS_ABIS = {
+    'i386':(X86_FP_STATUS_POSITIONS,16,False),
     'x86_64':(X86_FP_STATUS_POSITIONS,16,False),
     'aarch64':((0,1,2,3,4),32,True),
     'arm':((0,1,2,3,4),32,True),
@@ -1737,7 +1752,7 @@ class Lowering:
         self.rounding_state = self.c.const(1,3)
         target = llvm.get_triple_parts(module.triple)
         self.x86_mxcsr = target.Arch in ('i386','x86_64')
-        self.x86_64_fpenv = target.Arch=='x86_64'
+        self.x86_32 = target.Arch=='i386'
         self.x86_mxcsr_observed = False
         self.x86_mxcsr_denormal = 0
         self.x86_x87_rounding = self.rounding_state
@@ -1771,11 +1786,12 @@ class Lowering:
         if target.Arch=='riscv32' and target_abi not in (None,'ilp32f','ilp32d'):
             self.c_rounding_abi = None
         self.c_fp_status_abi = (GLIBC_FP_STATUS_ABIS.get(fenv_arch)
-                                if fenv_env in ('gnu','gnueabihf') and self.c_rounding_abi is not None else None)
+                                if fenv_env in ('gnu','gnueabihf','gnux32') and self.c_rounding_abi is not None else None)
         self.c_fenv_abi = None
         if self.c_fp_status_abi is not None:
             if self.riscv_fcsr_width is not None: self.c_fenv_abi = 'riscv'
-            elif fenv_arch in ('aarch64','arm','loongarch64','x86_64'): self.c_fenv_abi = fenv_arch
+            elif fenv_arch in ('aarch64','arm','loongarch64','i386','x86_64'): self.c_fenv_abi = fenv_arch
+        self.c_x86_fenv = self.c_fenv_abi in ('i386','x86_64')
         self.aarch64_fpcr_context = self.c.const(0,32)
         self.aarch64_fpsr_context = self.c.const(0,32)
         self.arm_fpscr_context = self.c.const(0,32)
@@ -1896,6 +1912,8 @@ class Lowering:
             default_layout = ('e-m:e-p:32:32:32-a:0-n16:32-i64:64:64-i32:32:32-i16:16:16-i1:8:8-'
                               'f32:32:32-f64:64:64-v32:32:32-v64:64:64-v512:512:512-v1024:1024:1024-v2048:2048:2048')
         if stack32_abi=='i386': default_layout = 'e-m:e-p:32:32-i128:128-f64:32:64-f80:32-n8:16:32-S128'
+        if target.Arch=='x86_64' and target.Env=='gnux32':
+            default_layout = 'e-m:e-p:32:32-i64:64-i128:128-f80:128-n8:16:32:64-S128'
         if stack32_abi=='win32':
             f80_alignment = 128 if target.Env=='msvc' else 32
             default_layout = f'e-m:x-p:32:32-i64:64-i128:128-f80:{f80_alignment}-n8:16:32-a:0:32-S32'
@@ -2217,7 +2235,7 @@ class Lowering:
                     if literal and self.pointer_width<=int(literal[1])<=128:
                         mask = (1<<self.pointer_width)-1
                         value = int(literal[2]) & mask
-                        if value==mask or self.c_fenv_abi in ('aarch64','arm','x86_64') and value==mask-1:
+                        if value==mask or self.c_fenv_abi in ('aarch64','arm','i386','x86_64') and value==mask-1:
                             return self.fenv_sentinel_pointer(value)
                         if self.c_fenv_abi=='loongarch64' and value==mask+1+LOONGARCH_FE_NOMASK_ENV:
                             return self.fenv_sentinel_pointer(value)
@@ -5965,16 +5983,16 @@ class Lowering:
                 width = 32
             elif self.aarch64_fp_registers and (operation[2]=='mode' or self.c_fenv_abi=='aarch64'):
                 width = 32 if operation[2]=='mode' else 64
-            elif self.c_fenv_abi=='x86_64' and operation[2]=='mode':
+            elif self.c_x86_fenv and operation[2]=='mode':
                 width = 64
                 self.x86_mxcsr_observed |= operation[1]=='get'
                 if int(operation[3])!=width:
-                    raise LLVMError('x86-64 floating-point mode access requires i64')
-            elif self.x86_64_fpenv and operation[2]=='env':
+                    raise LLVMError('x86 floating-point mode access requires i64')
+            elif self.x86_mxcsr and operation[2]=='env':
                 width = 256
-                self.x86_mxcsr_observed |= operation[1]=='get'
+                self.x86_mxcsr_observed |= operation[1]=='get' and self.x86_fpenv_has_sse(inst.function)
                 if int(operation[3])!=width:
-                    raise LLVMError('x86-64 floating-point environment access requires i256')
+                    raise LLVMError('x86 floating-point environment access requires i256')
             else:
                 raise LLVMError('floating-point environment access requires a RISC-V target or a supported Arm or x86 target ABI')
             if int(operation[3])!=width:
@@ -5988,7 +6006,22 @@ class Lowering:
         self.floating_bits_used = True
         self.floating_bit_intrinsics.add(name)
 
-    def floating_rounding_state(self, name, args, active, *, register=None):
+    def x86_fpenv_has_sse(self, function):
+        attributes = self.function_attributes.get(function,'')
+        cpu = re.search(r'"target-cpu"="([^"]*)"',attributes)
+        cpu = cpu[1] if cpu else ''
+        sse = not self.x86_32 if cpu in ('','generic') else cpu not in X86_CPUS_WITHOUT_SSE
+        features = re.search(r'"target-features"="([^"]*)"',attributes)
+        if features:
+            # Enabling a later ISA can re-enable its prerequisites after -sse.
+            for feature in features[1].split(','):
+                if feature=='-sse':
+                    sse = False
+                elif X86_SSE_ENABLE.fullmatch(feature):
+                    sse = True
+        return sse
+
+    def floating_rounding_state(self, name, args, active, function, *, register=None):
         c = self.c
         if name in ARM_FP_REGISTER_INTRINSICS:
             register = name.rsplit('.',1)[-1]
@@ -6007,16 +6040,17 @@ class Lowering:
             self.write_loongarch_fcsr(args[1],active,register=register)
             return ()
         if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
-            if self.x86_64_fpenv and environment[2]=='env':
+            if self.x86_mxcsr and environment[2]=='env':
                 typ = self.typed_source(X86_FP_ENV_TYPE)
                 packed = self.typed_source('i256')
+                include_mxcsr = self.x86_fpenv_has_sse(function)
                 if not args:
-                    saved = self.read_x86_fp_environment(active)
+                    saved = self.read_x86_fp_environment(active,include_mxcsr=include_mxcsr)
                     return self.unpack(self.pack(saved,typ),packed)
                 saved, = args
-                self.write_x86_fp_environment(self.unpack(self.pack(saved,packed),typ),active)
+                self.write_x86_fp_environment(self.unpack(self.pack(saved,packed),typ),active,include_mxcsr=include_mxcsr)
                 return ()
-            if self.c_fenv_abi=='x86_64':
+            if self.c_x86_fenv:
                 if not args:
                     control,mxcsr = self.read_x86_fp_mode(active)
                     return Scalar(Value(control.value.bits+(0,)*16+mxcsr.value.bits))
@@ -6038,9 +6072,11 @@ class Lowering:
             return Scalar(self.resize(state,32))
         if not args:
             if self.x86_mxcsr:
-                self.reset_x86_fp_mode(active)
-                if name=='llvm.reset.fpenv':
-                    self.clear_x86_fp_status(active,keep_context=False)
+                reset_environment = name=='llvm.reset.fpenv'
+                include_mxcsr = not reset_environment or self.x86_fpenv_has_sse(function)
+                self.reset_x86_fp_mode(active,include_mxcsr=include_mxcsr)
+                if reset_environment:
+                    self.clear_x86_fp_status(active,keep_context=False,include_mxcsr=include_mxcsr)
                     # LLVM resets through FLDENV with a zero tag word.
                     self.x86_x87_empty_tags = c.mux(active,c.const(0,8),self.x86_x87_empty_tags)
                     self.x86_x87_last_operation = tuple(c.mux(active,c.const(0,field.width),field)
@@ -6089,20 +6125,22 @@ class Lowering:
         low,high = bits
         return Value((self.c.NOT(high),self.c.XOR(low,high),0))
 
-    def reset_x86_fp_mode(self, active):
+    def reset_x86_fp_mode(self, active, *, include_mxcsr):
         c = self.c
         nearest = c.const(1,3)
-        self.rounding_state = c.mux(active,nearest,self.rounding_state)
+        if include_mxcsr:
+            self.rounding_state = c.mux(active,nearest,self.rounding_state)
         self.x86_x87_rounding = c.mux(active,nearest,self.x86_x87_rounding)
         context = c.const(self.x86_x87_default_control & X86_X87_CONTROL_CONTEXT,16)
         self.x86_x87_context = c.mux(active,context,self.x86_x87_context)
 
-    def clear_x86_fp_status(self, active, *, keep_context):
+    def clear_x86_fp_status(self, active, *, keep_context, include_mxcsr=True):
         c = self.c
         zero = c.const(0,FP_STATUS_WIDTH)
-        self.fp_status = c.mux(active,zero,self.fp_status)
+        if include_mxcsr:
+            self.fp_status = c.mux(active,zero,self.fp_status)
+            self.x86_mxcsr_denormal = c.MUX(active,0,self.x86_mxcsr_denormal)
         self.x86_x87_status = c.mux(active,zero,self.x86_x87_status)
-        self.x86_mxcsr_denormal = c.MUX(active,0,self.x86_mxcsr_denormal)
         mask = 0x7f00 if keep_context else 0
         context = c.bitwise('and',self.x86_x87_status_context,c.const(mask,16))
         self.x86_x87_status_context = c.mux(active,context,self.x86_x87_status_context)
@@ -6145,33 +6183,38 @@ class Lowering:
         self.fp_status = c.mux(write,status,self.fp_status)
         self.x86_mxcsr_denormal = c.MUX(write,word.bits[1],self.x86_mxcsr_denormal)
 
-    def read_x86_fp_mode(self, active):
+    def read_x86_x87_control(self, active):
         c = self.c
         self.flag('trap.unsupported_rounding_mode',self.x86_x87_rounding.bits[2],active)
         mode = self.x86_rounding_encoding(self.x86_x87_rounding)
         control = Value(c.const(0x7f,10).bits+mode.bits+(0,)*4)
-        return Scalar(c.bitwise('or',control,self.x86_x87_context)),self.read_x86_mxcsr(active)
+        return Scalar(c.bitwise('or',control,self.x86_x87_context))
+
+    def read_x86_fp_mode(self, active):
+        return self.read_x86_x87_control(active),self.read_x86_mxcsr(active)
 
     def write_x86_fp_mode(self, control, mxcsr, active):
         c = self.c
-        poison = c.OR(control.poison,mxcsr.poison)
+        poison = control.poison if mxcsr is None else c.OR(control.poison,mxcsr.poison)
         self.flag('trap.undefined_behavior',poison,active)
         active = c.AND(active,c.NOT(poison))
         unmasked = c.NOT(c.eq(self.resize(control.value,6),c.const(-1,6)))
-        unsupported = c.OR(unmasked,self.x86_mxcsr_unsupported(mxcsr.value))
+        unsupported = unmasked if mxcsr is None else c.OR(unmasked,self.x86_mxcsr_unsupported(mxcsr.value))
         self.flag('trap.unsupported_fp_control',unsupported,active)
         write = c.AND(active,c.NOT(unsupported))
         x87 = self.decode_x86_rounding(control.value.bits[10:12])
-        sse = self.decode_x86_rounding(mxcsr.value.bits[13:15])
         self.x86_x87_rounding = c.mux(write,x87,self.x86_x87_rounding)
-        self.rounding_state = c.mux(write,sse,self.rounding_state)
+        if mxcsr is not None:
+            sse = self.decode_x86_rounding(mxcsr.value.bits[13:15])
+            self.rounding_state = c.mux(write,sse,self.rounding_state)
         context = c.bitwise('and',control.value,c.const(X86_X87_CONTROL_CONTEXT,16))
         self.x86_x87_context = c.mux(write,context,self.x86_x87_context)
         return write
 
-    def read_x86_fp_environment(self, active):
+    def read_x86_fp_environment(self, active, *, include_mxcsr=True):
         c = self.c
-        control,mxcsr = self.read_x86_fp_mode(active)
+        control = self.read_x86_x87_control(active)
+        mxcsr = self.read_x86_mxcsr(active) if include_mxcsr else Scalar(c.const(0,32))
         flags = self.encode_fp_status(self.x86_x87_status,X86_FP_STATUS_POSITIONS,16)
         status = c.bitwise('or',flags,self.x86_x87_status_context)
         # FLDENV restores tag emptiness. FNSTENV classifies the nonempty
@@ -6182,15 +6225,20 @@ class Lowering:
         return ((control,reserved),(Scalar(status),reserved),(Scalar(tags),reserved),ip,
                 (cs,opcode),data,(ds,reserved),mxcsr)
 
-    def write_x86_fp_environment(self, saved, active, *, libc=False, default=0):
+    def write_x86_fp_environment(self, saved, active, *, libc=False, default=0, include_mxcsr=True):
         c = self.c
         (control,_),(status,_),(tags,_),ip,(cs,opcode),data,(ds,_),mxcsr = saved
         last_operation = ip,cs,opcode,data,ds
         if libc:
             control = self.mux(default,Scalar(c.const(X86_X87_DEFAULT_CONTROL,16)),control)
-            modes = c.bitwise('and',control.value,c.const(~X86_X87_CONTROL_CONTEXT,16))
-            precision = c.mux(default,c.const(0x300,16),c.const(0,16))
-            context = c.bitwise('or',self.x86_x87_context,precision)
+            # i386 glibc restores precision from the saved control word.
+            preserve = X86_X87_CONTROL_CONTEXT
+            if self.x86_32: preserve &= ~X86_X87_PRECISION_CONTROL
+            modes = c.bitwise('and',control.value,c.const(~preserve,16))
+            context = c.bitwise('and',self.x86_x87_context,c.const(preserve,16))
+            if not self.x86_32:
+                precision = c.mux(default,c.const(X86_X87_PRECISION_CONTROL,16),c.const(0,16))
+                context = c.bitwise('or',context,precision)
             control = Scalar(c.bitwise('or',modes,context),control.poison)
             status = self.mux(default,Scalar(c.const(0,16)),status)
             mxcsr = self.mux(default,Scalar(c.const(X86_MXCSR_MASKED,32)),mxcsr)
@@ -6199,8 +6247,8 @@ class Lowering:
         operands = (status,*last_operation) if libc else (status,tags,*last_operation)
         poison = self.any_poison(operands)
         self.flag('trap.undefined_behavior',poison,active)
-        write = self.write_x86_fp_mode(control,mxcsr,c.AND(active,c.NOT(poison)))
-        self.write_x86_mxcsr_status(mxcsr.value,write)
+        write = self.write_x86_fp_mode(control,mxcsr if include_mxcsr else None,c.AND(active,c.NOT(poison)))
+        if include_mxcsr: self.write_x86_mxcsr_status(mxcsr.value,write)
         flags = Value(tuple(status.value.bits[position] for position in X86_FP_STATUS_POSITIONS))
         self.x86_x87_status = c.mux(write,flags,self.x86_x87_status)
         if libc:
@@ -6219,9 +6267,12 @@ class Lowering:
 
     def c_x86_fp_environment(self, name, pointer, active):
         c = self.c
-        typ = self.typed_source(X86_FP_ENV_TYPE)
+        typ = self.typed_source(X86_32_C_FP_ENV_TYPE if self.x86_32 else X86_FP_ENV_TYPE)
         if name in ('fegetenv','feholdexcept'):
             saved = self.read_x86_fp_environment(active)
+            if self.x86_32:
+                # i386 glibc uses the saved instruction pointer slot for MXCSR.
+                saved = (*saved[:3],saved[-1],*saved[4:7])
             encodable = c.NOT(c.OR(self.rounding_state.bits[2],self.x86_x87_rounding.bits[2]))
             hold = name=='feholdexcept'
             written = self.memory_access(pointer,typ,c.AND(active,encodable),saved,alignment=4,report_write=hold)
@@ -6234,6 +6285,10 @@ class Lowering:
             read = c.AND(active,c.NOT(default))
             saved,readable = self.memory_access(pointer,typ,read,alignment=4,probe_load=True)
             self.flag('trap.invalid_memory',c.NOT(readable),read)
+            if self.x86_32:
+                # The other last-operation fields are cleared, regardless of the snapshot.
+                zero16,zero32 = Scalar(c.const(0,16)),Scalar(c.const(0,32))
+                saved = (*saved[:3],zero32,(zero16,zero16),zero32,(zero16,zero16),saved[3])
             old = self.c_fp_status()
             written = self.write_x86_fp_environment(saved,c.AND(active,c.OR(default,readable)),libc=True,default=default)
             if name=='feupdateenv': self.raise_x86_c_exceptions(old,written)
@@ -6481,7 +6536,7 @@ class Lowering:
         self.flag('trap.undefined_behavior',pointer.poison,active)
         active = c.AND(active,c.NOT(pointer.poison))
         name = self.symbol_key(function)
-        if self.c_fenv_abi=='x86_64':
+        if self.c_x86_fenv:
             if name in X86_FP_MODE_LIBRARY: self.c_x86_fp_mode(name,pointer,active)
             else: self.c_x86_fp_environment(name,pointer,active)
             header = self.function_header(function)
@@ -6625,16 +6680,18 @@ class Lowering:
         return Value(tuple(bits))
 
     def c_fp_status(self):
-        if self.c_fenv_abi=='x86_64':
+        if self.c_x86_fenv:
             return self.c.bitwise('or',self.fp_status,self.x86_x87_status)
         return self.fp_status
 
     def raise_x86_c_exceptions(self, mask, active):
-        # glibc raises invalid and divide-by-zero through SSE, and writes
-        # overflow, underflow and inexact in the x87 status word.
+        # i386 glibc raises all flags in x87. On x86-64 the invalid and
+        # divide-by-zero operations instead execute in SSE.
         c = self.c
-        self.raise_fp_status(Value(mask.bits[:2]+(0,)*3),active)
-        flags = c.bitwise('or',self.x86_x87_status,Value((0,0)+mask.bits[2:]))
+        if not self.x86_32:
+            self.raise_fp_status(Value(mask.bits[:2]+(0,)*3),active)
+            mask = Value((0,0)+mask.bits[2:])
+        flags = c.bitwise('or',self.x86_x87_status,mask)
         self.x86_x87_status = c.mux(active,flags,self.x86_x87_status)
 
     def c_fp_status_library(self, function, args, active):
@@ -6651,7 +6708,7 @@ class Lowering:
         result = c.const(0,32)
         if name=='feclearexcept':
             self.write_fp_status(c.const(0,FP_STATUS_WIDTH),mask,active)
-            if self.c_fenv_abi=='x86_64':
+            if self.c_x86_fenv:
                 keep = Value(tuple(c.NOT(bit) for bit in mask.bits))
                 flags = c.bitwise('and',self.x86_x87_status,keep)
                 self.x86_x87_status = c.mux(active,flags,self.x86_x87_status)
@@ -6662,7 +6719,7 @@ class Lowering:
                 self.loongarch_fp_causes = c.mux(active,causes,self.loongarch_fp_causes)
         elif name=='feraiseexcept' and self.c_fenv_abi=='loongarch64':
             self.raise_loongarch_c_exceptions(mask,active)
-        elif name=='feraiseexcept' and self.c_fenv_abi=='x86_64':
+        elif name=='feraiseexcept' and self.c_x86_fenv:
             self.raise_x86_c_exceptions(mask,active)
         elif name in ('feraiseexcept','fesetexcept'):
             flags = mask
@@ -6686,7 +6743,7 @@ class Lowering:
                 if name=='fesetexceptflag':
                     write = c.AND(active,c.NOT(saved.poison))
                     self.write_fp_status(flags,mask,write)
-                    if self.c_fenv_abi=='x86_64':
+                    if self.c_x86_fenv:
                         # The x87 word only needs to drop flags cleared by the restore.
                         keep = Value(tuple(c.OR(new,c.NOT(selected)) for new,selected in zip(flags.bits,mask.bits)))
                         x87 = c.bitwise('and',self.x86_x87_status,keep)
@@ -9290,7 +9347,7 @@ class Lowering:
             self.check_builtin_control(inst,function,'C floating-point environment')
             if self.c_fenv_abi is None:
                 raise LLVMError('C floating-point environment calls require a supported target glibc ABI')
-            self.x86_mxcsr_observed |= self.c_fenv_abi=='x86_64' and name in ('fegetmode','fegetenv','feholdexcept')
+            self.x86_mxcsr_observed |= self.c_x86_fenv and name in ('fegetmode','fegetenv','feholdexcept')
             self.riscv_fcsr_written |= self.c_fenv_abi=='riscv' and name in ('fesetenv','fesetmode','feupdateenv')
             self.loongarch_fcsr_observed |= self.c_fenv_abi=='loongarch64' and name in ('fegetenv','fegetmode','feholdexcept')
             self.floating_bits_used = True
@@ -13803,7 +13860,7 @@ class Lowering:
                 elif kind=='pattern_memory':
                     result = self.pattern_memory(operands[1].type,args,self.live(active))
                 elif kind=='fp_rounding_state':
-                    result = self.floating_rounding_state(name,args,self.live(active),register=fp_register)
+                    result = self.floating_rounding_state(name,args,self.live(active),inst.function,register=fp_register)
                 elif kind in ('float_minmax','constrained_minmax'):
                     result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
                                                   propagate_snan=kind=='constrained_minmax',exceptions=exceptions)

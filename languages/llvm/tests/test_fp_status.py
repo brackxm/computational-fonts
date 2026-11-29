@@ -19,6 +19,7 @@ TEST_FLAGS = 'declare i32 @fetestexcept(i32)\n'
 
 
 @pytest.mark.parametrize('arch,flags,width,extra_inexact', [
+    ('i686', (1, 4, 8, 16, 32), 16, False),
     ('x86_64', (1, 4, 8, 16, 32), 16, False),
     ('aarch64', (1, 2, 4, 8, 16), 32, True),
     ('armv7', (1, 2, 4, 8, 16), 32, True),
@@ -30,6 +31,7 @@ def test_glibc_status_masks_save_restore_and_reset(arch, flags, width, extra_ine
     extend = 'zext' if width == 16 else 'bitcast'
     all_flags = sum(flags)
     abi = 'gnueabihf' if arch == 'armv7' else 'gnu'
+    attributes = '"target-features"="+sse"' if arch == 'i686' else ''
     source = f'''
     target triple = "{arch}-unknown-linux-{abi}"
     declare i32 @fetestexcept(i32)
@@ -41,7 +43,7 @@ def test_glibc_status_masks_save_restore_and_reset(arch, flags, width, extra_ine
     declare i32 @fetestexceptflag(ptr,i32)
     declare void @llvm.reset.fpmode()
     declare void @llvm.reset.fpenv()
-    define {{i32,i32,i32,i32,i32,i32}} @compute(i32 %request,i32 %mask,i1 %reset_all) {{
+    define {{i32,i32,i32,i32,i32,i32}} @compute(i32 %request,i32 %mask,i1 %reset_all) {attributes} {{
       %snapshot = alloca i{width},align {width // 8}
       call i32 @feraiseexcept(i32 %request)
       %raised = call i32 @fetestexcept(i32 -1)

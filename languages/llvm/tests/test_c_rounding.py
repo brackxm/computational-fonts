@@ -40,7 +40,9 @@ define {i32,i32,i32,i32,i16} @compute(i32 %initial,i32 %requested) strictfp {
 
 
 @pytest.mark.parametrize('target,encodings,failure', [
+    ('i686-unknown-linux-gnu', (0xc00, 0, 0x800, 0x400, -1), 1),
     ('x86_64-unknown-linux-gnu', (0xc00, 0, 0x800, 0x400, -1), 1),
+    ('x86_64-unknown-linux-gnux32', (0xc00, 0, 0x800, 0x400, -1), 1),
     ('amd64-unknown-linux-gnu', (0xc00, 0, 0x800, 0x400, -1), 1),
     ('x86_64-unknown-linux-musl', (0xc00, 0, 0x800, 0x400, -1), -1),
     ('aarch64-unknown-linux-gnu', (0xc00000, 0, 0x400000, 0x800000, -1), 1),

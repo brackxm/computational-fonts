@@ -939,9 +939,9 @@ is local to the font's modeled execution and is independent of the host.
 
 The C `fegetround` and `fesetround` library calls use the same state. Their
 `FE_*` values and failure returns follow the target libc ABI. The compiler
-supports glibc on Linux x86-64, AArch64, hard-float Arm and Thumb, hard-float
-RV32 and RV64, and hard-float LoongArch64. It also supports musl on Linux
-x86-64. GNU RISC-V and LoongArch64 triples
+supports glibc on Linux i386, x86-64 (LP64 and x32), AArch64, hard-float Arm and
+Thumb, hard-float RV32 and RV64, and hard-float LoongArch64. It also supports
+musl on Linux x86-64. GNU RISC-V and LoongArch64 triples
 without an explicit `target-abi` use the default hard-float profile.
 An invalid `fesetround` request returns the libc error value and preserves
 the current mode. If an LLVM
@@ -1049,20 +1049,22 @@ flag. Trap enables, DAZ, FTZ, and reserved MXCSR bits report
 `unsupported_fp_control` on a load.
 [Intel MXCSR layout and exception behavior](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
 
-On GNU x86-64, glibc `fegetmode` and `fesetmode` use the same state as LLVM's
-`i64` mode intrinsics. The x87 control word occupies bytes 0–1 and MXCSR
-occupies bytes 4–7. The C getter leaves bytes 2–3 untouched. A mode restore,
+On GNU x86-64 and SSE-capable GNU i386, glibc `fegetmode` and `fesetmode` use
+the same state as LLVM's `i64` mode intrinsics. The x87 control word occupies
+bytes 0–1 and MXCSR occupies bytes 4–7. The C getter leaves bytes 2–3 untouched. A mode restore,
 including `FE_DFL_MODE`, preserves exception flags in both units. C exception
 queries combine the x87 and SSE flags, so reloading MXCSR preserves exceptions
 raised in x87 by glibc.
 [glibc x86-64 mode save](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fegetmode.c.html)
 [glibc x86-64 mode restore](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fesetmode.c.html)
 
-The x86-64 `llvm.get.fpenv.i256` and `llvm.set.fpenv.i256` intrinsics transfer
-the 28-byte x87 environment followed by the four-byte MXCSR. The snapshot
-includes x87 exception and condition flags, stack top, tag emptiness, and the
-last-operation fields. Nonempty tags describe the model's zero x87 register
-values. An `i256` entry or result uses four least-significant-first words.
+The x86 `llvm.get.fpenv.i256` and `llvm.set.fpenv.i256` intrinsics transfer
+the 28-byte x87 environment followed by MXCSR in functions with SSE enabled.
+Without SSE, the getter chooses zero for the last four bytes and the setter
+and `llvm.reset.fpenv` leave MXCSR alone. The x87 snapshot includes exception
+and condition flags, stack top, tag emptiness, and the last-operation fields.
+Nonempty tags describe the model's zero x87 register values. An `i256` entry
+or result uses four least-significant-first words.
 [LLVM x86 environment lowering](https://lists.llvm.org/pipermail/llvm-commits/Week-of-Mon-20230710/1179664.html)
 
 GNU x86-64 `fegetenv` and `feholdexcept` store the same 32-byte layout.
@@ -1075,6 +1077,15 @@ after restoring. `FE_NOMASK_ENV` reports `unsupported_fp_control` in the
 masked-trap profile.
 [glibc x86-64 restore](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fesetenv.c.html)
 [glibc x86-64 update](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/feupdateenv.c.html)
+
+GNU x86-64 x32 also uses the 32-byte layout. The SSE-capable GNU i386 profile
+uses glibc's 28-byte layout with MXCSR in the instruction pointer slot at
+byte 12. On i386, `fesetenv` also restores saved x87 precision and clears the
+last-operation fields. `feraiseexcept` and the re-raise in `feupdateenv`
+update the x87 exception flags.
+[glibc i386 save](https://codebrowser.dev/glibc/glibc/sysdeps/i386/fpu/fegetenv.c.html)
+[glibc i386 restore](https://codebrowser.dev/glibc/glibc/sysdeps/i386/fpu/fesetenv.c.html)
+[glibc i386 exception raise](https://raw.githubusercontent.com/bminor/glibc/master/sysdeps/i386/fpu/fraiseexcpt.c)
 
 Hard-float LoongArch32 and LoongArch64 support
 `llvm.loongarch.movfcsr2gr` and `llvm.loongarch.movgr2fcsr` with constant

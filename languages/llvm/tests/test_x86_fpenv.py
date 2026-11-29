@@ -1,7 +1,7 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
 
-"""Packed x86-64 floating-point environments and the glibc ABI."""
+"""Packed x86 floating-point environments and the glibc ABI."""
 
 import shutil
 import subprocess
@@ -10,7 +10,10 @@ import pytest
 
 from test_bits_hints import bitcode
 from test_llvm import LLVMError, Limits, compile_ir, evaluate, font
-from test_x86_mxcsr import GNU_X86
+from test_x86_mxcsr import GNU_X86, MXCSR
+
+GNU_I386 = 'target triple = "i686-unknown-linux-gnu"\n'
+GNU_X32 = 'target triple = "x86_64-unknown-linux-gnux32"\n'
 
 
 RAW = '''
@@ -67,6 +70,61 @@ def test_x86_llvm_environment_has_the_complete_i256_layout(as_bitcode,tmp_path):
             assert machine.invoke(*requested,1)==register_chunks(LOADED)
 
 
+@pytest.mark.parametrize('attributes,has_sse', [
+    ('',False),
+    ('"target-cpu"="pentium4"',True),
+    ('"target-cpu"="pentium4" "target-features"="-sse"',False),
+    ('"target-features"="-sse,+sse2"',True),
+    ('"target-features"="+aes"',True),
+])
+def test_i386_llvm_environment_tracks_the_functions_sse_subtarget(attributes,has_sse):
+    source = GNU_I386 + RAW + MXCSR + '''
+    declare void @llvm.reset.fpenv()
+    define i256 @compute(i256 %request, i32 %action) ATTRIBUTES {
+      %slot = alloca i32,align 4
+      store i32 8066,ptr %slot,align 4
+      call void @load_mxcsr(ptr %slot)
+      call void @llvm.set.fpenv.i256(i256 %request)
+      %reset = icmp eq i32 %action,1
+      br i1 %reset,label %clear,label %read
+    clear:
+      call void @llvm.reset.fpenv()
+      br label %read
+    read:
+      %snapshot = call i256 @llvm.get.fpenv.i256()
+      %observe_sse = icmp ne i32 %action,0
+      br i1 %observe_sse,label %sse,label %done
+    sse:
+      call void @save_mxcsr(ptr %slot)
+      %mxcsr = load i32,ptr %slot,align 4
+      %word = zext i32 %mxcsr to i256
+      %high = shl i256 %word,224
+      %merged = or i256 %snapshot,%high
+      ret i256 %merged
+    done:
+      ret i256 %snapshot
+    }
+    define internal void @load_mxcsr(ptr %p) "target-features"="+sse" {
+      call void @llvm.x86.sse.ldmxcsr(ptr %p)
+      ret void
+    }
+    define internal void @save_mxcsr(ptr %p) "target-features"="+sse" {
+      call void @llvm.x86.sse.stmxcsr(ptr %p)
+      ret void
+    }
+    '''.replace('ATTRIBUTES',attributes)
+    program = compile_ir(bitcode(source),function='compute',optimize=True)
+    args = register_chunks(REQUEST)
+    expected = (*LOADED[:7],LOADED[7] if has_sse else 0)
+    reset = (*INITIAL[:2],0xffff5555,*INITIAL[3:7],INITIAL[7] if has_sse else 0x1f82)
+    preserved = (*LOADED[:7],LOADED[7] if has_sse else 0x1f82)
+    for action,words in enumerate((expected,reset,preserved)):
+        assert evaluate(program,(*args,action)) == (register_chunks(words),set())
+    bad_mxcsr = register_chunks((*REQUEST[:7],0x80001f80))
+    after,flags = (INITIAL,{'trap.unsupported_fp_control'}) if has_sse else (expected,set())
+    assert evaluate(program,(*bad_mxcsr,0)) == (register_chunks((*after[:7],0x1f82 if has_sse else 0)),flags)
+
+
 def test_constrained_half_operations_use_and_restore_x86_environment():
     source = GNU_X86 + RAW + '''
     declare i32 @fegetround()
@@ -118,12 +176,13 @@ def test_constrained_half_operations_use_and_restore_x86_environment():
 
 
 @pytest.mark.parametrize('pointer_model', ['opaque','virtual'])
-def test_x86_glibc_environment_restore_preserves_selected_x87_context(pointer_model):
-    source = GNU_X86 + RAW + '''
+@pytest.mark.parametrize('triple', [GNU_X86,GNU_I386,GNU_X32])
+def test_x86_glibc_environment_restore_preserves_selected_x87_context(pointer_model,triple):
+    source = triple + RAW + '''
     declare i32 @fesetenv(ptr)
     declare i32 @feclearexcept(i32)
     declare i32 @feholdexcept(ptr)
-    define i256 @compute(i256 %initial, i256 %request, i3 %action) {
+    define i256 @compute(i256 %initial, i256 %request, i3 %action) "target-features"="+sse" {
       %slot = alloca i256,align 16
       store i256 %request,ptr %slot,align 16
       ; fesetenv does not consume the reserved bytes or the tag word.
@@ -154,8 +213,11 @@ def test_x86_glibc_environment_restore_preserves_selected_x87_context(pointer_mo
     }'''
     program = compile_ir(source,optimize=True,pointer_model=pointer_model)
     replacement = (0x047f,0x008c,0,0x11111111,0x00112222,0x33333333,0x4444,0x1f8a)
-    args = (*register_chunks(REQUEST),*register_chunks(replacement))
     restored = (0xffff167f,0xffff7f4c,LOADED[2],0x11111111,0x00112222,0x33333333,0xffff4444,0x1f8a)
+    if triple==GNU_I386:
+        replacement = (*replacement[:3],replacement[-1],*replacement[4:])
+        restored = (0xffff147f,0xffff7f4c,LOADED[2],0,0,0,0xffff0000,0x1f8a)
+    args = (*register_chunks(REQUEST),*register_chunks(replacement))
     default = (0xffff137f,0xffff7f40,LOADED[2],0,0,0,0xffff0000,0x1f80)
     cleared = (LOADED[0],0xffff003d,*LOADED[2:])
     held = (LOADED[0],0xffff7f00,*LOADED[2:7],0x3f80)
@@ -167,43 +229,69 @@ def test_x86_glibc_environment_restore_preserves_selected_x87_context(pointer_mo
 
 
 @pytest.mark.parametrize('as_bitcode,pointer_model', [(False,'opaque'),(True,'virtual')])
-def test_clang_glibc_x86_environment_hold_and_update(as_bitcode,pointer_model,tmp_path):
+@pytest.mark.parametrize('target', ['x86_64-unknown-linux-gnu','i686-unknown-linux-gnu','x86_64-unknown-linux-gnux32'])
+def test_clang_glibc_x86_environment_hold_and_update(as_bitcode,pointer_model,target,tmp_path):
     clang = shutil.which('clang')
     if clang is None:
         pytest.skip('Clang unavailable')
     source = '''
-    typedef struct { unsigned int word[8]; } fenv_t;
+    #ifdef __x86_64__
+    # define WORDS 8
+    # define MXCSR_WORD 7
+    # define CONTROL 0xffff0b7f
+    #else
+    # define WORDS 7
+    # define MXCSR_WORD 3
+    # define CONTROL 0xffff0a7f
+    #endif
+    typedef struct { unsigned int word[WORDS]; } fenv_t;
     extern int fegetenv(fenv_t *);
     extern int fesetenv(const fenv_t *);
     extern int feholdexcept(fenv_t *);
     extern int feupdateenv(const fenv_t *);
     extern int feraiseexcept(int);
+    extern int fesetexcept(int);
     extern int fetestexcept(int);
     unsigned long long compute(unsigned status, _Bool use_default) {
-        fenv_t input = {{0x1a7f,status,0,0x12345678,0x04329876,0xabcdef12,0x9988,0x3f8a}};
-        fenv_t held, current;
+        fenv_t input = {{0x1a7f,status,0,0x12345678,0x04329876,0xabcdef12,0x9988}};
+        input.word[MXCSR_WORD] = 0x3f8a;
+        struct { fenv_t env; unsigned guard; } held;
+        fenv_t current;
+        held.guard = 0x12345678;
         unsigned int failed = fesetenv(&input);
-        failed |= feholdexcept(&held);
-        failed |= (held.word[0] != 0xffff0b7f) | (held.word[1] != (0xffff0000 | (status & 63))) |
-            (held.word[2] != 0xffffffff) | (held.word[3] != input.word[3]) |
-            (held.word[4] != input.word[4]) | (held.word[5] != input.word[5]) |
-            (held.word[6] != 0xffff9988) | (held.word[7] != input.word[7]) | fetestexcept(61);
+        failed |= feholdexcept(&held.env);
+        failed |= (held.guard != 0x12345678) | (held.env.word[0] != CONTROL) |
+            (held.env.word[1] != (0xffff0000 | (status & 63))) | (held.env.word[2] != 0xffffffff) |
+            (held.env.word[MXCSR_WORD] != input.word[MXCSR_WORD]) | fetestexcept(61);
+        #ifdef __x86_64__
+        failed |= (held.env.word[3] != input.word[3]) | (held.env.word[4] != input.word[4]) |
+            (held.env.word[5] != input.word[5]) | (held.env.word[6] != 0xffff9988);
+        #else
+        failed |= held.env.word[4] | held.env.word[5] | (held.env.word[6] != 0xffff0000);
+        #endif
         failed |= fegetenv(&current);
-        failed |= (current.word[1] != 0xffff0000) | (current.word[7] != 0x3f80);
+        failed |= (current.word[1] != 0xffff0000) | (current.word[MXCSR_WORD] != 0x3f80);
         failed |= feraiseexcept(0x15);
-        failed |= feupdateenv(use_default ? (const fenv_t *) -1L : &held);
+        #ifndef __x86_64__
+        failed |= fesetexcept(8);
+        #endif
+        failed |= feupdateenv(use_default ? (const fenv_t *) -1L : &held.env);
         failed |= fegetenv(&current);
-        return failed ? 0 : ((unsigned long long) current.word[7] << 32) | current.word[1];
+        return failed ? 0 : ((unsigned long long) current.word[MXCSR_WORD] << 32) | current.word[1];
     }'''
     emitted = subprocess.run([
-        clang,'--target=x86_64-unknown-linux-gnu','-O1' if as_bitcode else '-O0',
+        clang,f'--target={target}','-O1' if as_bitcode else '-O0',
         '-x','c','-','-emit-llvm','-c' if as_bitcode else '-S','-o','-',
     ],input=source.encode(),capture_output=True)
     assert emitted.returncode==0, emitted.stderr.decode()
     limits = Limits(max_memory_bytes=192)
     with font(tmp_path,emitted.stdout,optimize=True,pointer_model=pointer_model,limits=limits) as machine:
-        assert machine.invoke(0x7f62,0)==0x00003f8fffff0032
-        assert machine.invoke(0x7f62,1)==0x00001f85ffff0010
+        if target.startswith('i686'):
+            assert machine.invoke(0x7f62,0)==0x00003f8affff003f
+            assert machine.invoke(0x7f62,1)==0x00001f80ffff001d
+        else:
+            assert machine.invoke(0x7f62,0)==0x00003f8fffff0032
+            assert machine.invoke(0x7f62,1)==0x00001f85ffff0010
 
 
 def test_x86_raw_environment_poison_and_invalid_mxcsr_leave_both_units_unchanged():

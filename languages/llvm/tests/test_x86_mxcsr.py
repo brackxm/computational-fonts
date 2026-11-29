@@ -52,25 +52,25 @@ def test_x86_mxcsr_unaligned_memory_and_sse_rounding(arch):
 
 
 @pytest.mark.parametrize('as_bitcode,pointer_model', [(False,'opaque'),(True,'virtual')])
-def test_clang_mxcsr_and_glibc_mode_snapshot_interoperate(as_bitcode, pointer_model, tmp_path):
+@pytest.mark.parametrize('target', ['x86_64-unknown-linux-gnu','i686-unknown-linux-gnu','x86_64-unknown-linux-gnux32'])
+def test_clang_mxcsr_and_glibc_mode_snapshot_interoperate(as_bitcode, pointer_model, target, tmp_path):
     clang = shutil.which('clang')
     if clang is None:
         pytest.skip('Clang unavailable')
     source = '''
-    #include <xmmintrin.h>
     typedef struct { unsigned short control, reserved; unsigned int mxcsr; } femode_t;
     extern int fegetround(void);
     extern int fesetround(int);
     extern int fegetmode(femode_t *);
     extern int fesetmode(const femode_t *);
     unsigned long long compute(unsigned int initial, _Bool reset) {
-        _mm_setcsr(initial);
+        __builtin_ia32_ldmxcsr(initial);
         int failed = fegetround() != 0;
         femode_t mode = {0, 0x5a5a, 0};
         failed |= fegetmode(&mode);
         failed |= (mode.control != 0x037f) | (mode.reserved != 0x5a5a) | (mode.mxcsr != initial);
         failed |= fesetround(0x400);
-        failed |= _mm_getcsr() != (0x3f80 | (initial & 63));
+        failed |= __builtin_ia32_stmxcsr() != (0x3f80 | (initial & 63));
         mode.control = 0x1a7f;
         mode.mxcsr = 0x5fbf;
         failed |= fesetmode(reset ? (const femode_t *) -1L : &mode);
@@ -80,7 +80,7 @@ def test_clang_mxcsr_and_glibc_mode_snapshot_interoperate(as_bitcode, pointer_mo
             ((unsigned int)mode.reserved << 16) | mode.control;
     }'''
     emitted = subprocess.run([
-        clang,'--target=x86_64-unknown-linux-gnu','-O1' if as_bitcode else '-O0',
+        clang,f'--target={target}','-msse2','-O1' if as_bitcode else '-O0',
         '-x','c','-','-emit-llvm','-c' if as_bitcode else '-S','-o','-',
     ],input=source.encode(),capture_output=True)
     assert emitted.returncode==0, emitted.stderr.decode()
@@ -91,13 +91,14 @@ def test_clang_mxcsr_and_glibc_mode_snapshot_interoperate(as_bitcode, pointer_mo
             assert machine.invoke(initial,1)==0x00001f8a5a5a037f
 
 
-def test_x86_llvm_mode_snapshot_has_two_control_fields_and_preserves_status():
-    source = GNU_X86 + MXCSR + '''
+@pytest.mark.parametrize('arch', ['x86_64','i686'])
+def test_x86_llvm_mode_snapshot_has_two_control_fields_and_preserves_status(arch):
+    source = f'target triple = "{arch}-unknown-linux-gnu"\n' + MXCSR + '''
     declare i64 @llvm.get.fpmode.i64()
     declare void @llvm.set.fpmode.i64(i64)
     declare void @llvm.reset.fpmode()
     declare void @llvm.reset.fpenv()
-    define {i64,i64,i64} @compute(i64 %mode) {
+    define {i64,i64,i64} @compute(i64 %mode) "target-features"="+sse" {
       %slot = alloca i32,align 4
       store i32 8070,ptr %slot,align 4
       call void @llvm.x86.sse.ldmxcsr(ptr %slot)
@@ -120,8 +121,9 @@ def test_x86_llvm_mode_snapshot_has_two_control_fields_and_preserves_status():
         assert evaluate(program,(bad,)) == (initial,{'trap.unsupported_fp_control'})
 
 
-def test_glibc_x86_raises_and_reads_status_in_the_correct_register():
-    source = GNU_X86 + MXCSR + '''
+@pytest.mark.parametrize('arch', ['x86_64','i686'])
+def test_glibc_x86_raises_and_reads_status_in_the_correct_register(arch):
+    source = f'target triple = "{arch}-unknown-linux-gnu"\n' + MXCSR + '''
     declare i32 @feraiseexcept(i32)
     declare i32 @fetestexcept(i32)
     declare i32 @feclearexcept(i32)
@@ -143,8 +145,9 @@ def test_glibc_x86_raises_and_reads_status_in_the_correct_register():
       ret {i32,i32,i32,i32} %r
     }'''
     program = compile_ir(source,optimize=True)
+    sse,x87 = (0,61) if arch=='i686' else (5,56)
     for mask in range(64):
-        assert evaluate(program,(mask,)) == ((0x1f80|(mask&5),mask&61,mask&56,mask&16),set())
+        assert evaluate(program,(mask,)) == ((0x1f80|(mask&sse),mask&61,mask&x87,mask&x87&~40),set())
 
 
 @pytest.mark.parametrize('op,values', [
