@@ -1019,6 +1019,25 @@ ties-away mode reports `unsupported_rounding_mode`.
 [glibc Arm environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/arm/bits/fenv.h)
 [glibc Arm environment updates](https://sources.debian.org/src/glibc/2.44-3/sysdeps/arm/feupdateenv.c)
 
+Hard-float LoongArch32 and LoongArch64 support
+`llvm.loongarch.movfcsr2gr` and `llvm.loongarch.movgr2fcsr` with constant
+register numbers 0 through 3. FCSR0 contains the whole register. FCSR1 is the
+exception-enable alias, FCSR2 accesses sticky flags and cause bits, and FCSR3
+accesses rounding. Exception-observable LLVM operations replace the cause
+bits with the union of exceptions raised by the operation's defined lanes,
+and accumulate those exceptions in the sticky flags.
+[LoongArch FCSR layout](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)
+
+On hard-float GNU LoongArch64, `fenv_t` and `femode_t` each save the complete
+32-bit FCSR0. `fesetmode` restores rounding and preserves both status fields.
+`feholdexcept` clears sticky flags and retains cause bits. `feupdateenv`
+restores the saved word and re-raises the previous sticky exceptions in glibc
+order, adding inexact when it re-raises overflow or underflow. The modeled
+FPU keeps traps masked. Writing nonzero exception enables, including through
+the `FE_NOMASK_ENV` sentinel, reports `unsupported_fp_control`. The
+`FE_DFL_ENV` and `FE_DFL_MODE` sentinels work in both pointer models.
+[glibc LoongArch environment operations](https://sourceware.org/pipermail/glibc-cvs/2022q3/079931.html)
+
 Constrained arithmetic, precision and integer/float casts, comparisons,
 extrema, exponent scaling, integer powers, and integral rounders update these flags
 for `fpexcept.strict` and `fpexcept.maytrap`. Quiet comparisons, extrema, and

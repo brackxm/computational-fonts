@@ -190,7 +190,7 @@ def test_c_floating_environment_calls_check_the_libc_abi(target, attributes):
       ret i32 %status
     }}
     {attributes}'''
-    with pytest.raises(LLVMError,match='supported Arm, AArch64, or RISC-V glibc ABI'):
+    with pytest.raises(LLVMError,match='supported target glibc ABI'):
         compile_ir(source)
 
 

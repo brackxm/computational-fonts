@@ -337,8 +337,15 @@ FP_ROUNDING_INTRINSICS = {
     'llvm.get.rounding':('i32',()), 'llvm.set.rounding':('void',('i32',)),
     'llvm.reset.fpenv':('void',()), 'llvm.reset.fpmode':('void',()),
 }
+LOONGARCH_FCSR_INTRINSICS = {
+    'llvm.loongarch.movfcsr2gr':('i32',('i32',)),
+    'llvm.loongarch.movgr2fcsr':('void',('i32','i32')),
+}
 FP_ENVIRONMENT_INTRINSIC = re.compile(r'llvm\.(get|set)\.fp(env|mode)\.i([1-9][0-9]*)')
 RISCV_FP_STATUS_POSITIONS = (4,3,2,1,0)
+LOONGARCH_FP_STATUS_POSITIONS = (20,19,18,17,16)
+LOONGARCH_FP_CAUSE_POSITIONS = (28,27,26,25,24)
+LOONGARCH_FE_NOMASK_ENV = -257
 # Arm status fields shared by FPSCR and FPSR outside the five C exception flags.
 ARM_FP_STATUS_CONTEXT = (0x1f<<27) | (1<<7)
 ARM_FP_EXCEPTION_ENABLES = 0x1f00
@@ -383,7 +390,7 @@ GLIBC_FP_STATUS_ABIS = {
     'arm':((0,1,2,3,4),32,True),
     'riscv32':(RISCV_FP_STATUS_POSITIONS,32,False),
     'riscv64':(RISCV_FP_STATUS_POSITIONS,32,False),
-    'loongarch64':((20,19,18,17,16),32,True),
+    'loongarch64':(LOONGARCH_FP_STATUS_POSITIONS,32,True),
 }
 INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
                               'downward':'floor','upward':'ceil','towardzero':'trunc'}
@@ -499,7 +506,8 @@ def intrinsic_kind(name):
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
-    if name in FP_ROUNDING_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name): return 'fp_rounding_state'
+    if name in FP_ROUNDING_INTRINSICS or name in LOONGARCH_FCSR_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
+        return 'fp_rounding_state'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
@@ -1700,6 +1708,12 @@ class Lowering:
         target = llvm.get_triple_parts(module.triple)
         self.riscv_fcsr_width = {'riscv32':32,'riscv64':64}.get(target.Arch)
         self.riscv_fcsr_written = False
+        self.loongarch_fcsr = (target.Arch in LOONGARCH_ABI_NAMES and target.Env not in ('gnusf','muslsf') and
+                              target_abi in (None,'ilp32f','ilp32d','lp64f','lp64d'))
+        self.loongarch_fcsr_observed = False
+        self.loongarch_fp_causes = self.c.const(0,FP_STATUS_WIDTH)
+        self.loongarch_fp_events = None
+        self.loongarch_exact_fp_ops = set()
         self.fp_tininess_before_rounding = target.Arch.startswith(('aarch64','arm','thumb'))
         self.fp_fma_invalid_with_quiet_nan = (self.fp_tininess_before_rounding or
                                               target.Arch.startswith(('riscv','loongarch')))
@@ -1717,7 +1731,7 @@ class Lowering:
         self.c_fenv_abi = None
         if self.c_fp_status_abi is not None:
             if self.riscv_fcsr_width is not None: self.c_fenv_abi = 'riscv'
-            elif fenv_arch in ('aarch64','arm'): self.c_fenv_abi = fenv_arch
+            elif fenv_arch in ('aarch64','arm','loongarch64'): self.c_fenv_abi = fenv_arch
         self.aarch64_fpcr_context = self.c.const(0,32)
         self.aarch64_fpsr_context = self.c.const(0,32)
         self.arm_fpscr_context = self.c.const(0,32)
@@ -2160,6 +2174,8 @@ class Lowering:
                         mask = (1<<self.pointer_width)-1
                         value = int(literal[2]) & mask
                         if value==mask or self.c_fenv_abi in ('aarch64','arm') and value==mask-1:
+                            return self.fenv_sentinel_pointer(value)
+                        if self.c_fenv_abi=='loongarch64' and value==mask+1+LOONGARCH_FE_NOMASK_ENV:
                             return self.fenv_sentinel_pointer(value)
                 raise LLVMError("constant pointer casts require pointer_model='virtual'")
             value = self.typed_constant(cast[2],alias_path)
@@ -3828,7 +3844,16 @@ class Lowering:
                                 raise LLVMError('clmul requires matching integer operand and result types')
                         if kind=='fp_rounding_state':
                             expected = FP_ROUNDING_INTRINSICS.get(callee_name)
-                            if expected is None:
+                            if callee_name in LOONGARCH_FCSR_INTRINSICS:
+                                expected = LOONGARCH_FCSR_INTRINSICS[callee_name]
+                                if not self.loongarch_fcsr:
+                                    raise LLVMError('LoongArch FCSR access requires a hard-float LoongArch target')
+                                if (len(operands)<2 or operands[0].value_kind.name!='constant_int' or
+                                        operands[0].get_constant_value()>3):
+                                    raise LLVMError('LoongArch FCSR access requires a constant register from 0 to 3')
+                                self.loongarch_fcsr_observed |= (callee_name=='llvm.loongarch.movfcsr2gr' and
+                                                                operands[0].get_constant_value() in (0,2))
+                            elif expected is None:
                                 operation = FP_ENVIRONMENT_INTRINSIC.fullmatch(callee_name)
                                 if self.riscv_fcsr_width is None:
                                     raise LLVMError('floating-point environment access requires a RISC-V target')
@@ -4398,12 +4423,14 @@ class Lowering:
             modes = self.float_arithmetic_modes[inst]
             strict = inst in self.float_exception_ops
             exceptions = self.live(active) if strict else 0
+            self.begin_loongarch_fp_operation(exceptions)
             if operation in ATOMIC_FLOAT_EXTREMA:
                 new = self.floating_minmax(ATOMIC_FLOAT_EXTREMA[operation],(old,new),modes,
                                            propagate_snan=strict,exceptions=exceptions)
             else:
                 rounding = self.current_float_rounding('dynamic',exceptions) if strict else 'tonearest'
                 new = self.floating_binary(operation,old,new,modes,rounding=rounding,exceptions=exceptions)
+            self.end_loongarch_fp_operation()
         elif operation!='xchg':
             a,b = old.value,new.value
             width = a.width
@@ -5057,6 +5084,7 @@ class Lowering:
             policy = INTEGRAL_ROUNDING_POLICIES.get(mode,mode)
         if observable_exceptions:
             if not exact: self.float_exception_ops.add(inst)
+            elif self.loongarch_fcsr: self.loongarch_exact_fp_ops.add(inst)
         elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires a valid exception behavior')
         header = self.function_header(definition)
@@ -5155,8 +5183,8 @@ class Lowering:
             i1_upward = 0
             if str(inst.type)=='i1' and status_classes & FLOAT_CLASS_MASKS['psub']:
                 i1_upward = 1 if policy=='ceil' else self.rounding_is(rounding,'upward')
-            inexact_set = self.fp_status.bits[FP_INEXACT]
-            invalid_set = self.fp_status.bits[FP_INVALID]
+            inexact_set = 0 if self.loongarch_fcsr_observed else self.fp_status.bits[FP_INEXACT]
+            invalid_set = 0 if self.loongarch_fcsr_observed else self.fp_status.bits[FP_INVALID]
             for index,lane in enumerate(data if isinstance(data,tuple) else (data,)):
                 result_used = demanded is None or index in demanded
                 sign = lane.value.bits[-1]
@@ -5174,8 +5202,8 @@ class Lowering:
                 # follow cases where the runtime mode depends on the sign.
                 differences = [((sensitive,1),),((sign,1),(down,1)),((sign,0),(up,1))]
                 if status_sign:
-                    # A masked exception has no further effect if its sticky
-                    # flag is already set on this path.
+                    # A set sticky flag absorbs another occurrence when
+                    # the instruction's cause field is unobservable.
                     overflow = c.AND(c.NOT(sign),i1_upward)
                     differences.append(((status_sign,1),(overflow,0),(inexact_set,0)))
                     differences.append(((overflow,1),(invalid_set,0)))
@@ -5443,8 +5471,9 @@ class Lowering:
                 if excluded & subnormal == subnormal:
                     input_mode = 'ieee'
             self.float_conversion_modes[inst] = output_mode,input_mode
-        if observes_exceptions and not exact:
-            self.float_exception_ops.add(inst)
+        if observes_exceptions:
+            if not exact: self.float_exception_ops.add(inst)
+            elif self.loongarch_fcsr: self.loongarch_exact_fp_ops.add(inst)
         if op=='fptrunc':
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
             if observes_exceptions and self.float_conversion_modes[inst][0]!='ieee':
@@ -5774,6 +5803,16 @@ class Lowering:
 
     def floating_rounding_state(self, name, args, active):
         c = self.c
+        if name in LOONGARCH_FCSR_INTRINSICS:
+            register = c.known(args[0].value)
+            self.flag('trap.undefined_behavior',args[0].poison,active)
+            active = c.AND(active,c.NOT(args[0].poison))
+            if name=='llvm.loongarch.movfcsr2gr':
+                if register in (0,3):
+                    self.flag('trap.unsupported_rounding_mode',self.rounding_state.bits[2],active)
+                return self.read_loongarch_fcsr(register)
+            self.write_loongarch_fcsr(args[1],active,register=register)
+            return ()
         if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
             if environment[1]=='get': return self.read_riscv_fcsr(self.riscv_fcsr_width)
             self.write_riscv_fcsr(args[0],active,status='keep' if environment[2]=='mode' else 'replace')
@@ -5795,6 +5834,8 @@ class Lowering:
                 self.aarch64_fpcr_context = c.mux(active,control,self.aarch64_fpcr_context)
             if name=='llvm.reset.fpenv':
                 self.fp_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.fp_status)
+                if self.loongarch_fcsr_observed:
+                    self.loongarch_fp_causes = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.loongarch_fp_causes)
                 if self.c_fenv_abi=='aarch64':
                     status = c.bitwise('and',self.aarch64_fpsr_context,c.const(AARCH64_FPSR_DEFAULT_PRESERVE,32))
                     self.aarch64_fpsr_context = c.mux(active,status,self.aarch64_fpsr_context)
@@ -5831,6 +5872,57 @@ class Lowering:
 
     def fenv_sentinel_pointer(self, value):
         return Pointer(self.c.const(0,32),self.c.const(value & ((1<<self.pointer_width)-1),64))
+
+    def loongarch_rounding_encoding(self, mode):
+        # LoongArch swaps LLVM's nearest-even and toward-zero encodings.
+        low,high = mode.bits
+        return Value((self.c.XOR(low,self.c.NOT(high)),high))
+
+    def read_loongarch_fcsr(self, register):
+        c = self.c
+        word = c.const(0,32)
+        if register in (0,2):
+            flags = self.encode_fp_status(self.fp_status,LOONGARCH_FP_STATUS_POSITIONS,32)
+            causes = self.encode_fp_status(self.loongarch_fp_causes,LOONGARCH_FP_CAUSE_POSITIONS,32)
+            word = c.bitwise('or',flags,causes)
+        if register in (0,3):
+            mode = self.loongarch_rounding_encoding(self.resize(self.rounding_state,2))
+            word = c.bitwise('or',word,Value((0,)*8+mode.bits+(0,)*22))
+        return Scalar(word)
+
+    def write_loongarch_fcsr(self, saved, active, *, register=0, modes_only=False):
+        c = self.c
+        self.flag('trap.undefined_behavior',saved.poison,active)
+        write = c.AND(active,c.NOT(saved.poison))
+        bits = saved.value.bits
+        if register in (0,1):
+            # Trap-enable state needs target-specific exception execution.
+            enables = c.nonzero(Value(bits[:5]))
+            self.flag('trap.unsupported_fp_control',enables,write)
+            write = c.AND(write,c.NOT(enables))
+        if register in (0,3):
+            mode = self.loongarch_rounding_encoding(Value(bits[8:10]))
+            self.rounding_state = c.mux(write,self.resize(mode,3),self.rounding_state)
+        if register in (0,2) and not modes_only:
+            flags = Value(tuple(bits[position] for position in LOONGARCH_FP_STATUS_POSITIONS))
+            causes = Value(tuple(bits[position] for position in LOONGARCH_FP_CAUSE_POSITIONS))
+            self.fp_status = c.mux(write,flags,self.fp_status)
+            self.loongarch_fp_causes = c.mux(write,causes,self.loongarch_fp_causes)
+        return write
+
+    def raise_loongarch_c_exceptions(self, mask, active):
+        c = self.c
+        flags = list(mask.bits)
+        flags[FP_INEXACT] = c.OR(flags[FP_INEXACT],c.OR(flags[FP_OVERFLOW],flags[FP_UNDERFLOW]))
+        self.raise_fp_status(Value(tuple(flags)),active)
+        if self.loongarch_fcsr_observed:
+            latest = self.loongarch_fp_causes
+            # glibc raises each requested exception in order, with separate
+            # instructions for overflow, underflow and inexact.
+            for index,raised in enumerate(mask.bits):
+                causes = (1<<index) | ((1<<FP_INEXACT) if index in (FP_OVERFLOW,FP_UNDERFLOW) else 0)
+                latest = c.mux(raised,c.const(causes,FP_STATUS_WIDTH),latest)
+            self.loongarch_fp_causes = c.mux(active,latest,self.loongarch_fp_causes)
 
     def arm_rounding_control(self):
         # Arm uses RNE/RUP/RDN/RTZ for 0–3, one less than the LLVM code modulo four.
@@ -5935,18 +6027,21 @@ class Lowering:
         name = self.symbol_key(function)
         aarch64 = self.c_fenv_abi=='aarch64'
         arm = self.c_fenv_abi=='arm'
+        loongarch = self.c_fenv_abi=='loongarch64'
         modes_only = name in ('fegetmode','fesetmode')
         typ = self.typed_source('{ i32, i32 }' if aarch64 and not modes_only else 'i32')
         result = c.const(0,32)
         if name in ('fegetenv','fegetmode','feholdexcept'):
             hold = name=='feholdexcept'
-            if aarch64 or arm:
+            if aarch64 or arm or loongarch:
                 # The target-independent LLVM rounding API can represent a
-                # ties-away mode that has no FPCR or FPSCR encoding.
+                # ties-away mode outside these targets' hardware encodings.
                 unencodable = self.rounding_state.bits[2]
                 self.flag('trap.unsupported_rounding_mode',unencodable,active)
                 active = c.AND(active,c.NOT(unencodable))
-                saved = self.read_aarch64_fenv(modes_only) if aarch64 else Scalar(self.read_arm_fpscr())
+                if aarch64: saved = self.read_aarch64_fenv(modes_only)
+                elif arm: saved = Scalar(self.read_arm_fpscr())
+                else: saved = self.read_loongarch_fcsr(0)
             else:
                 saved = self.read_riscv_fcsr(32)
             written = self.memory_access(pointer,typ,active,saved,alignment=4,report_write=hold)
@@ -5955,6 +6050,8 @@ class Lowering:
             default = self.pointer_equal(pointer,self.fenv_sentinel_pointer(-1))
             nomask = (self.pointer_equal(pointer,self.fenv_sentinel_pointer(-2))
                       if (aarch64 or arm) and not modes_only else 0)
+            if loongarch and not modes_only:
+                nomask = self.pointer_equal(pointer,self.fenv_sentinel_pointer(LOONGARCH_FE_NOMASK_ENV))
             sentinel = c.OR(default,nomask)
             read = c.AND(active,c.NOT(sentinel))
             saved,readable = self.memory_access(pointer,typ,read,alignment=4,probe_load=True)
@@ -5965,6 +6062,12 @@ class Lowering:
                 result = self.write_aarch64_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask)
             elif arm:
                 result = self.write_arm_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask)
+            elif loongarch:
+                initial = self.fp_status
+                replacement = c.mux(nomask,c.const(31,32),c.const(0,32))
+                value = self.mux(sentinel,Scalar(replacement),saved)
+                written = self.write_loongarch_fcsr(value,write,modes_only=modes_only)
+                if status=='merge': self.raise_loongarch_c_exceptions(initial,written)
             else:
                 value = self.mux(default,Scalar(c.const(0,32)),saved)
                 self.write_riscv_fcsr(value,write,status=status)
@@ -6006,12 +6109,29 @@ class Lowering:
         c = self.c
         self.fp_status = c.mux(active,c.bitwise('or',self.fp_status,flags),self.fp_status)
 
+    def begin_loongarch_fp_operation(self, active):
+        if self.loongarch_fcsr_observed and active:
+            self.loongarch_fp_events = self.c.const(0,FP_STATUS_WIDTH),0
+
+    def end_loongarch_fp_operation(self):
+        if self.loongarch_fp_events is not None:
+            flags,active = self.loongarch_fp_events
+            self.loongarch_fp_causes = self.c.mux(active,flags,self.loongarch_fp_causes)
+            self.loongarch_fp_events = None
+
     def raise_fp_arithmetic_status(self, active, poison, *, invalid=0, dividebyzero=0, overflow=0,
                                    underflow=0, inexact=0):
         bits = [0]*FP_STATUS_WIDTH
         bits[FP_INVALID],bits[FP_DIVBYZERO] = invalid,dividebyzero
         bits[FP_OVERFLOW],bits[FP_UNDERFLOW],bits[FP_INEXACT] = overflow,underflow,inexact
-        self.raise_fp_status(Value(tuple(bits)),self.c.AND(active,self.c.NOT(poison)))
+        c = self.c
+        active = c.AND(active,c.NOT(poison))
+        flags = Value(tuple(bits))
+        self.raise_fp_status(flags,active)
+        if self.loongarch_fp_events is not None:
+            previous,executed = self.loongarch_fp_events
+            events = Value(tuple(c.OR(old,c.AND(active,new)) for old,new in zip(previous.bits,flags.bits)))
+            self.loongarch_fp_events = events,c.OR(executed,active)
 
     def raise_fp_rounded_status(self, active, poison, *, finite, discarded, overflow, tiny=0,
                                 invalid=0, dividebyzero=0):
@@ -6047,6 +6167,12 @@ class Lowering:
         result = c.const(0,32)
         if name=='feclearexcept':
             self.write_fp_status(c.const(0,FP_STATUS_WIDTH),mask,active)
+            if self.loongarch_fcsr_observed:
+                keep = Value(tuple(c.NOT(bit) for bit in mask.bits))
+                causes = c.bitwise('and',self.loongarch_fp_causes,keep)
+                self.loongarch_fp_causes = c.mux(active,causes,self.loongarch_fp_causes)
+        elif name=='feraiseexcept' and self.c_fenv_abi=='loongarch64':
+            self.raise_loongarch_c_exceptions(mask,active)
         elif name in ('feraiseexcept','fesetexcept'):
             flags = mask
             if name=='feraiseexcept' and extra_inexact:
@@ -7031,10 +7157,11 @@ class Lowering:
                     subnormal = self.floating_is_subnormal(lane.value)
                     live_subnormal = (lane.poison,0),(subnormal,1)
                     # IEEE subnormals produce the same zero result. The
-                    # flushed conversion must already set inexact on every
-                    # path where IEEE inputs would add it in any lane.
+                    # flushed conversion must set inexact wherever IEEE
+                    # inputs would make a new status or cause observable.
+                    inexact = self.loongarch_fp_events[0] if self.loongarch_fp_events is not None else self.fp_status
                     if exceptions!=0 and not c.conflicting_requirements(
-                            *live_subnormal,(exceptions,1),(self.fp_status.bits[FP_INEXACT],0)):
+                            *live_subnormal,(exceptions,1),(inexact.bits[FP_INEXACT],0)):
                         raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
                                         'when inexact may depend on subnormal inputs')
                     if origin_used:
@@ -8656,8 +8783,9 @@ class Lowering:
             self.check_library_signature(function,inst,'C floating-point environment calls require their standard ccc signatures')
             self.check_builtin_control(inst,function,'C floating-point environment')
             if self.c_fenv_abi is None:
-                raise LLVMError('C floating-point environment calls require a supported Arm, AArch64, or RISC-V glibc ABI')
+                raise LLVMError('C floating-point environment calls require a supported target glibc ABI')
             self.riscv_fcsr_written |= self.c_fenv_abi=='riscv' and name in ('fesetenv','fesetmode','feupdateenv')
+            self.loongarch_fcsr_observed |= self.c_fenv_abi=='loongarch64' and name in ('fegetenv','fegetmode','feholdexcept')
             self.floating_bits_used = True
             self.c_fenv_calls.add(name)
         elif name=='_ZSt11_Hash_bytesPKvmm':
@@ -13132,6 +13260,8 @@ class Lowering:
             if name:
                 definition = self.functions[name]
                 exceptions = self.live(active) if inst in self.float_exception_ops else 0
+                exact = self.loongarch_fcsr_observed and inst in self.loongarch_exact_fp_ops
+                self.begin_loongarch_fp_operation(self.live(active) if exact else exceptions)
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
                 if inst in self.scaled_vector_lengths:
@@ -13258,6 +13388,11 @@ class Lowering:
                 else:
                     result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters),
                                                 variadic_types=variadic_types)
+                if exact:
+                    data = args[0]
+                    for lane in data if isinstance(data,tuple) else (data,):
+                        self.raise_fp_arithmetic_status(self.live(active),lane.poison)
+                self.end_loongarch_fp_operation()
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'annotation','vscale','float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
@@ -14149,7 +14284,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'floating_exception_status':'ieee-sticky-masked-v1'}
                        if (lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls or
                            C_FP_ENVIRONMENT_LIBRARY.keys() & lowering.c_fenv_calls or
-                           any(FP_ENVIRONMENT_INTRINSIC.fullmatch(name) for name in lowering.floating_bit_intrinsics))
+                           any(name in LOONGARCH_FCSR_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name)
+                               for name in lowering.floating_bit_intrinsics))
                        else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
                         'invariant_regions':len(lowering.invariant_regions),'invariant_ends':len(lowering.invariant_ends)}
