@@ -3948,10 +3948,23 @@ class Lowering:
                         shuffle_sources[user] = projections
                     pending.extend((user,output,origin) for output,source in enumerate(shuffle_sources[user])
                                    if source==(value,lane))
-                elif opcode in ('phi','select','freeze'):
-                    # A scalar select condition controls the entire result.
-                    lanes = (lane,) if value.type.is_vector else range(lane_count(user))
-                    pending.extend((user,output,origin) for output in lanes)
+                elif opcode=='select':
+                    condition,on_true,on_false = user.operands
+                    if value==condition:
+                        # A scalar select condition controls the entire result.
+                        lanes = (lane,) if condition.type.is_vector else range(lane_count(user))
+                        pending.extend((user,output,origin) for output in lanes)
+                        continue
+                    if condition.value_kind.name in ('constant_int','constant_vector','constant_data_vector',
+                                                     'constant_aggregate_zero','poison_value'):
+                        mask = self.operand(condition,{})
+                        control = mask[lane] if isinstance(mask,tuple) else mask
+                        selected = self.c.known(control.value)
+                        if control.poison==1 or (selected is not None and value!=(on_true if selected else on_false)):
+                            continue
+                    pending.append((user,lane,origin))
+                elif opcode in ('phi','freeze'):
+                    pending.append((user,lane,origin))
                 else:
                     demanded.add(origin)
                     break

@@ -461,7 +461,8 @@ def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_
 
 
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
-@pytest.mark.parametrize('flow', ['extract', 'shuffle', 'composed_shuffle', 'insert_and_join'])
+@pytest.mark.parametrize('flow', ['extract', 'shuffle', 'composed_shuffle', 'insert_and_join',
+                                  'scalar_select', 'vector_select'])
 def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_invalid, flow, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.v3f16'
     projections = {
@@ -486,12 +487,26 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
           %selected = select i1 %poison, <3 x i1> %merged, <3 x i1> %replaced
           %low = extractelement <3 x i1> %selected, i32 2
           %high = extractelement <3 x i1> %selected, i32 1''',
+        'scalar_select': '''%invariant = shufflevector <3 x i1> %cmp, <3 x i1> poison, <2 x i32> <i32 0, i32 2>
+          %sensitive = shufflevector <3 x i1> %cmp, <3 x i1> poison, <2 x i32> <i32 0, i32 1>
+          %selected = select i1 true, <2 x i1> %invariant, <2 x i1> %sensitive
+          %low = extractelement <2 x i1> %selected, i32 0
+          %high = extractelement <2 x i1> %selected, i32 1''',
+        'vector_select': '''%swapped = shufflevector <3 x i1> %cmp, <3 x i1> poison, <3 x i32> <i32 0, i32 2, i32 1>
+          %selected = select <3 x i1> <i1 true, i1 false, i1 poison>, <3 x i1> %cmp, <3 x i1> %swapped
+          %low = extractelement <3 x i1> %selected, i32 0
+          %known_high = extractelement <3 x i1> %selected, i32 1
+          %poison_lane = extractelement <3 x i1> %selected, i32 2
+          %frozen = freeze i1 %poison_lane
+          %high = or i1 %known_high, %frozen''',
     }
     observe_subnormal_sensitive_lane = {
         'extract': ('%cmp, i32 2', '%cmp, i32 1'),
         'shuffle': ('i32 3, i32 5', 'i32 3, i32 4'),
         'composed_shuffle': ('i32 2, i32 0>', 'i32 2, i32 1>'),
         'insert_and_join': ('i1 %copy, i32 1', 'i1 %copy, i32 0'),
+        'scalar_select': ('select i1 true', 'select i1 false'),
+        'vector_select': ('i1 false, i1 poison>', 'i1 true, i1 poison>'),
     }
     source = f'''
     target triple = "x86_64-unknown-linux-gnu"
@@ -533,6 +548,10 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
             '%cmp, i32 2', '%cmp, i32 %index')
         with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
             compile_ir(variable, optimize=True)
+    if flow == 'vector_select':
+        defined = source.replace('i1 false, i1 poison>', 'i1 false, i1 false>')
+        with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+            compile_ir(defined, optimize=True)
 
 
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [
