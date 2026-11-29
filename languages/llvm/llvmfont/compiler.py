@@ -243,12 +243,21 @@ def metadata_tags(inst):
     return {part.split()[0] for part in split_top(rhs_text(inst)) if part.startswith('!')}
 
 
+CLOSED_CALLING_CONVENTIONS = {
+    'ccc', 'fastcc', 'coldcc', 'ghccc', 'preserve_mostcc', 'preserve_allcc', 'preserve_nonecc',
+    'cxx_fast_tlscc', 'swiftcc', 'x86_64_sysvcc', 'win64cc', 'x86_vectorcallcc', 'x86_regcallcc',
+    'aarch64_vector_pcs', 'aarch64_sve_vector_pcs',
+}
+X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
+
+
 def calling_convention(text):
     syntax = syntax_text(text)
-    match = re.search(r'\b(?:cc\s+\d+|[A-Za-z_][A-Za-z_0-9]*cc|(?:amdgpu|ptx|spir|spirv|aarch64|riscv|wasm)_[A-Za-z_0-9]+)\b',syntax)
+    match = re.search(r'\b(?:cc\s*\d+|[A-Za-z_][A-Za-z_0-9]*cc|(?:amdgpu|ptx|spir|spirv|aarch64|riscv|wasm)_[A-Za-z_0-9]+)\b',syntax)
     convention = match[0] if match else 'ccc'
-    convention = {'cc 0':'ccc','cc 8':'fastcc'}.get(convention,convention)
-    if convention not in ('ccc','fastcc'): raise LLVMError(f'unsupported calling convention: {convention}')
+    convention = {'cc0':'ccc','cc8':'fastcc'}.get(convention.replace(' ',''),convention)
+    if convention not in CLOSED_CALLING_CONVENTIONS:
+        raise LLVMError(f'unsupported calling convention: {convention}')
     return convention
 
 
@@ -1519,12 +1528,21 @@ class Lowering:
         return (inst.type,tuple(x.type for x in operands[:count]),calling_convention(prefix),
                 bool(variadic),tuple(map(abi_attribute,parameters[:count])))
 
-    def check_va_list(self, pointer):
+    def va_list_abi_for_cc(self, convention):
+        if convention not in X86_64_VARIADIC_CONVENTIONS: return self.va_list_abi
+        if self.va_list_abi in ('sysv','win64','portable'):
+            return X86_64_VARIADIC_CONVENTIONS[convention]
+
+    def check_variadic_convention(self, convention, abi):
+        if convention!='ccc' and (convention not in X86_64_VARIADIC_CONVENTIONS or abi is None):
+            raise LLVMError(f'unsupported variadic calling convention: {convention}')
+
+    def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if self.va_list_abi is None:
+        if abi is None:
             raise LLVMError('target-specific va_list layouts are unsupported')
-        if self.va_list_abi=='riscv64' and self.riscv64_abi is not None and self.riscv64_abi not in RISCV64_ABI_FLOAT_WIDTHS:
+        if abi=='riscv64' and self.riscv64_abi is not None and self.riscv64_abi not in RISCV64_ABI_FLOAT_WIDTHS:
             raise LLVMError(f'unsupported Linux RISC-V variadic ABI: {self.riscv64_abi}')
         self.variadic_ir_used = True
 
@@ -2438,7 +2456,6 @@ class Lowering:
         self.checking_functions.add(key)
         if function.is_declaration: raise LLVMError(f'external function: {symbol_spelling(key)}')
         self.check_definition(function)
-        if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
         if self.va_list_abi in ('aapcs64','darwin_arm64','windows_arm64'):
@@ -2453,7 +2470,11 @@ class Lowering:
                 header = re.sub(r'\binreg\b','',header)
         if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
-        calling_convention(header)
+        definition_cc = calling_convention(header)
+        va_list_abi = self.va_list_abi_for_cc(definition_cc)
+        if function.global_value_type.is_function_vararg:
+            self.check_variadic_convention(definition_cc,va_list_abi)
+            self.variadic_ir_used = True
         for arg in function.arguments:
             self.zero(arg.type)
             attributes = ' '.join(x.decode() for x in arg.attributes)
@@ -2629,13 +2650,13 @@ class Lowering:
                 if inst.opcode in ('load','store') and not atomic:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg':
-                    self.check_va_list(operands[0])
-                    if self.va_list_abi=='sysv': self.sysv_argument_class(inst.type)
-                    elif self.va_list_abi=='win64': self.win64_argument_layout(inst.type)
-                    elif self.va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
-                    elif self.va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
-                    elif self.va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
-                    elif self.va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
+                    self.check_va_list(operands[0],va_list_abi)
+                    if va_list_abi=='sysv': self.sysv_argument_class(inst.type)
+                    elif va_list_abi=='win64': self.win64_argument_layout(inst.type)
+                    elif va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
+                    elif va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
+                    elif va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
+                    elif va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
                 if inst.opcode=='getelementptr':
                     gep_source = rhs_text(inst)
                     prefix = GEP_PREFIX.match(gep_source)
@@ -2677,11 +2698,13 @@ class Lowering:
                     if signature[3] and callee_name!='llvm.fake.use':
                         if direct and self.functions[callee_name].is_declaration:
                             raise LLVMError('external variadic call sites are unsupported')
+                        call_abi = self.va_list_abi_for_cc(convention)
+                        self.check_variadic_convention(convention,call_abi)
                         count = len(signature[1])
                         types = tuple(x.type for x in operands[count:-1])
                         for typ,parameter in zip(types,parameters[count:]):
                             abi = abi_attribute(parameter)
-                            if abi and (self.va_list_abi not in ('sysv','riscv64','windows_arm64') or abi[0]!='byval'):
+                            if abi and (call_abi not in ('sysv','riscv64','windows_arm64') or abi[0]!='byval'):
                                 raise LLVMError('unsupported ABI attribute on variadic argument')
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
@@ -2727,11 +2750,11 @@ class Lowering:
                         if kind=='va_list':
                             if any(abi_attribute(parameter) for parameter in parameters):
                                 raise LLVMError('unsupported ABI attribute on va_list intrinsic')
-                            for pointer in operands[:-1]: self.check_va_list(pointer)
+                            for pointer in operands[:-1]: self.check_va_list(pointer,va_list_abi)
                             if callee.name=='llvm.va_start.p0':
                                 if not function.global_value_type.is_function_vararg:
                                     raise LLVMError('va_start requires a variadic function')
-                                if self.va_list_abi!='portable': self.abi_va_start_functions.add(key)
+                                if va_list_abi!='portable': self.abi_va_start_functions.add(key)
                         if kind=='terminate':
                             self.terminators_used.add(callee_name)
                             if callee_name=='llvm.ubsantrap':
@@ -9771,11 +9794,11 @@ class Lowering:
                 self.memory_access(slot,typ,active,value)
         return Pointer(area.object,c.const(initial-base,64))
 
-    def va_list_intrinsic(self, name, args, active):
-        if self.va_list_abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
-        if self.va_list_abi in ('win64','riscv64','darwin_arm64','windows_arm64'):
+    def va_list_intrinsic(self, name, args, active, abi):
+        if abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
+        if abi in ('win64','riscv64','darwin_arm64','windows_arm64'):
             return self.pointer_va_list_intrinsic(name,args,active)
-        if self.va_list_abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
+        if abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
         # List storage holds an invocation identity and the next argument index.
         # Copies keep their own cursor while sharing the invocation's values.
         c = self.c
@@ -9798,13 +9821,13 @@ class Lowering:
             cursor = current if name=='llvm.va_copy.p0' else Scalar(c.const(0,64))
         return self.memory_access(destination,storage_type,active,cursor,alignment=8)
 
-    def va_arg(self, pointer, typ, active):
-        if self.va_list_abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
-        if self.va_list_abi=='win64': return self.win64_va_arg(pointer,typ,active)
-        if self.va_list_abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
-        if self.va_list_abi=='riscv64': return self.stack_va_arg(pointer,typ,active,*self.riscv64_argument_layout(typ))
-        if self.va_list_abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
-        if self.va_list_abi=='windows_arm64':
+    def va_arg(self, pointer, typ, active, abi):
+        if abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
+        if abi=='win64': return self.win64_va_arg(pointer,typ,active)
+        if abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
+        if abi=='riscv64': return self.stack_va_arg(pointer,typ,active,*self.riscv64_argument_layout(typ))
+        if abi=='darwin_arm64': return self.darwin_arm64_va_arg(pointer,typ,active)
+        if abi=='windows_arm64':
             return self.stack_va_arg(pointer,typ,active,*self.windows_arm64_argument_layout(typ))
         c = self.c
         storage_type = self.typed_source('i64')
@@ -9833,7 +9856,8 @@ class Lowering:
             if inst in allocations: return allocations[inst]
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op=='va_arg':
-            return self.va_arg(self.operand(operands[0],env),inst.type,active)
+            abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
+            return self.va_arg(self.operand(operands[0],env),inst.type,active,abi)
         if op in ('call','invoke'):
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
             kind = intrinsic_kind(operands[-1].name) if name else None
@@ -9967,7 +9991,8 @@ class Lowering:
                 elif kind=='vp_structure':
                     result = self.vp_structure(definition.name.split('.')[3],inst.type,args,active)
                 elif kind=='va_list':
-                    result = self.va_list_intrinsic(definition.name,args,active)
+                    abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
+                    result = self.va_list_intrinsic(definition.name,args,active,abi)
                 elif name in CXX_EXCEPTIONS and definition.is_declaration:
                     result = self.cxx_exception(definition,args,active,depth,type_id)
                 else:
@@ -10250,27 +10275,29 @@ class Lowering:
         if function.global_value_type.is_function_vararg:
             variadic_frame = self.next_variadic_frame
             self.next_variadic_frame += 1
-            fixed_count = len(self.function_signature(function)[1])
+            _,fixed_types,convention,_,_ = self.function_signature(function)
+            fixed_count = len(fixed_types)
+            abi = self.va_list_abi_for_cc(convention)
             if self.symbol_key(function) in self.abi_va_start_functions:
-                if self.va_list_abi=='sysv':
+                if abi=='sysv':
                     self.variadic_frames[variadic_frame] = self.sysv_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
-                elif self.va_list_abi=='aapcs64':
+                elif abi=='aapcs64':
                     self.variadic_frames[variadic_frame] = self.aapcs64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
-                elif self.va_list_abi=='riscv64':
+                elif abi=='riscv64':
                     self.variadic_frames[variadic_frame] = self.riscv64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
-                elif self.va_list_abi=='darwin_arm64':
+                elif abi=='darwin_arm64':
                     self.variadic_frames[variadic_frame] = self.darwin_arm64_argument_area(
                         function,args,variadic_types,active,owned)
-                elif self.va_list_abi=='windows_arm64':
+                elif abi=='windows_arm64':
                     self.variadic_frames[variadic_frame] = self.windows_arm64_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
                 else:
                     self.variadic_frames[variadic_frame] = self.win64_argument_area(
                         args[fixed_count:],variadic_types,active,owned)
-            elif self.va_list_abi=='portable':
+            elif abi=='portable':
                 self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
         self.variadic_frame_stack.append(variadic_frame)
         allocations = {}

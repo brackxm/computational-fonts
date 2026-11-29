@@ -252,7 +252,7 @@ tests and further backend work.
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, `callbr` for supported `asm goto` templates, parallel `phi`, `ret`, `unreachable` |
-| Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
+| Functions | Closed calls with matching LLVM types and calling conventions, including register-preserving and explicit x86-64 conventions. Supports typed internal arguments and results, void returns, and bounded recursion. |
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
@@ -1520,8 +1520,8 @@ memory-mapped device I/O, exception handling outside the Itanium C++ profile bel
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
-LP64/LP64F/LP64D, and Apple arm64, calling conventions
-other than `ccc`/`fastcc`, other ABI attributes such
+LP64/LP64F/LP64D, and Apple arm64, calling conventions outside the closed-call
+profile below, and other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
@@ -2149,11 +2149,18 @@ LLVM 20 compatibility. All four paired `.bc` files are serialized with the
 pinned LLVM parser, as in the string examples. Eight new font measurements
 are recorded separately in [destructors.json](benchmarks/destructors.json).
 
+Closed fixed-arity calls support `ccc`, `fastcc`, `coldcc`, `ghccc`,
+`preserve_mostcc`, `preserve_allcc`, `preserve_nonecc`, `cxx_fast_tlscc`,
+`swiftcc`, `x86_64_sysvcc`, `win64cc`, `x86_vectorcallcc`, `x86_regcallcc`,
+`aarch64_vector_pcs`, and `aarch64_sve_vector_pcs`. LLVM numeric spellings
+that resolve to these conventions use the same matching rules. Supported
+external library calls and startup callbacks use their existing C signatures.
+[LLVM calling conventions](https://releases.llvm.org/22.1.0/docs/LangRef.html#calling-conventions)
+
 Indirect calls use a fixed-point discovery of address-taken functions reachable
 from the entry, constructors, globals and callback arguments. A call's candidate
 set contains definitions and supported library declarations with exactly matching
-LLVM result/argument types and
-calling convention (`ccc` or `fastcc`). Every candidate is validated before
+LLVM result and argument types and calling convention. Every candidate is validated before
 lowering. A `!callees` attachment further restricts the candidate set to its
 listed, supported functions (aliases resolve to the underlying code identity).
 An executed target outside that list is undefined in LLVM and reports
@@ -2193,6 +2200,11 @@ Closed-module variadic functions use an explicit function type at each call,
 such as `call i32 (i32, ...) @sum(i32 2, i32 10, i32 20)`. For indirect calls,
 the candidate must match the fixed parameters, return type, calling convention,
 and variadic marker. An exported entry uses a fixed-signature wrapper.
+
+Explicit `x86_64_sysvcc` and `win64cc` variadic functions can share an x86-64
+module. The callee's convention selects its register save area, stack argument
+layout, and `va_list` operations. A `byval` variadic argument uses the
+selected convention's placement rules.
 
 Target-neutral IR can allocate eight bytes aligned to eight for a `va_list`
 and use `llvm.va_start`, `va_arg`, `llvm.va_copy`, and `llvm.va_end` to access it.

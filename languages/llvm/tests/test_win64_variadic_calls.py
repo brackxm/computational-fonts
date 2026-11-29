@@ -67,8 +67,9 @@ long long compute(int x, int y) {
     ('x86_64-pc-windows-msvc', 0, False, 'opaque'),
     ('x86_64-pc-windows-msvc', 1, True, 'virtual'),
     ('x86_64-w64-windows-gnu', 1, True, 'opaque'),
+    ('x86_64-unknown-linux-gnu', 1, True, 'opaque'),
 ])
-def test_clang_windows_va_list_matches_native_ms_abi(target, level, binary, pointer_model, tmp_path):
+def test_clang_win64_va_list_matches_native_ms_abi(target, level, binary, pointer_model, tmp_path):
     host = llvm.get_default_triple().split('-')
     if host[0]!='x86_64' or 'linux' not in host:
         pytest.skip('Native Microsoft x64 ABI reference requires Linux x86-64 Clang')
@@ -82,7 +83,11 @@ def test_clang_windows_va_list_matches_native_ms_abi(target, level, binary, poin
     # Newer Clang marks the caller's temporary copies with a lifetime attribute
     # unknown to the pinned LLVM 20 reader. The calling convention is unchanged.
     source = source.replace('ptr dead_on_return ', 'ptr ')
-    assert 'llvm.va_start.p0' in source and 'llvm.va_copy.p0' in source
+    assert 'llvm.va_start.p0' in source
+    if '-linux-' in target:
+        assert 'win64cc' in source
+    else:
+        assert 'llvm.va_copy.p0' in source
     library = tmp_path/'reference.so'
     subprocess.run([*command, '-target', 'x86_64-unknown-linux-gnu', '-shared', '-fPIC', '-o', str(library)],
                    input=PROGRAM, text=True, capture_output=True, check=True)

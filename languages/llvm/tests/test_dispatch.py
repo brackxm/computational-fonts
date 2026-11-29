@@ -363,8 +363,6 @@ define i32 @f(){%r=load i32,ptr @state
 
 
 def test_bad_constructor_signatures_associations_and_nonnull_loads(tmp_path):
-    source='define preserve_mostcc i32 @helper(i32 %x){ret i32 %x}\ndefine i32 @f(i32 %x){%r=call preserve_mostcc i32 @helper(i32 %x)\nret i32 %r}'
-    with pytest.raises(LLVMError,match='unsupported calling convention'): compile_ir(source,function='f')
     source='''@llvm.global_ctors=appending global [1 x {i32,ptr,ptr}] [{i32,ptr,ptr} {i32 101,ptr @init,ptr null}]
 define i32 @init(){ret i32 1}
 define i8 @f(){ret i8 7}'''
