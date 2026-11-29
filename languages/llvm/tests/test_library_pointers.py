@@ -202,7 +202,6 @@ ret i64 %r}
     ('declare i64 @strlen(ptr,i32)','strlen'),
     ('declare fastcc i64 @strlen(ptr)','strlen'),
     ('declare ptr @memcpy(ptr,ptr,i32)','memcpy'),
-    ('declare extern_weak i64 @strlen(ptr)','strlen'),
     ('declare i32 @abort()','abort'),
     ('declare i64 @strlen(ptr) addrspace(1)','strlen'),
     ('declare i64 @unknown(ptr)','unknown'),

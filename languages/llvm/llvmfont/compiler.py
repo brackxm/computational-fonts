@@ -895,6 +895,7 @@ class Lowering:
         self.ifuncs = {}
         self.resolved_ifuncs = {}
         self.resolving_ifuncs = set()
+        self.unresolved_weak_used = False
         self.checking_functions = set()
         self.metadata_nodes = {}
         self.symbol_type_metadata = {}
@@ -1782,12 +1783,25 @@ class Lowering:
     def function_pointer(self, name):
         function = self.functions[name]
         if str(function.type)!='ptr': raise LLVMError('only default-space function addresses are supported')
-        if function.name.startswith('llvm.') or (function.is_declaration and name not in LIBRARY_SIGNATURES):
+        if function.name.startswith('llvm.'):
             raise LLVMError(f'external/intrinsic function addresses are unsupported: {symbol_spelling(name)}')
-        if function.is_declaration: self.check_library_signature(function)
+        if function.is_declaration:
+            if function.linkage.name=='external_weak':
+                self.unresolved_weak_used = True
+                return self.zero(function.type)
+            if name not in LIBRARY_SIGNATURES:
+                raise LLVMError(f'external/intrinsic function addresses are unsupported: {symbol_spelling(name)}')
+            self.check_library_signature(function)
         else: self.check_definition(function)
         self.address_taken.add(name)
         return Pointer(self.c.const(self.function_ids[name],32),self.c.const(0,64))
+
+    def direct_call_name(self, callee):
+        if callee.value_kind.name!='function': return ''
+        name = self.symbol_key(callee)
+        # LLVM linking has already replaced any resolved declaration with its
+        # definition. Calls to a remaining weak declaration use the null target.
+        return '' if self.functions[name].linkage.name=='external_weak' else name
 
     def symbol_pointer(self, name, path=()):
         if name in self.ifuncs:
@@ -2216,6 +2230,9 @@ class Lowering:
                 targets = self.address_taken
                 if callee.value_kind.name=='global_ifunc':
                     targets = {self.resolved_ifuncs[self.symbol_key(callee)]}
+                elif callee.value_kind.name=='function':
+                    # A named function in the indirect call table is unresolved weak.
+                    targets = ()
                 candidates = [candidate for name,candidate in self.functions.items() if name in targets
                               and (self.function_signature(candidate)==signature or
                                    (name in VIRTUAL_FAILURES and candidate.is_declaration and signature[2]=='ccc'))
@@ -2282,6 +2299,12 @@ class Lowering:
         if len(self.global_initializing)>=64: raise ResourceLimit('global initializer graph exceeds depth 64')
         if name not in self.globals: raise LLVMError(f'unsupported global/function reference: {symbol_spelling(name)}')
         global_value = self.globals[name]
+        if global_value.linkage.name=='external_weak':
+            if (str(global_value.type)!='ptr' or name in self.thread_local_models or
+                    '!absolute_symbol' in metadata_tags(global_value)):
+                raise LLVMError(f'unsupported weak global storage: {symbol_spelling(name)}')
+            self.unresolved_weak_used = True
+            return self.zero(global_value.type)
         if name in (GNU_COW_EMPTY,'__libc_single_threaded') and global_value.is_declaration:
             expected = ('[0 x i64]','[4 x i64]') if name==GNU_COW_EMPTY else ('i8',)
             if (str(global_value.global_value_type) not in expected or global_value.linkage.name!='external' or
@@ -2433,6 +2456,7 @@ class Lowering:
         personality = self.functions.get('__gxx_personality_v0')
         if (not re.search(r'\bpersonality ptr @__gxx_personality_v0\b',declaration) or
                 personality is None or not personality.is_declaration or
+                personality.linkage.name!='external' or
                 str(personality.global_value_type)!='i32 (...)'):
             raise LLVMError('unsupported exception personality: expected Itanium __gxx_personality_v0')
 
@@ -2453,6 +2477,8 @@ class Lowering:
         if not name.startswith('_ZTI'):
             raise LLVMError(f'unsupported Itanium exception RTTI: {name}')
         info = self.globals.get(name)
+        if info is not None and info.linkage.name=='external_weak':
+            raise LLVMError(f'Itanium exception RTTI requires a resolved symbol: {symbol_spelling(name)}')
         suffix = name[4:]
         bases = ()
         fields = []
@@ -2837,8 +2863,7 @@ class Lowering:
                     continue
                 if inst.opcode=='resume' and str(operands[0].type)!=EH_RESULT_TYPE:
                     raise LLVMError('Itanium resume requires a landingpad payload { ptr, i32 }')
-                callee_name = (self.symbol_key(operands[-1]) if is_call and
-                               operands[-1].value_kind.name=='function' else '')
+                callee_name = self.direct_call_name(operands[-1]) if is_call else ''
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
                     operand_kind = operand.value_kind.name
@@ -2880,7 +2905,7 @@ class Lowering:
                                 not 0<=operand.get_constant_value()<=1):
                             raise LLVMError('expect probability must be a constant double between zero and one')
                         continue  # Compile-time branch hint, never a floating-point runtime value.
-                    if operand_kind=='function' and not (is_call and index==len(operands)-1):
+                    if operand_kind=='function' and not (is_call and callee_name and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
                     if (operand_kind in {'global_variable','global_alias','global_ifunc','block_address','constant_expr','constant_fp',
                                          'constant_array','constant_data_array','constant_struct',
@@ -3006,11 +3031,9 @@ class Lowering:
                     self.indirect_branches[inst] = targets
                 if is_call:
                     callee = operands[-1]
-                    callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
                     parts = call_parts(inst)
                     prefix,parameters,bundles = parts
-                    direct = callee.value_kind.name=='function'
-                    kind = intrinsic_kind(callee.name) if direct else None
+                    direct = bool(callee_name)
                     if bundles and callee_name=='llvm.assume': self.assumption_bundles(inst)
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
                     signature = self.call_signature(inst,parts)
@@ -3085,7 +3108,8 @@ class Lowering:
                             raise LLVMError('preallocated operand bundles require an ordinary fixed-arity call')
                         self.check_preallocated_bundle(inst,signature)
                     if '!callees' in tags:
-                        if direct: raise LLVMError('!callees is supported only on indirect calls')
+                        if callee.value_kind.name=='function':
+                            raise LLVMError('!callees is supported only on indirect calls')
                         self.callee_constraints[inst] = self.callee_constraint(inst)
                     if not direct:
                         self.indirect_calls[inst] = signature
@@ -11618,7 +11642,7 @@ class Lowering:
             abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
             return self.va_arg(self.operand(operands[0],env),inst.type,active,abi,inst.function)
         if op in ('call','invoke'):
-            name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
+            name = self.direct_call_name(operands[-1])
             kind = intrinsic_kind(operands[-1].name) if name else None
             prefix,parameters,bundles = call_parts(inst)
             if kind=='eh_typeid':
@@ -11659,7 +11683,7 @@ class Lowering:
                 args.insert(position,Scalar(c.const(alignment,64)))
             variadic_types = self.variadic_argument_types.get(inst,())
             if bundles and name=='llvm.assume': self.apply_assumptions(inst,env,active)
-            if operands[-1].value_kind.name=='function':
+            if name:
                 definition = self.functions[name]
                 exceptions = self.live(active) if inst in self.float_exception_ops else 0
                 memory_kind = kind
@@ -12101,8 +12125,9 @@ class Lowering:
             parameters = parameters[:-1]+list(frame.contracts[1][fixed:])
             variadic_types += frame.variadic_types
 
-        if callee.value_kind.name=='function':
-            candidates = [(self.functions[self.symbol_key(callee)],active)]
+        name = self.direct_call_name(callee)
+        if name:
+            candidates = [(self.functions[name],active)]
         else:
             pointer = self.operand(callee,env)
             at_entry = c.NOT(c.OR(pointer.poison,c.nonzero(pointer.offset)))
@@ -12490,6 +12515,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # merges poison and pointer origins from otherwise independent lanes.
     # InstCombine can fold comparisons against an ifunc before its ELF
     # resolver supplies the actual address for the closed module.
+    # Libcall folds can erase calls to unresolved weak symbols before the
+    # closed-module null target produces its diagnostic.
     # InstCombine can replace a flagged GEP with integers that omit index
     # truncation and intermediate address no-wrap checks.
     # It can also drop samesign when rewriting a pointer comparison.
@@ -12507,7 +12534,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
-                            if lowering.resolved_ifuncs else {'reason':'gep-no-wrap'}
+                            if lowering.resolved_ifuncs else {'reason':'unresolved-weak-symbols'}
+                            if lowering.unresolved_weak_used else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)

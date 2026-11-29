@@ -210,13 +210,6 @@ U companion(U x) { return x + common_cells[0] + common_cells[3]; }
             assert machine.invoke(x)==native(x)==((2*x+(11 if override else 3))&0xffffffff)
 
 
-def test_extern_weak_builtin_declarations_are_rejected():
-    source='''declare extern_weak i32 @memcmp(ptr,ptr,i64)
-define i32 @compute(){%r=call i32 @memcmp(ptr null,ptr null,i64 0)
-ret i32 %r}'''
-    with pytest.raises(LLVMError,match='declaration linkage'): compile_ir(source,function='compute')
-
-
 @pytest.mark.parametrize('binary',[False,True])
 @pytest.mark.parametrize('optimize',[False,True])
 @pytest.mark.parametrize('level',[0,1])

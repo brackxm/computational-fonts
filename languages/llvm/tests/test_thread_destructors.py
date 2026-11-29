@@ -153,14 +153,13 @@ def test_invalid_thread_callback_diagnostics(hook,bad,tmp_path):
 
 
 @pytest.mark.parametrize('hook',HOOKS)
-@pytest.mark.parametrize('bad',['result','arity','cc','weak','nobuiltin'])
+@pytest.mark.parametrize('bad',['result','arity','cc','nobuiltin'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_thread_hooks_require_standard_builtin_signatures(hook,bad,optimize):
     text=simple_registration(hook)
     if bad=='result':text=text.replace('declare i32 @','declare i64 @').replace('%r=call i32 @','%r=call i64 @')
     elif bad=='arity':text=text.replace('(ptr,ptr,ptr)','(ptr,ptr)').replace('ptr @noop,ptr null,ptr null','ptr @noop,ptr null')
     elif bad=='cc':text=text.replace('declare i32 @','declare fastcc i32 @').replace('%r=call i32 @','%r=call fastcc i32 @')
-    elif bad=='weak':text=text.replace('declare i32 @','declare extern_weak i32 @')
     else:text=text.replace('(ptr,ptr,ptr)', '(ptr,ptr,ptr) nobuiltin')
     with pytest.raises(LLVMError):compile_ir(text,function='compute',optimize=optimize)
 

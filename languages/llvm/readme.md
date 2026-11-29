@@ -261,6 +261,7 @@ tests and further backend work.
 | Aliases | Defined function/data aliases, including `weak`, `linkonce` and ODR aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
 | Definition linkage | Retained `weak`, `linkonce`, `weak_odr` and `linkonce_odr` functions and globals, and zero-initialized `common` globals |
+| Weak references | Unresolved `extern_weak` function and data addresses resolve to null in the closed module. Calls and memory accesses through them use the ordinary runtime diagnostics. |
 | COMDATs | Retained `any`, `nodeduplicate`, `largest`, `samesize` and `exactmatch` groups, including associated constructors and named, implicit and quoted group keys |
 | Callback metadata | `!callees` restricts compatible targets, deduplicating aliases; executed violations produce an invalid-call diagnostic |
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
@@ -1533,10 +1534,10 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 ~~~
 
 Explicitly rejected: external calls/addresses outside the supported library profile,
-`available_externally` and `extern_weak` linkage,
+`available_externally` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs outside the ELF profile below,
 unlisted floating arithmetic and conversions, scalable vectors,
-integer widths above 128 bits, global declarations without definitions except the
+integer widths above 128 bits, global declarations without definitions except `extern_weak` references, the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
 dynamic unload, process-exit APIs, unsupported startup-section formats, constant
@@ -2681,6 +2682,15 @@ globals and replace a weak definition with a stronger one.
 Unsupported linkage is checked on used definitions before optional optimization,
 including callbacks and associated constructor symbols.
 [LLVM linkage types](https://llvm.org/docs/LangRef.html#linkage-types)
+
+After linking, remaining default-address-space `extern_weak` declarations
+resolve to null. Tests for an absent function or ordinary data symbol work
+through SSA and pointer storage. Executed calls and loads through these
+addresses report the same diagnostics as other null calls and accesses.
+Runtime imports use ordinary external declarations. A linked definition takes
+the usual direct-call or global storage path. The compiler bypasses LLVM's
+optional optimization passes when the validated code references an unresolved
+weak symbol so library-call folding cannot erase the missing-target diagnostic.
 
 All five COMDAT kinds use the group present in the supplied module.
 Associated `llvm.global_ctors` entries run before the selected entry, using the

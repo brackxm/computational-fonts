@@ -128,7 +128,7 @@ ret i8 %r}}'''
 
 
 @pytest.mark.parametrize('declaration',['external global i64','external global %Bad','external thread_local global i8',
-                                       'external addrspace(1) global i8','extern_weak global i8','external externally_initialized global i8'])
+                                       'external addrspace(1) global i8','external externally_initialized global i8'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_invalid_tag_imports_are_rejected(declaration,optimize):
     source=f'''%Bad=type {{i32}}
