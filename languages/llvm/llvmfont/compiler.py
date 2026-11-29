@@ -2737,7 +2737,7 @@ class Lowering:
                         if kind in ('constrained_compare','constrained_fpext'):
                             self.check_constrained_compare_extend(
                                 inst,definition,operands,function,parameters,kind,instruction_map)
-                            if (self.fcmp_modes.get(inst)=='dynamic' and inst in self.float_exception_ops and
+                            if (self.fcmp_modes.get(inst)=='dynamic' and
                                     self.constrained_fcmp_predicates[inst] not in ('ord','uno')):
                                 if used_results is None:
                                     used_results = {operand for user in instruction_map for operand in user.operands

@@ -460,7 +460,9 @@ def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_
         assert machine.invoke(0x3C00, 0x0001) == 0
 
 
-@pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
+@pytest.mark.parametrize('op,behavior,quiet_invalid', [
+    ('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1), ('fcmp', 'ignore', 0),
+])
 def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.f16'
     source = f'''
@@ -478,7 +480,7 @@ def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, 
     with font(tmp_path, bitcode(source), optimize=True) as machine:
         assert machine.invoke(0x8001, 0) == 0
         assert machine.invoke(0x7e01, 0) == quiet_invalid
-        assert machine.invoke(0, 0xfc01) == 1
+        assert machine.invoke(0, 0xfc01) == int(behavior != 'ignore')
 
     # Equality between the negative subnormal and zero depends on flushing.
     live = source.replace('ret i32 %status', '%result = zext i1 %cmp to i32\n      ret i32 %result')

@@ -1018,9 +1018,9 @@ possible source provides the guarantee.
 The compiler can also prove this for guarded calls. For example, a branch
 that requires one operand to have a nonzero exponent allows the other
 operand to be subnormal.
-A binary16 comparison whose result is unused can also
-update exception flags with dynamic input denormals because flushing
-preserves NaN classes. Constrained
+A binary16 comparison with an unused result accepts dynamic input denormals
+because flushing preserves the NaN classes used to update exception flags.
+Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
 Their static denormal modes and per-lane poison follow the supported
