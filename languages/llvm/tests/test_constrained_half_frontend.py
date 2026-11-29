@@ -135,3 +135,42 @@ def test_clang_strict_half_operations_share_status_and_rounding(level, tmp_path)
         ):
             expected = (flags << 48) | (rounded << 32) | (less << 31) | (integer & 0xFFFF)
             assert machine.invoke(*args) == expected
+
+
+@pytest.mark.parametrize("level", [0, 1])
+def test_clang_strict_half_to_integer_with_dynamic_input_denormals(level, tmp_path):
+    clang = shutil.which("clang")
+    if clang is None:
+        pytest.skip("Clang unavailable")
+
+    frontend = subprocess.run(
+        [
+            clang, "--target=x86_64-unknown-linux-gnu", "-mavx512fp16", f"-O{level}",
+            "-ffp-model=strict", "-fdenormal-fp-math=dynamic", "-x", "c",
+            "-S", "-emit-llvm", "-o", "-", "-",
+        ],
+        input="""#include <fenv.h>
+        #pragma STDC FENV_ACCESS ON
+        unsigned compute(unsigned short a, unsigned short b) {
+            feclearexcept(FE_ALL_EXCEPT);
+            _Float16 first = __builtin_bit_cast(_Float16, (unsigned short)(a | 0x400u));
+            _Float16 second = __builtin_bit_cast(_Float16, (unsigned short)(b | 0x400u));
+            int si = (int)first;
+            unsigned ui = (unsigned)second;
+            return ((unsigned)fetestexcept(FE_ALL_EXCEPT) << 24)
+                | (((unsigned)si & 255u) << 8) | (ui & 255u);
+        }""",
+        capture_output=True,
+        text=True,
+    )
+    if frontend.returncode:
+        pytest.skip(f"Clang with GNU x86 binary16 and fenv unavailable: {frontend.stderr.strip()}")
+    source = frontend.stdout
+    assert '"denormal-fp-math"="dynamic,dynamic"' in source
+    names = {"llvm.experimental.constrained." + name for name in ("fptosi.i32.f16", "fptoui.i32.f16")}
+    with font(tmp_path, bitcode(source) if level else source, optimize=True) as machine:
+        assert set(machine.manifest["floating_bit_intrinsics"]) == names
+        # The exponent mask turns raw zero and subnormals into small normals.
+        assert machine.invoke(0, 1) == 32 << 24
+        assert machine.invoke(0xbe00, 0x3e00) == (32 << 24) | (255 << 8) | 1
+        assert machine.invoke(0xc400, 0x4400) == (252 << 8) | 4

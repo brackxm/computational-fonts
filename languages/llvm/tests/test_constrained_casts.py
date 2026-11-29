@@ -378,11 +378,12 @@ def test_constrained_float_to_integer_reports_invalid_and_inexact(op, width, exc
             assert evaluate(program, (bits, 1))[1] == {'trap.poison_result'}
 
 
-@pytest.mark.parametrize('mode,subnormal_flags', [
-    ('dynamic,ieee', 32), ('ieee,positive-zero', 0), ('preserve-sign', 0),
+@pytest.mark.parametrize('mode,excluded,subnormal_flags', [
+    ('dynamic,ieee', 'psub', 32), ('ieee,positive-zero', 'psub', 0), ('preserve-sign', 'psub', 0),
+    ('dynamic', 'sub', 0),
 ])
 def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_input_mode(
-    mode, subnormal_flags, tmp_path,
+    mode, excluded, subnormal_flags, tmp_path,
 ):
     source = f'''target triple = "x86_64-unknown-linux-gnu"
     declare <3 x i128> @llvm.experimental.constrained.fptoui.v3i128.v3f16(<3 x half>, metadata)
@@ -394,7 +395,7 @@ def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_inp
         %pair = bitcast <2 x i16> %bits to <2 x half>
         %inputs = shufflevector <2 x half> %pair, <2 x half> poison, <3 x i32> <i32 0, i32 1, i32 2>
         %converted = call <3 x i128> @llvm.experimental.constrained.fptoui.v3i128.v3f16(
-            <3 x half> nofpclass(psub) %inputs, metadata !"fpexcept.strict") strictfp
+            <3 x half> nofpclass({excluded}) %inputs, metadata !"fpexcept.strict") strictfp
         br label %done
     done:
         %flags = call i32 @fetestexcept(i32 -1)
@@ -405,6 +406,37 @@ def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_inp
         assert machine.invoke(0x8001, 0x3c00, 1) == subnormal_flags
         assert machine.invoke(0x3e00, 0x7e00, 1) == 33
         assert machine.invoke(0x3e00, 0x7e00, 0) == 0
+
+
+def test_constrained_half_to_integer_combines_known_input_classes(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)
+    declare i8 @llvm.experimental.constrained.fptosi.i8.f16(half, metadata)
+    declare i32 @fetestexcept(i32)
+    define {i8,i32} @compute(half nofpclass(nsub) %input, i8 %byte, i1 %use)
+        strictfp "denormal-fp-math"="ieee,dynamic" {
+        %half = call half @llvm.experimental.constrained.sitofp.f16.i8(
+            i8 %byte, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        %roundtrip = call i8 @llvm.experimental.constrained.fptosi.i8.f16(
+            half %half, metadata !"fpexcept.strict") strictfp
+        %truncated = call i8 @llvm.experimental.constrained.fptosi.i8.f16(
+            half nofpclass(psub) %input, metadata !"fpexcept.strict") strictfp
+        %selected = select i1 %use, i8 %truncated, i8 0
+        %total = add i8 %roundtrip, %selected
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %first = insertvalue {i8,i32} poison, i8 %total, 0
+        %result = insertvalue {i8,i32} %first, i32 %flags, 1
+        ret {i8,i32} %result
+    }'''
+    with font(tmp_path, bitcode(source), float_entry=True, optimize=True) as machine:
+        assert machine.invoke(0x3e00, 5, 1) == (6, 32)
+        assert machine.invoke(0x3e00, 5, 0) == (5, 32)
+        assert machine.invoke(0xbc00, 5, 1) == (4, 0)
+        assert machine.invoke(0x7e00, 5, 0) == (5, 1)
+        for subnormal in (1, 0x8001):
+            assert machine.invoke(subnormal, 5, 0) == (5, 0)
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(subnormal, 5, 1)
 
 
 @pytest.mark.parametrize('width', [16, 32])
@@ -426,16 +458,22 @@ def test_constrained_integer_conversion_poison_is_lane_local(width, tmp_path):
 
 
 @pytest.mark.parametrize('noundef', ['', 'noundef '])
-def test_constrained_half_to_integer_call_site_nofpclass(noundef, tmp_path):
+@pytest.mark.parametrize('mode,excluded,behavior', [
+    ('positive-zero', 'psub', 'ignore'), ('dynamic', 'sub', 'maytrap'),
+])
+def test_constrained_half_to_integer_call_site_nofpclass(noundef, mode, excluded, behavior, tmp_path):
     source = f'''declare <2 x i16> @llvm.experimental.constrained.fptosi.v2i16.v2f16(
         <2 x half>, metadata)
-    define i16 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="positive-zero" {{
+    define i16 @compute(<2 x i16> %bits, i1 %lane) strictfp "denormal-fp-math"="{mode}" {{
         %x = bitcast <2 x i16> %bits to <2 x half>
         %cast = call <2 x i16> @llvm.experimental.constrained.fptosi.v2i16.v2f16(
-            <2 x half> {noundef}nofpclass(psub) %x, metadata !"fpexcept.ignore") strictfp
+            <2 x half> {noundef}nofpclass({excluded}) %x, metadata !"fpexcept.{behavior}") strictfp
         %value = extractelement <2 x i16> %cast, i1 %lane
         ret i16 %value
     }}'''
+    if mode == 'dynamic':
+        with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+            compile_ir(source.replace('nofpclass(sub)', 'nofpclass(psub)'), optimize=True)
     with font(tmp_path, bitcode(source), optimize=True) as machine:
         assert machine.invoke(0x3e00, 0, 0) == 1
         assert machine.invoke(0x3e00, 0, 1) == 0

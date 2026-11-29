@@ -3467,8 +3467,16 @@ class Lowering:
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
                  self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
         if op in ('fptosi','fptoui') and observes_exceptions:
-            self.float_conversion_modes[inst] = self.floating_denormal_modes(
-                function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True)
+            output_mode,input_mode = self.floating_denormal_modes(
+                function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
+                allow_dynamic_input=True)
+            if input_mode=='dynamic':
+                excluded = (nofpclass_mask(syntax_text(parameters[0])) |
+                            self.float_value_class_mask(operands[0],function,instruction_map))
+                subnormal = FLOAT_CLASS_MASKS['sub']
+                if excluded & subnormal == subnormal:
+                    input_mode = 'ieee'
+            self.float_conversion_modes[inst] = output_mode,input_mode
             self.float_exception_ops.add(inst)
         elif integer_to_float and observes_exceptions:
             if not exact: self.float_exception_ops.add(inst)
@@ -4857,6 +4865,12 @@ class Lowering:
             result = magnitude
         if exceptions!=0:
             if discarded_fraction is None:
+                if input_mode=='dynamic':
+                    # Flushing only changes inexact for a defined subnormal input.
+                    subnormal = c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(Value(bits[:fraction_width])))
+                    if c.AND(subnormal,c.AND(exceptions,c.NOT(data.poison)))!=0:
+                        raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
+                                        'when inexact may depend on subnormal inputs')
                 # A nonzero magnitude below one truncates to zero. A flushed
                 # subnormal also produces zero, with no fractional bits to lose.
                 nonzero = c.nonzero(Value(bits[:-1]) if input_mode=='ieee' else exponent)
