@@ -283,17 +283,17 @@ tests and further backend work.
 | Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
 | Virtual pointers (opt-in) | Pointer/integer casts, numeric comparisons, data-layout byte order, and scalar or vector index-width `llvm.ptrmask` with allocation provenance |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
-| Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
-| Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
+| Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `clmul`, and `bitreverse`. `bswap` supports positive multiples of 16 bits through i128. |
+| Three-way comparisons | Scalar, fixed-vector, and scalable-vector `llvm.scmp` and `llvm.ucmp` with independently chosen result widths i2–i128, exact -1/0/1 results, and per-lane poison |
 | Integer vector intrinsics | Fixed and scalable forms of the supported elementwise bit/min/max, overflow and saturation intrinsics and `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}`. |
 | Partial reductions | Fixed and scalable `llvm.vector.partial.reduce.add` for i1–i128 and `llvm.vector.partial.reduce.fadd` for binary16/binary32/binary64. The older experimental integer spelling also works. |
 | Vector structure | Fixed and scalable `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8 for integer, default-space pointer, and binary16/binary32/binary64 lanes. Integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed and scalable integer `llvm.experimental.cttz.elts` and `llvm.vp.cttz.elts`, masked integer `llvm.experimental.vector.match` with a fixed lookup vector, and integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active`. |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
-| Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
+| Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, integral rounding, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
-| Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and integer/default-pointer scalar/vector `llvm.ssa.copy` |
+| Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and `llvm.ssa.copy` for supported scalars, vectors, and aggregates |
 | Annotations | Scalar i1–i128 `llvm.annotation.iW.p0`, default-space `llvm.ptr.annotation.p0.p0` and `llvm.var.annotation.p0.p0`; identity values and inert local markers |
 | Inert hints | `llvm.prefetch.p0` with validated constant hints; `llvm.donothing`; `llvm.sideeffect` retains optimizer-visible loop effects; single-value `llvm.fake.use` liveness hints |
 | Linker relocations | LLVM 22 `llvm.reloc.none` records requested linker symbols in the manifest |
@@ -303,7 +303,7 @@ tests and further backend work.
 | Alias-scope declarations | `llvm.experimental.noalias.scope.decl`; verified single-scope/domain metadata, declaration dominance checks and conservative execution |
 | Assume bundles | `nonnull`, `noundef`, constant `align` (with optional constant offset), `dereferenceable` and `dereferenceable_or_null` |
 | Checked arithmetic | All six `llvm.[su]{add,sub,mul}.with.overflow` intrinsics at supported widths, returning `{integer,i1}` |
-| Fixed point | Scalar/vector `llvm.[su]{mul,div}.fix` and `.fix.sat`; integer bit patterns, constant i32 scales, widened circuits and explicit overflow/divide-by-zero faults |
+| Fixed point | Scalar, fixed-vector, and scalable-vector `llvm.[su]{mul,div}.fix` and `.fix.sat` with constant i32 scales, widened circuits, and explicit overflow and divide-by-zero faults |
 | Saturation | `llvm.[su]{add,sub,shl}.sat` at supported scalar widths, including poison for oversized shift amounts |
 | Bulk memory | `llvm.memcpy`, `memmove`, `memset`, `memcpy.inline`, and `memset.inline` in the default address space with i1–i128 byte counts and volatile flags |
 | Pattern fills | `llvm.experimental.memset.pattern` for supported integer, floating, pointer, fixed-vector, and aggregate payloads in default-space storage, with i1–i128 element counts and volatile flags |
@@ -1650,9 +1650,12 @@ bypass the optional LLVM passes because InstCombine can drop the flag while
 rewriting the comparison. The manifest records `pointer-samesign`.
 [LLVM `icmp` semantics](https://releases.llvm.org/22.1.0/docs/LangRef.html#icmp-instruction)
 
-`bitreverse` and `bswap`
-preserve operand poison while permuting its bit or byte wires. Output copies
-still execute through GSUB. This uses no input/output enumeration.
+`bitreverse` and `bswap` preserve operand poison while permuting bit or byte
+wires. `llvm.clmul` XORs the partial products and keeps the low bits of the
+result. It supports scalar, fixed-vector, and scalable-vector integers from
+i1 through i128, with poison propagation per lane.
+[LLVM carry-less multiplication](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-clmul-intrinsic)
+
 The `expect` intrinsics return their first operand, including its poison;
 the expected value and probability are optimization hints rather than value
 constraints. Boolean `llvm.assume` reports `trap.undefined_behavior` for an
@@ -3731,8 +3734,9 @@ clang++ -std=c++17 -O0 -fno-exceptions -fno-rtti \
 ~~~
 
 Fixed-point intrinsics operate on encoded integers, without floating-point
-execution. All eight `llvm.[su]{mul,div}.fix[.sat]` families accept scalar i1–i128
-and fixed vectors within the existing lane/gate limits. The i32 scale is a
+execution. All eight `llvm.[su]{mul,div}.fix[.sat]` families accept i1–i128
+scalars and vectors within the existing lane and gate limits. Scalable
+vectors use the exact entry scale. The i32 arithmetic scale is a
 compile-time immediate: 0 through N−1 for signed operands, 0 through N for
 unsigned N-bit operands. Invalid scales are rejected before optional LLVM
 optimization. Manifests record `fixed_point_model: "scaled-integer-v1"` when
@@ -3814,8 +3818,9 @@ or explicit compiler support.
 memory read, write, pointer validity check or poison fault; call-site promises
 such as `noundef` still apply. Normal loads/stores retain their bounds and
 lifetime checks. `llvm.donothing` also lowers without runtime work.
-`llvm.ssa.copy` preserves the input value and poison at supported scalar/vector
-integer and default-pointer types. Pointer laundering/stripping preserves
+`llvm.ssa.copy` preserves input values and poison for supported integers,
+default-space pointers, IEEE floating-point payloads, vectors, and aggregates.
+Pointer laundering and stripping preserve
 address, aliasing and opaque provenance. LLVM's invariant-group optimization
 identity requires no extra glyph state; the backend executes ordinary memory
 operations. Manifests list these operations in `passthrough_intrinsics`.
@@ -4199,9 +4204,8 @@ portable array/iterator operations and wrapping arithmetic; its native library
 independently checks both the Rust-generated IR and the hand-written mask and
 window programs. These new Rust and hand-written fonts use 64-byte banks.
 
-The compiler supports 79 `llvm.vp.*` families plus five experimental
-families. Fixed and scalable vectors have 1–16 actual lanes. The supported
-element types depend on the operation.
+Fixed and scalable vectors have 1–16 actual lanes. The supported element
+types depend on the operation.
 
 | VP family | Supported operations after `llvm.vp.` |
 | --- | --- |
@@ -4214,6 +4218,7 @@ element types depend on the operation.
 | Floating-point min/max | Binary16/binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary16/binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` between binary16, binary32, and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
+| Floating-point integral rounding | Binary16/binary32/binary64 `ceil`, `floor`, `rint`, `nearbyint`, `round`, `roundeven`, and `roundtozero`, plus `lrint` and `llrint` to signed i1–i128 |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Floating-point reductions | Binary16/binary32/binary64 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
 | Selection | `select` and `merge` for integer, default-space pointer, and binary16/binary32/binary64 vectors |
@@ -4335,6 +4340,14 @@ poison for NaNs, infinities and values that cannot fit after truncation.
 The `vp-floating-conversions.ll` and `vp-half-conversions.ll` demos exercise
 all six casts and return zero for disabled lanes. The binary16 demo includes
 narrowing from both wider formats near a binary16 midpoint.
+
+Floating-point VP rounding operates on enabled lanes and leaves masked and
+tail lanes poison. The floating-result forms use the function's static input
+denormal mode and preserve the sign of a zero result. `rint`, `nearbyint`,
+and `roundeven` round ties to even. `round` rounds ties away from zero.
+`roundtozero` truncates, and `lrint` and `llrint` round ties to even before
+converting to signed integers. The compiler chooses zero for invalid integer
+conversions. [LLVM vector predication](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vp-ceil-intrinsics)
 
 `llvm.vp.ptrtoint.vNiW.vNp0` and `llvm.vp.inttoptr.vNp0.vNiW` support integer
 widths i1–i128 with `--pointer-model virtual`. They use the same 64-bit truncation,

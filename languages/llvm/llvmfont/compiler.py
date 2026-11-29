@@ -314,6 +314,9 @@ FLOAT_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_ELEMENT_OVERLOAD}'
 FLOAT_NARROW_OVERLOADS = rf'({VECTOR_OVERLOAD}|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
+VP_FLOAT_ROUND = {'ceil':'ceil','floor':'floor','rint':'roundeven','nearbyint':'roundeven',
+                  'round':'round','roundeven':'roundeven','roundtozero':'trunc'}
+VP_FLOAT_INTEGER_ROUND = frozenset(('lrint','llrint'))
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 FLOAT_MATH_FLAG_OPS = FLOAT_MATH_OPS | FLOAT_PRECISION_CASTS | {'fcmp'}
 INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
@@ -354,6 +357,7 @@ INTEGRAL_ROUNDING_POLICIES = {'tonearest':'roundeven','tonearestaway':'round',
                               'downward':'floor','upward':'ceil','towardzero':'trunc'}
 INTEGRAL_ROUNDING_MODES = {policy:mode for mode,policy in INTEGRAL_ROUNDING_POLICIES.items()}
 VP_FLOAT_CASTS = FLOAT_PRECISION_CASTS | INT_FLOAT_CASTS
+VP_FLOAT_CONVERSIONS = VP_FLOAT_CASTS | VP_FLOAT_INTEGER_ROUND
 FLOAT_EXTREMA_REDUCTIONS = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 FLOAT_REDUCTIONS = frozenset(('fadd','fmul')) | frozenset(FLOAT_EXTREMA_REDUCTIONS)
 SYSV_GP_LIMIT = 48
@@ -489,13 +493,15 @@ def intrinsic_kind(name):
     vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name)
     if vp_float:
         op = vp_float[1]
-        if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or
+        if (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or op in VP_FLOAT_ROUND or
                 op in ('fneg','fabs','fcmp','is.fpclass','sqrt','copysign','select','merge') or
                 op.startswith('reduce.') and op[7:] in FLOAT_REDUCTIONS):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
+    if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name):
+        return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
                vp[1].startswith('reduce.') and vp[1][7:] in VP_REDUCTIONS): return 'vp'
@@ -512,13 +518,14 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.(?:nx)?v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
     if name in ('llvm.trap','llvm.ubsantrap'): return 'terminate'
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
-    if re.fullmatch(r'llvm\.ssa\.copy\.(?:v[1-9][0-9]*)?(?:i[1-9][0-9]*|p0)',name): return 'copy'
+    if name.startswith('llvm.ssa.copy.'): return 'copy'
     if name=='llvm.prefetch.p0': return 'prefetch'
     if name in ('llvm.donothing','llvm.sideeffect','llvm.fake.use','llvm.reloc.none'): return 'noop'
     if name=='llvm.threadlocal.address.p0': return 'threadlocal'
-    fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
+    fixed = re.fullmatch(rf'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:{VECTOR_OVERLOAD})?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
-    if re.fullmatch(r'llvm\.[su]cmp\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',name): return 'threeway'
+    if re.fullmatch(rf'llvm\.[su]cmp\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1i[1-9][0-9]*',name):
+        return 'threeway'
     if name.startswith(MASKED_ALIGNMENT_COMPAT):
         original = 'llvm.masked.'+name.removeprefix(MASKED_ALIGNMENT_COMPAT)
         return intrinsic_kind(original) if MASKED_WITH_ALIGNMENT.match(original) else None
@@ -526,7 +533,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.masked\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:expandload|compressstore)\.'+memory_payload,name): return 'masked_memory'
     if re.fullmatch(r'llvm\.experimental\.vector\.compress\.'+shape,name): return 'compress'
-    scalar = re.fullmatch(r'llvm\.([su](?:min|max)|ctpop|ctlz|cttz|abs|fshl|fshr|bitreverse|bswap|expect|expect\.with\.probability)\.i([1-9][0-9]*)',name)
+    scalar = re.fullmatch(r'llvm\.([su](?:min|max)|ctpop|ctlz|cttz|abs|clmul|fshl|fshr|bitreverse|bswap|expect|expect\.with\.probability)\.i([1-9][0-9]*)',name)
     if scalar and 1<=int(scalar[2])<=128:
         if scalar[1]=='bswap' and int(scalar[2])%16: return None
         return {'expect':'expect','expect.with.probability':'expect_probability'}.get(scalar[1],'scalar')
@@ -3381,6 +3388,23 @@ class Lowering:
                                     raise LLVMError('ubsantrap requires a constant i8 failure code')
                                 self.ubsantrap_codes.add(operands[0].get_constant_value())
                         if kind in ('copy','noop','prefetch'): self.passthrough_intrinsics.add(callee_name)
+                        if callee_name.startswith('llvm.ssa.copy.'):
+                            typ = inst.type
+                            signature_type = definition.global_value_type
+                            if (not definition.is_declaration or str(typ)=='void' or signature_type.is_function_vararg or
+                                    signature_type.get_function_return()!=typ or
+                                    tuple(signature_type.get_function_parameters())!=(typ,) or
+                                    tuple(value.type for value in operands[:-1])!=(typ,)):
+                                raise LLVMError('ssa.copy requires one operand matching its result type')
+                            self.zero(typ)
+                        if callee_name.startswith('llvm.clmul.'):
+                            typ = overloaded_type(callee_name.rsplit('.',1)[1])
+                            signature_type = definition.global_value_type
+                            if (not definition.is_declaration or signature_type.is_function_vararg or
+                                    str(inst.type)!=typ or str(signature_type.get_function_return())!=typ or
+                                    tuple(map(str,signature_type.get_function_parameters()))!=(typ,typ) or
+                                    tuple(str(value.type) for value in operands[:-1])!=(typ,typ)):
+                                raise LLVMError('clmul requires matching integer operand and result types')
                         if kind=='fp_rounding_state':
                             expected = FP_ROUNDING_INTRINSICS[callee_name]
                             declared = self.function_signature(definition)
@@ -6560,7 +6584,7 @@ class Lowering:
                 return tuple(self.fixed_point(name,[a,b,args[2]],active) for a,b in zip(*args[:2]))
             return self.fixed_point(name,args,active)
         if kind=='threeway':
-            width = int(re.fullmatch(r'(?:v[0-9]+)?i([0-9]+)',name.split('.')[2])[1])
+            width = int(name.split('.')[2].rsplit('i',1)[1])
             def compare(a,b):
                 less = c.lt(a.value,b.value,name.startswith('llvm.scmp.'))
                 unequal = c.NOT(c.eq(a.value,b.value))
@@ -6643,6 +6667,14 @@ class Lowering:
         poison = self.any_poison(a)
         if op=='bitreverse': return Scalar(Value(a.value.bits[::-1]),poison)
         if op=='bswap': return Scalar(a.value.reverse_bytes(),poison)
+        if op=='clmul':
+            b = args[1]
+            bits = (0,)*a.value.width
+            for i,multiplier in enumerate(b.value.bits):
+                # Each row contributes XORs and leaves the completed low bits alone.
+                bits = bits[:i]+tuple(c.gate((old,term,multiplier),lambda x,y,z:x^(y&z))
+                                      for old,term in zip(bits[i:],a.value.bits))
+            return Scalar(Value(bits),c.OR(poison,b.poison))
         if op in ('fshl','fshr'):
             b,shift = args[1:]
             width = a.value.width
@@ -7058,7 +7090,7 @@ class Lowering:
             result_type = scalar_type
         elif selection:
             expected = (mask_type,data_type,data_type,'i32')
-        elif op in VP_FLOAT_CASTS:
+        elif op in VP_FLOAT_CONVERSIONS:
             if re.match(VECTOR_OVERLOAD,overloads[0])[0]!=shape:
                 raise LLVMError('VP floating casts require matching source and result lane counts')
             result_type = overloaded_type(overloads[0])
@@ -7075,11 +7107,16 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on VP floating intrinsic')
         if reduction:
             self.vector_elements(operands[1].type)
-        if reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CASTS or op in FLOAT_FUSED or op in ('fcmp','sqrt'):
+        if (reduction or op in VP_FLOAT_BINARY or op in VP_FLOAT_CONVERSIONS or op in FLOAT_FUSED or
+                op in VP_FLOAT_ROUND or op in ('fcmp','sqrt')):
             operation = 'VP floating comparisons' if op=='fcmp' else f'VP {op}'
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError(f'strictfp {operation} is unsupported')
-            if op in ('fcmp','sqrt'):
+            if op in VP_FLOAT_INTEGER_ROUND:
+                self.floating_environment(function,operation)
+                self.floating_type(operands[0].type,operation,allow_half=True)
+                integer_width(self.vector_elements(inst.type)[0])
+            elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True)
             elif op in FLOAT_PRECISION_CASTS:
@@ -7137,7 +7174,7 @@ class Lowering:
             zero = self.zero(typ,1)
             return tuple(self.mux(on,self.pointer_cast(lane,typ),zero) if on!=0 else zero
                          for on,lane in zip(enabled,args[0]))
-        if op in ('trunc','zext','sext') or op in VP_FLOAT_CASTS:
+        if op in ('trunc','zext','sext') or op in VP_FLOAT_CONVERSIONS:
             width = int(re.fullmatch(r'[0-9]+[if]([0-9]+)',shape)[1])
         else: width = 1 if op in ('icmp','fcmp','is.fpclass') else args[0][0].value.width
         result = []
@@ -7155,6 +7192,10 @@ class Lowering:
                 value = self.integer_to_float(values[0],width,signed=op=='sitofp',nneg=False)
             elif op in ('fptosi','fptoui'):
                 value = self.float_to_integer(values[0],width,signed=op=='fptosi')
+            elif op in VP_FLOAT_ROUND:
+                value = self.floating_round(VP_FLOAT_ROUND[op],values[0],modes[1])
+            elif op in VP_FLOAT_INTEGER_ROUND:
+                value = self.floating_round_to_integer('roundeven',values[0],width,'ieee')
             elif op=='fcmp':
                 a,b,predicate = values
                 value = self.floating_compare(predicate,a,b,modes[1])
@@ -7385,7 +7426,7 @@ class Lowering:
         width = a.value.width
         wide = 2*width
         x,y = self.resize(a.value,wide,signed),self.resize(b.value,wide,signed)
-        poison = c.OR(a.poison,b.poison)
+        poison = self.any_poison((a,b,scale))
         if 'mul.fix' in name:
             product = c.mul(x,y)
             # Arithmetic right shift chooses rounding toward negative infinity;
