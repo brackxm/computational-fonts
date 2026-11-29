@@ -139,13 +139,13 @@ uninitialized and decoding fails.
 Default output is unsigned bit patterns. `--signed` displays two's-complement
 integers; LLVM integer types themselves are signless. Arguments are reduced
 modulo their declared width by the shared encoder. Aggregate results are
-flattened in element order. Default entry parameters are individual integers or the
-flattened integer fields of a `byval` parameter. An `sret` entry's hidden result
+flattened in element order. Default entry parameters include individual integers
+and the flattened integer fields of `byval` or `byref` parameters. An `sret` entry's hidden result
 pointer is supplied by the font and its stored fields become the outputs.
 
 Integers wider than 64 bits use two register arguments/results, least-significant
 part first. An `i128` value is `(low64, high64)`; `i65` is `(low64, high1)`.
-This also applies to wide fields inside flattened `byval` inputs and aggregate/
+This also applies to wide fields inside flattened `byval` or `byref` inputs and aggregate/
 `sret` outputs. Manifests record the mapping in `entry_abi.wide_parameters` and
 `wide_results`, with argument/result indices, original LLVM types and aggregate
 result paths. Registers remain at most 64 bits, so Python and browser HarfBuzz
@@ -239,7 +239,7 @@ tests and further backend work.
 | Floating conversion | Scalar and fixed-vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and fixed-vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
-| Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `sret` and result fields |
+| Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and fixed-vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
@@ -268,7 +268,7 @@ tests and further backend work.
 | C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
 | Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened results |
-| Aggregate ABI | `sret(T)` result buffers and `byval(T)` private copies, direct/indirect ABI matching, flattened entry adapters |
+| Aggregate ABI | `sret(T)` result buffers, `byval(T)` private copies, and `byref(T)` caller storage, with direct/indirect ABI matching and flattened entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, zero-byte allocations, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
@@ -1514,7 +1514,7 @@ module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
 dynamic unload, process-exit APIs, unsupported startup-section formats, constant
 expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
-fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
+fields in entry `byval`/`byref`/`sret` storage, pointer/integer casts in default opaque mode,
 cross-thread atomic communication, target-specific synchronization scopes,
 memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
@@ -1522,7 +1522,7 @@ external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions outside the closed-call
 profile below, and other ABI attributes such
-as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
+as `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
@@ -1936,14 +1936,21 @@ the caller's frame and stays alive until that caller returns, including when a
 callee returns its address. Such copies consume the shared memory budget;
 bounded repeated calls can exhaust it even when the source object is small.
 Entry `byval` storage is constructed directly from the flattened input fields and is
-already private. Other pointer entry parameters remain unsupported.
+already private.
+
+`byref(T)` on closed fixed-arity calls preserves pointer identity and uses the caller's existing storage.
+Active calls with a nonempty type check that its LLVM store span is readable
+and meets any explicit alignment promise. A `byref` entry receives flattened
+initial field values in invocation-local storage, recorded under `entry_abi.byref`.
+Closed fixed-arity calls also accept `nest` for an explicit static-chain pointer.
+See the [LLVM parameter attribute definitions](https://releases.llvm.org/22.1.0/docs/LangRef.html#parameter-attributes).
 
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
 memory. Calls check that the result span is live and properly aligned, even if
 the callee never writes it. A nonempty result span must be writable. Direct and
-indirect signature checks compare `byval`/`sret` pointee types and declared
-`byval` alignment. Mismatched direct calls fail compilation, and incompatible
-indirect targets cannot dispatch.
+indirect signature checks compare `byval`/`byref`/`sret` pointee types, declared
+`byval` alignment, and the position of any `nest` parameter. Mismatched direct
+calls fail compilation, and incompatible indirect targets cannot dispatch.
 
 For an `sret` entry, the adapter allocates result storage before execution,
 passes its hidden pointer, then reads its scalar leaves after return. For a
@@ -1953,7 +1960,7 @@ the LLVM storage type: Rust often emits `sret([24 x i8])` for a three-word struc
 so that entry returns 24 byte outputs rather than three inferred 64-bit fields.
 The Clang example emits a named three-`i64` struct and returns three fields.
 Internal ABI storage can contain pointers. Entry adapters accept integer leaves
-and opt-in floating leaves. Empty `byval` and `sret` storage contributes
+and opt-in floating leaves. Empty `byval`, `byref`, and `sret` storage contributes
 zero input or output registers. ABI storage must fit within the byte budget.
 
 Globals occupy byte objects with LLVM ABI padding. Initial

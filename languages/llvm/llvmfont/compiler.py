@@ -740,10 +740,12 @@ def is_atomic(inst):
 
 
 def abi_attribute(parameter):
-    """Read the pointee type, byval alignment, and sret register choice."""
+    """Read the storage type or static chain, byval alignment, and sret register choice."""
     syntax = mask_strings(parameter)
-    match = re.search(r'\b(byval|sret)\(([^()]*)\)',syntax)
-    if not match: return None
+    match = re.search(r'\b(byval|byref|sret)\(([^()]*)\)',syntax)
+    if not match:
+        if 'nest' in syntax and re.search(r'\bnest\b',syntax_text(parameter)): return 'nest',None,None,False
+        return None
     align = re.search(r'\balign (\d+)\b',syntax)
     pointee = parameter[match.start(2):match.end(2)]
     byval_alignment = int(align[1]) if align and match[1]=='byval' else None
@@ -1551,13 +1553,15 @@ class Lowering:
         self.variadic_ir_used = True
 
     def abi_type(self, attribute):
-        if attribute[1] not in self.abi_types:
-            typ = self.typed_source(attribute[1])
+        kind,pointee,_,_ = attribute
+        key = kind,pointee
+        if key not in self.abi_types:
+            typ = self.typed_source(pointee)
             self.zero(typ)
-            size = self.layout.get_abi_size(typ)
-            if size>self.limits.max_memory_bytes: raise ResourceLimit('byval/sret type exceeds byte budget')
-            self.abi_types[attribute[1]] = typ
-        return self.abi_types[attribute[1]]
+            size = self.store_size(typ) if kind=='byref' else self.layout.get_abi_size(typ)
+            if size>self.limits.max_memory_bytes: raise ResourceLimit('ABI storage type exceeds byte budget')
+            self.abi_types[key] = typ
+        return self.abi_types[key]
 
     def function_pointer(self, name):
         function = self.functions[name]
@@ -2472,7 +2476,7 @@ class Lowering:
             sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
             if sret_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
-        if re.search(r'\b(?:gc|prefix|prologue|byref|inalloca|preallocated|swiftself|swifterror|inreg|nest|alignstack)\b', header):
+        if re.search(r'\b(?:gc|prefix|prologue|inalloca|preallocated|swiftself|swifterror|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
@@ -2484,7 +2488,10 @@ class Lowering:
             attributes = ' '.join(x.decode() for x in arg.attributes)
             self.check_nofpclass_type(arg.type,attributes)
             attribute = abi_attribute(attributes)
-            if attribute: self.abi_type(attribute)
+            if attribute:
+                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','nest'):
+                    raise LLVMError('byref and nest require fixed-arity functions')
+                if attribute[1] is not None: self.abi_type(attribute)
         result_type = function.global_value_type.get_function_return()
         self.zero(result_type)
         self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
@@ -2690,7 +2697,7 @@ class Lowering:
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
-                    prohibited = r'\b(?:byref|inalloca|preallocated|nest|swiftself|swifterror)\b'
+                    prohibited = r'\b(?:inalloca|preallocated|swiftself|swifterror)\b'
                     if re.search(prohibited,call_attributes):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
@@ -2732,7 +2739,10 @@ class Lowering:
                     for operand,parameter in zip(operands,parameters):
                         self.check_nofpclass_type(operand.type,parameter)
                         attribute = abi_attribute(parameter)
-                        if attribute: self.abi_type(attribute)
+                        if attribute:
+                            if signature[3] and attribute[0] in ('byref','nest'):
+                                raise LLVMError('byref and nest require fixed-arity calls')
+                            if attribute[1] is not None: self.abi_type(attribute)
                     if '!callees' in tags:
                         if direct: raise LLVMError('!callees is supported only on indirect calls')
                         self.callee_constraints[inst] = self.callee_constraint(inst)
@@ -2748,6 +2758,8 @@ class Lowering:
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
                         attributes = self.function_header(definition)
+                        if re.search(r'\b(?:byref|nest)\b',syntax_text(attributes)+' '+call_attributes):
+                            raise LLVMError('byref and nest on intrinsics are unsupported')
                         if kind not in NOFPCLASS_INTRINSICS:
                             attributes += ' '+prefix+' '+' '.join(parameters)
                         if 'nofpclass' in attributes and re.search(r'\bnofpclass\b',syntax_text(attributes)):
@@ -8536,14 +8548,17 @@ class Lowering:
             token = self.c.OR(token,self.c.eq(pointer.object,self.c.const(identity,32)))
         return token
 
-    def sret_contract(self, pointer, typ, attributes, active):
+    def abi_pointer_contract(self, pointer, typ, attributes, active, *, writable):
         c = self.c
         size = self.store_size(typ)
+        # A zero-byte byref type adds no dereferenceability requirement.
+        if not size and not writable: return
         valid = self.valid_span(pointer,c.const(size,64))
         alignment = re.search(r'\balign (\d+)\b',attributes)
-        align = int(alignment[1]) if alignment else self.layout.get_abi_alignment(typ)
+        align = self.layout.get_abi_alignment(typ) if writable else 1
+        if alignment: align = int(alignment[1])
         valid = c.AND(valid,c.NOT(c.nonzero(Value(pointer.offset.bits[:align.bit_length()-1]))))
-        if size:
+        if size and writable:
             for identity in self.readonly:
                 valid = c.AND(valid,c.NOT(c.eq(pointer.object,c.const(identity,32))))
         self.flag('trap.undefined_behavior',c.OR(pointer.poison,c.NOT(valid)),active)
@@ -8580,6 +8595,8 @@ class Lowering:
         for i,parameter in enumerate(entry.arguments):
             name = parameter.name or str(i)
             attribute = abi_attribute(' '.join(x.decode() for x in parameter.attributes))
+            if attribute and attribute[0]=='nest':
+                raise LLVMError('entry nest pointers require a caller-provided static chain')
             if attribute is None:
                 if parameter.type.is_vector:
                     start = len(types)
@@ -8608,7 +8625,7 @@ class Lowering:
                 value = fields(fields,typ,name)
                 self.memory_access(pointer,typ,1,value)
                 description['fields'] = names[start:]
-                adapter.setdefault('byval',[]).append(description)
+                adapter.setdefault(attribute[0],[]).append(description)
         return args,types,names,result_buffer,adapter
 
     def valid_span(self, pointer, length):
@@ -10398,11 +10415,12 @@ class Lowering:
         for i,(parameter,arg) in enumerate(zip(function.arguments,args)):
             attributes = ' '.join(x.decode() for x in parameter.attributes)
             attribute = abi_attribute(attributes)
-            if attribute:
+            if attribute and attribute[1] is not None:
                 typ = self.abi_type(attribute)
                 if attribute[0]=='byval' and copy_byval:
                     arg = self.byval_copy(arg,typ,active,self.frames[-1])
-                elif attribute[0]=='sret': self.sret_contract(arg,typ,attributes,active)
+                elif attribute[0] in ('byref','sret'):
+                    self.abi_pointer_contract(arg,typ,attributes,active,writable=attribute[0]=='sret')
                 if attribute[0]=='byval' and tail_frame is not None:
                     incoming_byval.append(c.known(arg.object))
             caller = call_parameters[i] if i<len(call_parameters) else ''

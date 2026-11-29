@@ -12,6 +12,7 @@ import pytest
 from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
+from test_bits_hints import bitcode, native
 from llvmfont import build, compile_ir, Limits, LLVMError
 from fontcircuit.runtime import WasmTrap
 from fontcircuit.gsub.circuit import ResourceLimit
@@ -168,6 +169,149 @@ define i32 @f(i1 %which,i32 %x){%p=alloca i32,align 4
     with pytest.raises(LLVMError,match='signature mismatch'): compile_ir(source,function='f')
 
 
+BYREF = '''%Storage = type { i32, ptr }
+define ptr @update(ptr byref(%Storage) align 8 %p, i32 %x) {
+  store i32 %x, ptr %p
+  %field = getelementptr %Storage, ptr %p, i64 0, i32 1
+  %target = load ptr, ptr %field
+  store i32 6, ptr %target
+  ret ptr %p
+}
+define i32 @f(i32 %x) {
+  %storage = alloca %Storage, align 8
+  %target = alloca i32, align 4
+  %field = getelementptr %Storage, ptr %storage, i64 0, i32 1
+  store ptr %target, ptr %field
+  %same = call ptr @update(ptr byref(%Storage) align 8 %storage, i32 %x)
+  %alias = icmp eq ptr %same, %storage
+  %value = load i32, ptr %storage
+  %extra = load i32, ptr %target
+  %sum = add i32 %value, %extra
+  %result = select i1 %alias, i32 %sum, i32 0
+  ret i32 %result
+}'''
+
+
+@pytest.mark.parametrize('optimize',[False,True])
+def test_byref_preserves_pointer_identity_and_caller_storage(tmp_path,optimize):
+    source = bitcode(BYREF) if optimize else BYREF
+    with native(BYREF,32,(32,)) as reference, font(tmp_path,source,function='f',optimize=optimize) as machine:
+        for value in (0,17,0xffffffff):
+            assert machine.invoke(value)==reference(value)==((value+6)&0xffffffff)
+
+
+@pytest.mark.parametrize('optimize',[False,True])
+def test_byref_entry_flattening_and_readable_storage(tmp_path,optimize):
+    source = '''%S = type { i16, [2 x i8] }
+@constant = constant i24 1
+define i8 @read(ptr byref(i24) %p) {
+  %value = load i8, ptr %p
+  ret i8 %value
+}
+define i16 @f(ptr byref(%S) align 8 %input) {
+  %field = getelementptr %S, ptr %input, i64 0, i32 1, i64 0
+  %sum = call i8 @read(ptr byref(i24) @constant)
+  %value = load i8, ptr %field
+  %r = add i8 %sum, %value
+  %wide = zext i8 %r to i16
+  ret i16 %wide
+}'''
+    with font(tmp_path,source,function='f',optimize=optimize) as machine:
+        assert machine.manifest['entry_abi']['byref']==[
+            {'parameter':0,'name':'input','type':'%S','bytes':4,'fields':['input.0','input.1.0','input.1.1']}]
+        assert machine.invoke(5,13,2)==14
+
+
+@pytest.mark.parametrize('optimize',[False,True])
+def test_byref_checks_active_span_and_explicit_alignment(tmp_path,optimize):
+    source = '''@bytes = constant [8 x i8] zeroinitializer
+@packed = constant [3 x i8] zeroinitializer, align 4
+define void @read(ptr byref(i24) align 4 %p) { ret void }
+define void @empty(ptr byref({}) %p) { ret void }
+define i8 @f(i2 %which, i3 %offset) {
+  %offset64 = zext i3 %offset to i64
+  %p = getelementptr i8, ptr @bytes, i64 %offset64
+  switch i2 %which, label %done [ i2 1, label %run i2 2, label %exact i2 3, label %dead ]
+run:
+  call void @read(ptr byref(i24) %p)
+  br label %done
+exact:
+  call void @read(ptr byref(i24) @packed)
+  call void @empty(ptr byref({}) null)
+  br label %done
+dead:
+  call void @read(ptr byref(i24) poison)
+  br label %done
+done:
+  ret i8 9
+}'''
+    with font(tmp_path,source,function='f',optimize=optimize) as machine:
+        assert machine.invoke(0,7)==machine.invoke(1,4)==machine.invoke(2,7)==9
+        for case in ((1,1),(1,7),(3,0)):
+            with pytest.raises(WasmTrap,match='undefined_behavior'): machine.invoke(*case)
+
+
+@pytest.mark.parametrize('attribute',['byref(i32)','nest'])
+@pytest.mark.parametrize('optimize',[False,True])
+def test_closed_calls_match_byref_and_nest_attributes(tmp_path,attribute,optimize):
+    source = '''define i32 @with_attribute(ptr ATTR %context, i32 %delta) {
+  %value = load i32, ptr %context
+  %r = add i32 %value, %delta
+  ret i32 %r
+}
+define i32 @ordinary(ptr %context, i32 %delta) { ret i32 %delta }
+define i32 @f(i32 %which, i32 %x) {
+  %context = alloca i32
+  store i32 %x, ptr %context
+  %has_attribute = icmp eq i32 %which, 1
+  %target = select i1 %has_attribute, ptr @with_attribute, ptr @ordinary
+  %r = call i32 %target(ptr ATTR %context, i32 11)
+  ret i32 %r
+}'''.replace('ATTR',attribute)
+    with font(tmp_path,bitcode(source),function='f',optimize=optimize) as machine:
+        assert machine.manifest['indirect_calls'][0]['targets']==['with_attribute']
+        assert machine.invoke(1,42)==53
+        with pytest.raises(WasmTrap,match='invalid_indirect_call'): machine.invoke(0,42)
+    source = source.replace(f'%target(ptr {attribute} %context','@with_attribute(ptr %context')
+    with pytest.raises(LLVMError,match='signature mismatch'): compile_ir(source,function='f')
+
+
+def test_nest_direct_call_passes_the_static_chain(tmp_path):
+    source = '''define i32 @nested(i32 %x, ptr nest %static_chain) {
+  %outer = load i32, ptr %static_chain
+  %sum = add i32 %outer, %x
+  ret i32 %sum
+}
+define i32 @f(i32 %x, i32 %outer) {
+  %context = alloca i32
+  store i32 %outer, ptr %context
+  %value = call i32 @nested(i32 %x, ptr nest %context)
+  ret i32 %value
+}'''
+    with native(source,32,(32,32)) as reference, font(tmp_path,source,function='f') as machine:
+        assert machine.invoke(12,44)==reference(12,44)==56
+
+
+@pytest.mark.parametrize('attribute',['byref(i32)','nest'])
+def test_musttail_forwards_caller_owned_abi_pointer(tmp_path,attribute):
+    source = '''define i32 @read(ptr ATTR %p) {
+  %value = load i32, ptr %p
+  ret i32 %value
+}
+define i32 @forward(ptr ATTR %p) {
+  %result = musttail call i32 @read(ptr ATTR %p)
+  ret i32 %result
+}
+define i32 @f(i32 %value) {
+  %p = alloca i32
+  store i32 %value, ptr %p
+  %result = call i32 @forward(ptr ATTR %p)
+  ret i32 %result
+}'''.replace('ATTR',attribute)
+    with native(source,32,(32,)) as reference, font(tmp_path,source,function='f') as machine:
+        assert machine.invoke(51)==reference(51)==51
+
+
 @pytest.mark.parametrize('optimize', [False, True])
 def test_zero_byte_byval_and_sret_entry_and_internal_call(optimize,tmp_path):
     source='''%Empty = type { [0 x i64], {} }
@@ -194,8 +338,8 @@ def test_abi_rejections_and_memory_limits():
         compile_ir('define void @f(ptr sret({ptr}) %p){ret void}')
     with pytest.raises(ResourceLimit,match='byte budget'):
         compile_ir('define void @f(ptr sret([65 x i8]) %p){ret void}')
-    with pytest.raises(LLVMError,match='ABI'):
-        compile_ir('define i8 @f(ptr byref(i8) %p){ret i8 7}')
+    with pytest.raises(LLVMError,match='static chain'):
+        compile_ir('define i8 @f(ptr nest %p){ret i8 7}')
     # One caller object and two caller-owned byval copies need twelve bytes.
     source='''define void @g(ptr byval(i32) align 4 %p){ret void}
 define i8 @f(){%p=alloca i32,align 4
