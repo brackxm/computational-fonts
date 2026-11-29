@@ -2207,9 +2207,15 @@ and the C++ allocation/deallocation contracts for
 [arrays](https://eel.is/c++draft/new.delete.array) within this bounded profile.
 
 Positive-size requests use `max_heap_alloc_bytes` and the existing memory/gate
-budgets. In-profile requests succeed; oversized requests report
-`limit.heap_alloc_bytes`. Exception throwing and `new_handler` remain outside
-this profile. Nothrow and placement forms are described below. A zero-size `new`
+budgets. Representable requests beyond the configured allocation capacity
+report `limit.heap_alloc_bytes`. Throwing allocation requests above
+`PTRDIFF_MAX`, including Clang's array-size overflow sentinel, raise
+`std::bad_alloc` under the default allocation failure policy. The ABI helper
+`__cxa_throw_bad_array_new_length` and its libstdc++ counterpart raise
+`std::bad_array_new_length`, which matches catches for its base classes
+`std::bad_alloc` and `std::exception`. These exceptions support virtual
+`what()` and `typeid` on the caught object.
+Nothrow and placement forms are described below. A zero-size `new`
 returns a unique nonnull identity with zero accessible bytes, reserving one byte
 of circuit capacity; its matching delete remains valid. This differs from the
 C allocation profile's null result for zero bytes.
@@ -3194,7 +3200,11 @@ pointer model. Clang's `-fexperimental-relative-c++-abi-vtables` uses signed
 i32 entries, including references to RTTI proxies and closed function targets
 spelled `dso_local_equivalent`. Virtual calls through these tables include
 calls through member-function pointers. Clang's `typeid` lookup through the
-RTTI proxy can retrieve the dynamic type's RTTI address. Bounded C++ allocation
+RTTI proxy can retrieve the dynamic type's RTTI address. Calls to the Itanium
+stubs `__cxa_pure_virtual` and `__cxa_deleted_virtual` terminate the shape with
+`trap.pure_virtual` and `trap.deleted_virtual`, respectively. These stubs can
+occupy named slots for C-convention virtual methods with any signature.
+Bounded C++ allocation
 and destructor registration are described above.
 [Clang relative vtable generation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/clang/lib/CodeGen/CGVTables.cpp#L584)
 

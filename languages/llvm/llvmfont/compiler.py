@@ -481,7 +481,9 @@ THREAD_DESTRUCTOR_LIBRARY = ('__cxa_thread_atexit','__cxa_thread_atexit_impl')
 DESTRUCTOR_LIBRARY = {**{name:('i32',('ptr','ptr','ptr')) for name in THREAD_DESTRUCTOR_LIBRARY},
                       '__cxa_atexit':('i32',('ptr','ptr','ptr')),
                       '__cxa_finalize':('void',('ptr',)), 'atexit':('i32',('ptr',))}
-TERMINATION_LIBRARY = {'abort'}
+VIRTUAL_FAILURES = {'__cxa_pure_virtual':'pure_virtual','__cxa_deleted_virtual':'deleted_virtual'}
+TERMINATION_LIBRARY = {'abort',*VIRTUAL_FAILURES}
+TERMINATION_DIAGNOSTICS = {'abort':'abort','llvm.trap':'explicit_trap','llvm.ubsantrap':'ubsantrap',**VIRTUAL_FAILURES}
 HEAP_LIBRARY = {'malloc':('ptr',('i64',)), 'calloc':('ptr',('i64','i64')),
                 'realloc':('ptr',('ptr','i64')), 'free':('void',('ptr',))}
 # Itanium ABI, 64-bit size_t: (allocate, array, sized, aligned, nothrow).
@@ -499,6 +501,7 @@ CXX_HEAP = {
     '_ZdlPvSt11align_val_tRKSt9nothrow_t':(False,False,False,True,True),
     '_ZdaPvSt11align_val_tRKSt9nothrow_t':(False,True,False,True,True),
 }
+CXX_THROWING_NEW = frozenset(name for name,(allocate,_,_,_,nothrow) in CXX_HEAP.items() if allocate and not nothrow)
 CXX_PLACEMENT = {'_ZnwmPv':('ptr',('i64','ptr')), '_ZnamPv':('ptr',('i64','ptr')),
                  '_ZdlPvS_':('void',('ptr','ptr')), '_ZdaPvS_':('void',('ptr','ptr'))}
 EXCEPTION_PTR_METHODS = {
@@ -519,12 +522,26 @@ EXCEPTION_PTR_SRET = frozenset(('_ZSt17current_exceptionv',
 EXCEPTION_PTR_RETHROW = frozenset(('_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE',
                                    '_ZSt17rethrow_exceptionSt13exception_ptr'))
 EXCEPTION_INITIALIZERS = frozenset(('__cxa_throw','__cxa_init_primary_exception'))
+EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
+EH_BAD_CAST = '_ZTISt8bad_cast'
+EH_BAD_TYPEID = '_ZTISt10bad_typeid'
+EH_BAD_ALLOC = '_ZTISt9bad_alloc'
+EH_BAD_ARRAY_LENGTH = '_ZTISt20bad_array_new_length'
+EH_IMPLICIT_THROWS = {
+    '__cxa_bad_cast':EH_BAD_CAST, '__cxa_bad_typeid':EH_BAD_TYPEID,
+    '__cxa_throw_bad_array_new_length':EH_BAD_ARRAY_LENGTH,
+    '_ZSt17__throw_bad_allocv':EH_BAD_ALLOC, '_ZSt28__throw_bad_array_new_lengthv':EH_BAD_ARRAY_LENGTH,
+    '_ZSt16__throw_bad_castv':EH_BAD_CAST, '_ZSt18__throw_bad_typeidv':EH_BAD_TYPEID,
+    '_ZSt21__throw_bad_exceptionv':EH_BAD_EXCEPTION,
+}
+EH_WHAT_TARGETS = {name:0x50000001+index for index,name in enumerate(
+    (EH_BAD_EXCEPTION,EH_BAD_CAST,EH_BAD_TYPEID,EH_BAD_ALLOC,EH_BAD_ARRAY_LENGTH))}
+EH_WHAT_METHODS = {'_ZNK'+name[4:]+'4whatEv':name for name in EH_WHAT_TARGETS}
+EH_WHAT_MESSAGES = {name:b'std::'+re.sub(r'^St\d+','',name[4:]).encode('ascii')+b'\0' for name in EH_WHAT_TARGETS}
 CXX_EXCEPTIONS = {
     '__cxa_allocate_exception':('ptr',('i64',)), '__cxa_free_exception':('void',('ptr',)),
     '__cxa_throw':('void',('ptr','ptr','ptr')), '__cxa_get_exception_ptr':('ptr',('ptr',)),
     '__cxa_begin_catch':('ptr',('ptr',)), '__cxa_end_catch':('void',()),
-    '__cxa_bad_cast':('void',()),
-    '__cxa_bad_typeid':('void',()),
     '__cxa_rethrow':('void',()), '_ZSt9terminatev':('void',()),
     '__cxa_init_primary_exception':('ptr',('ptr','ptr','ptr')),
     '__cxa_current_primary_exception':('ptr',()), '__cxa_rethrow_primary_exception':('void',('ptr',)),
@@ -534,9 +551,8 @@ CXX_EXCEPTIONS = {
     '__cxa_uncaught_exception':('i1',()), '_ZSt18uncaught_exceptionv':('i1',()),
     '__cxa_call_unexpected':('void',('ptr',)), '_ZSt10unexpectedv':('void',()),
     '_ZSt14get_unexpectedv':('ptr',()), '_ZSt14set_unexpectedPFvvE':('ptr',('ptr',)),
-    '_ZNKSt13bad_exception4whatEv':('ptr',('ptr',)),
-    '_ZNKSt8bad_cast4whatEv':('ptr',('ptr',)),
-    '_ZNKSt10bad_typeid4whatEv':('ptr',('ptr',)),
+    **{name:('void',()) for name in EH_IMPLICIT_THROWS},
+    **{name:('ptr',('ptr',)) for name in EH_WHAT_METHODS},
     **{name:('void',('ptr',)) for name in EXCEPTION_PTR_RETHROW},
     **{name:(result,parameters) for name,(_,result,parameters) in EXCEPTION_PTR_METHODS.items()},
 }
@@ -544,15 +560,6 @@ EH_RESULT_TYPE = '{ ptr, i32 }'
 EH_CATCH_ALL = 0x7fffffff
 EH_UNWIND_HEADER_BYTES = 32
 EH_DEFAULT_UNEXPECTED = 0x50000000
-EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
-EH_BAD_CAST = '_ZTISt8bad_cast'
-EH_BAD_TYPEID = '_ZTISt10bad_typeid'
-EH_IMPLICIT_THROWS = {'__cxa_bad_cast':EH_BAD_CAST,'__cxa_bad_typeid':EH_BAD_TYPEID}
-EH_WHAT_METHODS = {'_ZNKSt13bad_exception4whatEv':EH_BAD_EXCEPTION,'_ZNKSt8bad_cast4whatEv':EH_BAD_CAST,
-                   '_ZNKSt10bad_typeid4whatEv':EH_BAD_TYPEID}
-EH_WHAT_TARGETS = {EH_BAD_EXCEPTION:0x50000001,EH_BAD_CAST:0x50000002,EH_BAD_TYPEID:0x50000003}
-EH_WHAT_MESSAGES = {EH_BAD_EXCEPTION:b'std::bad_exception\0',EH_BAD_CAST:b'std::bad_cast\0',
-                    EH_BAD_TYPEID:b'std::bad_typeid\0'}
 # Relative relocations need the whole address space within signed i32 reach.
 # Preserve the logical identity banks and give each object an 8 KiB slot.
 RELATIVE_ADDRESS_SHIFT = 13
@@ -562,7 +569,7 @@ RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
 RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
                                   r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
 EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception', EH_BAD_CAST:'_ZTISt9exception',
-                      EH_BAD_TYPEID:'_ZTISt9exception'}
+                      EH_BAD_TYPEID:'_ZTISt9exception', EH_BAD_ALLOC:'_ZTISt9exception', EH_BAD_ARRAY_LENGTH:EH_BAD_ALLOC}
 EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
                                 '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
 EH_RTTI_VTABLES = {
@@ -674,7 +681,7 @@ class Lowering:
         syntax = mask_strings(module_text)
         self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
                                          relative_load and any(name in self.functions for name in
-                                                               ('__cxa_call_unexpected',*EH_IMPLICIT_THROWS)))
+                                                               ('__cxa_call_unexpected',*EH_IMPLICIT_THROWS,*CXX_THROWING_NEW)))
         self.relative_addresses = self.virtual_pointers and (
             relative_addresses or self.relative_runtime_vtables or relative_load or
             bool(re.search(r'\bi32 trunc \(i64 sub \(i64 ptrtoint \(',syntax)))
@@ -941,8 +948,7 @@ class Lowering:
 
     def terminate(self, name, active):
         active = self.live(active)
-        diagnostic = 'explicit_trap' if name=='llvm.trap' else 'ubsantrap' if name=='llvm.ubsantrap' else 'abort'
-        self.flag('trap.'+diagnostic,1,active)
+        self.flag('trap.'+TERMINATION_DIAGNOSTICS[name],1,active)
         self.halted = self.c.OR(self.halted,active)
         return ()
 
@@ -1666,8 +1672,9 @@ class Lowering:
             before = (len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds),
                       self.dynamic_exception_destructor,self.exception_unexpected_used)
             for inst,signature in list(self.indirect_calls.items()):
-                candidates = [self.functions[name] for name in self.functions if name in self.address_taken
-                              and self.function_signature(self.functions[name])==signature
+                candidates = [candidate for name,candidate in self.functions.items() if name in self.address_taken
+                              and (self.function_signature(candidate)==signature or
+                                   (name in VIRTUAL_FAILURES and candidate.is_declaration and signature[2]=='ccc'))
                               and (inst not in self.callee_constraints or name in self.callee_constraints[inst])]
                 if len(candidates)>self.limits.max_indirect_targets:
                     raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
@@ -5342,6 +5349,7 @@ class Lowering:
             self.check_builtin_control(inst,function,'C++ allocation')
             self.heap_runtime_used = self.cxx_heap_used = True
             if CXX_HEAP[name][-1]: self.cxx_nothrow_used = True
+            if name in CXX_THROWING_NEW: self.exception_type_id(EH_BAD_ALLOC)
         elif name in CXX_PLACEMENT:
             self.check_library_signature(function,inst,'placement calls require the Itanium size_t64 ccc signature')
             self.check_builtin_control(inst,function,'C++ placement')
@@ -5432,9 +5440,13 @@ class Lowering:
         self.cxx_guards_used = True
 
     def check_termination_library(self, inst, function):
-        self.check_library_signature(function,inst,'abort calls require the standard ccc void(void) signature')
+        name = self.symbol_key(function)
+        # A nonreturning ABI stub can occupy a slot for any ccc virtual method.
+        virtual_slot = name in VIRTUAL_FAILURES and call_operands(inst)[-1].value_kind.name!='function'
+        self.check_library_signature(function,None if virtual_slot else inst,
+                                     f'{name} calls require the standard ccc void(void) signature')
         self.check_builtin_control(inst,function,'termination library')
-        self.terminators_used.add(self.symbol_key(function))
+        self.terminators_used.add(name)
 
     def guard_library(self, function, args, active):
         """Itanium guard64 protocol in closed, single-thread glyph memory.
@@ -5987,7 +5999,8 @@ class Lowering:
         self.heap_runtime_used = self.cxx_heap_used = True
         args = [self.call_argument(value,' '.join(a.decode() for a in parameter.attributes),active)
                 for value,parameter in zip(args,function.arguments)]
-        self.flag('trap.undefined_behavior',self.any_poison(tuple(args)),active)
+        poison = self.any_poison(tuple(args))
+        self.flag('trap.undefined_behavior',poison,active)
         allocate,array,sized,aligned,nothrow = CXX_HEAP[self.symbol_key(function)]
         if nothrow: self.cxx_nothrow_used = True
         null = Pointer(c.const(0,32),c.const(0,64))
@@ -6003,7 +6016,16 @@ class Lowering:
                 if not nothrow: self.flag('limit.heap_alignment',c.AND(power,excessive),active)
                 valid_align = c.AND(power,c.NOT(excessive))
             too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
-            if not nothrow: self.flag('limit.heap_alloc_bytes',too_large,active)
+            if not nothrow:
+                # Clang passes SIZE_MAX for an overflowing array size. The
+                # native allocator also rejects other sizes above PTRDIFF_MAX.
+                impossible = size.bits[-1]
+                self.flag('limit.heap_alloc_bytes',c.AND(too_large,c.NOT(impossible)),active)
+                failed = c.AND(active,c.AND(impossible,c.AND(valid_align,c.NOT(poison))))
+                if failed!=0:
+                    self.exceptions_used = True
+                    self.exception_throw_types.add(self.exception_types[EH_BAD_ALLOC])
+                    self.throw_standard_exception(EH_BAD_ALLOC,failed)
             success = c.AND(active,c.AND(valid_align,c.NOT(too_large)))
             result = null
             if success!=0:
@@ -6016,7 +6038,7 @@ class Lowering:
                 self.cxx_allocations[identity] = array,size,alignment
                 result = self.mux(success,result,null)
             header = self.function_header(function)
-            return self.call_argument(result,header[:callee_span(header)[0]],active)
+            return self.call_argument(result,header[:callee_span(header)[0]],self.normal(active))
         pointer = args[0]
         valid = self.pointer_is_null(pointer)
         hits = []
@@ -6398,6 +6420,8 @@ class Lowering:
     def exception_message(self, name):
         if name not in self.standard_exception_messages:
             text = EH_WHAT_MESSAGES[name]
+            if name==EH_BAD_ARRAY_LENGTH and self.apple_exception_rtti:
+                text = b'bad_array_new_length\0'
             message = self.allocate_bytes(len(text))
             self.standard_exception_messages[name] = message
             identity = self.c.known(message.object)
@@ -6434,7 +6458,7 @@ class Lowering:
 
     def make_standard_exception(self, name, active):
         storage = self.typed_source('ptr')
-        payload = self.allocate_exception(Scalar(self.c.const(8,64)),active)
+        payload = self.allocate_exception_record(self.c.const(8,64),8,active)
         active = self.live(active)
         if active!=0:
             vtable = self.standard_exception_address_point(name)
@@ -6442,6 +6466,16 @@ class Lowering:
         valid = self.initialize_exception(payload,self.zero(storage),self.zero(storage),active,
                                           self.exception_types[name],throwing=True)
         return payload,valid
+
+    def throw_standard_exception(self, name, active):
+        if active==0: return
+        if self.exception_continuations:
+            payload,valid = self.make_standard_exception(name,active)
+            self.raise_exception(payload,valid)
+        else:
+            # A caller can diagnose nounwind, but has no handler that can
+            # observe the payload. Avoid reserving exception-object storage.
+            self.unwinding = self.c.OR(self.unwinding,active)
 
     def call_unexpected(self, handle, active, depth):
         c = self.c
@@ -6632,7 +6666,11 @@ class Lowering:
         invalid = c.OR(too_large,amount.poison)
         self.halted = c.OR(self.halted,c.AND(active,invalid))
         alive = c.AND(active,c.NOT(invalid))
+        return self.allocate_exception_record(size,capacity,alive)
+
+    def allocate_exception_record(self, size, capacity, alive):
         if alive==0: return self.zero(self.typed_source('ptr'),1)
+        c = self.c
         # Clang binds a reference to a thrown pointer just past
         # _Unwind_Exception. Both addresses share an allocation identity.
         handle = self.allocate_bytes(capacity,alive)
@@ -6652,8 +6690,7 @@ class Lowering:
         if name=='_ZSt9terminatev': return self.terminate_exception(active)
         if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
         if name in EH_IMPLICIT_THROWS:
-            payload,valid = self.make_standard_exception(EH_IMPLICIT_THROWS[name],active)
-            self.raise_exception(payload,valid)
+            self.throw_standard_exception(EH_IMPLICIT_THROWS[name],active)
             return ()
         if name=='__cxa_call_unexpected': return self.call_unexpected(args[0],active,depth)
         if name=='_ZSt10unexpectedv':
@@ -8003,14 +8040,18 @@ class Lowering:
                 result = self.zero(inst.type)
                 valid = 0
                 for candidate in self.call_targets.get(inst,[]):
-                    hit = c.AND(c.eq(callee.object,c.const(self.function_ids[self.symbol_key(candidate)],32)),
+                    target = self.symbol_key(candidate)
+                    hit = c.AND(c.eq(callee.object,c.const(self.function_ids[target],32)),
                                 c.NOT(c.nonzero(callee.offset)))
                     hit = c.AND(hit,c.NOT(callee.poison))
                     target_active = c.AND(active,hit)
                     if candidate.is_declaration: target_active = self.live(target_active)
-                    value = self.call_function(candidate,args,target_active,depth+1,call_contracts=(prefix,parameters),
-                                               variadic_types=variadic_types)
-                    result = self.mux(hit,value,result)
+                    if candidate.is_declaration and target in VIRTUAL_FAILURES:
+                        self.terminate(target,target_active)
+                    else:
+                        value = self.call_function(candidate,args,target_active,depth+1,call_contracts=(prefix,parameters),
+                                                   variadic_types=variadic_types)
+                        result = self.mux(hit,value,result)
                     valid = c.OR(valid,hit)
                 if self.exception_unexpected_used and self.unexpected_signature(self.indirect_calls[inst]):
                     default = c.AND(c.eq(callee.object,self.default_unexpected.object),
