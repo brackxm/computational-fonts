@@ -233,14 +233,14 @@ define i8 @f(i2 %which, i3 %offset) {
   %p = getelementptr i8, ptr @bytes, i64 %offset64
   switch i2 %which, label %done [ i2 1, label %run i2 2, label %exact i2 3, label %dead ]
 run:
-  call void @read(ptr byref(i24) %p)
+  call void @read(ptr byref(i24) align 4 %p)
   br label %done
 exact:
-  call void @read(ptr byref(i24) @packed)
+  call void @read(ptr byref(i24) align 4 @packed)
   call void @empty(ptr byref({}) null)
   br label %done
 dead:
-  call void @read(ptr byref(i24) poison)
+  call void @read(ptr byref(i24) align 4 poison)
   br label %done
 done:
   ret i8 9
@@ -249,6 +249,8 @@ done:
         assert machine.invoke(0,7)==machine.invoke(1,4)==machine.invoke(2,7)==9
         for case in ((1,1),(1,7),(3,0)):
             with pytest.raises(WasmTrap,match='undefined_behavior'): machine.invoke(*case)
+    mismatch = source.replace('align 4 %p)','align 1 %p)',1)
+    with pytest.raises(LLVMError,match='signature mismatch'): compile_ir(mismatch,function='f')
 
 
 @pytest.mark.parametrize('attribute',['byref(i32)','nest'])

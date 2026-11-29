@@ -268,7 +268,7 @@ tests and further backend work.
 | C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
 | Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened results |
-| Aggregate ABI | `sret(T)` result buffers, `byval(T)` private copies, and `byref(T)` caller storage, with direct/indirect ABI matching and flattened entry adapters |
+| Aggregate ABI | `sret(T)` result buffers, `byval(T)` private copies, `byref(T)` caller storage, and `inalloca(T)` outgoing argument slots, with direct/indirect ABI matching |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, zero-byte allocations, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
@@ -1522,7 +1522,7 @@ external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions outside the closed-call
 profile below, and other ABI attributes such
-as `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
+as `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
@@ -1945,12 +1945,22 @@ initial field values in invocation-local storage, recorded under `entry_abi.byre
 Closed fixed-arity calls also accept `nest` for an explicit static-chain pointer.
 See the [LLVM parameter attribute definitions](https://releases.llvm.org/22.1.0/docs/LangRef.html#parameter-attributes).
 
+`alloca inalloca` reserves an outgoing argument slot at the instruction.
+A closed fixed-arity call or invoke with `inalloca(T)` checks that the pointer
+is the base of the caller's newest live, unused argument slot and that it has
+room for `T`. A `musttail` thunk forwards its incoming slot as part of the same
+call. The slot's passed bytes become undef when the call returns or unwinds.
+The stack reservation persists until `llvm.stackrestore` or caller return.
+This support uses the compiler's little-endian 64-bit default pointer layout
+profile. The optional LLVM optimization pipeline is bypassed to preserve the
+order of outgoing and intervening allocations. See [LLVM's InAlloca design](https://llvm.org/docs/InAlloca.html).
+
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
 memory. Calls check that the result span is live and properly aligned, even if
 the callee never writes it. A nonempty result span must be writable. Direct and
-indirect signature checks compare `byval`/`byref`/`sret` pointee types, declared
-`byval` alignment, and the position of any `nest` parameter. Mismatched direct
-calls fail compilation, and incompatible indirect targets cannot dispatch.
+indirect signature checks compare ABI attribute positions and pointee types
+and declared `byval`/`byref` alignments. Mismatched direct calls fail compilation,
+and incompatible indirect targets cannot dispatch.
 
 For an `sret` entry, the adapter allocates result storage before execution,
 passes its hidden pointer, then reads its scalar leaves after return. For a

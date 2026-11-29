@@ -740,17 +740,17 @@ def is_atomic(inst):
 
 
 def abi_attribute(parameter):
-    """Read the storage type or static chain, byval alignment, and sret register choice."""
+    """Read the storage type or static chain, ABI alignment, and sret register choice."""
     syntax = mask_strings(parameter)
-    match = re.search(r'\b(byval|byref|sret)\(([^()]*)\)',syntax)
+    match = re.search(r'\b(byval|byref|sret|inalloca)\(([^()]*)\)',syntax)
     if not match:
         if 'nest' in syntax and re.search(r'\bnest\b',syntax_text(parameter)): return 'nest',None,None,False
         return None
     align = re.search(r'\balign (\d+)\b',syntax)
     pointee = parameter[match.start(2):match.end(2)]
-    byval_alignment = int(align[1]) if align and match[1]=='byval' else None
+    abi_alignment = int(align[1]) if align and match[1] in ('byval','byref') else None
     inreg = match[1]=='sret' and re.search(r'\binreg\b',syntax_text(parameter)) is not None
-    return match[1],pointee,byval_alignment,inreg
+    return match[1],pointee,abi_alignment,inreg
 
 
 def normalize_sizeless_lifetimes(module):
@@ -1112,6 +1112,9 @@ class Lowering:
         self.object_sizes = {}  # Retain bounds after frame deallocation for pointer arithmetic.
         self.stack_live = {}
         self.stack_saves = {}
+        self.inalloca_allocations = set()
+        self.inalloca_calls = {}
+        self.stack_alloca_available = {}  # Actual allocas, with a use predicate for argument slots.
         self.pointer_cases = {}  # Optional bounded static size-analysis facts.
         self.readonly = set()
         self.alive = {}
@@ -2476,7 +2479,7 @@ class Lowering:
             sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
             if sret_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
-        if re.search(r'\b(?:gc|prefix|prologue|inalloca|preallocated|swiftself|swifterror|inreg|alignstack)\b', header):
+        if re.search(r'\b(?:gc|prefix|prologue|preallocated|swiftself|swifterror|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
@@ -2489,14 +2492,16 @@ class Lowering:
             self.check_nofpclass_type(arg.type,attributes)
             attribute = abi_attribute(attributes)
             if attribute:
-                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','nest'):
-                    raise LLVMError('byref and nest require fixed-arity functions')
+                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','inalloca','nest'):
+                    raise LLVMError(f'{attribute[0]} requires a fixed-arity function')
                 if attribute[1] is not None: self.abi_type(attribute)
         result_type = function.global_value_type.get_function_return()
         self.zero(result_type)
         self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
+        self.inalloca_allocations.update(inst for inst in instruction_map if inst.opcode=='alloca' and
+                                         rhs_text(inst).startswith('alloca inalloca '))
         used_results = None
         has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
         if has_eh:
@@ -2508,6 +2513,7 @@ class Lowering:
                             list(inst.operands)[-1].value_kind.name=='function' and
                             list(inst.operands)[-1].name=='llvm.invariant.start.p0'}
         static_allocas = {inst for inst in blocks[0].instructions if inst.opcode=='alloca' and
+                          inst not in self.inalloca_allocations and
                           list(inst.operands)[0].value_kind.name=='constant_int'}
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
@@ -2584,7 +2590,7 @@ class Lowering:
                     if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
-                if re.search(r'\b(?:inalloca|swifterror|addrspace)\b',syntax):
+                if re.search(r'\b(?:swifterror|addrspace)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
@@ -2697,7 +2703,7 @@ class Lowering:
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
-                    prohibited = r'\b(?:inalloca|preallocated|swiftself|swifterror)\b'
+                    prohibited = r'\b(?:preallocated|swiftself|swifterror)\b'
                     if re.search(prohibited,call_attributes):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
@@ -2736,13 +2742,14 @@ class Lowering:
                         self.variadic_argument_types[inst] = types
                         self.variadic_ir_used = True
                     self.check_nofpclass_type(inst.type,prefix)
-                    for operand,parameter in zip(operands,parameters):
+                    for index,(operand,parameter) in enumerate(zip(operands,parameters)):
                         self.check_nofpclass_type(operand.type,parameter)
                         attribute = abi_attribute(parameter)
                         if attribute:
-                            if signature[3] and attribute[0] in ('byref','nest'):
-                                raise LLVMError('byref and nest require fixed-arity calls')
+                            if signature[3] and attribute[0] in ('byref','inalloca','nest'):
+                                raise LLVMError(f'{attribute[0]} requires a fixed-arity call')
                             if attribute[1] is not None: self.abi_type(attribute)
+                            if attribute[0]=='inalloca': self.inalloca_calls[inst] = index,attribute
                     if '!callees' in tags:
                         if direct: raise LLVMError('!callees is supported only on indirect calls')
                         self.callee_constraints[inst] = self.callee_constraint(inst)
@@ -2758,8 +2765,8 @@ class Lowering:
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
                         attributes = self.function_header(definition)
-                        if re.search(r'\b(?:byref|nest)\b',syntax_text(attributes)+' '+call_attributes):
-                            raise LLVMError('byref and nest on intrinsics are unsupported')
+                        if re.search(r'\b(?:byref|inalloca|nest)\b',syntax_text(attributes)+' '+call_attributes):
+                            raise LLVMError('byref, inalloca, and nest on intrinsics are unsupported')
                         if kind not in NOFPCLASS_INTRINSICS:
                             attributes += ' '+prefix+' '+' '.join(parameters)
                         if 'nofpclass' in attributes and re.search(r'\bnofpclass\b',syntax_text(attributes)):
@@ -3374,7 +3381,7 @@ class Lowering:
 
     def allocation_stride(self, inst):
         if inst not in self.alloca_strides:
-            parts = split_top(rhs_text(inst)[len('alloca '):])
+            parts = split_top(rhs_text(inst)[len('alloca '):].removeprefix('inalloca '))
             typ = self.typed_source(parts[0])
             self.zero(typ)
             self.alloca_strides[inst] = self.layout.get_abi_size(typ)
@@ -7227,9 +7234,9 @@ class Lowering:
             return Pointer(dest.object,c.add(dest.offset,string_size),dest.poison,dest.origins)
         return original_dest
 
-    def allocate(self, inst):
+    def allocate(self, inst, active=1):
         count = next(inst.operands).get_constant_value()
-        return self.allocate_stack_bytes(inst,self.allocation_stride(inst)*count)
+        return self.allocate_stack_bytes(inst,self.allocation_stride(inst)*count,active)
 
     def heap_library(self, function, args, active):
         """Bounded, fresh allocation identities independent of stack frames."""
@@ -8488,8 +8495,11 @@ class Lowering:
 
     def allocate_stack_bytes(self, inst, capacity, active=1):
         pointer = self.allocate_bytes(capacity,0 if inst in self.lifetime_allocas else active)
+        identity = self.c.known(pointer.object)
+        if self.inalloca_calls:
+            self.stack_alloca_available[identity] = active if inst in self.inalloca_allocations else 0
         if inst in self.sizeless_lifetime_allocas:
-            self.sizeless_lifetime_objects.add(self.c.known(pointer.object))
+            self.sizeless_lifetime_objects.add(identity)
         return pointer
 
     def dynamic_allocate(self, inst, count, active):
@@ -8548,6 +8558,32 @@ class Lowering:
             token = self.c.OR(token,self.c.eq(pointer.object,self.c.const(identity,32)))
         return token
 
+    def claim_inalloca(self, pointer, size, active):
+        """Reserve the newest live caller alloca for one call and its tail transfers."""
+        c = self.c
+        at_base = c.NOT(c.OR(c.nonzero(pointer.offset),pointer.poison))
+        latest = 1
+        valid = 0
+        claimed = []
+        for identity in reversed(self.frames[-1]):
+            available = self.stack_alloca_available.get(identity)
+            if available is None: continue  # Implicit ABI buffers do not change alloca order.
+            live = self.stack_live[identity]
+            if available!=0:
+                hit = c.AND(latest,c.AND(live,self.alive[identity]))
+                hit = c.AND(hit,c.AND(at_base,c.eq(pointer.object,c.const(identity,32))))
+                fits = c.NOT(c.lt(self.object_extent(identity),c.const(size,64)))
+                hit = c.AND(hit,c.AND(available,fits))
+                valid = c.OR(valid,hit)
+                taken = c.AND(active,hit)
+                if taken!=0:
+                    self.stack_alloca_available[identity] = c.AND(available,c.NOT(taken))
+                    claimed.append((identity,taken))
+            latest = c.AND(latest,c.NOT(live))
+            if latest==0: break
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        return c.AND(active,valid),claimed
+
     def abi_pointer_contract(self, pointer, typ, attributes, active, *, writable):
         c = self.c
         size = self.store_size(typ)
@@ -8597,6 +8633,8 @@ class Lowering:
             attribute = abi_attribute(' '.join(x.decode() for x in parameter.attributes))
             if attribute and attribute[0]=='nest':
                 raise LLVMError('entry nest pointers require a caller-provided static chain')
+            if attribute and attribute[0]=='inalloca':
+                raise LLVMError('entry inalloca pointers require a caller stack allocation')
             if attribute is None:
                 if parameter.type.is_vector:
                     start = len(types)
@@ -9890,6 +9928,12 @@ class Lowering:
         operands = call_operands(inst) if op in ('call','invoke') else list(inst.operands)
         if op == 'alloca':
             if inst in allocations: return allocations[inst]
+            if inst in self.inalloca_allocations and operands[0].value_kind.name=='constant_int':
+                pointer = self.allocate(inst,active)
+                identity = c.known(pointer.object)
+                self.stack_live[identity] = active
+                self.frames[-1].append(identity)
+                return pointer
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op=='va_arg':
             abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
@@ -9910,6 +9954,11 @@ class Lowering:
                     Pointer(c.const(0x30000000+type_id,32),c.const(0,64)) if type_id is not None and i==1 else
                     self.operand(x,env) for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
+            claimed = ()
+            if inst in self.inalloca_calls:
+                index,attribute = self.inalloca_calls[inst]
+                slot_size = self.store_size(self.abi_type(attribute))
+                active,claimed = self.claim_inalloca(args[index],slot_size,active)
             if inst in self.masked_alignment_operands:
                 position,alignment = self.masked_alignment_operands[inst]
                 args.insert(position,Scalar(c.const(alignment,64)))
@@ -10084,6 +10133,12 @@ class Lowering:
                         result = self.mux(hit,value,result)
                         valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
+            # Callee cleanup may clobber the argument bytes. Keep the physical
+            # stack reservation until stackrestore and refine the bytes to zero.
+            for identity,enabled in claimed:
+                undef = Scalar(c.const(0,8))
+                cells = self.memory[identity]
+                cells[:slot_size] = [self.mux(enabled,undef,byte) for byte in cells[:slot_size]]
             if self.unwinding!=0:
                 attributes = list(inst.attributes)
                 if name: attributes.extend(self.functions[name].attributes)
@@ -10329,6 +10384,17 @@ class Lowering:
         prefix,parameters,_ = call_parts(inst)
         args = [self.call_argument(self.operand(value,env),parameter,active)
                 for value,parameter in zip(values,parameters)]
+        if inst in self.inalloca_calls:
+            index,attribute = self.inalloca_calls[inst]
+            incoming = self.function_signature(frame.function)[4]
+            valid = 0
+            if index<len(incoming) and incoming[index]==attribute:
+                original,forwarded = frame.args[index],args[index]
+                valid = c.AND(c.eq(original.object,forwarded.object),
+                              c.eq(original.offset,forwarded.offset))
+                valid = c.AND(valid,c.NOT(c.OR(original.poison,forwarded.poison)))
+            self.flag('trap.undefined_behavior',c.NOT(valid),active)
+            active = c.AND(active,valid)
         variadic_types = self.variadic_argument_types.get(inst,())
         if parameters and parameters[-1]=='...':
             fixed = len(self.function_signature(frame.function)[1])
@@ -10389,6 +10455,7 @@ class Lowering:
             del self.memory[identity]
             self.alive.pop(identity,None)
             self.stack_live.pop(identity,None)
+            self.stack_alloca_available.pop(identity,None)
 
     def invoke_frame(self, function, args, active, depth, *, copy_byval, call_contracts, variadic_types,
                      tail_frame=None, tail_targets=None):
@@ -10460,7 +10527,8 @@ class Lowering:
         self.variadic_frame_stack.append(variadic_frame)
         allocations = {}
         for inst in instructions[blocks[0]]:
-            if inst.opcode == 'alloca' and list(inst.operands)[0].value_kind.name=='constant_int':
+            if (inst.opcode=='alloca' and inst not in self.inalloca_allocations and
+                    list(inst.operands)[0].value_kind.name=='constant_int'):
                 allocations[inst] = self.allocate(inst)
                 owned.append(c.known(allocations[inst].object))
         edges = {(None,blocks[0]):active}
@@ -10707,6 +10775,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # operand widths when pointer indices are narrower than pointers.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
+    # SROA may remove intervening allocations that determine inalloca stack order.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
@@ -10719,7 +10788,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<64 and llvm.llvm_version_info<(22,) else {'reason':'variadic-calls'}
-                            if lowering.variadic_ir_used else {'reason':'exception-handling'}
+                            if lowering.variadic_ir_used else {'reason':'inalloca-stack-order'}
+                            if lowering.inalloca_calls or lowering.inalloca_allocations else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
                             if lowering.sizeless_lifetime_allocas else {'reason':'floating-bit-operations'}
