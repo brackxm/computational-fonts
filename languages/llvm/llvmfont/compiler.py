@@ -473,6 +473,7 @@ def intrinsic_kind(name):
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
     if name.startswith('llvm.is.constant.'): return 'constant_query'
+    if re.fullmatch(r'llvm\.vscale\.i[1-9][0-9]*',name): return 'vscale'
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(r'llvm\.experimental\.vector\.partial\.reduce\.add\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp_search'
@@ -1270,6 +1271,9 @@ class Lowering:
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
         self.vector_length_intrinsics = set()
+        self.scaled_vector_lengths = {}
+        self.vscale_calls = {}
+        self.entry_vscale_bounds = (1,None)
         self.vector_search_intrinsics = set()
         self.partial_reduction_intrinsics = set()
         self.matrix_intrinsics = set()
@@ -3508,16 +3512,16 @@ class Lowering:
                         if kind=='partial_reduction':
                             self.check_partial_reduction(inst,operands)
                             self.partial_reduction_intrinsics.add(callee_name)
+                        if kind=='vscale':
+                            width = integer_width(inst.type)
+                            if operands[:-1] or definition.name!=f'llvm.vscale.i{width}':
+                                raise LLVMError('llvm.vscale requires its standard scalar signature')
+                            minimum,maximum = self.vector_scale_bounds(function)
+                            if minimum!=maximum:
+                                raise LLVMError('llvm.vscale requires an exact vscale_range')
+                            self.vscale_calls[inst] = minimum
                         if kind=='vector_length':
-                            integer_width(operands[0].type)
-                            factor,scalable = operands[1:3]
-                            if (str(factor.type)!='i32' or factor.value_kind.name!='constant_int' or
-                                    not 1<=factor.get_constant_value()<=16):
-                                raise LLVMError('vector length requires a constant i32 factor between 1 and 16')
-                            if (str(scalable.type)!='i1' or scalable.value_kind.name!='constant_int' or
-                                    scalable.get_constant_value()!=0):
-                                raise LLVMError('vector length requires a constant false scalable flag')
-                            self.vector_length_intrinsics.add(callee_name)
+                            self.check_vector_length(inst,operands,function,callee_name)
                         if kind in ('matrix','float_matrix'):
                             self.check_matrix(inst,definition,operands,function,parameters)
                             self.matrix_intrinsics.add(callee_name)
@@ -6374,11 +6378,14 @@ class Lowering:
         if kind=='constant_query': return args[-1]
         if kind=='vector_length':
             count,factor,scalable = args
-            width = max(count.value.width,32)
+            width = max(count.value.width,factor.value.width)
             count_value = self.resize(count.value,width)
             factor_value = self.resize(factor.value,width)
             value = c.mux(c.lt(count_value,factor_value),count_value,factor_value)
-            return Scalar(self.resize(value,32),self.any_poison(tuple(args)))
+            poison = self.any_poison((count,factor,scalable))
+            if factor.value.width>32:
+                poison = c.OR(poison,c.nonzero(Value(value.bits[32:])))
+            return Scalar(self.resize(value,32),poison)
         if kind=='partial_reduction': return self.partial_reduction(args,active)
         if kind=='vp_search': return self.vp_search(name,args,active)
         if kind=='histogram': return self.histogram(args,active)
@@ -7151,6 +7158,43 @@ class Lowering:
             # LLVM 20 specifies an undefined splice tail. Refine it to zero.
             result.append(self.mux(within,lane,zero) if op=='splice' else lane)
         return tuple(result)
+
+    def function_vscale_bounds(self, function):
+        attributes = self.function_attributes.get(function,'')
+        scale = re.search(r'\bvscale_range\((\d+),(\d+)\)',mask_strings(attributes))
+        return (int(scale[1]),int(scale[2]) or None) if scale else (1,None)
+
+    def vector_scale_bounds(self, function):
+        # LLVM vscale is constant throughout execution, so both contracts apply.
+        minimum,maximum = self.function_vscale_bounds(function)
+        entry_minimum,entry_maximum = self.entry_vscale_bounds
+        minimum = max(minimum,entry_minimum)
+        maximum = min((bound for bound in (maximum,entry_maximum) if bound is not None),default=None)
+        if maximum is not None and minimum>maximum:
+            raise LLVMError('function vscale_range conflicts with the entry vscale_range')
+        return minimum,maximum
+
+    def check_vector_length(self, inst, operands, function, name):
+        count,factor,scalable = operands[:3]
+        width = integer_width(count.type)
+        if (str(factor.type)!='i32' or factor.value_kind.name!='constant_int' or
+                not 1<=factor.get_constant_value()<=16):
+            raise LLVMError('vector length requires a constant i32 factor between 1 and 16')
+        if str(scalable.type)!='i1' or scalable.value_kind.name!='constant_int':
+            raise LLVMError('vector length requires a constant i1 scalable flag')
+        if scalable.get_constant_value():
+            minimum,maximum = self.vector_scale_bounds(function)
+            capacity = factor.get_constant_value()*minimum
+            # Every possible vector width can hold this count when even the
+            # minimum capacity can hold it.
+            kind = count.value_kind.name
+            if kind=='constant_int': count_bound = count.get_constant_value()
+            elif kind in ('poison_value','undef_value'): count_bound = 0
+            else: count_bound = (1<<width)-1
+            if minimum!=maximum and count_bound>capacity:
+                raise LLVMError('scalable vector length requires an exact vscale_range or a count within minimum capacity')
+            self.scaled_vector_lengths[inst] = capacity
+        self.vector_length_intrinsics.add(name)
 
     def check_vector_structure(self, inst, name, operands):
         """Validate static lane wiring and immediates before optimization."""
@@ -11873,6 +11917,9 @@ class Lowering:
                 exceptions = self.live(active) if inst in self.float_exception_ops else 0
                 memory_kind = kind
                 if memory_kind=='constant_query': args.append(Scalar(c.const(self.constant_queries[inst],1)))
+                if inst in self.scaled_vector_lengths:
+                    capacity = self.scaled_vector_lengths[inst]
+                    args[1] = Scalar(c.const(capacity,max(32,capacity.bit_length())),args[1].poison)
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
                                    'vp_memory','matrix_memory','histogram','memory','atomic_memory','pattern_memory','annotation','invariant',
                                    'float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
@@ -11888,6 +11935,10 @@ class Lowering:
                 elif kind=='type_checked_load':
                     result = self.type_checked_load(*args,self.type_checks[inst],active,
                                                     relative=name.endswith('.relative'))
+                elif kind=='vscale':
+                    width = integer_width(inst.type)
+                    scale = self.vscale_calls[inst]
+                    result = Scalar(c.const(scale,width),int(scale.bit_length()>width))
                 elif kind=='pattern_memory':
                     result = self.pattern_memory(operands[1].type,args,self.live(active))
                 elif kind=='fp_rounding_state':
@@ -11989,7 +12040,7 @@ class Lowering:
                     result = self.call_function(definition,args,active,depth+1,call_contracts=(prefix,parameters),
                                                 variadic_types=variadic_types)
                 if memory_kind in FLOAT_METADATA_CONTROLS or memory_kind in (
-                                   'annotation','float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
+                                   'annotation','vscale','float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_half_conversion','float_matrix','vp_float','vp_structure'):
                     header = self.function_header(definition)
@@ -12688,6 +12739,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     entry = lowering.function_symbol(function)
     if function in lowering.aliases and lowering.aliases[function][1][0]!=str(entry.global_value_type):
         raise LLVMError('entry alias type must match its resolved function type')
+    entry_vscale_bounds = lowering.function_vscale_bounds(entry)
+    lowering.entry_vscale_bounds = entry_vscale_bounds
     lowering.prepare(entry)  # Validate initializers and the closed indirect call graph before optimization.
     custom_library_definitions = sorted(lowering.symbol_key(f) for f in definitions
                                         if lowering.symbol_key(f) in LIBRARY_SIGNATURES)
@@ -12706,6 +12759,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # InstCombine can replace a flagged GEP with integers that omit index
     # truncation and intermediate address no-wrap checks.
     # It can also drop samesign when rewriting a pointer comparison.
+    # InstCombine can truncate an overflowing constant vscale to a defined value.
     # Before LLVM 22 the GEP-to-integer fold can build an add with mismatched
     # operand widths when pointer indices are narrower than pointers.
     # Lower floating operations directly from the checked IR and its denormal settings.
@@ -12721,7 +12775,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
                             if lowering.resolved_ifuncs else {'reason':'unresolved-weak-symbols'}
-                            if lowering.unresolved_weak_used else {'reason':'gep-no-wrap'}
+                            if lowering.unresolved_weak_used else {'reason':'vscale-overflow-poison'}
+                            if any(scale.bit_length()>integer_width(inst.type)
+                                   for inst,scale in lowering.vscale_calls.items()) else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)
@@ -12760,6 +12816,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
         lowering = Lowering(module,limits,pointer_model,relative_addresses=lowering.relative_addresses)
         lowerings.append(lowering)
         entry = lowering.function_symbol(function)
+        lowering.entry_vscale_bounds = entry_vscale_bounds
         lowering.prepare(entry)
     args,parameter_types,parameter_names,result_buffer,adapter = lowering.entry_arguments(entry,float_entry=float_entry)
     for item in lowering.initializers:
@@ -12881,8 +12938,11 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'dynamic_cast':'itanium-cxx'} if lowering.dynamic_cast_used else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
-                    **({'vector_length_policy':'min-count-vf','vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}
+                    **({'vector_length_policy':('min-count-scaled-vf' if lowering.scaled_vector_lengths else 'min-count-vf'),
+                        'vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}
                        if lowering.vector_length_intrinsics else {}),
+                    **({'vscale_values':sorted(set(lowering.vscale_calls.values()))}
+                       if lowering.vscale_calls else {}),
                     **({'vector_search_intrinsics':sorted(lowering.vector_search_intrinsics)}
                        if lowering.vector_search_intrinsics else {}),
                     **({'partial_reduction_intrinsics':sorted(lowering.partial_reduction_intrinsics)}

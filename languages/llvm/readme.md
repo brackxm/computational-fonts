@@ -288,7 +288,7 @@ tests and further backend work.
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
 | Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8. Fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
-| Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
+| Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
 | Vector predication | Fixed integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions; fixed binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts and reductions; integer, pointer and binary16/binary32/binary64 `vp.select` and `vp.merge`; pointer `vp.icmp` and opt-in pointer casts |
@@ -1394,27 +1394,32 @@ python languages/llvm/run.py /tmp/check.ttf 8
 # WasmTrap: explicit_trap
 ~~~
 
-`llvm.experimental.get.vector.length` chooses a chunk length for fixed-vector
-loops. This profile takes an unsigned scalar count of i1–i128, a constant i32
-vectorization factor (VF) from 1 through 16, and a constant false i1 scalable
-flag. Non-power-of-two factors are allowed. Scalable queries, factors outside
-1–16, and nonconstant controls are rejected before optional normalization.
+`llvm.vscale` returns the scale when intersecting the selected entry and
+containing function's `vscale_range` contracts yields one value. It supports
+scalar i1–i128 results and produces poison if the scale does not fit. A
+provably overflowing `llvm.vscale` bypasses optional LLVM optimization to
+preserve that poison diagnostic. [LLVM vscale semantics](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vscale-intrinsic)
 
-The font chooses `min(count,VF)` and returns i32. It compares at the full count
-width before conversion: a count with nonzero high 64 bits still saturates to
-VF. Narrow counts are extended before comparison, so a VF larger than an i1
-or i3 input can represent is handled correctly. Zero count returns zero;
-nonzero counts make progress. Repeated calls while subtracting the returned
-length give non-increasing chunks and exactly `ceil(initial_count/VF)` loop
-iterations. LLVM permits other hardware-dependent balanced chunks; this is
-the deterministic maximum-chunk choice within its [vector-length contract](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-get-vector-length-intrinsic).
+`llvm.experimental.get.vector.length` takes an unsigned scalar count of
+i1–i128, a constant i32 vectorization factor (VF) from 1 through 16, and a
+constant i1 scalable flag. A fixed query uses VF as the capacity. A scalable
+query uses `VF * vscale` when the scale is exact. It can also return the
+count directly when every possible scale has enough capacity for it.
+
+The font chooses `min(count, capacity)` before converting to i32. A chosen
+length that exceeds i32's unsigned range produces poison. For representable
+results, zero count returns zero and nonzero counts make progress. Repeated
+calls that subtract the returned length give non-increasing chunks and exactly
+`ceil(initial_count / capacity)` loop iterations. This is the deterministic
+maximum-chunk choice allowed by [LLVM's vector-length contract](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-get-vector-length-intrinsic).
 
 Input poison and poison from call-site control promises taint the result.
 Unused poison is allowed, `freeze` keeps the existing refinement, and
-`noundef` is checked when the call executes. Retained calls record
-`vector_length_policy: "min-count-vf"` and their overloads in
-`vector_length_intrinsics`. The external register ABI and resource limits are
-unchanged.
+`noundef` is checked when the call executes. Retained chunk queries record
+their overloads in `vector_length_intrinsics`, with `vector_length_policy`
+set to `min-count-vf` for fixed queries or `min-count-scaled-vf` when a
+scalable query is present. Retained `llvm.vscale` calls record their proven
+values in `vscale_values`.
 
 `vector-length.ll` includes 32-bit and 128-bit queries plus an eight-element
 sum using the selected lengths in VP loads and reductions. The sum clamps the
