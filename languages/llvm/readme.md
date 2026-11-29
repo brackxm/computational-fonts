@@ -280,7 +280,7 @@ tests and further backend work.
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
-| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, little-endian pointer bytes and index-width `llvm.ptrmask`; allocation provenance retained |
+| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, data-layout byte order and index-width `llvm.ptrmask`; allocation provenance retained |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
@@ -1684,10 +1684,11 @@ or remainder faults if any executed lane has a zero divisor or signed MIN/-1,
 even when only another lane of the result is consumed. An untaken block does
 not execute its vector operations. Integer reductions wrap at lane width and
 propagate poison from any input lane.
-Integer/vector bitcasts concatenate lane bits in little-endian order and pass
-poison to each destination lane that overlaps a poison source lane. Fixed-vector
-loads and stores use the same bit order for integer lanes, including lanes
-that share a byte. The accessed span rounds up to a whole byte. Vector allocation
+Integer/vector bitcasts place lane zero at the low end on little-endian targets
+and the high end on big-endian targets. Each destination lane receives poison
+from overlapping source lanes. Fixed-vector loads and stores use the same bit
+order for integer lanes, including lanes that share a byte. The accessed span
+rounds up to a whole byte, with unused high bits set to zero. Vector allocation
 stride and alignment follow LLVM's data layout. Raw byte copies preserve the
 poison and virtual pointer provenance of each contributing lane. When packed
 vector memory is used, the compiler skips the optional LLVM passes because they
@@ -1923,9 +1924,14 @@ records `target-unavailable` and circuit lowering proceeds directly.
 
 Memory uses disjoint finite allocation identities and signed 64-bit byte
 offsets. Loads/stores compare addresses against candidate slots and multiplex
-bytes in the circuit. The supported layouts are little-endian with 64-bit
-default-space pointers and index widths from 1 to 64 bits. Nonempty accesses
-through one-past pointers are invalid. Frames release their allocations
+bytes in the circuit. Both little-endian and big-endian layouts support 32-bit
+or 64-bit default-space pointers and index widths from 1 to 64 bits. When a
+recognized big-endian triple omits its layout, the compiler uses the LLVM
+target layout. Big-endian fonts set the manifest's `byte_order` to `"big"`.
+Platform-specific variadic layouts currently require little endian.
+[LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
+
+Nonempty accesses through one-past pointers are invalid. Frames release their allocations
 at return. Internal calls may return pointers to caller/global storage; returning
 a pointer to an expired local does not keep that allocation alive. Dereferencing
 it reports `trap.invalid_memory`. Object sizes remain available for permitted
@@ -2810,8 +2816,8 @@ python languages/llvm/run.py /tmp/tagged-data.ttf 100 1
 The supported casts and masks follow the
 [LLVM 20 conversion](https://releases.llvm.org/20.1.0/docs/LangRef.html#conversion-operations)
 and [pointer mask](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-ptrmask-intrinsic)
-contracts within this finite model. Virtual addresses use the data layout's
-little-endian pointer representation. The default 64-bit layout uses
+contracts within this finite model. Virtual pointer bytes follow the data
+layout's byte order. The default 64-bit layout uses
 `(object_identity << 32) + byte_offset` modulo 2^64. Four-byte pointers use
 compact address slots with the same region boundary as relative relocations.
 Slot spacing starts at 8 KiB and grows for higher declared alignments, reducing
@@ -3722,7 +3728,7 @@ classes. Identity-only operations use the same RTTI addresses without
 reserving the backing bytes. [Itanium RTTI layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
 
 Clang's `std::type_info::name`, equality, and ordering work through their
-ordinary pointer and string operations. The 64-bit little-endian libstdc++
+ordinary pointer and string operations. The 64-bit libstdc++
 `_Hash_bytes` implementation also supports `type_info::hash_code` and hashes
 bounded byte ranges with a caller-supplied seed. The existing virtual pointer
 model applies to IR that orders or converts pointers numerically.

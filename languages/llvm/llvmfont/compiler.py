@@ -269,6 +269,8 @@ LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
 VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | HEXAGON_VA_LIST_ABIS | {'sysv','windows_arm64'}
 POINTER_VA_LIST_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64','hexagon'}
+BIG_ENDIAN_TARGETS = frozenset(('aarch64_be','armeb','thumbeb','bpfeb','lanai','m68k','mips','mips64',
+                                'powerpc','powerpc64','riscv32be','riscv64be','s390x','sparc','sparcv9','tce'))
 
 
 def calling_convention(text):
@@ -1241,9 +1243,16 @@ class Lowering:
         if stack32_abi=='aapcs32':
             mangling = 'w' if target.ObjectFormat=='COFF' else 'e'
             default_layout = f'e-m:{mangling}-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64'
+        if not module.data_layout and (target.Arch in BIG_ENDIAN_TARGETS or
+                                       module.triple.split('-',1)[0] in BIG_ENDIAN_TARGETS):
+            llvm.initialize_all_targets()
+            try:
+                with llvm.Target.from_triple(module.triple).create_target_machine() as machine, machine.target_data as data:
+                    default_layout = str(data)
+            except RuntimeError as error:
+                raise LLVMError('the big-endian target requires an explicit data layout when its LLVM backend is unavailable') from error
         layout = module.data_layout or default_layout
-        if not layout.startswith('e'):
-            raise LLVMError('only little-endian data layouts are supported')
+        self.big_endian = next((part=='E' for part in reversed(layout.split('-')) if part in ('E','e')),False)
         if re.search(r'(?:^|-)[AGP]0*[1-9]',layout):
             raise LLVMError('non-default/non-integral pointer address spaces are unsupported')
         self.pointer_width = self.pointer_index_width = 64
@@ -1486,6 +1495,11 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
+        scalar_bits = r'(?:i[1-9][0-9]*|half|float|double)'
+        bitcast = re.fullmatch(rf'bitcast\s*\((<\d+ x {scalar_bits}>|{scalar_bits}) (.*) to [^()]+\)',text,re.S)
+        if bitcast:
+            source = self.typed_source(bitcast[1])
+            return self.bitcast(self.constant(source,bitcast[2],alias_path),typ)
         cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
             if not self.virtual_pointers: raise LLVMError("constant pointer casts require pointer_model='virtual'")
@@ -1693,7 +1707,7 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None:
+        if abi is None or (self.big_endian and abi!='portable'):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
                 self.target_abi not in REGISTER_SAVE_ABI_NAMES[abi]):
@@ -7143,19 +7157,20 @@ class Lowering:
         self.flag('trap.unsupported_poison_guard',old.poison,active)
         for identity in self.readonly:
             self.flag('trap.readonly_memory',c.eq(pointer.object,c.const(identity,32)),active)
+        pending_value,done_value = (1<<48,1<<56) if self.big_endian else (256,1)
         empty = c.eq(old.value,c.const(0,64))
-        pending = c.eq(old.value,c.const(256,64))
-        done = c.eq(old.value,c.const(1,64))
+        pending = c.eq(old.value,c.const(pending_value,64))
+        done = c.eq(old.value,c.const(done_value,64))
         valid = c.OR(empty,c.OR(pending,done))
         self.flag('trap.unsupported_guard_state',c.NOT(valid),active)
         name = self.symbol_key(function)
         if name=='__cxa_guard_acquire':
             self.flag('trap.recursive_static_initialization',pending,active)
-            self.memory_access(pointer,typ,c.AND(active,empty),Scalar(c.const(256,64)),8)
+            self.memory_access(pointer,typ,c.AND(active,empty),Scalar(c.const(pending_value,64)),8)
             result = Scalar(self.resize(Value((empty,)),32))
         else:
             self.flag('trap.invalid_guard_transition',c.AND(valid,c.NOT(pending)),active)
-            value = 1 if name=='__cxa_guard_release' else 0
+            value = done_value if name=='__cxa_guard_release' else 0
             self.memory_access(pointer,typ,c.AND(active,pending),Scalar(c.const(value,64)),8)
             result = ()
         header = self.function_header(function)
@@ -7338,7 +7353,7 @@ class Lowering:
         return Scalar(result)
 
     def hash_bytes(self, function, args, active):
-        """The little-endian size_t64 libstdc++ MurmurHash2 variant."""
+        """The size_t64 libstdc++ MurmurHash2 variant."""
         c = self.c
         base,length,seed = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
                             for value,parameter in zip(args,function.arguments)]
@@ -7369,7 +7384,10 @@ class Lowering:
             if start+8<=capacity:
                 full = c.NOT(c.lt(length.value,c.const(start+8,64)))
                 if full!=0:
-                    mixed = c.mul(shift_mix(c.mul(block,multiplier)),multiplier)
+                    # Full words are native size_t loads. The trailing bytes
+                    # are accumulated with the first byte least significant.
+                    word = block.reverse_bytes() if self.big_endian else block
+                    mixed = c.mul(shift_mix(c.mul(word,multiplier)),multiplier)
                     block = c.mux(full,mixed,block)
             updated = c.mul(c.bitwise('xor',state,block),multiplier)
             state = c.mux(c.lt(c.const(start,64),length.value),updated,state)
@@ -9578,18 +9596,24 @@ class Lowering:
         return cell.byte_parts or tuple(Scalar(Value((bit,)),cell.poison,origins=cell.origins)
                                         for bit in cell.value.bits)
 
+    def endian_order(self, sequence):
+        """Reverse the order between memory and least-significant-first values on big endian."""
+        return sequence[::-1] if self.big_endian else sequence
+
     def pack_bit_fields(self, lanes, size):
-        bits = [Scalar(Value((bit,)),lane.poison,origins=lane.origins) for lane in lanes for bit in lane.value.bits]
+        bits = [Scalar(Value((bit,)),lane.poison,origins=lane.origins)
+                for lane in self.endian_order(lanes) for bit in lane.value.bits]
         bits.extend([Scalar(Value((0,)))]*(size*8-len(bits)))
         packed = []
         for start in range(0,len(bits),8):
             parts = tuple(bits[start:start+8])
             byte = Value(tuple(part.value.bits[0] for part in parts))
             packed.append(Scalar(byte,self.any_poison(parts),origins=self.value_origins(parts),byte_parts=parts))
-        return packed
+        return self.endian_order(packed)
 
     def unpack_bit_fields(self, cells, width, count, active):
         c = self.c
+        cells = self.endian_order(cells)
         bits = tuple(part for cell in cells for part in self.byte_parts(cell))
         unpacked = []
         for start in range(0,width*count,width):
@@ -9602,7 +9626,7 @@ class Lowering:
                 if tagged!=0: self.flag('trap.pointer_as_integer',c.AND(tagged,c.NOT(poison)),active)
             unpacked.append(Scalar(Value(tuple(part.value.bits[0] for part in parts)),poison,
                                    origins=self.value_origins(parts)))
-        return tuple(unpacked)
+        return tuple(self.endian_order(unpacked))
 
     def pack(self, data, typ):
         c = self.c
@@ -9614,13 +9638,14 @@ class Lowering:
                 origins = self.value_origins(data)
                 keep_pointer = self.relative_runtime_vtables and self.exception_message_runtime_used
                 return [Scalar(Value(address.bits[i*8:(i+1)*8]),data.poison,
-                               PointerByte(data,c.const(i,3)) if keep_pointer else None,origins) for i in range(size)]
+                               PointerByte(data,c.const(i,3)) if keep_pointer else None,origins)
+                        for i in self.endian_order(range(size))]
             # Pointer bytes are opaque payloads: provenance carries the actual
             # allocation and offset. Scalar reinterpretation is diagnosed.
             nonnull = c.OR(c.nonzero(data.object),c.nonzero(data.offset))
             bits = (nonnull,)+(0,)*(self.pointer_width-1)
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
-                           PointerByte(data,c.const(i,3))) for i in range(size)]
+                           PointerByte(data,c.const(i,3))) for i in self.endian_order(range(size))]
         if typ.is_vector:
             element = vector_elements(typ)[0]
             if not element.is_pointer and bit_width(element)%8:
@@ -9636,7 +9661,8 @@ class Lowering:
             return out
         width = bit_width(typ)
         bits = data.value.bits+(0,)*(size*8-width)
-        return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,origins=data.origins) for i in range(size)]
+        return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,origins=data.origins)
+                for i in self.endian_order(range(size))]
 
     def unpack(self, cells, typ, active=1):
         c = self.c
@@ -9657,6 +9683,7 @@ class Lowering:
             return tuple(out)
         if not typ.is_pointer and any(cell.byte_parts for cell in cells):
             return self.unpack_bit_fields(cells,bit_width(typ),1,active)[0]
+        cells = self.endian_order(cells)
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         poison = self.any_poison(tuple(cells))
         if self.virtual_pointers:
@@ -11226,9 +11253,10 @@ class Lowering:
     def bitcast(self, data, typ):
         lanes = data if isinstance(data,tuple) else (data,)
         if self.virtual_pointers and isinstance(lanes[0],Pointer): return data
+        lanes = self.endian_order(lanes)
         bits = tuple(bit for lane in lanes for bit in lane.value.bits)
         poisons = tuple(lane.poison for lane in lanes for _ in lane.value.bits)
-        types = vector_elements(typ) if typ.is_vector else [typ]
+        types = self.endian_order(vector_elements(typ)) if typ.is_vector else [typ]
         out,offset = [],0
         for t in types:
             width = bit_width(t)
@@ -11241,7 +11269,7 @@ class Lowering:
                 position += lane.value.width
             out.append(Scalar(Value(bits[offset:offset+width]),poison,origins=self.merge_origins(*origins)))
             offset += width
-        return tuple(out) if typ.is_vector else out[0]
+        return tuple(self.endian_order(out)) if typ.is_vector else out[0]
 
     def add_poison(self, data, poison):
         if isinstance(data,tuple): return tuple(self.add_poison(x,poison) for x in data)
@@ -11821,6 +11849,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                    {'language':'llvm','llvm_subset':'bounded-integer-v1','function':function,
                     'parameters':parameter_names,
                     'llvm_version':list(llvm.llvm_version_info), 'optimized':optimized,
+                    **({'byte_order':'big'} if lowering.big_endian else {}),
                     **({'pointer_width':lowering.pointer_width} if lowering.pointer_width!=64 else {}),
                     **({'pointer_index_width':lowering.pointer_index_width} if lowering.pointer_index_width<64 else {}),
                     **({'optimization_skipped':optimization_skipped} if optimize and optimization_skipped else {}),
