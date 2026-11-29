@@ -340,7 +340,8 @@ FP_ROUNDING_INTRINSICS = {
 }
 X86_MXCSR_INTRINSICS = frozenset(('llvm.x86.sse.ldmxcsr','llvm.x86.sse.stmxcsr'))
 X86_MXCSR_MASKED = 0x1f80
-X86_MXCSR_MODELED_STATUS_ROUNDING = 0x603f
+# Sticky flags, DAZ, rounding control and FTZ. Trap masks must stay set.
+X86_MXCSR_MODELED_FIELDS = 0xe07f
 X86_FP_STATUS_POSITIONS = (0,2,3,4,5)
 X86_X87_DEFAULT_CONTROL = 0x037f
 X86_X87_PRECISION_CONTROL = 0x0300
@@ -355,8 +356,12 @@ X86_CPUS_WITHOUT_SSE = frozenset((
     'pentiumpro','pentium_pro','pentium2','pentium_ii',
     'winchip-c6','winchip2','c3','k6','k6-2','k6-3','athlon','athlon-tbird','geode','lakemont',
 ))
-X86_SSE_ENABLE = re.compile(
-    r'\+(?:sse(?:2|3|4\.[12]|4a)?|ssse3|avx\w*|avx10\.[12](?:-256|-512)?|'
+X86_CPUS_WITH_SSE1 = frozenset((
+    'pentium3','pentium3m','pentium_iii','pentium_iii_no_xmm_regs','c3-2',
+    'athlon-4','athlon-xp','athlon-mp',
+))
+X86_SSE2_ENABLE = re.compile(
+    r'\+(?:sse(?:2|3|4\.[12]|4a)|ssse3|avx\w*|avx10\.[12](?:-256|-512)?|'
     r'aes|pclmul|sha|sha512|sm3|sm4|gfni|vaes|vpclmulqdq|fma4?|f16c|xop)'
 )
 X86_FP_MODE_LIBRARY = frozenset(('fegetmode','fesetmode'))
@@ -1755,6 +1760,7 @@ class Lowering:
         self.x86_32 = target.Arch=='i386'
         self.x86_mxcsr_observed = False
         self.x86_mxcsr_denormal = 0
+        self.x86_mxcsr_daz = self.x86_mxcsr_ftz = 0
         self.x86_x87_rounding = self.rounding_state
         self.x86_x87_default_control = 0x027f if target.OS=='windows' and target.Env=='msvc' else X86_X87_DEFAULT_CONTROL
         self.x86_x87_context = self.c.const(self.x86_x87_default_control & X86_X87_CONTROL_CONTEXT,16)
@@ -3674,7 +3680,7 @@ class Lowering:
                     self.switch_cases[inst] = tuple(zip(values,destinations))
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(
-                        function,operands[0].type,'floating comparisons',allow_half=True)[1]
+                        function,operands[0].type,'floating comparisons',allow_half=True,x86_runtime=True)[1]
                 if inst.opcode=='fneg':
                     self.floating_type(inst.type,'floating sign negation',allow_half=True)
                 if inst.opcode in FLOAT_PRECISION_CASTS:
@@ -3684,7 +3690,8 @@ class Lowering:
                         self.check_floating_remainder(inst,operands,instruction_map,allow_half=True)
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
-                    self.check_floating_arithmetic(inst,function,operation,allow_half=True)
+                    self.check_floating_arithmetic(inst,function,operation,allow_half=True,
+                                                   x86_runtime=inst.opcode in FLOAT_BINARY)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                 if inst.opcode=='icmp':
@@ -4010,7 +4017,7 @@ class Lowering:
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 value_type = operands[-2].type if kind=='float_reduce' else inst.type
                                 modes = self.floating_denormal_modes(
-                                    function,value_type,operation,allow_half=True)
+                                    function,value_type,operation,allow_half=True,x86_runtime=kind=='float_fma')
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4033,7 +4040,7 @@ class Lowering:
                                 self.float_rounding[inst] = policy,'ieee',(0,0,0,0),None
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=True)[1]
+                                    function,inst.type,operation,allow_half=True,x86_runtime=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True)[1]
@@ -4531,7 +4538,7 @@ class Lowering:
         return attributes
 
     def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
-                                allow_half=False, half_payload=False, allow_dynamic_input=False):
+                                allow_half=False, half_payload=False, allow_dynamic_input=False, x86_runtime=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
@@ -4547,13 +4554,22 @@ class Lowering:
         output_mode,input_mode = modes_for_type(typ)
         if result_type is not None:
             output_mode = modes_for_type(result_type)[0]
+        if (x86_runtime and self.x86_mxcsr and 'dynamic' in (output_mode,input_mode) and
+                strings.get('use-soft-float')!='true'):
+            element = self.vector_elements(typ)[0] if typ.is_vector else typ
+            levels = {'float':1,'double':2}
+            level = levels.get(str(element))
+            if level is not None and self.x86_sse_level(function)>=level:
+                if input_mode=='dynamic': input_mode = 'x86-daz'
+                if output_mode=='dynamic': output_mode = 'x86-ftz'
         if input_mode=='dynamic' and not allow_dynamic_input:
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
         return output_mode,input_mode
 
-    def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False):
+    def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False,
+                                  x86_runtime=False):
         modes = self.floating_denormal_modes(
-            function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half)
+            function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half,x86_runtime=x86_runtime)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
@@ -4639,11 +4655,11 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         if operation=='sqrt':
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True)[1]
+                function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True,x86_runtime=True)[1]
         else:
             self.check_floating_arithmetic(
-                inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True)
-            if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0]!='ieee':
+                inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,x86_runtime=operation!='frem')
+            if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
     def check_constrained_minmax_ldexp(self, inst, definition, operands, function, parameters, kind):
@@ -4737,7 +4753,7 @@ class Lowering:
             # also prove that flushing the actual operands preserves the result.
             mode = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'))[1]
+                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'),x86_runtime=True)[1]
             if mode=='dynamic' and predicate not in ('ord','uno'):
                 mode = self.constrained_comparison_modes(inst,predicate,operands,parameters,function,instruction_map,
                                                          result_attributes,result_uses)
@@ -5844,12 +5860,16 @@ class Lowering:
                 poison = c.OR(poison,forbidden)
         if constant: return Scalar(c.const(int(predicate=='true'),1),poison)
 
+        if input_mode=='x86-daz':
+            a,b = (self.flush_float_subnormal(value,input_mode) for value in (a,b))
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
         fraction_width = FLOAT_FRACTION_WIDTHS[a.value.width]
         a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
         unordered = c.OR(a_nan,b_nan)
         if exceptions!=0:
+            if input_mode=='x86-daz':
+                self.raise_x86_denormal_status(exceptions,(a,b),suppressed=c.OR(unordered,poison))
             invalid = unordered if signaling else c.OR(c.AND(a_nan,c.NOT(a_mag.bits[fraction_width-1])),
                                                         c.AND(b_nan,c.NOT(b_mag.bits[fraction_width-1])))
             self.raise_fp_arithmetic_status(exceptions,poison,invalid=invalid)
@@ -5896,15 +5916,25 @@ class Lowering:
 
     def flush_float_subnormal(self, data, mode):
         if mode=='ieee': return data
-        c = self.c
         bits = data.value.bits
-        fraction_width = FLOAT_FRACTION_WIDTHS[len(bits)]
-        exponent = Value(bits[fraction_width:-1])
-        fraction = Value(bits[:fraction_width])
-        subnormal = c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(fraction))
-        sign = bits[-1] if mode=='preserve-sign' else 0
+        subnormal = self.floating_is_subnormal(data.value)
+        if mode=='x86-daz':
+            subnormal = self.c.AND(self.x86_mxcsr_daz,subnormal)
+        sign = bits[-1] if mode in ('preserve-sign','x86-daz') else 0
         zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
         return self.mux(subnormal,zero,data)
+
+    def finish_float_denormals(self, result, mode, exceptions, *, tiny=None):
+        if mode!='x86-ftz':
+            return self.flush_float_subnormal(result,mode)
+        if tiny is None: tiny = self.floating_is_subnormal(result.value)
+        flush = self.c.AND(self.x86_mxcsr_ftz,tiny)
+        if exceptions!=0:
+            # SSE signals underflow and inexact even on an exact flushed result.
+            self.raise_fp_arithmetic_status(exceptions,result.poison,underflow=flush,inexact=flush)
+        bits = result.value.bits
+        zero = Scalar(Value((0,)*(len(bits)-1)+(bits[-1],)),result.poison)
+        return self.mux(flush,zero,result)
 
     def shift_right_jam(self, value, amount, *, fan_in=2):
         """Shift right and OR discarded bits into the low bit."""
@@ -5990,7 +6020,7 @@ class Lowering:
                     raise LLVMError('x86 floating-point mode access requires i64')
             elif self.x86_mxcsr and operation[2]=='env':
                 width = 256
-                self.x86_mxcsr_observed |= operation[1]=='get' and self.x86_fpenv_has_sse(inst.function)
+                self.x86_mxcsr_observed |= operation[1]=='get' and self.x86_sse_level(inst.function)>0
                 if int(operation[3])!=width:
                     raise LLVMError('x86 floating-point environment access requires i256')
             else:
@@ -6006,20 +6036,29 @@ class Lowering:
         self.floating_bits_used = True
         self.floating_bit_intrinsics.add(name)
 
-    def x86_fpenv_has_sse(self, function):
+    def x86_sse_level(self, function):
+        # Only distinguish the support for SSE binary32 and SSE2 binary64.
         attributes = self.function_attributes.get(function,'')
         cpu = re.search(r'"target-cpu"="([^"]*)"',attributes)
         cpu = cpu[1] if cpu else ''
-        sse = not self.x86_32 if cpu in ('','generic') else cpu not in X86_CPUS_WITHOUT_SSE
+        level = 2
+        if cpu in X86_CPUS_WITHOUT_SSE or self.x86_32 and cpu in ('','generic'):
+            level = 0
+        elif cpu in X86_CPUS_WITH_SSE1:
+            level = 1
         features = re.search(r'"target-features"="([^"]*)"',attributes)
         if features:
             # Enabling a later ISA can re-enable its prerequisites after -sse.
             for feature in features[1].split(','):
                 if feature=='-sse':
-                    sse = False
-                elif X86_SSE_ENABLE.fullmatch(feature):
-                    sse = True
-        return sse
+                    level = 0
+                elif feature=='-sse2':
+                    level = min(level,1)
+                elif feature=='+sse':
+                    level = max(level,1)
+                elif X86_SSE2_ENABLE.fullmatch(feature):
+                    level = 2
+        return level
 
     def floating_rounding_state(self, name, args, active, function, *, register=None):
         c = self.c
@@ -6043,7 +6082,7 @@ class Lowering:
             if self.x86_mxcsr and environment[2]=='env':
                 typ = self.typed_source(X86_FP_ENV_TYPE)
                 packed = self.typed_source('i256')
-                include_mxcsr = self.x86_fpenv_has_sse(function)
+                include_mxcsr = self.x86_sse_level(function)>0
                 if not args:
                     saved = self.read_x86_fp_environment(active,include_mxcsr=include_mxcsr)
                     return self.unpack(self.pack(saved,typ),packed)
@@ -6073,7 +6112,7 @@ class Lowering:
         if not args:
             if self.x86_mxcsr:
                 reset_environment = name=='llvm.reset.fpenv'
-                include_mxcsr = not reset_environment or self.x86_fpenv_has_sse(function)
+                include_mxcsr = not reset_environment or self.x86_sse_level(function)>0
                 self.reset_x86_fp_mode(active,include_mxcsr=include_mxcsr)
                 if reset_environment:
                     self.clear_x86_fp_status(active,keep_context=False,include_mxcsr=include_mxcsr)
@@ -6129,7 +6168,7 @@ class Lowering:
         c = self.c
         nearest = c.const(1,3)
         if include_mxcsr:
-            self.rounding_state = c.mux(active,nearest,self.rounding_state)
+            self.write_x86_mxcsr_control(c.const(X86_MXCSR_MASKED,32),active)
         self.x86_x87_rounding = c.mux(active,nearest,self.x86_x87_rounding)
         context = c.const(self.x86_x87_default_control & X86_X87_CONTROL_CONTEXT,16)
         self.x86_x87_context = c.mux(active,context,self.x86_x87_context)
@@ -6150,11 +6189,11 @@ class Lowering:
         invalid,divide,overflow,underflow,inexact = self.fp_status.bits
         status = (invalid,self.x86_mxcsr_denormal,divide,overflow,underflow,inexact)
         mode = self.x86_rounding_encoding(self.rounding_state)
-        return Scalar(Value(status+(0,)+(1,)*6+mode.bits+(0,)*17))
+        return Scalar(Value(status+(self.x86_mxcsr_daz,)+(1,)*6+mode.bits+(self.x86_mxcsr_ftz,)+(0,)*16))
 
     def x86_mxcsr_unsupported(self, word):
         c = self.c
-        controls = c.bitwise('and',word,c.const(~X86_MXCSR_MODELED_STATUS_ROUNDING,32))
+        controls = c.bitwise('and',word,c.const(~X86_MXCSR_MODELED_FIELDS,32))
         return c.NOT(c.eq(controls,c.const(X86_MXCSR_MASKED,32)))
 
     def x86_mxcsr_transfer(self, name, pointer, active):
@@ -6172,10 +6211,15 @@ class Lowering:
             unsupported = self.x86_mxcsr_unsupported(word.value)
             self.flag('trap.unsupported_fp_control',unsupported,active)
             write = c.AND(active,c.NOT(unsupported))
-            bits = word.value.bits
-            self.rounding_state = c.mux(write,self.decode_x86_rounding(bits[13:15]),self.rounding_state)
+            self.write_x86_mxcsr_control(word.value,write)
             self.write_x86_mxcsr_status(word.value,write)
         return ()
+
+    def write_x86_mxcsr_control(self, word, write):
+        c = self.c
+        self.rounding_state = c.mux(write,self.decode_x86_rounding(word.bits[13:15]),self.rounding_state)
+        self.x86_mxcsr_daz = c.MUX(write,word.bits[6],self.x86_mxcsr_daz)
+        self.x86_mxcsr_ftz = c.MUX(write,word.bits[15],self.x86_mxcsr_ftz)
 
     def write_x86_mxcsr_status(self, word, write):
         c = self.c
@@ -6205,8 +6249,7 @@ class Lowering:
         x87 = self.decode_x86_rounding(control.value.bits[10:12])
         self.x86_x87_rounding = c.mux(write,x87,self.x86_x87_rounding)
         if mxcsr is not None:
-            sse = self.decode_x86_rounding(mxcsr.value.bits[13:15])
-            self.rounding_state = c.mux(write,sse,self.rounding_state)
+            self.write_x86_mxcsr_control(mxcsr.value,write)
         context = c.bitwise('and',control.value,c.const(X86_X87_CONTROL_CONTEXT,16))
         self.x86_x87_context = c.mux(write,context,self.x86_x87_context)
         return write
@@ -6916,7 +6959,7 @@ class Lowering:
             self.raise_fp_rounded_status(exceptions,poison,finite=c.NOT(c.OR(input_nan,infinite_operand)),
                                          discarded=c.OR(*retained.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
-        return self.flush_float_subnormal(result,output_mode)
+        return self.finish_float_denormals(result,output_mode,exceptions)
 
     def normalized_float_product(self, left, right, fraction_width, exponent_width, *, fan_in=2):
         """Return the exact normalized product and its extended biased exponent."""
@@ -6977,16 +7020,19 @@ class Lowering:
         nan = c.OR(invalid,c.OR(a_nan,b_nan))
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
-        if exceptions!=0:
-            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+        flush_tiny = 0
+        if exceptions!=0 or output_mode=='x86-ftz':
             nonfinite = c.OR(nan,c.OR(a_inf,b_inf))
             finite_nonzero = c.NOT(c.OR(nonfinite,c.OR(a_zero,b_zero)))
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
+        if exceptions!=0:
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
             self.raise_x86_denormal_status(exceptions,(left,right),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
-        return self.flush_float_subnormal(result,output_mode)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
 
     def floating_powi(self, base, exponent, modes, *, rounding='tonearest', exceptions=0):
         if isinstance(base,tuple):
@@ -7131,20 +7177,24 @@ class Lowering:
         value = Scalar(Value(magnitude.bits+(sign,)),poison,origins=origins)
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
-        if exceptions!=0:
+        flush_tiny = 0
+        if exceptions!=0 or output_mode=='x86-ftz':
             input_nan = c.OR(c.OR(a_nan,b_nan),z_nan)
+            finite_nonzero = c.AND(nonzero,c.NOT(c.OR(input_nan,c.OR(product_inf,z_inf))))
+            tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
+        if exceptions!=0:
             snan = c.nonzero(Value(tuple(self.floating_is_snan(mag,is_nan)
                                         for mag,is_nan in ((a_mag,a_nan),(b_mag,b_nan),(z_mag,z_nan)))))
             no_nan = c.NOT(input_nan)
             invalid = c.OR(snan,c.AND(no_nan,invalid_sum))
             invalid = c.OR(invalid,invalid_product if self.fp_fma_invalid_with_quiet_nan
                            else c.AND(no_nan,invalid_product))
-            finite_nonzero = c.AND(nonzero,c.NOT(c.OR(input_nan,c.OR(product_inf,z_inf))))
-            tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            self.raise_x86_denormal_status(exceptions,(left,right,addend),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=invalid)
-        return self.flush_float_subnormal(result,output_mode)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
 
     def floating_divide(self, left, right, modes, *, rounding='tonearest', exceptions=0):
         c = self.c
@@ -7203,17 +7253,21 @@ class Lowering:
         nan = c.OR(invalid,c.OR(a_nan,b_nan))
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
-        if exceptions!=0:
-            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+        flush_tiny = 0
+        if exceptions!=0 or output_mode=='x86-ftz':
             a_finite_nonzero = c.NOT(c.OR(c.OR(a_nan,a_inf),a_zero))
             b_finite_nonzero = c.NOT(c.OR(c.OR(b_nan,b_inf),b_zero))
+            finite_nonzero = c.AND(a_finite_nonzero,b_finite_nonzero)
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
+            if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
+        if exceptions!=0:
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
             dividebyzero = c.AND(a_finite_nonzero,b_zero)
             self.raise_x86_denormal_status(exceptions,(left,right),suppressed=c.OR(nan,dividebyzero))
-            self.raise_fp_rounded_status(exceptions,poison,finite=c.AND(a_finite_nonzero,b_finite_nonzero),tiny=tiny,
+            self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan),dividebyzero=dividebyzero)
-        return self.flush_float_subnormal(result,output_mode)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
 
     def raise_fp_remainder_status(self, active, left, right):
         c = self.c

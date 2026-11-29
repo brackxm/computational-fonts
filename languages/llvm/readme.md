@@ -1043,10 +1043,20 @@ four bytes between memory and MXCSR. Its rounding field controls constrained
 SSE arithmetic. `llvm.get.rounding` and the supported C `fegetround` calls
 read x87 rounding. `llvm.set.rounding` and `fesetround` set both units.
 The masked SSE profile retains the five IEEE flags and the denormal operand
-flag. Exception-observable binary32 and binary64 add, subtract, multiply,
-divide, square root, and conversions between those formats can set the latter
-flag. Trap enables, DAZ, FTZ, and reserved MXCSR bits report
-`unsupported_fp_control` on a load.
+flag. Trap enables and reserved MXCSR bits report `unsupported_fp_control` on
+a load. MXCSR loads and environment snapshots also carry the denormals-are-zero
+(DAZ) and flush-to-zero (FTZ) controls. Rounding setters and exception-only
+operations preserve both controls.
+
+With dynamic denormal attributes, scalar and vector binary32 and binary64
+addition, subtraction, multiplication, division, fused multiply-add, square
+root, and comparisons consult the current SSE controls. DAZ treats subnormal
+inputs as signed zeros, suppressing their denormal operand exception.
+FTZ delivers signed zero for tiny arithmetic results and sets underflow and
+inexact when exceptions are observable, including for exactly representable
+subnormals. It uses tininess after rounding with an unbounded exponent, so
+it can flush a result that would round to the smallest normal with FTZ off.
+Static denormal attributes still determine the behavior where specified.
 [Intel MXCSR layout and exception behavior](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
 
 On GNU x86-64 and SSE-capable GNU i386, glibc `fegetmode` and `fesetmode` use

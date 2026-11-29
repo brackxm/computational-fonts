@@ -306,6 +306,9 @@ def test_x86_raw_environment_poison_and_invalid_mxcsr_leave_both_units_unchanged
     bad_mxcsr = (*REQUEST[:7],0x80001f80)
     assert evaluate(program,(*register_chunks(bad_mxcsr),0)) == (
         register_chunks(INITIAL),{'trap.unsupported_fp_control'})
+    flush_modes = (*REQUEST[:7],REQUEST[-1]|0x8040)
+    assert evaluate(program,(*register_chunks(flush_modes),0)) == (
+        register_chunks((*LOADED[:7],LOADED[-1]|0x8040)),set())
     assert evaluate(program,(*register_chunks(REQUEST),1)) == (
         register_chunks(INITIAL),{'trap.undefined_behavior'})
 
