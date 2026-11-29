@@ -276,7 +276,7 @@ tests and further backend work.
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
 | Atomic memory | Scalar atomic load/store and exchange, fixed-vector atomic load/store with LLVM 22, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
-| Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding; `inbounds` and `inbounds nuw`; constant GEP expressions, including `inrange` use promises |
+| Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding, `inbounds`, `nuw`, `nusw`, and constant GEP expressions with `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
@@ -1517,7 +1517,7 @@ LP64/LP64F/LP64D, and Apple arm64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
-unsupported semantic metadata, standalone GEP `nuw/nusw`, pointer `icmp samesign`,
+unsupported semantic metadata, pointer `icmp samesign`,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
 within a vector requires byte-addressable lanes. Unlisted intrinsics and
@@ -1607,9 +1607,16 @@ the count modulo the actual width, including `i33`; counts are not rounded to a
 power of two. Integer widths and wide-register adapters do not change the
 operation-level GSUB execution model.
 GEP indices are truncated or sign-extended to the 64-bit pointer index type
-before scaling. `inbounds` checks signed preservation during truncation and
-scaling; `inbounds nuw` additionally checks unsigned preservation. A wrapped
-wide product or zero-sized element cannot hide an invalid index truncation.
+before scaling. `nuw` checks unsigned preservation at truncation, scaling, and
+every addition. `nusw` checks signed truncation, scaling, and accumulation of
+the byte offsets. It also checks each addition of a signed offset to the current
+unsigned address. `inbounds` adds allocation bounds and includes `nusw`.
+Violations produce pointer poison independently in each vector lane. These
+checks use the module's modeled addresses and preserve the base pointer's
+allocation authority. The compiler bypasses the optional LLVM passes for
+standalone no-wrap flags because InstCombine can change these checks when it
+rewrites pointer arithmetic as integer operations. The manifest records
+`gep-no-wrap`. [LLVM GEP semantics](https://releases.llvm.org/22.1.0/docs/LangRef.html#getelementptr-instruction)
 
 GEP indices into a vector use the packed element store size, while array indices
 and the first object index use allocation size. For example, lane one of

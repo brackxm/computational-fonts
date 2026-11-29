@@ -264,6 +264,7 @@ FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'
 # Preserve the computed sign of zero, an allowed choice for nsz.
 FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf'],'nsz':0}
 FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
+GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
@@ -662,7 +663,7 @@ RELATIVE_ADDRESS_SHIFT = 13
 RELATIVE_IDENTITY_BITS = 14
 RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
 # Clang addresses the RTTI runtime vtable past two four-byte header entries.
-RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
+RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:(?:inbounds|nuw|nusw) )*'
                                   r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
 EH_RUNTIME_CLASSES = {EH_STD_EXCEPTION:None, EH_BAD_EXCEPTION:EH_STD_EXCEPTION, EH_BAD_CAST:EH_STD_EXCEPTION,
                       EH_BAD_TYPEID:EH_STD_EXCEPTION, EH_BAD_ALLOC:EH_STD_EXCEPTION, EH_BAD_ARRAY_LENGTH:EH_BAD_ALLOC,
@@ -1058,6 +1059,7 @@ class Lowering:
         self.runtime_check_kinds = set()
         self.ubsan_check_kinds = set()
         self.inrange_gep_used = False
+        self.standalone_gep_flags_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
         self.vector_length_intrinsics = set()
@@ -1338,13 +1340,12 @@ class Lowering:
                 if len(fields)!=2 or not fields[1].startswith('%'): raise LLVMError('unsupported blockaddress spelling')
                 label = '%'+symbol_spelling(self.global_name('@'+fields[1][1:]))[1:]
                 return self.block_pointer(self.global_name(fields[0]),label)
-            match = re.fullmatch(r'getelementptr\s+((?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?(?:inrange\(-?\d+, -?\d+\)\s+)?\((.*)\)',text,re.S)
+            match = re.fullmatch(GEP_PREFIX.pattern+r'(inrange\(-?\d+, -?\d+\)\s+)?\((.*)\)',text,re.S)
             if match:
                 # inrange constrains defined pointer uses; it does not change
                 # the address or produce poison. Do not exploit that promise.
-                if re.match(r'getelementptr\s+(?:(?:inbounds(?:\s+nuw)?|nuw|nusw)\s+)?inrange\(',text):
-                    self.inrange_gep_used = True
-                parts = split_top(match[2])
+                if match[2]: self.inrange_gep_used = True
+                parts = split_top(match[3])
                 args = []
                 for part in parts[1:]:
                     # GEP bases and indices may be scalar or fixed vectors.
@@ -1352,7 +1353,7 @@ class Lowering:
                     if not match_type: raise LLVMError(f'unsupported constant GEP operand: {part}')
                     t = self.typed_source(match_type[1])
                     args.append(self.constant(t,part[match_type.end():],alias_path))
-                return self.gep_values('getelementptr '+(match[1] or '')+', '.join(parts),args,typ)
+                return self.gep_values('getelementptr '+match[1]+', '.join(parts),args,typ)
             if typ.is_pointer: raise LLVMError(f'unsupported pointer constant: {text}')
         if typ.is_array or typ.is_struct or typ.is_vector:
             elements = aggregate_elements(typ)
@@ -2513,7 +2514,7 @@ class Lowering:
                     if operand_kind not in {'argument','instruction','constant_int','poison_value',
                             'undef_value','constant_aggregate_zero','constant_pointer_null','basic_block','function'}:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
-                if re.search(r'\b(?:musttail|inalloca|swifterror|addrspace|nusw)\b',syntax):
+                if re.search(r'\b(?:musttail|inalloca|swifterror|addrspace)\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
                 flags = FAST_MATH_FLAGS.match(rhs_text(inst))
                 if flags:
@@ -2596,11 +2597,11 @@ class Lowering:
                     elif self.va_list_abi=='riscv64': self.riscv64_argument_layout(inst.type)
                     elif self.va_list_abi=='darwin_arm64': self.darwin_arm64_variadic_layout(inst.type)
                     elif self.va_list_abi=='windows_arm64': self.windows_arm64_argument_layout(inst.type)
-                if inst.opcode == 'getelementptr' and re.search(r'\bnuw\b',syntax) and 'inbounds' not in syntax:
-                    raise LLVMError('GEP nuw requires inbounds in this subset')
                 if inst.opcode=='getelementptr':
-                    source = re.sub(r'^getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*','',rhs_text(inst))
-                    typ = self.typed_source(split_top(source)[0])
+                    gep_source = rhs_text(inst)
+                    prefix = GEP_PREFIX.match(gep_source)
+                    if prefix[1] and 'inbounds' not in prefix[1].split(): self.standalone_gep_flags_used = True
+                    typ = self.typed_source(split_top(gep_source[prefix.end():])[0])
                     self.zero(typ)
                     for index in operands[2:]:
                         if typ.is_struct: typ = list(typ.elements)[index.get_constant_value()]
@@ -9005,19 +9006,20 @@ class Lowering:
 
     def gep_text(self, text, args):
         c = self.c
-        text = text[len('getelementptr '):]
-        inbounds = text.startswith('inbounds ')
-        if inbounds: text = text[len('inbounds '):]
-        nuw = text.startswith('nuw ')
-        if nuw:
-            if not inbounds: raise LLVMError('GEP nuw requires inbounds in this subset')
-            text = text[len('nuw '):]
-        if text.startswith('nusw '): raise LLVMError('standalone GEP nusw is unsupported')
-        typ = self.typed_source(split_top(text)[0])
+        prefix = GEP_PREFIX.match(text)
+        flags = set(prefix[1].split())
+        inbounds = 'inbounds' in flags
+        nuw,nusw = 'nuw' in flags,'nusw' in flags
+        standalone = not inbounds and (nuw or nusw)
+        typ = self.typed_source(split_top(text[prefix.end():])[0])
         self.zero(typ)
         pointer = args[0]
         facts = self.pointer_facts(pointer)
         offset = pointer.offset
+        if standalone:
+            self.standalone_gep_flags_used = True
+            address = self.pointer_address(pointer)
+            accumulated = c.const(0,64)
         poison = pointer.poison
         def valid_offset(offset):
             valid = 0
@@ -9049,18 +9051,49 @@ class Lowering:
                 # value; nuw also requires preserving the unsigned value.
                 # Check these independently of overflow in the scaled offset.
                 index64 = self.resize(index.value,64,True)
-                if inbounds and index.value.width>64:
-                    inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(index.value,self.resize(index64,index.value.width,True))))
+                if index.value.width>64:
+                    if inbounds or nusw:
+                        signed_truncation = c.NOT(c.eq(index.value,self.resize(index64,index.value.width,True)))
+                        if inbounds: inbounds_bad = c.OR(inbounds_bad,signed_truncation)
+                        else: poison = c.OR(poison,signed_truncation)
                     if nuw: poison = c.OR(poison,c.NOT(c.eq(index.value,self.resize(index64,index.value.width))))
-                wide = c.mul(self.resize(index64,128,True),c.const(scale,128))
-                step = Value(wide.bits[:64])
-                if inbounds: inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(wide,self.resize(step,128,True))))
-            summed = c.add(self.resize(offset,65,True),self.resize(step,65,True))
-            # Within a finite inbounds object, the additional unsigned no-wrap
-            # contract disallows a negative byte step. The signed-product and
-            # per-step object bounds checks already exclude all other wraps.
-            if nuw: poison = c.OR(poison,step.bits[-1])
-            offset = Value(summed.bits[:64])
+                if standalone:
+                    step = c.mul(index64,c.const(scale,64))
+                    if scale>1:
+                        # Check the constant product's range without emitting
+                        # a second multiplier for discarded high bits.
+                        if nuw:
+                            last = c.const(((1<<64)-1)//scale,64)
+                            poison = c.OR(poison,c.lt(last,index64))
+                        if nusw:
+                            first = c.const(-((1<<63)//scale),64)
+                            last = c.const(((1<<63)-1)//scale,64)
+                            poison = c.OR(poison,c.OR(c.lt(index64,first,True),c.lt(last,index64,True)))
+                else:
+                    wide = c.mul(self.resize(index64,128,True),c.const(scale,128))
+                    step = Value(wide.bits[:64])
+                    if inbounds: inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(wide,self.resize(step,128,True))))
+            if standalone:
+                total_sum = c.add(self.resize(accumulated,65),self.resize(step,65))
+                address_sum = c.add(self.resize(address,65),self.resize(step,65))
+                if nuw: poison = c.OR(poison,c.OR(total_sum.bits[-1],address_sum.bits[-1]))
+                if nusw:
+                    sign = accumulated.bits[-1]
+                    same_sign = c.NOT(c.XOR(sign,step.bits[-1]))
+                    signed_wrap = c.AND(same_sign,c.XOR(sign,total_sum.bits[-2]))
+                    # Adding a signed offset to an unsigned address wraps if
+                    # the unsigned carry disagrees with the offset's sign.
+                    address_wrap = c.XOR(address_sum.bits[-1],step.bits[-1])
+                    poison = c.OR(poison,c.OR(signed_wrap,address_wrap))
+                accumulated = self.resize(total_sum,64)
+                address = self.resize(address_sum,64)
+                offset = c.add(offset,step)
+            else:
+                summed = c.add(self.resize(offset,65,True),self.resize(step,65,True))
+                # Within a finite inbounds object, nuw excludes negative
+                # steps. Signed products and object bounds exclude other wraps.
+                if nuw: poison = c.OR(poison,step.bits[-1])
+                offset = Value(summed.bits[:64])
             known_step = c.known(step)
             if facts is not None:
                 facts = (frozenset((identity,(before+known_step)&((1<<64)-1)) for identity,before in facts)
@@ -10281,6 +10314,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # merges poison and pointer origins from otherwise independent lanes.
     # InstCombine can fold comparisons against an ifunc before its ELF
     # resolver supplies the actual address for the closed module.
+    # InstCombine can replace a flagged GEP with integers that omit index
+    # truncation and intermediate address no-wrap checks.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
@@ -10291,7 +10326,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
-                            if lowering.resolved_ifuncs else {'reason':'variadic-calls'}
+                            if lowering.resolved_ifuncs else {'reason':'gep-no-wrap'}
+                            if lowering.standalone_gep_flags_used else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
