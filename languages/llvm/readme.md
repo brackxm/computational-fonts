@@ -930,17 +930,18 @@ resets the rounding mode and retains the flags. On the supported glibc ABIs,
 `feraiseexcept` adds inexact when raising overflow or underflow.
 [glibc floating-point status operations](https://sourceware.org/glibc/manual/latest/html_node/Status-bit-operations.html)
 
-Constrained comparisons, widening, integer-to-float conversion, `sqrt`,
-`rint`, and `nearbyint` update these flags for `fpexcept.strict` and
+Constrained comparisons, widening, integer/float casts, `sqrt`, and
+supported integral rounders update these flags for `fpexcept.strict` and
 `fpexcept.maytrap`. Quiet comparisons and widening raise invalid on signaling
 NaNs. Signaling comparisons raise invalid on either kind of NaN.
 Integer-to-float conversions raise inexact when rounding discards bits and
-also raise overflow when rounding exceeds the destination range. Square root
-raises invalid on a signaling NaN or a negative numeric input other than
-negative zero. It raises inexact for a finite result that requires rounding.
-Both `rint` and `nearbyint` raise invalid on signaling NaNs. `rint` also
-raises inexact for fractional finite inputs. The flags accumulate across
-executed instructions and the defined lanes of fixed vectors.
+also raise overflow when rounding exceeds the destination range.
+Float-to-integer conversions raise invalid on NaN, infinity, or an out-of-range
+truncated integer, and inexact on a valid conversion that discards fractional
+bits. Square root raises invalid on a signaling NaN or a negative numeric
+input other than negative zero. It raises inexact for a finite result that
+requires rounding. The flags accumulate across executed instructions and the
+defined lanes of fixed vectors.
 [LLVM constrained floating-point operations](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
 Constrained `fadd`, `fsub`, `fmul`, and `fdiv` accept five static rounding modes
@@ -964,7 +965,9 @@ cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in every defined lane.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and calls whose `nofpclass` contracts exclude classes that could
-change the result. Constrained
+change the result. A binary16 comparison whose result is unused can also
+update exception flags with dynamic input denormals because flushing
+preserves NaN classes. Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
 Their static denormal modes and per-lane poison follow the supported
@@ -977,9 +980,11 @@ unordered predicate. [LLVM constrained floating-point contracts](https://release
 Constrained `fptrunc` supports the same format pairs and five static modes as
 `llvm.fptrunc.round`. The `half-directed-casts.ll` demo narrows a binary64
 input in two directions and widens the upward-rounded half to binary32.
-Constrained `fptosi` and `fptoui` truncate toward zero and produce poison for
-out-of-range results. Constrained `sitofp` and `uitofp` accept all five static
-rounding modes and `round.dynamic`, with all three exception behaviors.
+Constrained `fptosi` and `fptoui` truncate toward zero and produce poison when
+the truncated value is unrepresentable. When they update exception flags,
+they use the static input denormal mode to determine whether a subnormal
+truncation raises inexact. Constrained `sitofp` and `uitofp` accept all five
+static rounding modes and `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
 constant bit masks. At the upper binary32 boundary,
@@ -1035,17 +1040,21 @@ and `round.dynamic` with `fpexcept.ignore`. `floating-powi.ll` cubes a binary32 
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 `nearbyint` return scalar or fixed-vector binary16, binary32, and binary64
-values. Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar
-inputs in the same formats to signed i1–i128 results. The latter four return
-zero for invalid numeric conversions under `fpexcept.ignore` and propagate
-poison operands. For binary16 inputs, they round directly in the integer
-circuit and extend a 17-bit signed result for destinations wider than i17.
+values. With observable exceptions, they raise invalid on signaling NaNs,
+and `rint` also raises inexact on fractional finite inputs.
+Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar inputs
+in the same formats to signed i1–i128 results and propagate poison operands.
+The compiler chooses zero for invalid conversions. For binary16 inputs,
+these intrinsics round directly in the integer circuit and extend a 17-bit
+signed result for destinations wider than i17. They support observable
+exceptions for binary16 inputs. A NaN, infinity, or out-of-range rounded
+integer raises invalid. A valid fractional conversion raises inexact for
+`lrint` and `llrint`.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
-modes and `round.dynamic`. For the other integral rounders, the compiler can
-accept `fpexcept.strict` and `fpexcept.maytrap` when a binary16 input is provably
-integral and the result fits its destination. Accepted proofs include finite
-integral literals and conversions from signed i12 or unsigned i11 and
-narrower integer inputs.
+modes and `round.dynamic`. Known finite binary16 integers that fit the
+destination can bypass the rounding state and exception updates.
+Accepted proofs include finite integral literals and conversions from
+signed i12 or unsigned i11 and narrower integer inputs.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

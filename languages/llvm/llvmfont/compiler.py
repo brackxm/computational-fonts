@@ -2353,6 +2353,7 @@ class Lowering:
         self.check_nofpclass_type(result_type,declaration[:callee_span(declaration)[0]])
         blocks = list(function.blocks)
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
+        used_results = None
         has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
         if has_eh:
             self.check_exception_personality(declaration)
@@ -2616,6 +2617,14 @@ class Lowering:
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_compare','constrained_fpext'):
                             self.check_constrained_compare_extend(inst,definition,operands,function,parameters,kind)
+                            if (self.fcmp_modes.get(inst)=='dynamic' and inst in self.float_exception_ops and
+                                    self.constrained_fcmp_predicates[inst] not in ('ord','uno')):
+                                if used_results is None:
+                                    used_results = {operand for user in instruction_map for operand in user.operands
+                                                    if operand in instruction_map}
+                                # Denormal flushing changes neither NaN class nor result poison.
+                                if inst not in used_results:
+                                    self.fcmp_modes[inst] = 'ieee'
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
@@ -3298,19 +3307,21 @@ class Lowering:
         if has_rounding_mode:
             mode = self.float_rounding_metadata(operands[1],'constrained rounding')
             policy = INTEGRAL_ROUNDING_POLICIES.get(mode,mode)
-        if observable_exceptions and operation in ('rint','nearbyint'):
+        if observable_exceptions and (not integer_result or overload=='f16'):
             if not exact: self.float_exception_ops.add(inst)
-        elif exceptions!='!"fpexcept.ignore"' and not (observable_exceptions and exact):
+        elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires fpexcept.ignore')
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
-        if exact:
-            # Finite, integral operands cannot be subnormal and are unchanged by rounding.
+        integral = exact or (observable_exceptions and integer_result and
+                             self.is_exact_half_integral_rounding(operands[0],None,instruction_map))
+        if integral:
+            # Integral operands ignore denormal and rounding modes, even when out of range.
             self.floating_type(operands[0].type,operation,allow_half=True)
             policy,input_mode = 'trunc','ieee'
-        elif not integer_result or policy in ('floor','ceil','dynamic'):
+        elif not integer_result or policy in ('floor','ceil','dynamic') or (observable_exceptions and has_rounding_mode):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
                                                      allow_strictfp=True,allow_half=True)[1]
         else:
@@ -3389,7 +3400,11 @@ class Lowering:
         # and leave the floating-point exception state untouched.
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
                  self.exact_integer_to_float_cast(operands[0],inst.type,op=='sitofp',instruction_map))
-        if integer_to_float and observes_exceptions:
+        if op in ('fptosi','fptoui') and observes_exceptions:
+            self.float_conversion_modes[inst] = self.floating_denormal_modes(
+                function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True)
+            self.float_exception_ops.add(inst)
+        elif integer_to_float and observes_exceptions:
             if not exact: self.float_exception_ops.add(inst)
         elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError(f'constrained {op} requires fpexcept.ignore')
@@ -4504,7 +4519,7 @@ class Lowering:
         result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
         return self.flush_float_subnormal(result,output_mode)
 
-    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0):
+    def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0, input_mode='ieee'):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
         if op in ('sitofp','uitofp'):
@@ -4513,7 +4528,8 @@ class Lowering:
                                              exceptions=exceptions)
         else:
             def convert(lane):
-                return self.float_to_integer(lane,width,signed=op=='fptosi')
+                return self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
+                                             input_mode=input_mode)
         return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
 
     def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0):
@@ -4578,7 +4594,8 @@ class Lowering:
                                             inexact=c.OR(discarded_bits,overflowed))
         return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
 
-    def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False):
+    def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
+                         exceptions=0, input_mode='ieee'):
         c = self.c
         bits = data.value.bits
         fraction_width = FLOAT_FRACTION_WIDTHS[data.value.width]
@@ -4589,7 +4606,8 @@ class Lowering:
         # truncation. Saturation still needs the full destination bounds.
         finite_width = infinite_exponent-bias+int(signed)
         if width>finite_width and not saturating:
-            result = self.float_to_integer(data,finite_width,signed=signed,invalid_to_zero=invalid_to_zero)
+            result = self.float_to_integer(data,finite_width,signed=signed,invalid_to_zero=invalid_to_zero,
+                                           exceptions=exceptions,input_mode=input_mode)
             return Scalar(self.resize(result.value,width,signed),result.poison,origins=result.origins)
         sign = bits[-1]
         zero = c.const(0,width)
@@ -4602,7 +4620,12 @@ class Lowering:
         count_width = (work_width-1).bit_length()
         significand = Value((0,)*(work_width-fraction_width-1)+bits[:fraction_width]+(1,))
         distance = c.add(c.const(bias+work_width-1,count_width),self.resize(exponent,count_width),True)
-        shifted = self.resize(self.shift('shr_u',significand,distance),width)
+        if exceptions!=0:
+            jammed = self.shift_right_jam(Value((0,)+significand.bits),distance)
+            discarded = jammed.bits[0]
+            shifted = self.resize(Value(jammed.bits[1:]),width)
+        else:
+            shifted = self.resize(self.shift('shr_u',significand,distance),width)
         magnitude = c.mux(below_one,zero,shifted)
 
         biased_limit = bias+width-int(signed)
@@ -4620,6 +4643,13 @@ class Lowering:
             # Negative values between -1 and zero truncate to unsigned zero.
             invalid = c.OR(c.NOT(c.lt(exponent,limit)),c.AND(sign,c.NOT(below_one)))
             result = magnitude
+        if exceptions!=0:
+            # A nonzero magnitude below one truncates to zero. A flushed
+            # subnormal also produces zero, with no fractional bits to lose.
+            nonzero = c.nonzero(Value(bits[:-1]) if input_mode=='ieee' else exponent)
+            fractional = c.MUX(below_one,nonzero,discarded)
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,
+                                            inexact=c.AND(c.NOT(invalid),fractional))
         # NaN and infinity exponents exceed both finite range limits.
         if invalid_to_zero:
             return self.mux(invalid,Scalar(zero,data.poison),Scalar(result,data.poison,origins=data.origins))
@@ -4632,7 +4662,7 @@ class Lowering:
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
         return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
 
-    def half_round_to_integer(self, policy, data, width, input_mode):
+    def half_round_to_integer(self, policy, data, width, input_mode, *, exceptions=0, signal_inexact=False):
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         magnitude,sign = Value(data.value.bits[:-1]),data.value.bits[-1]
@@ -4657,18 +4687,25 @@ class Lowering:
             low_nonzero = c.nonzero(Value(rounded.bits[:width-1]),fan_in=4)
             beyond_bound = c.AND(rounded.bits[width-1],c.OR(c.NOT(sign),low_nonzero))
             invalid = c.OR(invalid,c.OR(above_limit,beyond_bound))
+        if exceptions!=0:
+            inexact = 0
+            if signal_inexact:
+                discarded = c.OR(*fixed_point.bits[:2])
+                inexact = c.AND(c.NOT(invalid),discarded)
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,inexact=inexact)
         # Every finite binary16 integer fits in a signed 17-bit result.
         work_width = min(width,rounded.width+1)
         signed = c.add_subtract(c.const(0,work_width),self.resize(rounded,work_width),sign)
         result = Scalar(self.resize(signed,width,True),data.poison,origins=data.origins)
         return self.mux(invalid,Scalar(c.const(0,width),data.poison),result)
 
-    def floating_round_to_integer(self, policy, data, width, input_mode):
+    def floating_round_to_integer(self, policy, data, width, input_mode, *, exceptions=0, signal_inexact=False):
         def lane(value):
             # For an invalid conversion LLVM permits an arbitrary integer.
             # An actual poison operand still propagates.
             if value.value.width==16:
-                return self.half_round_to_integer(policy,value,width,input_mode)
+                return self.half_round_to_integer(policy,value,width,input_mode,exceptions=exceptions,
+                                                  signal_inexact=signal_inexact)
             rounded = self.floating_round(policy,value,input_mode)
             return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
 
@@ -9026,7 +9063,11 @@ class Lowering:
                 elif kind in ('float_integer_round','constrained_integer_round'):
                     element = vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     policy,input_mode = self.float_rounding[inst]
-                    result = self.floating_round_to_integer(policy,args[0],integer_width(element),input_mode)
+                    # The libm ties-away conversions raise invalid but suppress inexact.
+                    signal_inexact = name.startswith(('llvm.experimental.constrained.lrint.',
+                                                      'llvm.experimental.constrained.llrint.'))
+                    result = self.floating_round_to_integer(policy,args[0],integer_width(element),input_mode,
+                                                             exceptions=exceptions,signal_inexact=signal_inexact)
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
                 elif kind=='float_fma':
@@ -9075,7 +9116,9 @@ class Lowering:
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'))
-                    result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions)
+                    input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
+                    result = self.integer_float_cast(operation,args[0],inst.type,rounding=rounding,exceptions=exceptions,
+                                                     input_mode=input_mode)
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,

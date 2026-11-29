@@ -342,6 +342,71 @@ def test_constrained_half_to_wide_integer_vector_uses_bounded_magnitudes(op, tmp
                 machine.invoke(*bits[:-1], payload)
 
 
+@pytest.mark.parametrize('exception', ['strict', 'maytrap'])
+@pytest.mark.parametrize('op,width', [
+    ('fptosi', 16), ('fptoui', 16), ('fptosi', 32), ('fptoui', 64),
+])
+def test_constrained_float_to_integer_reports_invalid_and_inexact(op, width, exception):
+    floating = FLOATS[width][0]
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i8 @llvm.experimental.constrained.{op}.i8.f{width}({floating}, metadata)
+    declare i32 @fetestexcept(i32)
+    define {{i8,i32}} @compute(i{width} %bits, i1 %use) strictfp {{
+        %input = bitcast i{width} %bits to {floating}
+        %converted = call i8 @llvm.experimental.constrained.{op}.i8.f{width}(
+            {floating} %input, metadata !"fpexcept.{exception}") strictfp
+        %value = select i1 %use, i8 %converted, i8 0
+        %flags = call i32 @fetestexcept(i32 -1)
+        %first = insertvalue {{i8,i32}} poison, i8 %value, 0
+        %result = insertvalue {{i8,i32}} %first, i32 %flags, 1
+        ret {{i8,i32}} %result
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    signed = op == 'fptosi'
+    minimum, maximum = (-128, 127) if signed else (0, 255)
+    values = (0., -0., -.75, .75, 1., -1., 1.75, -1.75, 127.875, 128., 255.875, 256.,
+              minimum - .875, minimum - 1.5, maximum, float('inf'), -float('inf'), float('nan'))
+    cases = [(float_bits(value, width), value) for value in values]
+    cases += [(1, number(1, width)), (float_bits(float('inf'), width) | 1, float('nan'))]
+    for bits, value in cases:
+        valid = math.isfinite(value) and minimum <= int(value) <= maximum
+        if valid:
+            status = 32 if int(value) != value else 0
+            assert evaluate(program, (bits, 1)) == ((int(value) & 255, status), set())
+        else:
+            assert evaluate(program, (bits, 0)) == ((0, 1), set())
+            assert evaluate(program, (bits, 1))[1] == {'trap.poison_result'}
+
+
+@pytest.mark.parametrize('mode,subnormal_flags', [
+    ('dynamic,ieee', 32), ('ieee,positive-zero', 0), ('preserve-sign', 0),
+])
+def test_constrained_half_to_wide_integer_vector_flags_respect_execution_and_input_mode(
+    mode, subnormal_flags, tmp_path,
+):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare <3 x i128> @llvm.experimental.constrained.fptoui.v3i128.v3f16(<3 x half>, metadata)
+    declare i32 @fetestexcept(i32)
+    define i32 @compute(<2 x i16> %bits, i1 %execute) strictfp "denormal-fp-math"="{mode}" {{
+    entry:
+        br i1 %execute, label %convert, label %done
+    convert:
+        %pair = bitcast <2 x i16> %bits to <2 x half>
+        %inputs = shufflevector <2 x half> %pair, <2 x half> poison, <3 x i32> <i32 0, i32 1, i32 2>
+        %converted = call <3 x i128> @llvm.experimental.constrained.fptoui.v3i128.v3f16(
+            <3 x half> nofpclass(psub) %inputs, metadata !"fpexcept.strict") strictfp
+        br label %done
+    done:
+        %flags = call i32 @fetestexcept(i32 -1)
+        ret i32 %flags
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(1, 0x3c00, 1) == 0
+        assert machine.invoke(0x8001, 0x3c00, 1) == subnormal_flags
+        assert machine.invoke(0x3e00, 0x7e00, 1) == 33
+        assert machine.invoke(0x3e00, 0x7e00, 0) == 0
+
+
 @pytest.mark.parametrize('width', [16, 32])
 def test_constrained_integer_conversion_poison_is_lane_local(width, tmp_path):
     floating = FLOATS[width][0]
@@ -463,8 +528,10 @@ def test_constrained_narrowing_uses_source_input_and_result_output_denormal_mode
 
 @pytest.mark.parametrize('op,options,message', [
     ('fptrunc', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
-    ('fptosi', {'exceptions': 'strict'}, 'requires fpexcept.ignore'),
-    ('fptoui', {'exceptions': 'maytrap'}, 'requires fpexcept.ignore'),
+    ('fptosi', {'exceptions': 'strict', 'attributes': '"denormal-fp-math"="dynamic"'},
+     'dynamic input denormal mode'),
+    ('fptoui', {'exceptions': 'maytrap', 'attributes': '"denormal-fp-math"="ieee,dynamic"'},
+     'dynamic input denormal mode'),
     ('fptrunc', {'attributes': '"denormal-fp-math"="ieee,dynamic"'}, 'dynamic input denormal mode'),
     ('fptrunc', {'attributes': '"denormal-fp-math-f32"="dynamic,ieee"'}, 'dynamic output denormal mode'),
 ])

@@ -1,6 +1,8 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Constrained floating predicates and widening with ignored exceptions."""
+"""Constrained floating predicates, exception status, and widening."""
+import shutil
+import subprocess
 from itertools import product
 
 import pytest
@@ -223,6 +225,82 @@ define i1 @compute(<2 x i16> %left, <2 x i16> %right, i1 %lane)
         denormal_dependent = source.replace('nofpclass(sub) %b', '%b')
     with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
         compile_ir(denormal_dependent, optimize=True)
+
+
+@pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
+def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
+    intrinsic = f'@llvm.experimental.constrained.{op}.f16'
+    source = f'''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare i1 {intrinsic}(half, half, metadata, metadata)
+    define i32 @compute(i16 %left, i16 %right) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %a = bitcast i16 %left to half
+      %b = bitcast i16 %right to half
+      %cmp = call i1 {intrinsic}(half %a, half %b, metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
+      %status = call i32 @fetestexcept(i32 1)
+      ret i32 %status
+    }}
+    '''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x8001, 0) == 0
+        assert machine.invoke(0x7e01, 0) == quiet_invalid
+        assert machine.invoke(0, 0xfc01) == 1
+
+    # Equality between the negative subnormal and zero depends on flushing.
+    live = source.replace('ret i32 %status', '%result = zext i1 %cmp to i32\n      ret i32 %result')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(live, optimize=True)
+
+
+@pytest.mark.parametrize('level,denormals', [(0, 'ieee'), (1, 'preserve-sign')])
+def test_clang_strict_half_comparisons_observe_invalid_and_denormals(level, denormals, tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    # x86-64 glibc FE_INVALID is 1. Emit AVX512-FP16 IR, then execute the font so
+    # that the test exercises direct half comparisons on any host CPU.
+    source = '''
+    extern int fetestexcept(int);
+    extern int feclearexcept(int);
+
+    unsigned compute(unsigned short left, unsigned short right) {
+        _Float16 a = __builtin_bit_cast(_Float16, left);
+        _Float16 b = __builtin_bit_cast(_Float16, right);
+        unsigned equal = a == b;
+        unsigned quiet_invalid = (unsigned)fetestexcept(1);
+        feclearexcept(1);
+        unsigned less = a < b;
+        unsigned signaling_invalid = (unsigned)fetestexcept(1);
+        return equal | (quiet_invalid << 1) | (less << 2) | (signaling_invalid << 3);
+    }
+    '''
+    emitted = subprocess.run(
+        [clang, '--target=x86_64-unknown-linux-gnu', '-mavx512fp16', f'-O{level}',
+         '-ffp-exception-behavior=strict', f'-fdenormal-fp-math={denormals}',
+         '-S', '-emit-llvm', '-x', 'c', '-', '-o', '-'],
+        input=source, text=True, capture_output=True,
+    )
+    if emitted.returncode:
+        pytest.skip(f'Clang with x86 binary16 support unavailable: {emitted.stderr.strip()}')
+    ir = emitted.stdout
+    assert ir.count('metadata !"fpexcept.strict"') == 2
+    with font(tmp_path, bitcode(ir) if level else ir, optimize=True) as machine:
+        assert set(machine.manifest['floating_bit_intrinsics']) == {
+            'llvm.experimental.constrained.fcmp.f16', 'llvm.experimental.constrained.fcmps.f16',
+        }
+        assert machine.manifest['floating_exception_status'] == 'ieee-sticky-masked-v1'
+        for left, right, equal, quiet_invalid, less, signaling_invalid in (
+            (0x0000, 0x8000, 1, 0, 0, 0),
+            (0x8001, 0x0000, denormals != 'ieee', 0, denormals == 'ieee', 0),
+            (0x7bff, 0x7c00, 0, 0, 1, 0),
+            (0x7e01, 0x3c00, 0, 0, 0, 1),
+            (0x3c00, 0xfe01, 0, 0, 0, 1),
+            (0xfc01, 0x3c00, 0, 1, 0, 1),
+            (0x3c00, 0x7c01, 0, 1, 0, 1),
+        ):
+            expected = equal | (quiet_invalid << 1) | (less << 2) | (signaling_invalid << 3)
+            assert machine.invoke(left, right) == expected, (hex(left), hex(right))
 
 
 def extension_ir(lanes=0, *, attributes='strictfp', behavior='fpexcept.ignore', flags=''):

@@ -82,3 +82,56 @@ def test_constrained_half_closed_fp_proofs_compose(tmp_path):
         assert machine.invoke(0x7F, 0x0001) == 0x17F
         assert machine.invoke(0xFF, 0x3C00) == 0x0FF
         assert machine.invoke(0x81, 0x7C01) == 0x081
+
+
+@pytest.mark.parametrize("level", [0, 1])
+def test_clang_strict_half_operations_share_status_and_rounding(level, tmp_path):
+    clang = shutil.which("clang")
+    if clang is None:
+        pytest.skip("Clang unavailable")
+
+    frontend = subprocess.run(
+        [
+            clang, "--target=x86_64-unknown-linux-gnu", "-mavx512fp16", f"-O{level}",
+            "-fno-math-errno", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-",
+        ],
+        input="""#include <fenv.h>
+        #pragma STDC FENV_ACCESS ON
+        unsigned long long compute(unsigned short round_bits, unsigned short compare_bits,
+                                   unsigned short cast_bits, int integer, int mode) {
+            feclearexcept(FE_ALL_EXCEPT);
+            fesetround(mode);
+            _Float16 rounded = __builtin_floorf16(__builtin_bit_cast(_Float16, round_bits));
+            _Float16 converted = (_Float16)integer;
+            int less = __builtin_bit_cast(_Float16, compare_bits) < converted;
+            int truncated = (int)__builtin_bit_cast(_Float16, cast_bits);
+            unsigned flags = fetestexcept(FE_ALL_EXCEPT);
+            unsigned rounded_class = __builtin_bit_cast(unsigned short, rounded) & 0x7e00;
+            return ((unsigned long long)flags << 48) | ((unsigned long long)rounded_class << 32)
+                | ((unsigned)less << 31) | ((unsigned)truncated & 0xffff);
+        }""",
+        capture_output=True,
+        text=True,
+    )
+    if frontend.returncode:
+        pytest.skip(f"Clang with GNU x86 binary16 and fenv unavailable: {frontend.stderr.strip()}")
+    source = frontend.stdout
+    names = {"llvm.experimental.constrained." + name for name in (
+        "floor.f16", "sitofp.f16.i32", "fcmps.f16", "fptosi.i32.f16",
+    )}
+    assert 'metadata !"fpexcept.strict"' in source
+    with font(tmp_path, bitcode(source) if level else source, optimize=True) as machine:
+        assert set(machine.manifest["floating_bit_intrinsics"]) == names
+        # The comparison distinguishes 2049 rounded to 2048 and to 2050.
+        # Keep the NaN class and omit its unspecified payload bits.
+        for args, (rounded, less, integer, flags) in (
+            ((0x4200, 0x6800, 0xC400, 2050, 0), (0x4200, 1, -4, 0)),
+            ((0x3E00, 0x6800, 0x3C00, 2049, 0), (0x3C00, 0, 1, 32)),
+            ((0x3E00, 0x6800, 0x3C00, 2049, 0x800), (0x3C00, 1, 1, 32)),
+            ((0x4000, 0x7E01, 0xBE00, 0, 0), (0x4000, 0, -1, 33)),
+            ((0x7C01, 0x3C00, 0x8000, 1, 0), (0x7E00, 0, 0, 1)),
+            ((0x3E00, 0x3C00, 0x0001, 1, 0), (0x3C00, 0, 0, 32)),
+            ((0x3E00, 0x3C00, 0x3C00, 1, 0), (0x3C00, 0, 1, 0)),
+        ):
+            expected = (flags << 48) | (rounded << 32) | (less << 31) | (integer & 0xFFFF)
+            assert machine.invoke(*args) == expected

@@ -300,27 +300,99 @@ def test_constrained_half_dynamic_integer_rounding_checks_cast_range(cast, cast_
         for raw in (0, 1, 1023, 1024, 2047, (1 << cast_width) - 1):
             signed = raw - (1 << cast_width) if cast == 'sitofp' and raw >= 2048 else raw
             assert machine.invoke(raw) == signed & 4095
-    with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
-        compile_ir(source.replace('i12 @llvm.experimental.constrained.lrint.i12.',
-                                  'i11 @llvm.experimental.constrained.lrint.i11.')
-                         .replace('define i12 @compute', 'define i11 @compute').replace('ret i12', 'ret i11'))
+    narrow = source.replace('i12 @llvm.experimental.constrained.lrint.i12.',
+                            'i11 @llvm.experimental.constrained.lrint.i11.')
+    narrow = narrow.replace('define i12 @compute', 'define i11 @compute').replace('ret i12', 'ret i11')
+    program = compile_ir(narrow)
+    assert program.metadata['floating_exception_status'] == 'ieee-sticky-masked-v1'
+    assert evaluate(program, (1023,)) == ((1023,), set())
+    assert evaluate(program, (1024,)) == ((0,), set())
 
 
-def test_constrained_half_integer_rounding_with_strict_exceptions_requires_in_range_result():
-    source = '''declare i1 @llvm.experimental.constrained.lround.i1.f16(half, metadata)
-    define i1 @compute() strictfp {
-        %result = call i1 @llvm.experimental.constrained.lround.i1.f16(
-            half -1.0, metadata !"fpexcept.maytrap") strictfp
-        ret i1 %result
-    }'''
-    assert evaluate(compile_ir(source), ()) == ((1,), set())
+@pytest.mark.parametrize('operation', ['floor', 'ceil', 'trunc', 'round', 'roundeven'])
+@pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
+def test_constrained_half_floating_rounding_reports_invalid_per_lane(operation, exceptions):
+    name = f'llvm.experimental.constrained.{operation}.v3f16'
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <3 x half> @{name}(<3 x half>, metadata)
+    define {{<3 x i16>, i32}} @compute(<3 x i16> %bits, i1 %run) strictfp {{
+    entry:
+        br i1 %run, label %round, label %read
+    round:
+        %value = bitcast <3 x i16> %bits to <3 x half>
+        %rounded = call <3 x half> @{name}(<3 x half> %value, metadata !"fpexcept.{exceptions}") strictfp
+        %encoded = bitcast <3 x half> %rounded to <3 x i16>
+        br label %read
+    read:
+        %result = phi <3 x i16> [ %encoded, %round ], [ %bits, %entry ]
+        %flags = call i32 @fetestexcept(i32 -1)
+        %combined = insertvalue {{<3 x i16>, i32}} poison, <3 x i16> %result, 0
+        %out = insertvalue {{<3 x i16>, i32}} %combined, i32 %flags, 1
+        ret {{<3 x i16>, i32}} %out
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    for raw in ((0x3e00, 0xb800, 0x8001), (0x3e00, 0xfc01, 0x7c00), (0xfe01, 0x8000, 0x4100)):
+        values = (struct.unpack('>e', bits.to_bytes(2, 'big'))[0] for bits in raw)
+        expected = tuple(reference(operation, bits, value, 16) for bits, value in zip(raw, values))
+        invalid = int(raw[1] == 0xfc01)
+        assert evaluate(program, (*raw, 1)) == ((*expected, invalid), set())
+        assert evaluate(program, (*raw, 0)) == ((*raw, 0), set())
+
+
+def integer_rounding_status_ir(operation, exceptions, *, rounding='round.dynamic', input_mode='ieee'):
+    source = rounding_ir(operation, 16, integer_width=7, rounding=rounding,
+                         exceptions=f'fpexcept.{exceptions}',
+                         attributes=f'strictfp "denormal-fp-math"="dynamic,{input_mode}"')
+    return f'''target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare i32 @fetestexcept(i32)
+    {source.replace('@compute(', '@round_value(')}
+    define {{i7, i32}} @compute(i16 %bits, i32 %mode) strictfp {{
+        call void @llvm.set.rounding(i32 %mode)
+        %rounded = call i7 @round_value(i16 %bits) strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %result = insertvalue {{i7, i32}} poison, i7 %rounded, 0
+        %out = insertvalue {{i7, i32}} %result, i32 %flags, 1
+        ret {{i7, i32}} %out
+    }}'''
+
+
+@pytest.mark.parametrize('operation', INTEGER_OPERATIONS)
+@pytest.mark.parametrize('exceptions', ['strict', 'maytrap'])
+def test_constrained_half_integer_rounding_reports_flags(operation, exceptions):
+    program = compile_ir(bitcode(integer_rounding_status_ir(operation, exceptions)), function='compute', optimize=True)
+    has_rounding_mode = operation in MODE_OPERATIONS
+    values = (-math.inf, -64.5, -64.0, -63.5, -2.5, -0.5, -0.0, 0.0, 2**-24, 0.5, 1.5, 2.5,
+              62.5, 63.0, 63.5, 64.0, math.inf, math.nan)
+    inputs = [(float_bits(value, 16), value) for value in values] + [(0x7c01, math.nan)]
+    for mode, policy in enumerate(('trunc', 'roundeven', 'ceil', 'floor', 'round')):
+        if not has_rounding_mode:
+            policy = 'round'
+        for raw, value in inputs:
+            rounded = reference(policy, raw, value, 16)
+            result = struct.unpack('>e', rounded.to_bytes(2, 'big'))[0]
+            if not -64 <= result < 64:
+                expected = 0, 1
+            else:
+                expected = int(result) & 127, 32 if has_rounding_mode and value != result else 0
+            assert evaluate(program, (raw, mode)) == (expected, set()), (operation, mode, raw)
+
+
+@pytest.mark.parametrize('input_mode,flags', [('ieee', 32), ('preserve-sign', 0), ('positive-zero', 0)])
+def test_constrained_half_integer_rounding_counts_unflushed_subnormals_as_inexact(input_mode, flags):
+    source = integer_rounding_status_ir('lrint', 'strict', rounding='round.tonearest', input_mode=input_mode)
+    program = compile_ir(source, function='compute')
+    assert evaluate(program, (0x0001, 1)) == ((0, flags), set())
+    assert evaluate(program, (0x8001, 1)) == ((0, flags), set())
+
+
+def test_constrained_wider_integer_rounding_rejects_observable_exceptions():
     with pytest.raises(LLVMError, match='requires fpexcept.ignore'):
-        compile_ir(source.replace('half -1.0', 'half 1.0'))
+        compile_ir(rounding_ir('llround', 32, integer_width=64, exceptions='fpexcept.maytrap'))
 
 
 @pytest.mark.parametrize('operation,kwargs,error', [
-    ('ceil', dict(exceptions='fpexcept.strict'), 'requires fpexcept.ignore'),
-    ('llround', dict(integer_width=64, exceptions='fpexcept.maytrap'), 'requires fpexcept.ignore'),
     ('lrint', dict(integer_width=32, rounding='round.dynamic', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
      'dynamic input denormal mode'),
     ('lrint', dict(integer_width=32, rounding='round.downward', attributes='strictfp "denormal-fp-math"="ieee,dynamic"'),
