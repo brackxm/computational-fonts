@@ -503,6 +503,39 @@ def test_constrained_half_to_integer_uses_path_dependent_sticky_inexact(op, exce
         compile_ir(cleared, optimize=True)
 
 
+@pytest.mark.parametrize('op,exception', [('fptosi', 'strict'), ('fptoui', 'maytrap')])
+@pytest.mark.parametrize('runtime_lane', [0, 1])
+def test_constrained_half_to_integer_proves_sticky_inexact_across_vector_lanes(
+        op, exception, runtime_lane, tmp_path):
+    lanes = ['half 0xH3E00', 'half 0xH3E00']
+    lanes[runtime_lane] = 'half poison'
+    literal = f'<{", ".join(lanes)}>'
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare <2 x i8> @llvm.experimental.constrained.{op}.v2i8.v2f16(<2 x half>, metadata)
+    define {{<2 x i8>, i32}} @compute(i16 %bits, i1 %use) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %input = bitcast i16 %bits to half
+        %lanes = insertelement <2 x half> {literal}, half %input, i32 {runtime_lane}
+        %converted = call <2 x i8> @llvm.experimental.constrained.{op}.v2i8.v2f16(
+            <2 x half> %lanes, metadata !"fpexcept.{exception}") strictfp
+        %value = select i1 %use, <2 x i8> %converted, <2 x i8> zeroinitializer
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %result = insertvalue {{<2 x i8>, i32}} poison, <2 x i8> %value, 0
+        %out = insertvalue {{<2 x i8>, i32}} %result, i32 %flags, 1
+        ret {{<2 x i8>, i32}} %out
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for bits, converted, flags in ((0, 0, 32), (1, 0, 32), (0x8001, 0, 32), (0x4000, 2, 32)):
+            expected = (1, converted) if runtime_lane else (converted, 1)
+            assert machine.invoke(bits, 1) == (*expected, flags)
+        assert machine.invoke(0x7e00, 0) == (0, 0, 33)
+
+    # Only a defined, valid and inexact conversion can establish the flag.
+    for operand in ('0xH3C00', '0xH7E00', 'poison'):
+        with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+            compile_ir(bitcode(source.replace('0xH3E00', operand)), optimize=True)
+
+
 def test_constrained_half_to_integer_uses_subnormal_guards_on_all_incoming_edges(tmp_path):
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare i1 @llvm.is.fpclass.f16(half, i32 immarg)

@@ -1051,7 +1051,8 @@ that returns the tested value, including per-lane selection in fixed vectors.
 A `phi` can use the same class information from an immediate conditional
 branch that supplies the tested value.
 An executing subnormal can also truncate under dynamic input denormals when
-inexact is already set on that path and there is no live pointer origin to lose.
+inexact is already set or another lane sets it on that path, provided the
+subnormal carries no live pointer origin.
 Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.

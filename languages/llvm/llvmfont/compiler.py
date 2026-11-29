@@ -5606,33 +5606,34 @@ class Lowering:
                            input_mode='ieee', active=1):
         lane_type = vector_elements(typ)[0] if typ.is_vector else typ
         width = bit_width(lane_type)
+        vector = isinstance(data,tuple)
+        lanes = data if vector else (data,)
         if op in ('sitofp','uitofp'):
-            def convert(lane):
-                return self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding,
-                                             exceptions=exceptions)
+            result = tuple(self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding,
+                                                 exceptions=exceptions) for lane in lanes)
         else:
-            def convert(lane):
-                mode = input_mode
-                if mode=='dynamic':
-                    c = self.c
-                    if exceptions!=0 or lane.origins:
-                        subnormal = self.floating_is_subnormal(lane.value)
-                        live_subnormal = (lane.poison,0),(subnormal,1)
-                        # Subnormals truncate to zero. IEEE input mode can
-                        # set inexact if it is clear, or preserve an origin.
-                        if exceptions!=0 and not c.conflicting_requirements(
-                                *live_subnormal,(exceptions,1),(self.fp_status.bits[FP_INEXACT],0)):
+            mode = 'positive-zero' if input_mode=='dynamic' else input_mode
+            result = tuple(self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
+                                                 input_mode=mode) for lane in lanes)
+            if input_mode=='dynamic':
+                c = self.c
+                for lane in lanes:
+                    if exceptions==0 and not lane.origins: continue
+                    subnormal = self.floating_is_subnormal(lane.value)
+                    live_subnormal = (lane.poison,0),(subnormal,1)
+                    # IEEE subnormals produce the same zero result. The
+                    # flushed conversion must already set inexact on every
+                    # path where IEEE inputs would add it in any lane.
+                    if exceptions!=0 and not c.conflicting_requirements(
+                            *live_subnormal,(exceptions,1),(self.fp_status.bits[FP_INEXACT],0)):
+                        raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
+                                        'when inexact may depend on subnormal inputs')
+                    if lane.origins:
+                        authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
+                        if not c.conflicting_requirements(*live_subnormal,(active,1),(authority,1)):
                             raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
-                                            'when inexact may depend on subnormal inputs')
-                        if lane.origins:
-                            authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
-                            if not c.conflicting_requirements(*live_subnormal,(active,1),(authority,1)):
-                                raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
-                                                'when pointer origins may depend on subnormal inputs')
-                    mode = 'ieee'
-                return self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
-                                             input_mode=mode)
-        return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
+                                            'when pointer origins may depend on subnormal inputs')
+        return result if vector else result[0]
 
     def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0):
         c = self.c
