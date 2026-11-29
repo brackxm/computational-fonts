@@ -939,8 +939,9 @@ is local to the font's modeled execution and is independent of the host.
 
 The C `fegetround` and `fesetround` library calls use the same state. Their
 `FE_*` values and failure returns follow the target libc ABI. The compiler
-supports glibc on Linux x86-64, AArch64, hard-float RV32 and RV64, and
-hard-float LoongArch64, and musl on Linux x86-64. GNU RISC-V and LoongArch64 triples
+supports glibc on Linux x86-64, AArch64, hard-float Arm and Thumb, hard-float
+RV32 and RV64, and hard-float LoongArch64. It also supports musl on Linux
+x86-64. GNU RISC-V and LoongArch64 triples
 without an explicit `target-abi` use the default hard-float profile.
 An invalid `fesetround` request returns the libc error value and preserves
 the current mode. If an LLVM
@@ -956,7 +957,7 @@ clears the flags along with restoring nearest-even rounding. `llvm.reset.fpmode`
 resets the rounding mode and retains the flags. On the supported glibc ABIs,
 `fetestexcept`, `feclearexcept`, `feraiseexcept`, `fesetexcept`,
 `fegetexceptflag`, `fesetexceptflag`, and `fetestexceptflag` use the target's
-`FE_*` bits and `fexcept_t` representation. On AArch64 and LoongArch64,
+`FE_*` bits and `fexcept_t` representation. On Arm, AArch64, and LoongArch64,
 `feraiseexcept` adds inexact when raising overflow or underflow.
 [glibc floating-point status operations](https://sourceware.org/glibc/manual/latest/html_node/Status-bit-operations.html)
 
@@ -1001,6 +1002,22 @@ FPCR controls, including flush-to-zero and default NaN, report
 read in that LLVM rounding mode reports `unsupported_rounding_mode`.
 [glibc AArch64 environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/bits/fenv.h)
 [glibc AArch64 restore and update](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/fpu/feupdateenv.c)
+
+Little- and big-endian hard-float GNU Arm and Thumb use one aligned 32-bit
+FPSCR word for both `fenv_t` and `femode_t`, including on `gnueabihft64`
+triples. Both getters save the rounding control, five IEEE flags, and the
+condition, cumulative saturation, and input-denormal status fields.
+`feholdexcept` saves the word and clears the five IEEE flags. `fesetmode`
+preserves status, and `feupdateenv` merges the current IEEE flags. Environment
+restores skip writing when only the condition flags differ.
+The masked VFP profile reads exception enables as zero. `FE_DFL_ENV`,
+`FE_DFL_MODE`, and `FE_NOMASK_ENV` work in both pointer models.
+`fesetenv(FE_NOMASK_ENV)` returns `0x1f00` and `feupdateenv(FE_NOMASK_ENV)`
+returns `1` after applying the other fields. Restores that request unmodeled
+control bits report `unsupported_fp_control`. A snapshot read in LLVM's
+ties-away mode reports `unsupported_rounding_mode`.
+[glibc Arm environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/arm/bits/fenv.h)
+[glibc Arm environment updates](https://sources.debian.org/src/glibc/2.44-3/sysdeps/arm/feupdateenv.c)
 
 Constrained arithmetic, precision and integer/float casts, comparisons,
 extrema, exponent scaling, integer powers, and integral rounders update these flags

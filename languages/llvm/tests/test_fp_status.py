@@ -21,6 +21,7 @@ TEST_FLAGS = 'declare i32 @fetestexcept(i32)\n'
 @pytest.mark.parametrize('arch,flags,width,extra_inexact', [
     ('x86_64', (1, 4, 8, 16, 32), 16, False),
     ('aarch64', (1, 2, 4, 8, 16), 32, True),
+    ('armv7', (1, 2, 4, 8, 16), 32, True),
     ('riscv32', (16, 8, 4, 2, 1), 32, False),
     ('riscv64', (16, 8, 4, 2, 1), 32, False),
     ('loongarch64', (0x100000, 0x80000, 0x40000, 0x20000, 0x10000), 32, True),
@@ -28,8 +29,9 @@ TEST_FLAGS = 'declare i32 @fetestexcept(i32)\n'
 def test_glibc_status_masks_save_restore_and_reset(arch, flags, width, extra_inexact):
     extend = 'zext' if width == 16 else 'bitcast'
     all_flags = sum(flags)
+    abi = 'gnueabihf' if arch == 'armv7' else 'gnu'
     source = f'''
-    target triple = "{arch}-unknown-linux-gnu"
+    target triple = "{arch}-unknown-linux-{abi}"
     declare i32 @fetestexcept(i32)
     declare i32 @feclearexcept(i32)
     declare i32 @feraiseexcept(i32)
@@ -176,6 +178,8 @@ def test_riscv_fenv_failed_access_does_not_change_state(name, argument, trap):
     ('x86_64-unknown-linux-gnu',''),
     ('riscv64-unknown-linux-musl',''),
     ('riscv32-unknown-linux-gnu','!llvm.module.flags = !{!0}\n!0 = !{i32 1, !"target-abi", !"ilp32"}'),
+    ('armv7-unknown-linux-gnueabi',''),
+    ('armv7-unknown-linux-musleabihf',''),
 ])
 def test_c_floating_environment_calls_check_the_libc_abi(target, attributes):
     source = f'''target triple = "{target}"
@@ -186,7 +190,7 @@ def test_c_floating_environment_calls_check_the_libc_abi(target, attributes):
       ret i32 %status
     }}
     {attributes}'''
-    with pytest.raises(LLVMError,match='supported AArch64 or RISC-V glibc ABI'):
+    with pytest.raises(LLVMError,match='supported Arm, AArch64, or RISC-V glibc ABI'):
         compile_ir(source)
 
 
@@ -376,8 +380,9 @@ def test_aarch64_restore_checks_control_bits_and_update_can_reraise_old_flags():
         assert evaluate(program,(1<<bit,)) == ((0x400000,8),{'trap.unsupported_fp_control'})
 
 
-def test_aarch64_mode_reads_cannot_serialize_ties_away():
-    source = '''target triple = "aarch64-unknown-linux-gnu"
+@pytest.mark.parametrize('target', ['aarch64-unknown-linux-gnu', 'armv7-unknown-linux-gnueabihf'])
+def test_arm_mode_reads_cannot_serialize_ties_away(target):
+    source = '''target triple = "TARGET"
     declare void @llvm.set.rounding(i32)
     declare i32 @fegetmode(ptr)
     define i32 @compute(i1 %read) {
@@ -392,13 +397,14 @@ def test_aarch64_mode_reads_cannot_serialize_ties_away():
       %saved = load i32,ptr %mode,align 4
       ret i32 %saved
     }'''
-    program = compile_ir(source)
+    program = compile_ir(source.replace('TARGET',target))
     assert evaluate(program,(0,)) == ((42,),set())
     assert evaluate(program,(1,)) == ((42,),{'trap.unsupported_rounding_mode'})
 
 
-def test_aarch64_mode_restore_drives_dynamic_rounding_and_status():
-    source = '''target triple = "aarch64-unknown-linux-gnu"
+@pytest.mark.parametrize('target', ['aarch64-unknown-linux-gnu', 'armv7-unknown-linux-gnueabihf'])
+def test_arm_mode_restore_drives_dynamic_rounding_and_status(target):
+    source = '''target triple = "TARGET"
     declare i32 @fesetmode(ptr)
     declare i32 @fetestexcept(i32)
     declare half @llvm.experimental.constrained.rint.f16(half,metadata,metadata)
@@ -415,10 +421,155 @@ def test_aarch64_mode_restore_drives_dynamic_rounding_and_status():
       %r = insertvalue {i16,i32} %r0,i32 %flags,1
       ret {i16,i32} %r
     }'''
-    program = compile_ir(bitcode(source),optimize=True)
+    program = compile_ir(bitcode(source.replace('TARGET',target)),optimize=True)
     for mode in range(4):
         assert evaluate(program,(mode<<22,0)) == ((0x3c00 if mode==1 else 0,16),set())
         assert evaluate(program,(mode<<22,1)) == ((0xbc00 if mode==2 else 0x8000,16),set())
+
+
+@pytest.mark.parametrize('arch,as_bitcode,pointer_model', [
+    ('armv7',False,'opaque'), ('armv7',True,'virtual'),
+    ('armebv7',False,'virtual'), ('armebv7',True,'opaque'),
+    ('thumbv7',True,'opaque'), ('thumbebv7',False,'virtual'),
+])
+def test_clang_arm_fpscr_environment_layout_and_restore(arch, as_bitcode, pointer_model, tmp_path):
+    clang = shutil.which('clang')
+    if clang is None:
+        pytest.skip('Clang unavailable')
+    # Only the declarations are needed from the glibc Arm headers.
+    source = '''
+    typedef struct { unsigned int cw; } fenv_t;
+    typedef unsigned int femode_t;
+    extern int fegetenv(fenv_t *);
+    extern int fesetenv(const fenv_t *);
+    extern int feholdexcept(fenv_t *);
+    extern int feupdateenv(const fenv_t *);
+    extern int fegetmode(femode_t *);
+    extern int fesetmode(const femode_t *);
+    extern int fegetround(void);
+    extern int fesetround(int);
+    extern int fetestexcept(int);
+    extern int fesetexcept(int);
+    unsigned int compute(unsigned int fpscr, _Bool use_default) {
+        fenv_t input = {fpscr}, saved, held, merged;
+        femode_t mode, current;
+        unsigned int rounding = fpscr & 0xc00000;
+        int failed = fesetenv(&input);
+        failed |= fegetround() != rounding;
+        failed |= fesetround(1) != 1;
+        failed |= fegetround() != rounding;
+        failed |= fegetenv(&saved);
+        failed |= fegetmode(&mode);
+        failed |= feholdexcept(&held);
+        failed |= (saved.cw != (fpscr & 0xf8c0009f)) | (saved.cw != mode) |
+            (saved.cw != held.cw) | fetestexcept(31);
+        failed |= fesetexcept(4);
+        failed |= fesetround(0xc00000);
+        failed |= fesetmode(use_default ? (const femode_t *) -1L : &mode);
+        failed |= fegetmode(&current);
+        failed |= current != ((fpscr & 0xf8000080) | 4 | (use_default ? 0 : rounding));
+        failed |= feupdateenv(use_default ? (const fenv_t *) -1L : &saved);
+        failed |= fegetenv(&merged);
+        return failed ? -1U : merged.cw;
+    }'''
+    result = subprocess.run([
+        clang,f'--target={arch}-unknown-linux-gnueabihf','-mfpu=vfpv3',
+        '-O1' if as_bitcode else '-O0','-x','c','-','-emit-llvm','-c' if as_bitcode else '-S','-o','-',
+    ],input=source.encode(),capture_output=True)
+    assert result.returncode==0, result.stderr.decode()
+    with font(tmp_path,result.stdout,optimize=True,pointer_model=pointer_model) as machine:
+        for mode in range(4):
+            snapshot = 0xa8000089 | (mode<<22)
+            assert machine.invoke(snapshot|0x1f00,0)==(snapshot|4)
+            assert machine.invoke(snapshot,1)==4
+
+
+@pytest.mark.parametrize('target,layout,pointer_model', [
+    ('thumbv7-unknown-linux-gnueabihf','e','opaque'),
+    ('thumbebv7-unknown-linux-gnueabihf','E','virtual'),
+    ('armv7-unknown-linux-gnueabihft64','e','virtual'),
+])
+def test_arm_environment_defaults_and_masked_traps(target, layout, pointer_model):
+    source = '''target triple = "TARGET"
+    target datalayout = "LAYOUT-p:32:32"
+    declare i32 @fegetenv(ptr)
+    declare i32 @fesetenv(ptr)
+    declare i32 @feupdateenv(ptr)
+    declare void @llvm.reset.fpenv()
+    declare void @llvm.reset.fpmode()
+    define {i32,i32} @compute(i3 %action, i32 %initial) {
+      %snapshot = alloca i32, align 4
+      store i32 %initial, ptr %snapshot, align 4
+      call i32 @fesetenv(ptr %snapshot)
+      switch i3 %action, label %reset_mode [
+        i3 0, label %default
+        i3 1, label %nomask
+        i3 2, label %update
+        i3 3, label %reset_env
+      ]
+    default:
+      %a = call i32 @fesetenv(ptr inttoptr (i32 -1 to ptr))
+      br label %read
+    nomask:
+      %b = call i32 @fesetenv(ptr inttoptr (i32 -2 to ptr))
+      br label %read
+    update:
+      %c = call i32 @feupdateenv(ptr inttoptr (i32 -2 to ptr))
+      br label %read
+    reset_env:
+      call void @llvm.reset.fpenv()
+      br label %read
+    reset_mode:
+      call void @llvm.reset.fpmode()
+      br label %read
+    read:
+      %rc = phi i32 [%a,%default], [%b,%nomask], [%c,%update], [0,%reset_env], [0,%reset_mode]
+      call i32 @fegetenv(ptr %snapshot)
+      %state = load i32, ptr %snapshot, align 4
+      %r0 = insertvalue {i32,i32} poison, i32 %rc, 0
+      %r = insertvalue {i32,i32} %r0, i32 %state, 1
+      ret {i32,i32} %r
+    }'''
+    source = source.replace('TARGET',target).replace('LAYOUT',layout)
+    program = compile_ir(bitcode(source),optimize=True,pointer_model=pointer_model)
+    initial = 0xa8800089
+    for action,expected in enumerate([(0,0),(0x1f00,0),(1,9),(0,0),(0,0xa8000089)]):
+        assert evaluate(program,(action,initial)) == (expected,set())
+
+
+def test_arm_environment_write_checks_non_nzcv_changes_and_reraises_old_flags():
+    source = '''target triple = "armv7-unknown-linux-gnueabihf"
+    declare i32 @fegetenv(ptr)
+    declare i32 @fesetenv(ptr)
+    declare i32 @feupdateenv(ptr)
+    define i32 @compute(i32 %initial, i32 %requested, i1 %update) {
+      %snapshot = alloca i32, align 4
+      store i32 %initial, ptr %snapshot, align 4
+      call i32 @fesetenv(ptr %snapshot)
+      store i32 %requested, ptr %snapshot, align 4
+      br i1 %update, label %merge, label %replace
+    merge:
+      call i32 @feupdateenv(ptr %snapshot)
+      br label %read
+    replace:
+      call i32 @fesetenv(ptr %snapshot)
+      br label %read
+    read:
+      call i32 @fegetenv(ptr %snapshot)
+      %state = load i32, ptr %snapshot, align 4
+      ret i32 %state
+    }'''
+    program = compile_ir(source,optimize=True)
+    initial = 0xa0000008
+    assert evaluate(program,(initial,0x50000008,0)) == ((initial,),set())
+    assert evaluate(program,(initial,0x50000000,0)) == ((0x50000000,),set())
+    # Merging the old flags can leave NZCV as the only changed field.
+    assert evaluate(program,(initial,0x50000000,1)) == ((initial,),set())
+    assert evaluate(program,(initial,0x50000004,1)) == ((0x5000000c,),set())
+    assert evaluate(program,(initial,0x50000800,1)) == ((0x50000018,),set())
+    assert evaluate(program,(initial,0x50000100,1)) == ((0x50000008,),set())
+    for bit in (16,19,21,24,25,26):
+        assert evaluate(program,(initial,1<<bit,1)) == ((initial,),{'trap.unsupported_fp_control'})
 
 
 @pytest.mark.parametrize('operation', ['fcmp', 'fcmps'])
