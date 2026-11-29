@@ -304,7 +304,7 @@ def test_riscv_fcsr_poison_write_traps_only_on_taken_path(field):
 
 
 @pytest.mark.parametrize('target,width,error', [
-    ('x86_64',32,'RISC-V target'), ('riscv32',64,'XLEN'), ('riscv64',32,'XLEN'),
+    ('x86_64',32,'requires i256'), ('riscv32',64,'XLEN'), ('riscv64',32,'XLEN'),
 ])
 def test_raw_floating_environment_access_checks_the_target_signature(target,width,error):
     word = f'i{width}'

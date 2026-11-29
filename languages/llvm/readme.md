@@ -223,7 +223,7 @@ tests and further backend work.
 | Area | Implemented behavior |
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
-| Integers | Every scalar width from `i1` through `i128`, including `i33` and `i65` |
+| Integers | Every scalar width from `i1` through `i128`, plus `i256` values in fixed-arity IR |
 | Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
 | Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
 | Floating extrema reductions | Fixed and scalable binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
@@ -1057,6 +1057,24 @@ queries combine the x87 and SSE flags, so reloading MXCSR preserves exceptions
 raised in x87 by glibc.
 [glibc x86-64 mode save](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fegetmode.c.html)
 [glibc x86-64 mode restore](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fesetmode.c.html)
+
+The x86-64 `llvm.get.fpenv.i256` and `llvm.set.fpenv.i256` intrinsics transfer
+the 28-byte x87 environment followed by the four-byte MXCSR. The snapshot
+includes x87 exception and condition flags, stack top, tag emptiness, and the
+last-operation fields. Nonempty tags describe the model's zero x87 register
+values. An `i256` entry or result uses four least-significant-first words.
+[LLVM x86 environment lowering](https://lists.llvm.org/pipermail/llvm-commits/Week-of-Mon-20230710/1179664.html)
+
+GNU x86-64 `fegetenv` and `feholdexcept` store the same 32-byte layout.
+`feholdexcept` clears exception flags while retaining the x87 stack top and
+condition flags. `fesetenv` restores the saved flags, rounding, and
+last-operation fields while retaining the current x87 tags, stack top,
+condition flags, and precision. `FE_DFL_ENV` resets the precision and clears
+last-operation fields. `feupdateenv` re-raises the previous IEEE exceptions
+after restoring. `FE_NOMASK_ENV` reports `unsupported_fp_control` in the
+masked-trap profile.
+[glibc x86-64 restore](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/fesetenv.c.html)
+[glibc x86-64 update](https://codebrowser.dev/glibc/glibc/sysdeps/x86_64/fpu/feupdateenv.c.html)
 
 Hard-float LoongArch32 and LoongArch64 support
 `llvm.loongarch.movfcsr2gr` and `llvm.loongarch.movgr2fcsr` with constant

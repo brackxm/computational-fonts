@@ -175,7 +175,7 @@ def test_riscv_fenv_failed_access_does_not_change_state(name, argument, trap):
 
 
 @pytest.mark.parametrize('target,attributes', [
-    ('x86_64-unknown-linux-gnu',''),
+    ('x86_64-unknown-linux-musl',''),
     ('riscv64-unknown-linux-musl',''),
     ('riscv32-unknown-linux-gnu','!llvm.module.flags = !{!0}\n!0 = !{i32 1, !"target-abi", !"ilp32"}'),
     ('armv7-unknown-linux-gnueabi',''),
