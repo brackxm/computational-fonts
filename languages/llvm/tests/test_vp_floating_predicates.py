@@ -5,6 +5,7 @@ from itertools import product
 import json
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
 from build_examples import DEMOS, demo_options
@@ -134,5 +135,6 @@ def test_vp_floating_predicates_bundle(tmp_path):
     bundled = HERE / 'fonts' / f'{name}.ttf'
     with font(tmp_path, EXAMPLE.with_suffix('.bc').read_bytes(), function=function, **demo_options(source)) as machine:
         assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(*inputs) == expected

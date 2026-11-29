@@ -417,4 +417,5 @@ def test_floating_bitcode_bundles(demo,tmp_path):
     name,source,function,args,expected=demo
     with font(tmp_path,HERE/'examples'/source.replace('.ll','.bc'),function=function,**demo_options(source)) as machine:
         assert machine.invoke(*args)==expected
-        assert machine.manifest==json.loads((HERE/'fonts'/f'{name}.json').read_text())
+        bundled = json.loads((HERE/'fonts'/f'{name}.json').read_text())
+        assert machine.manifest == {**bundled, 'llvm_version': list(llvm.llvm_version_info)}

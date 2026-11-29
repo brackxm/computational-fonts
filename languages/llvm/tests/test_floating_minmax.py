@@ -9,6 +9,7 @@ import random
 import struct
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
 from build_examples import demo_options
@@ -237,7 +238,8 @@ def test_clang_floating_minmax_bitcode(tmp_path):
     bundled = HERE / 'fonts/clang_floating_minmax.ttf'
     with font(tmp_path, source, function='floating_minmax', **demo_options(source.with_suffix('.ll').name)) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0, 0x8000000000000000, 0) == 0x8000000000000000
         assert machine.invoke(0, 0x8000000000000000, 1) == 0
         assert machine.invoke(0x7ff0000000000001, 1, 0) == 0x7ff8000000000000

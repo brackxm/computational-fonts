@@ -27,7 +27,7 @@ def unpack(bits, width):
     return struct.unpack('>' + FORMATS[width][1], bits.to_bytes(width // 8, 'big'))[0]
 
 
-def cast_source(op, before, after, *, mode='tonearest', lanes=0, attributes='', behavior='ignore'):
+def cast_source(op, before, after, *, mode='tonearest', lanes=0, attributes=''):
     constrained = op.startswith('experimental.')
     shape = f'v{lanes}' if lanes else ''
     name = f'llvm.{op}.{shape}f{after}.{shape}f{before}'
@@ -41,7 +41,7 @@ def cast_source(op, before, after, *, mode='tonearest', lanes=0, attributes='', 
     if before > after:
         controls.append(f'metadata !"round.{mode}"')
     if constrained:
-        controls.append(f'metadata !"fpexcept.{behavior}"')
+        controls.append('metadata !"fpexcept.ignore"')
     declaration = ', metadata' * len(controls)
     controls = ', '.join(controls)
     strict = 'strictfp' if constrained else ''
@@ -170,19 +170,52 @@ def test_half_precision_intrinsics_keep_poison_lane_local(op, tmp_path):
             machine.invoke(pack(1 + 2**-11, 64), 1)
 
 
-@pytest.mark.parametrize('op', NARROW)
-def test_half_narrowing_rejects_dynamic_rounding(op):
-    _, source = cast_source(op, 64, 16, mode='dynamic')
+def test_fptrunc_round_to_half_rejects_dynamic_rounding():
+    _, source = cast_source(NARROW[0], 64, 16, mode='dynamic')
     with pytest.raises(LLVMError, match='rounding mode'):
         compile_ir(source, optimize=True)
 
 
 @pytest.mark.parametrize('behavior', ['maytrap', 'strict'])
-@pytest.mark.parametrize('op,before,after', [(NARROW[1], 64, 16), (WIDEN, 16, 32)])
-def test_constrained_half_casts_reject_observable_exceptions(op, before, after, behavior):
-    _, source = cast_source(op, before, after, behavior=behavior)
-    with pytest.raises(LLVMError, match=r'requires? fpexcept.ignore'):
-        compile_ir(source, optimize=True)
+def test_constrained_half_narrowing_uses_dynamic_rounding_and_reports_inexact(behavior, tmp_path):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.fptrunc.f16.f64(double, metadata, metadata)
+    define {{i16, i32}} @compute(i64 %input, i32 %mode) strictfp {{
+        call void @llvm.set.rounding(i32 %mode)
+        %value = bitcast i64 %input to double
+        %half = call half @llvm.experimental.constrained.fptrunc.f16.f64(
+            double %value, metadata !"round.dynamic", metadata !"fpexcept.{behavior}") strictfp
+        %bits = bitcast half %half to i16
+        %status = call i32 @fetestexcept(i32 32)
+        %first = insertvalue {{i16, i32}} poison, i16 %bits, 0
+        %result = insertvalue {{i16, i32}} %first, i32 %status, 1
+        ret {{i16, i32}} %result
+    }}'''
+    with font(tmp_path, source, optimize=True) as machine:
+        midpoint = pack(1 + 2**-11, 64)
+        assert machine.invoke(midpoint, 1) == (0x3c00, 32)
+        assert machine.invoke(midpoint, 2) == (0x3c01, 32)
+        assert machine.invoke(pack(1.0, 64), 2) == (0x3c00, 0)
+
+
+@pytest.mark.parametrize('behavior', ['maytrap', 'strict'])
+def test_constrained_half_widening_reports_invalid_for_signaling_nan(behavior, tmp_path):
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @fetestexcept(i32)
+    declare float @llvm.experimental.constrained.fpext.f32.f16(half, metadata)
+    define i32 @compute(i16 %input) strictfp {{
+        %value = bitcast i16 %input to half
+        %widened = call float @llvm.experimental.constrained.fpext.f32.f16(
+            half %value, metadata !"fpexcept.{behavior}") strictfp
+        %status = call i32 @fetestexcept(i32 1)
+        ret i32 %status
+    }}'''
+    with font(tmp_path, source, optimize=True) as machine:
+        assert machine.invoke(0x7c01) == 1
+        assert machine.invoke(0x7e01) == 0
+        assert machine.invoke(0x3c00) == 0
 
 
 @pytest.mark.parametrize('op,before,after,attributes,error', [
