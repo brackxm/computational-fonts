@@ -296,6 +296,27 @@ def test_dynamic_half_comparison_of_values_produced_from_integers(tmp_path):
         assert machine.invoke(128, 0) == 0
 
 
+def test_dynamic_half_comparison_uses_defined_literal_lane_classes(tmp_path):
+    source = '''
+    declare <4 x i1> @llvm.experimental.constrained.fcmp.v4f16(<4 x half>, <4 x half>, metadata, metadata)
+    define i1 @compute(<4 x half> nofpclass(sub) %left, i2 %lane) strictfp "denormal-fp-math"="dynamic" {
+      %cmp = call <4 x i1> @llvm.experimental.constrained.fcmp.v4f16(
+          <4 x half> %left, <4 x half> <half -0.0, half 0xH3C00, half poison, half undef>,
+          metadata !"oeq", metadata !"fpexcept.ignore") strictfp
+      %result = extractelement <4 x i1> %cmp, i2 %lane
+      ret i1 %result
+    }
+    '''
+    with font(tmp_path, bitcode(source), float_entry=True, optimize=True) as machine:
+        for lane in (0, 1, 3):
+            assert machine.invoke(0x0000, 0x3C00, 0x7E01, 0x8000, lane) == 1
+            assert machine.invoke(0x3C00, 0x7E01, 0x0000, 0xBC00, lane) == 0
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x0000, 0x3C00, 0x0000, 0x8000, 2)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(source.replace('half -0.0', 'half 0xH8001'), float_entry=True, optimize=True)
+
+
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
 def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, quiet_invalid, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.f16'

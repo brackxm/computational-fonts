@@ -3529,12 +3529,12 @@ class Lowering:
         bits = magnitude.value.bits[:-1]+donor.value.bits[-1:]
         return Scalar(Value(bits),self.c.OR(magnitude.poison,donor.poison),origins=magnitude.origins)
 
-    def floating_class(self, magnitude, mask):
+    def floating_classes(self, value):
         c = self.c
-        fraction_width = FLOAT_FRACTION_WIDTHS[magnitude.value.width]
-        fraction = Value(magnitude.value.bits[:fraction_width])
-        exponent = Value(magnitude.value.bits[fraction_width:-1])
-        sign = magnitude.value.bits[-1]
+        fraction_width = FLOAT_FRACTION_WIDTHS[value.width]
+        fraction = Value(value.bits[:fraction_width])
+        exponent = Value(value.bits[fraction_width:-1])
+        sign = value.bits[-1]
         zero_exp = c.NOT(c.nonzero(exponent))
         full_exp = c.eq(exponent,c.const((1<<exponent.width)-1,exponent.width))
         nonzero_fraction = c.nonzero(fraction)
@@ -3547,9 +3547,13 @@ class Lowering:
         zero = c.AND(zero_exp,c.NOT(nonzero_fraction))
         classes += [c.AND(sign,test) for test in (infinity,normal,subnormal,zero)]
         classes += [c.AND(c.NOT(sign),test) for test in (zero,subnormal,normal,infinity)]
+        return classes
+
+    def floating_class(self, magnitude, mask):
+        c = self.c
         mask_bits = c.known(mask.value)
         result = 0
-        for i,test in enumerate(classes):
+        for i,test in enumerate(self.floating_classes(magnitude.value)):
             if mask_bits & (1<<i): result = c.OR(result,test)
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
@@ -3564,9 +3568,20 @@ class Lowering:
 
     def float_value_class_mask(self, operand, function, instruction_map):
         """Return classes excluded from every defined lane of a floating operand."""
-        if operand.value_kind.name=='argument':
+        value_kind = operand.value_kind.name
+        if value_kind=='argument':
             argument = next(arg for arg in function.arguments if arg==operand)
             return nofpclass_mask(' '.join(attr.decode() for attr in argument.attributes))
+        if value_kind in ('constant_fp','constant_vector','constant_data_vector',
+                          'constant_aggregate_zero','poison_value','undef_value'):
+            value = self.operand(operand,{})
+            excluded = FLOAT_CLASS_MASKS['all']
+            for lane in value if isinstance(value,tuple) else (value,):
+                if lane.poison==1: continue
+                if self.c.known(lane.value) is None: return 0
+                for index,present in enumerate(self.floating_classes(lane.value)):
+                    if present: excluded &= ~(1<<index)
+            return excluded
         producer = instruction_map.get(operand)
         if producer is None: return 0
         if producer.opcode in ('sitofp','uitofp'):
