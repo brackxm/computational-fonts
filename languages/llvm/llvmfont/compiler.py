@@ -4317,7 +4317,7 @@ class Lowering:
         replacement = Scalar(c.mux(nan,zero,bound),data.poison)
         return self.mux(invalid,replacement,Scalar(result,data.poison,origins=data.origins))
 
-    def wide_half_round_to_integer(self, policy, data, width, input_mode):
+    def half_round_to_integer(self, policy, data, width, input_mode):
         c = self.c
         data = self.flush_float_subnormal(data,input_mode)
         magnitude,sign = Value(data.value.bits[:-1]),data.value.bits[-1]
@@ -4335,20 +4335,25 @@ class Lowering:
         truncated = Value(fixed_point.bits[2:])
         rounded = c.add_if(truncated,c.const(1,truncated.width),increment)
 
-        # Every finite binary16 integer magnitude fits in 16 bits. Negate at
-        # 17 bits and extend the signed result to the requested width.
-        work_width = rounded.width+1
+        invalid = c.eq(exponent,c.const(largest_exponent+1,exponent.width))
+        if width<=rounded.width:
+            # At the sign bit's magnitude, only the exact negative bound fits.
+            above_limit = c.nonzero(Value(rounded.bits[width:]),fan_in=4)
+            low_nonzero = c.nonzero(Value(rounded.bits[:width-1]),fan_in=4)
+            beyond_bound = c.AND(rounded.bits[width-1],c.OR(c.NOT(sign),low_nonzero))
+            invalid = c.OR(invalid,c.OR(above_limit,beyond_bound))
+        # Every finite binary16 integer fits in a signed 17-bit result.
+        work_width = min(width,rounded.width+1)
         signed = c.add_subtract(c.const(0,work_width),self.resize(rounded,work_width),sign)
         result = Scalar(self.resize(signed,width,True),data.poison,origins=data.origins)
-        nonfinite = c.eq(exponent,c.const(largest_exponent+1,exponent.width))
-        return self.mux(nonfinite,Scalar(c.const(0,width),data.poison),result)
+        return self.mux(invalid,Scalar(c.const(0,width),data.poison),result)
 
     def floating_round_to_integer(self, policy, data, width, input_mode):
         def lane(value):
             # For an invalid conversion LLVM permits an arbitrary integer.
             # An actual poison operand still propagates.
-            if value.value.width==16 and width>=17:
-                return self.wide_half_round_to_integer(policy,value,width,input_mode)
+            if value.value.width==16:
+                return self.half_round_to_integer(policy,value,width,input_mode)
             rounded = self.floating_round(policy,value,input_mode)
             return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True)
 
