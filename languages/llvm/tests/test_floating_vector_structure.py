@@ -5,6 +5,7 @@
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
@@ -81,7 +82,8 @@ def permute(op, a, b, index):
 def test_floating_structure_matches_native(op, width, tmp_path):
     index = 3 if op in ('insert', 'extract') else -1
     source, inputs = floating_structure_ir(op, width, 3, index)
-    intrinsic = source.split('@', 1)[1].split('(', 1)[0]
+    with llvm.parse_assembly(source) as module:
+        intrinsic, = (function.name for function in module.functions if function.is_declaration)
     values = payloads(width)
     rng = random.Random(712 + width)
     vectors = [tuple(values[(start + lane) % len(values)] for lane in range(sum(inputs)))

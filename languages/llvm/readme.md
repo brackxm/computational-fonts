@@ -17,9 +17,9 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr`, masked-memory alignment
-attributes, fixed-vector atomic loads and stores, or `atomicrmw fminimum`
-and `fmaximum`, create a separate virtual environment, install the requirements
+For LLVM 22 text or bitcode using `ptrtoaddr`, directional vector splices,
+masked-memory alignment attributes, fixed-vector atomic loads and stores, or
+`atomicrmw fminimum` and `fmaximum`, create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
 bitcode and preserves the original size operands of legacy lifetime markers.
@@ -287,7 +287,7 @@ tests and further backend work.
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
 | Vector intrinsics | Elementwise forms of the supported integer bit/min/max, overflow and saturation intrinsics; integer `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}` |
 | Partial reductions | Integer `llvm.experimental.vector.partial.reduce.add`; fixed vectors, interleaved lane groups, accumulator addition and wrapping i1–i128 sums |
-| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
+| Vector structure | Fixed integer, default-space pointer, and binary16/binary32/binary64 `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, `interleave2` and `deinterleave2`; fixed integer `llvm.stepvector` and `llvm.get.active.lane.mask` |
 | Chunk lengths | `llvm.experimental.get.vector.length` for unsigned i1–i128 counts, fixed factors 1–16 and a false scalable flag; deterministic `min(count,VF)` policy |
 | Vector search | Fixed integer `llvm.experimental.cttz.elts` and predicated `llvm.vp.cttz.elts`; masked integer `llvm.experimental.vector.match`; integer, pointer, and binary16/binary32/binary64 `llvm.experimental.vector.extract.last.active` |
 | Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
@@ -4062,7 +4062,7 @@ eight bundled -O1 fonts use the existing 64-byte bank. All prior demonstration
 fonts and manifests remain unchanged.
 
 Fixed-vector structure intrinsics use the same 1–16-lane limit as other vector
-operations. `reverse`, `splice`, `insert`, `extract`, `interleave2` and
+operations. `reverse`, the splice forms, `insert`, `extract`, `interleave2` and
 `deinterleave2` support i1–i128, default-space pointer, and binary16, binary32,
 and binary64 lanes. Floating data move as raw bits, including signaling NaNs
 and signed zeros. Every source, subvector and result must fit the lane limit,
@@ -4070,9 +4070,18 @@ including doubled interleave results. These operations retain each selected lane
 poison and pointer provenance; unused poisoned lanes do not taint the result.
 There is no input/output enumeration or runtime host-library call.
 
-`splice` requires a constant i32 immediate in `[-N,N)` and selects N lanes from
-the concatenated inputs at the signed immediate modulo N. Thus `-N` and zero
-both select the first input. Subvector insert/extract require constant i64
+Legacy `splice` requires a constant i32 immediate in `[-N,N)` and selects `N`
+lanes from the concatenated inputs at the signed immediate modulo `N`. Thus
+`-N` and zero both select the first input. With LLVM 22, `splice.left` starts at
+the unsigned i32 immediate in `[0,N)`. `splice.right` starts at `N` minus its
+unsigned i32 immediate in `[0,N]`, so zero selects the second input. LLVM 22
+also upgrades legacy splices when reading existing IR and bitcode. Use the
+LLVM 22 reader for directional bitcode, since earlier readers can reinterpret
+its splice intrinsics as the legacy form. The compiler checks legacy text
+before the upgrade so invalid immediate operands produce diagnostics.
+[LLVM 22 directional splices](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-vector-splice-left-intrinsic)
+
+Subvector insert/extract require constant i64
 indices that are multiples of the subvector length and keep the entire
 subvector inside its enclosing vector. Validation runs before optional LLVM
 optimization. Scalable vectors remain unsupported. These rules follow the

@@ -193,7 +193,7 @@ define {element} @compute(i32 %lane, i1 %bad_source, i1 %bad_mask, i1 %bad_lengt
 
 @pytest.mark.parametrize('offset', [-4, 3])
 def test_vp_splice_rejects_statically_impossible_offset(offset):
-    with pytest.raises(LLVMError, match='VP splice offset'):
+    with pytest.raises(LLVMError, match='VP splice offset|splice index exceeds the range'):
         compile_ir(vp_ir('splice', 'i7', 7, offset=offset, native=False), optimize=True)
 
 

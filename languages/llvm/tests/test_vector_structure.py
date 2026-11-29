@@ -3,12 +3,14 @@
 """Fixed-vector structure and tail masks against native LLVM execution."""
 import ctypes
 import itertools
+import json
 import os
 import random
 import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
@@ -35,7 +37,7 @@ def structure_ir(op, element, count=3, index=1):
     name = f'llvm.vector.{op}.{shape}'
     arguments = [f'{typ} %a']
     signature = [typ]
-    if op=='splice':
+    if op in ('splice','splice.left','splice.right'):
         params += [typ]; inputs += [count]
         signature += [typ,'i32']; arguments += [f'{typ} %b',f'i32 {index}']
     elif op=='interleave2':
@@ -91,6 +93,37 @@ def test_splice_every_positive_and_negative_index(count,tmp_path):
         with native_vector(path,source,optimize=True) as native, font(path,source,function='compute') as machine:
             start = index%count
             assert machine.invoke(*values)==native(*values)==result(values[start:start+count])
+
+
+@pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='directional splice requires LLVM 22')
+@pytest.mark.parametrize('op,index,start',[
+    ('splice.left',0,0),('splice.left',3,3),
+    ('splice.right',0,4),('splice.right',1,3),('splice.right',4,0),
+])
+@pytest.mark.parametrize('binary',[False,True])
+def test_directional_splice_fixed_boundaries(tmp_path,op,index,start,binary):
+    source,_,_ = structure_ir(op,'i8',count=4,index=index)
+    values = (10,11,12,13,20,21,22,23)
+    with native_vector(tmp_path,source,optimize=True) as native, font(
+            tmp_path,bitcode(source) if binary else source,function='compute') as machine:
+        assert machine.invoke(*values)==native(*values)==values[start:start+4]
+        assert machine.manifest['vector_structure_intrinsics']==[f'llvm.vector.{op}.v4i8']
+
+
+@pytest.mark.skipif(llvm.llvm_version_info>=(22,),reason='older reader remangles directional splice')
+def test_directional_splice_text_requires_a_reader_that_keeps_its_meaning():
+    source,_,_ = structure_ir('splice.right','i8',count=4,index=0)
+    with pytest.raises(LLVMError,match='directional vector splice requires LLVM 22'):
+        compile_ir(source,function='compute')
+
+
+def test_legacy_splice_quoted_symbol_and_unrelated_text(tmp_path):
+    source,_,_ = structure_ir('splice','i8',count=4,index=-1)
+    source = source.replace('@llvm.vector.splice.v4i8',r'@"llvm.vector.\73plice.v4i8"')
+    message = '@llvm.vector.splice.right.v4i8'
+    source = f'; {message}\n@message = private constant [{len(message)} x i8] c"{message}"\n'+source
+    with font(tmp_path,source.encode('utf-8'),function='compute') as machine:
+        assert machine.invoke(10,11,12,13,20,21,22,23)==(13,20,21,22)
 
 
 @pytest.mark.parametrize('width,count',[(w,n) for w in (8,17,64,128) for n in (1,3,16) if (w,n)!=(128,1)]+[(128,2)])
@@ -361,4 +394,7 @@ def test_bundled_vector_structure_bitcodes(source,name,function,args,expected,tm
     limits = Limits(max_steps=32,max_memory_bytes=128 if source.startswith('clang-') else 64)
     with font(tmp_path,HERE/'examples'/(source+'.bc'),function=function,limits=limits) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
+        bundled = HERE/'fonts'/(name+'.ttf')
+        producer = json.loads(bundled.with_suffix('.json').read_text())['llvm_version']
+        if machine.manifest['llvm_version']==producer:
+            assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()

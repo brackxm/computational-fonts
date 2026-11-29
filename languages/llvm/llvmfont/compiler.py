@@ -12,6 +12,7 @@ from itertools import chain
 from pathlib import Path
 import re
 import time
+from collections import Counter
 from typing import NamedTuple
 
 from llvmlite import binding as llvm
@@ -297,6 +298,7 @@ VP_BINARY = frozenset(('add','sub','mul','and','or','xor','shl','lshr','ashr','u
 VP_SCALAR = {'abs':2,'smin':2,'smax':2,'umin':2,'umax':2,'bswap':1,'bitreverse':1,'ctpop':1,'ctlz':2,'cttz':2,
              'fshl':3,'fshr':3,'sadd.sat':2,'uadd.sat':2,'ssub.sat':2,'usub.sat':2}
 VP_REDUCTIONS = frozenset(('add','mul','and','or','xor','smin','smax','umin','umax'))
+VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
@@ -503,7 +505,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.inttoptr\.v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vp'
     shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
     if re.fullmatch(r'llvm\.experimental\.vp\.(?:splat|reverse|splice)\.'+shape,name): return 'vp_structure'
-    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice|interleave2|deinterleave2)\.'+shape,name): return 'vector_shape'
+    if re.fullmatch(r'llvm\.vector\.(?:reverse|splice(?:\.(?:left|right))?|interleave2|deinterleave2)\.'+shape,name):
+        return 'vector_shape'
     if re.fullmatch(r'llvm\.vector\.(?:insert|extract)\.'+shape+r'\.'+shape,name): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
     if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
@@ -858,6 +861,62 @@ def normalize_typed_memset_patterns(module):
             function.name = MEMSET_PATTERN_COMPAT+function.name.removeprefix(MEMSET_PATTERN)
 
 
+def global_tokens(source):
+    pattern = r';[^\n]*|(?P<global>@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))|"(?:[^"\\]|\\.)*"'
+    for token in re.finditer(pattern,source):
+        if token['global'] is None: continue
+        name = token[0][1:]
+        if name.startswith('"'):
+            name = re.sub(r'\\([0-9a-fA-F]{2})',lambda m:chr(int(m[1],16)),name[1:-1])
+        yield token,name
+
+
+def check_vector_splice_text(source):
+    if 'splice' not in source and '\\' not in source: return
+    refs = list(global_tokens(source))
+    names = {name for _,name in refs}
+    directional = re.compile(r'llvm\.vector\.splice\.(?:left|right)(?:\.|$)')
+    if llvm.llvm_version_info<(22,):
+        if any(directional.match(name) for name in names):
+            raise LLVMError('directional vector splice requires LLVM 22 or newer')
+        return
+    legacy = {name for name in names if re.match(r'llvm\.(?:experimental\.)?vector\.splice',name)
+              and not directional.match(name)}
+    if not legacy: return
+
+    # LLVM 22 upgrades old calls before verifying their immediate. Parse a
+    # temporary copy with ordinary function names to validate those uses first.
+    prefix = '__llvmfont_splice_'
+    while any(name.startswith(prefix) for name in names): prefix += '_'
+    replacements = {name:f'{prefix}{i}' for i,name in enumerate(sorted(legacy))}
+    chunks = []
+    start = 0
+    for token,name in refs:
+        if name not in replacements: continue
+        chunks.extend((source[start:token.start()],'@'+replacements[name]))
+        start = token.end()
+    chunks.append(source[start:])
+    # The probe retains intrinsic-only attributes such as immarg. Verify the
+    # actual module after LLVM has upgraded the validated calls.
+    with llvm.create_context() as context, llvm.parse_assembly(''.join(chunks),context=context) as probe:
+        tracked = set(replacements.values())
+        uses = Counter(name for _,name in global_tokens(str(probe)) if name in tracked)
+        for function in probe.functions:
+            if function.name in tracked and function.is_declaration:
+                uses[function.name] -= 1
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if inst.opcode!='call': continue
+                    *args,callee = inst.operands
+                    if callee.value_kind.name!='function' or callee.name not in tracked: continue
+                    if (len(args)!=3 or not inst.type.is_vector or
+                            args[0].type!=inst.type or args[1].type!=inst.type or
+                            str(args[2].type)!='i32' or args[2].value_kind.name!='constant_int'):
+                        raise LLVMError('legacy vector splice requires matching vectors and a constant i32 index')
+                    uses[callee.name] -= 1
+        if any(uses.values()): raise LLVMError('legacy vector splice requires a direct intrinsic call')
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -866,10 +925,12 @@ def parse(source):
     context = llvm.create_context()  # Keep named types stable across builds.
     module = None
     try:
-        if isinstance(source, bytes):
-            module = (llvm.parse_bitcode(source,context=context) if source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
-                      else llvm.parse_assembly(source.decode('utf-8'),context=context))
-        else: module = llvm.parse_assembly(source,context=context)
+        if isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
+            module = llvm.parse_bitcode(source,context=context)
+        else:
+            text = source.decode('utf-8') if isinstance(source,bytes) else source
+            check_vector_splice_text(text)
+            module = llvm.parse_assembly(text,context=context)
         if llvm.llvm_version_info[0]<22 and (normalized := normalize_sizeless_lifetimes(module)) is not None:
             module.close()
             module = None
@@ -880,9 +941,10 @@ def parse(source):
         if llvm.llvm_version_info[0]<21: normalize_typed_memset_patterns(module)
         module.verify()
         return module
-    except (RuntimeError, UnicodeError) as error:
+    except (RuntimeError, UnicodeError, LLVMError) as error:
         if module is not None: module.close()
         context.close()
+        if isinstance(error, LLVMError): raise
         raise LLVMError(f'LLVM parsing/verification failed: {error}') from None
 
 
@@ -6245,17 +6307,19 @@ class Lowering:
         if kind=='vp': return self.vector_predication(name,args,active)
         if kind=='vp_memory': return self.vp_memory(name,args,active)
         if kind=='vector_shape':
-            op = name.split('.')[2]
+            op = name.removeprefix('llvm.vector.').partition('.v')[0]
             if op=='reverse': return args[0][::-1]
             if op=='interleave2': return tuple(lane for pair in zip(*args) for lane in pair)
             if op=='deinterleave2': return args[0][::2],args[0][1::2]
             index = c.known(args[-1].value)
-            if op=='splice':
-                # The signed immediate is validated in [-N,N). -N and zero
-                # both select the complete first input, without touching B.
-                signed = index-(1<<32) if index>>31 else index
-                start = signed%len(args[0])
-                return (args[0]+args[1])[start:start+len(args[0])]
+            if op in VECTOR_SPLICES:
+                count = len(args[0])
+                if op=='splice.left': start = index
+                elif op=='splice.right': start = count-index
+                else:
+                    signed = index-(1<<32) if index>>31 else index
+                    start = signed%count
+                return (args[0]+args[1])[start:start+count]
             if op=='insert': return args[0][:index]+args[1]+args[0][index+len(args[1]):]
             count = int(re.match(r'v([0-9]+)',name.split('.')[3])[1])
             return args[0][index:index+count]
@@ -7006,10 +7070,10 @@ class Lowering:
         if kind=='active_mask':
             integer_width(operands[0].type)
             return
-        op = name.split('.')[2]
-        if op not in ('splice','insert','extract'): return
+        op = name.removeprefix('llvm.vector.').partition('.v')[0]
+        if op not in VECTOR_SPLICES and op not in ('insert','extract'): return
         index = operands[-2]
-        bits = 32 if op=='splice' else 64
+        bits = 32 if op in VECTOR_SPLICES else 64
         if str(index.type)!=f'i{bits}' or index.value_kind.name!='constant_int':
             raise LLVMError(f'vector {op} requires a constant i{bits} index')
         number = index.get_constant_value()
@@ -7017,6 +7081,10 @@ class Lowering:
         if op=='splice':
             signed = number-(1<<32) if number>>31 else number
             if not -count<=signed<count: raise LLVMError('vector splice index must be in [-N,N)')
+        elif op=='splice.left':
+            if number>=count: raise LLVMError('vector splice.left index must be in [0,N)')
+        elif op=='splice.right':
+            if number>count: raise LLVMError('vector splice.right index must be in [0,N]')
         else:
             subcount = len(vector_elements(operands[1].type if op=='insert' else inst.type))
             if number%subcount or number+subcount>count:
