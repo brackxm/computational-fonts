@@ -267,7 +267,8 @@ STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | {'i386','win32','aa
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
-VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | HEXAGON_VA_LIST_ABIS | {'sysv','windows_arm64'}
+VARIADIC_BYVAL_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | HEXAGON_VA_LIST_ABIS | {
+    'sysv','systemz','windows_arm64'}
 POINTER_VA_LIST_ABIS = STACK_VA_LIST_ABIS | REGISTER_SAVE_VA_LIST_ABIS | {'win64','darwin_arm64','windows_arm64','hexagon'}
 BIG_ENDIAN_TARGETS = frozenset(('aarch64_be','armeb','thumbeb','bpfeb','lanai','m68k','mips','mips64',
                                 'powerpc','powerpc64','riscv32be','riscv64be','s390x','sparc','sparcv9','tce'))
@@ -358,6 +359,9 @@ SYSV_VA_LIST_TYPE = '{ i32, i32, ptr, ptr }'
 WIN64_VA_SLOT_SIZE = 8
 WINDOWS_ARM64_VA_REGISTER_BYTES = 64
 AAPCS64_VA_LIST_TYPE = '{ ptr, ptr, ptr, i32, i32 }'
+SYSTEMZ_VA_LIST_TYPE = '{ i64, i64, ptr, ptr }'
+SYSTEMZ_REGISTER_LIMITS = {'gp':5, 'fp':4, 'vector':8}
+SYSTEMZ_SAVE_OFFSETS = {'gp':16, 'fp':128}
 HEXAGON_MUSL_VA_LIST_TYPE = '{ ptr, ptr, ptr }'
 AAPCS64_REGISTER_LIMITS = {'gr':64,'vr':128}
 AARCH64_STACK_ALIGNMENT = re.compile(r'\balignstack\(([0-9]+)\)')
@@ -1209,6 +1213,8 @@ class Lowering:
             self.va_list_abi = 'loongarch64'
         elif target.Arch in ('powerpc64','powerpc64le') and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'ppc64'
+        elif target.Arch=='s390x' and target.ObjectFormat=='ELF' and target.OS=='linux':
+            self.va_list_abi = 'systemz'
         elif target.Arch in ('mips','mipsel','mips64','mips64el') and target.ObjectFormat=='ELF':
             if target.Env.endswith('abin32'):
                 stack32_abi = 'mips_n32'
@@ -1715,7 +1721,7 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64','ppc64')
+        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64','ppc64','systemz')
                            and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
@@ -2912,6 +2918,7 @@ class Lowering:
                 if inst.opcode=='va_arg':
                     self.check_va_list(operands[0],va_list_abi)
                     if va_list_abi=='sysv': self.sysv_argument_class(inst.type)
+                    elif va_list_abi=='systemz': self.systemz_va_arg_layout(inst.type,function)
                     elif va_list_abi=='win64': self.win64_argument_layout(inst.type)
                     elif va_list_abi=='aapcs64': self.aapcs64_argument_layout(inst.type)
                     elif va_list_abi in REGISTER_SAVE_VA_LIST_ABIS: self.register_save_argument_layout(inst.type)
@@ -2998,6 +3005,7 @@ class Lowering:
                             if call_abi in WASM_VA_LIST_ABIS:
                                 self.check_wasm_variadic_vector(typ,function,call_abi)
                             if call_abi=='ppc64': self.check_ppc64_variadic_carrier(typ,function)
+                            if call_abi=='systemz': self.systemz_argument_layout(typ,function)
                             self.zero(typ)
                         self.variadic_argument_types[inst] = types
                         self.variadic_ir_used = True
@@ -10106,6 +10114,165 @@ class Lowering:
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
         return result
 
+    def systemz_soft_float(self, function):
+        return ('+soft-float' in self.target_features(function) or
+                '"use-soft-float"="true"' in self.function_attributes.get(function,''))
+
+    def systemz_vector_abi(self, function):
+        features = self.target_features(function)
+        if '-vector' in features or self.systemz_soft_float(function): return False
+        if '+vector' in features: return True
+        return bool(re.search(r'"target-cpu"="(?:z1[3-9]|arch1[1-9])"',self.function_attributes.get(function,'')))
+
+    def systemz_vector_slot(self, typ):
+        size = self.store_size(typ)
+        if size<=16: return 8 if size<=8 else 16
+        # LLVM splits these wide vectors into full 16-byte register pieces.
+        element = vector_elements(typ)[0]
+        if size&(size-1)==0 and str(element) in ('i8','i16','i32','i64','float','double'):
+            return size
+        return None
+
+    def systemz_argument_layout(self, typ, function):
+        """Return the register bank, slot size, and any indirect payload type."""
+        spelling = str(typ)
+        if spelling=='ptr': return 'gp',8,None
+        if re.fullmatch(r'i[0-9]+',spelling):
+            indirect = self.typed_source('i128') if integer_width(typ)>64 else None
+            return 'gp',8,indirect
+        if spelling in FLOAT_BIT_WIDTHS:
+            return ('gp' if self.systemz_soft_float(function) else 'fp'),8,None
+        if typ.is_vector:
+            if not self.systemz_vector_abi(function):
+                raise LLVMError('SystemZ vector argument carriers require the vector ABI')
+            if slot := self.systemz_vector_slot(typ):
+                return 'vector',slot,None
+        raise LLVMError(f'unsupported SystemZ variadic ABI argument type: {typ}')
+
+    def systemz_va_arg_layout(self, typ, function):
+        if typ.is_vector:
+            if self.systemz_vector_abi(function) and (slot := self.systemz_vector_slot(typ)):
+                return 'vector',slot,None
+            return 'gp',8,typ
+        if not (typ.is_array or typ.is_struct):
+            return self.systemz_argument_layout(typ,function)
+        size = self.store_size(typ)
+        element = typ
+        while element.is_struct:
+            fields = aggregate_elements(element)
+            if len(fields)!=1: break
+            element = fields[0]
+        if element.is_vector and self.store_size(element)==size<=16 and self.systemz_vector_abi(function):
+            return self.systemz_argument_layout(element,function)
+        if typ.is_struct and size in (1,2,4,8):
+            if str(element) in FLOAT_BIT_WIDTHS and not self.systemz_soft_float(function):
+                return 'fp',8,None
+            return 'gp',8,None
+        return 'gp',8,typ
+
+    def systemz_indirect_result(self, function, typ):
+        slots = {'gp':0,'fp':0,'vector':0}
+        pending = [typ]
+        while pending:
+            part = pending.pop()
+            if part.is_array or part.is_struct:
+                pending.extend(aggregate_elements(part))
+            elif str(part)!='void':
+                bank,slot,indirect = self.systemz_argument_layout(part,function)
+                if indirect is not None: return True
+                slots[bank] += (slot+15)//16 if bank=='vector' else 1
+        return slots['gp']>4 or slots['fp']>4 or slots['vector']>8
+
+    def systemz_argument_area(self, function, args, variadic_types, parameters, active, owned):
+        c = self.c
+        result,fixed_types,_,_,_ = self.function_signature(function)
+        fixed_count = len(fixed_types)
+        counts = {'gp':int(self.systemz_indirect_result(function,result)),'fp':0,'vector':0}
+        stack_size = register_size = 0
+        initial = None
+        stores = []
+        for index,(typ,value) in enumerate(zip(fixed_types+variadic_types,args)):
+            unnamed = index>=fixed_count
+            if index==fixed_count:
+                initial = counts['gp'],counts['fp'],stack_size
+            bank,slot,indirect = self.systemz_argument_layout(typ,function)
+            if bank=='vector':
+                if unnamed:
+                    stores.append((True,stack_size,typ,value))
+                    stack_size += slot
+                else:
+                    pieces = (slot+15)//16
+                    in_registers = min(pieces,SYSTEMZ_REGISTER_LIMITS[bank]-counts[bank])
+                    counts[bank] += in_registers
+                    stack_size += slot-min(slot,16*in_registers)
+                continue
+            on_stack = counts[bank]>=SYSTEMZ_REGISTER_LIMITS[bank]
+            if on_stack:
+                offset = stack_size
+                stack_size += slot
+            else:
+                offset = SYSTEMZ_SAVE_OFFSETS[bank]+8*counts[bank]
+                counts[bank] += 1
+                if unnamed: register_size = max(register_size,offset+slot)
+            if not unnamed: continue
+
+            parameter = parameters[index]
+            attribute = abi_attribute(parameter)
+            if attribute and attribute.kind=='byval':
+                value = self.byval_copy(value,self.abi_type(attribute),active,self.frames[-2])
+            elif indirect is not None:
+                copy = self.allocate_bytes(self.layout.get_abi_size(indirect),active)
+                owned.append(c.known(copy.object))
+                bits = self.resize(value.value,128,signed=bool(re.search(r'\bsignext\b',syntax_text(parameter))))
+                self.memory_access(copy,indirect,active,Scalar(bits,value.poison,origins=value.origins))
+                typ,value = self.typed_source('ptr'),copy
+            elif bank=='gp' and re.fullmatch(r'i[0-9]+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter)):
+                typ = self.typed_source('i64')
+                value = Scalar(self.resize(value.value,64,True),value.poison,origins=value.origins)
+            if bank=='gp' or on_stack:
+                offset += slot-self.store_size(typ)
+            stores.append((on_stack,offset,typ,value))
+
+        gp,fp,stack_start = initial if initial is not None else (counts['gp'],counts['fp'],stack_size)
+        registers = self.allocate_bytes(max(1,register_size),active)
+        overflow = self.allocate_bytes(max(1,stack_size),active)
+        owned.extend(c.known(area.object) for area in (registers,overflow))
+        for on_stack,offset,typ,value in stores:
+            area = overflow if on_stack else registers
+            self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+        return (Scalar(c.const(gp,64)),Scalar(c.const(fp,64)),
+                Pointer(overflow.object,c.const(stack_start,64)),registers)
+
+    def systemz_va_arg(self, pointer, typ, active, function):
+        c = self.c
+        record = self.typed_source(SYSTEMZ_VA_LIST_TYPE)
+        gp,fp,overflow,registers = self.memory_access(pointer,record,active,alignment=8)
+        bank,slot,indirect = self.systemz_va_arg_layout(typ,function)
+        carrier = self.typed_source('ptr') if indirect is not None else typ
+        padding = 0 if bank=='vector' else slot-self.store_size(carrier)
+        stack_slot,next_stack = self.stack_slot_pointers(overflow,slot,8)
+        address = c.add(stack_slot.offset,c.const(padding,64))
+        argument = Pointer(stack_slot.object,address,stack_slot.poison,stack_slot.origins)
+        if bank!='vector':
+            count = gp if bank=='gp' else fp
+            self.flag('trap.undefined_behavior',count.poison,active)
+            in_registers = c.lt(count.value,c.const(SYSTEMZ_REGISTER_LIMITS[bank],64))
+            displacement = Value((0,0,0)+count.value.bits[:61])
+            base = SYSTEMZ_SAVE_OFFSETS[bank]+(padding if bank=='gp' else 0)
+            address = c.add(registers.offset,c.add(displacement,c.const(base,64)))
+            register = Pointer(registers.object,address,registers.poison,registers.origins)
+            argument = self.mux(in_registers,register,argument)
+            advanced = Scalar(c.add_if(count.value,c.const(1,64),in_registers),count.poison)
+            gp,fp = (advanced,fp) if bank=='gp' else (gp,advanced)
+            next_stack = self.mux(in_registers,overflow,next_stack)
+        result = self.memory_access(argument,carrier,active)
+        self.memory_access(pointer,record,active,(gp,fp,next_stack,registers),alignment=8)
+        if indirect is not None:
+            result = self.memory_access(result,indirect,active)
+            if indirect!=typ:
+                result = Scalar(self.resize(result.value,integer_width(typ)),result.poison,origins=result.origins)
+        return result
+
     def win64_argument_layout(self, typ):
         if typ.is_vector:
             self.validate_memory_type(typ)
@@ -10961,6 +11128,7 @@ class Lowering:
 
     def va_list_intrinsic(self, name, args, active, abi):
         if abi=='sysv': return self.record_va_list_intrinsic(name,args,active,SYSV_VA_LIST_TYPE)
+        if abi=='systemz': return self.record_va_list_intrinsic(name,args,active,SYSTEMZ_VA_LIST_TYPE)
         if abi in POINTER_VA_LIST_ABIS:
             return self.pointer_va_list_intrinsic(name,args,active)
         if abi=='aapcs64': return self.record_va_list_intrinsic(name,args,active,AAPCS64_VA_LIST_TYPE)
@@ -10988,8 +11156,9 @@ class Lowering:
             cursor = current if name=='llvm.va_copy.p0' else Scalar(c.const(0,64))
         return self.memory_access(destination,storage_type,active,cursor,alignment=8)
 
-    def va_arg(self, pointer, typ, active, abi):
+    def va_arg(self, pointer, typ, active, abi, function):
         if abi=='sysv': return self.sysv_va_arg(pointer,typ,active)
+        if abi=='systemz': return self.systemz_va_arg(pointer,typ,active,function)
         if abi=='win64': return self.win64_va_arg(pointer,typ,active)
         if abi=='aapcs64': return self.aapcs64_va_arg(pointer,typ,active)
         if abi in REGISTER_SAVE_VA_LIST_ABIS:
@@ -11043,7 +11212,7 @@ class Lowering:
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op=='va_arg':
             abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
-            return self.va_arg(self.operand(operands[0],env),inst.type,active,abi)
+            return self.va_arg(self.operand(operands[0],env),inst.type,active,abi,inst.function)
         if op in ('call','invoke'):
             name = self.symbol_key(operands[-1]) if operands[-1].value_kind.name=='function' else ''
             kind = intrinsic_kind(operands[-1].name) if name else None
@@ -11637,6 +11806,9 @@ class Lowering:
             if self.symbol_key(function) in self.abi_va_start_functions:
                 if abi=='sysv':
                     self.variadic_frames[variadic_frame] = self.sysv_argument_area(
+                        function,args,variadic_types,call_parameters,active,owned)
+                elif abi=='systemz':
+                    self.variadic_frames[variadic_frame] = self.systemz_argument_area(
                         function,args,variadic_types,call_parameters,active,owned)
                 elif abi=='aapcs64':
                     self.variadic_frames[variadic_frame] = self.aapcs64_argument_area(

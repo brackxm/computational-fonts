@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Arm AAPCS32, MIPS ELF and Linux PowerPC64 including big endian, Linux RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, RV32 ELF, LoongArch ELF, and Hexagon ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Arm AAPCS32, MIPS ELF and Linux PowerPC64 including big endian, Linux s390x, Linux RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, RV32 ELF, LoongArch ELF, and Hexagon ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1544,7 +1544,7 @@ cross-thread atomic communication, target-specific synchronization scopes,
 memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
 inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
-on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 LP64 and PowerPC64, Linux RV64
+on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 LP64, PowerPC64 and s390x, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
 Arm AAPCS32, MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, LoongArch ELF, and Hexagon ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
@@ -1938,8 +1938,9 @@ bytes in the circuit. Both little-endian and big-endian layouts support 32-bit
 or 64-bit default-space pointers and index widths from 1 to 64 bits. When a
 recognized big-endian triple omits its layout, the compiler uses the LLVM
 target layout. Big-endian fonts set the manifest's `byte_order` to `"big"`.
-Linux AAPCS64, ELF AAPCS32, MIPS ELF, and Linux PowerPC64 support big-endian
-variadic layouts. The other supported platform-specific layouts use little endian.
+Linux AAPCS64, ELF AAPCS32, MIPS ELF, Linux PowerPC64, and Linux s390x support
+big-endian variadic layouts. The other supported platform-specific layouts use
+little endian.
 [LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
 
 Nonempty accesses through one-past pointers are invalid. Frames release their allocations
@@ -2472,6 +2473,22 @@ placement for raw split integers. Clang IR that masks the cursor or converts an
 N32 pointer slot back to a pointer uses `--pointer-model virtual`.
 [LLVM MIPS argument conventions](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/Mips/MipsCallingConv.td#L128-L183)
 [Clang MIPS ABI lowering](https://github.com/llvm/llvm-project/blob/main/clang/lib/CodeGen/Targets/Mips.cpp#L210-L285)
+
+Linux s390x uses a four-field `va_list` with separate counters for five general
+and four floating-point registers, an overflow stack pointer, and a register
+save area pointer. Narrow integers and spilled scalars occupy the low bytes of
+their slots. Floating-point register values occupy the high bytes. Soft float
+uses general register slots. With the vector ABI, unnamed vectors up to 16
+bytes use the high bytes of an eight- or sixteen-byte stack slot. Wide raw
+integer and binary32 or binary64 vectors with a power-of-two byte size use
+consecutive 16-byte stack slots. Their named counterparts can span vector
+registers and the stack. Wide scalar integers and `byval` arguments use pointers
+to copies. The compiler accounts for named spills and hidden result pointers.
+Each `va_copy` has its own cursor. The backing areas and copies count toward
+`max_memory_bytes`.
+[IBM s390x ELF ABI](https://ibm.github.io/s390x-abi/)
+[Clang SystemZ `va_arg` lowering](https://clang.llvm.org/doxygen/CodeGen_2Targets_2SystemZ_8cpp_source.html#l00256)
+[LLVM SystemZ vector ABI lowering](https://llvm.org/doxygen/SystemZISelLowering_8cpp_source.html#l00844)
 
 Hexagon ELF without musl uses a four-byte cursor after the named stack arguments.
 Unnamed scalars and core vector carriers occupy four- or eight-byte slots.
