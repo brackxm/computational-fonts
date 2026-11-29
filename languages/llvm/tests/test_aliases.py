@@ -148,7 +148,7 @@ def test_unsupported_callees_rejected(metadata):
 
 
 @pytest.mark.parametrize('definition',[
-    '@alias=weak alias i32,ptr @value',
+    '@alias=available_externally alias i32,ptr @value',
     '@alias=thread_local alias i32,ptr @value',
     '@alias=alias i32,inttoptr (i64 16 to ptr)',
     '@alias=alias i32,ptr @value,partition "part"',

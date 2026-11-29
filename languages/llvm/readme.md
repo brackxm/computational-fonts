@@ -258,10 +258,10 @@ tests and further backend work.
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Arm AAPCS32, Lanai, m68k, MIPS and PowerPC32 ELF, Linux PowerPC64 including big endian, Linux s390x, SPARC ELF, Linux RV64, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, RV32 ELF, LoongArch ELF, and Hexagon ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
-| Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
+| Aliases | Defined function/data aliases, including `weak`, `linkonce` and ODR aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
-| ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
-| COMDATs | Retained `any`/`nodeduplicate` groups, including ODR-associated constructors; named/implicit groups and quoted keys |
+| Definition linkage | Retained `weak`, `linkonce`, `weak_odr` and `linkonce_odr` functions and globals, and zero-initialized `common` globals |
+| COMDATs | Retained `any`, `nodeduplicate`, `largest`, `samesize` and `exactmatch` groups, including associated constructors and named, implicit and quoted group keys |
 | Callback metadata | `!callees` restricts compatible targets, deduplicating aliases; executed violations produce an invalid-call diagnostic |
 | Constructors | Priority-ordered `llvm.global_ctors`; recognized immutable ELF/Mach-O initializer-section cells/arrays; initialization before entry on every shape |
 | Module cleanup | Descending-priority `llvm.global_dtors`, immutable ELF `.fini_array[.N]` and Mach-O finalizer cells/arrays; cleanup after the entry result is captured |
@@ -1532,8 +1532,8 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 # 70
 ~~~
 
-Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
-`weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
+Explicitly rejected: external calls/addresses outside the supported library profile,
+`available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs outside the ELF profile below,
 unlisted floating arithmetic and conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
@@ -2098,7 +2098,7 @@ sharing the same guarded global memory. `llvm.global_ctors` entries must name
 defined, nonvariadic `void()` functions using `ccc`. Unsigned 32-bit priorities
 run in ascending order. Equal priorities preserve array/discovery order as one
 legal choice; LLVM does not specify their relative order. A non-null associated
-symbol must be a strongly defined global or function retained in this module.
+symbol must refer to a global or function definition retained in this module.
 External/link-time COMDAT selection is outside this closed-module model.
 
 Rust-style initializer tables are also recognized in `.init_array`,
@@ -2658,8 +2658,8 @@ On both architectures a supported 32-bit write to a 64-bit output
 register clears its upper 32 bits.
 [Arm instruction set reference](https://documentation-service.arm.com/static/6245c734b059dc5ff9a8bdab)
 
-Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases
-(`linkonce_odr`, `weak_odr`) are alternate names
+Strong aliases (`external`/default, `internal`, `private`) and defined weak or
+linkonce aliases, including their ODR variants, are alternate names
 for existing code or storage. They allocate no new memory or function identity.
 Chains and constant GEPs into data objects are supported, including relocations
 back to an alias from its underlying global. Aliases can name an entry selected
@@ -2667,27 +2667,27 @@ with `--function`, a callback, or a constructor. Code entries and constructors
 must resolve to a zero-offset function base; an entry alias's declared type must
 match that function's type. Alias chains are limited to 64
 links and use the same closed-module linkage model as ordinary definitions;
-external interposition/linker selection is not simulated. Non-ODR weak/linkonce,
-available-externally, thread-local, partitioned and non-default-space aliases
+external interposition/linker selection is not simulated. Available-externally,
+thread-local, partitioned and non-default-space aliases
 remain rejected when used. LLVM may already replace `unnamed_addr` aliases
 with their targets while parsing; other used alias names appear in manifests.
 
-ODR definitions use the body and initializer present in the supplied module.
-They retain ordinary SSA, memory, function-pointer and alias behavior, including
-cross-call mutable state. The compiler assumes LLVM's ODR equivalence promise;
-it does not search for definitions in other modules or dynamic libraries.
+For `weak`, `linkonce`, `weak_odr` and `linkonce_odr`, the compiler uses the
+definition retained in the supplied module. ELF ifunc resolutions also accept
+these linkages. `common` globals start at zero and share mutable state across
+calls within each shape. An LLVM link before compilation can coalesce tentative
+globals and replace a weak definition with a stronger one.
 `available_externally` bodies cannot stand in for missing emitted definitions.
 Unsupported linkage is checked on used definitions before optional optimization,
 including callbacks and associated constructor symbols.
+[LLVM linkage types](https://llvm.org/docs/LangRef.html#linkage-types)
 
-COMDAT groups with `any` or `nodeduplicate` selection are retained in the single
-input module. No group is discarded by a simulated linker; normal removal of
-unobservable code/storage still applies. `largest`, `samesize` and `exactmatch`
-selection require linker comparisons outside this subset and are rejected when
-used. ODR-associated `llvm.global_ctors` entries run before the selected entry,
-using the existing fresh-per-shape state. Manifests expose `odr_definitions` and
-the used `comdats`. If a program spans translation units, link its LLVM modules
-first with LLVM tooling; the font compiler still accepts one `.ll`/`.bc` input.
+All five COMDAT kinds use the group present in the supplied module.
+Associated `llvm.global_ctors` entries run before the selected entry, using the
+existing fresh-per-shape state. Manifests expose `odr_definitions` and the used
+`comdats`. For programs that span translation units, link the LLVM modules
+with LLVM tooling before compiling the resulting `.ll` or `.bc` input.
+[LLVM COMDAT selection kinds](https://llvm.org/docs/LangRef.html#comdats)
 
 ### Bounded heap storage
 

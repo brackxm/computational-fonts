@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""Closed-module ODR definitions, aliases and retained COMDAT constructors."""
+"""Linked definitions, aliases and retained COMDAT constructors."""
 import ctypes
 import random
 import shutil
@@ -15,10 +15,10 @@ from test_vectors import native_vector
 from llvmfont import compile_ir, LLVMError, Limits
 
 
-@pytest.mark.parametrize('linkage',['linkonce_odr','weak_odr'])
+@pytest.mark.parametrize('linkage',['linkonce_odr','weak_odr','linkonce','weak'])
 @pytest.mark.parametrize('binary',[False,True])
 @pytest.mark.parametrize('optimize',[False,True])
-def test_odr_aliases_functions_mutable_globals_and_callbacks_native(linkage,binary,optimize,tmp_path):
+def test_linked_aliases_functions_mutable_globals_and_callbacks_native(linkage,binary,optimize,tmp_path):
     source=f'''@value={linkage} global i32 7
 @cell={linkage} alias i32,ptr @value
 @callback={linkage} alias i32(i32),ptr @increment
@@ -35,7 +35,7 @@ define i32 @compute(i32 %x,i1 %which){{store i32 7,ptr @value
 %b=call i32 @callback(i32 %a)
 ret i32 %b}}'''
     # Mach-O cannot emit weak aliases. Equivalent strong alias names leave
-    # the ODR definitions and runtime alias/callback semantics intact.
+    # the definitions and runtime alias/callback semantics intact.
     reference=source.replace(f'={linkage} alias','=alias')
     with native_vector(tmp_path,reference) as native,font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize) as machine:
         rng=random.Random(97)
@@ -45,7 +45,9 @@ ret i32 %b}}'''
         assert len(machine.manifest['function_addresses'])==1
     with font(tmp_path,bitcode(source) if binary else source,function='callback',optimize=optimize) as machine:
         assert machine.invoke(5)==12
-        assert machine.manifest['odr_definitions']['callback']==linkage
+        assert 'callback' in machine.manifest['aliases']
+        if linkage.endswith('_odr'):
+            assert machine.manifest['odr_definitions']['callback']==linkage
 
 
 def comdat_source(kind='any',linkage='linkonce_odr',group='$group'):
@@ -98,19 +100,114 @@ ret i8 %v}'''
 
 
 @pytest.mark.parametrize('kind',['largest','samesize','exactmatch'])
-@pytest.mark.parametrize('optimize',[False,True])
-def test_unsupported_comdat_selection_is_rejected_before_optimization(kind,optimize):
-    with pytest.raises(LLVMError,match='COMDAT selection'):
-        compile_ir(comdat_source(kind=kind),function='compute',optimize=optimize)
+@pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
+def test_retained_coff_comdat_selection_keeps_associated_constructor(kind,binary,optimize,tmp_path):
+    source='target triple = "x86_64-pc-windows-msvc"\n'+comdat_source(kind=kind,linkage='weak',group='$value')
+    with font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize) as machine:
+        assert machine.invoke(5)==22
+        assert machine.invoke(0xffffffff)==16
+        assert machine.manifest['comdats']=={'$value':kind}
 
 
-@pytest.mark.parametrize('linkage',['weak','linkonce','available_externally'])
+def test_prelinked_coff_largest_uses_the_retained_group(tmp_path):
+    prefix='target triple = "x86_64-pc-windows-msvc"\n$value = comdat largest\n'
+    first=prefix+'''@value = weak global [1 x i32] [i32 10], comdat
+define i32 @compute(i32 %input) {
+  %selected = load i32, ptr @value
+  %result = add i32 %selected, %input
+  ret i32 %result
+}'''
+    second=prefix+'''@value = weak global [2 x i32] [i32 20, i32 21], comdat
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+    [{ i32, ptr, ptr } { i32 65535, ptr @init, ptr @value }]
+define internal void @init() comdat($value) {
+  store i32 22, ptr @value
+  ret void
+}'''
+    with llvm.parse_assembly(first) as linked, llvm.parse_assembly(second) as larger:
+        llvm.link_modules(linked,larger)
+        linked.verify()
+        assert str(linked.get_global_variable('value').global_value_type)=='[2 x i32]'
+        source=linked.as_bitcode()
+    with font(tmp_path,source,function='compute',optimize=True) as machine:
+        assert machine.invoke(5)==27
+        assert machine.manifest['comdats']=={'$value':'largest'}
+
+
 @pytest.mark.parametrize('target',['global','function'])
 @pytest.mark.parametrize('optimize',[False,True])
-def test_unsupported_replaceable_definitions_are_rejected(linkage,target,optimize):
-    source=(f'@g={linkage} global i32 7\ndefine i32 @compute(){{%r=load i32,ptr @g\nret i32 %r}}' if target=='global' else
-            f'define {linkage} i32 @helper(){{ret i32 7}}\ndefine i32 @compute(){{%r=call i32 @helper()\nret i32 %r}}')
+def test_available_externally_still_requires_an_emitted_definition(target,optimize):
+    source=('@g=available_externally global i32 7\ndefine i32 @compute(){%r=load i32,ptr @g\nret i32 %r}' if target=='global' else
+            'define available_externally i32 @helper(){ret i32 7}\ndefine i32 @compute(){%r=call i32 @helper()\nret i32 %r}')
     with pytest.raises(LLVMError,match='definition linkage'): compile_ir(source,function='compute',optimize=optimize)
+
+
+@pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
+def test_common_aggregate_is_zeroed_and_shared_through_its_alias(tmp_path,binary,optimize):
+    source='''%state = type { ptr, [2 x i32] }
+@state = common global %state zeroinitializer, align 32
+@alias = internal alias %state, ptr @state
+
+define { i1, i32, i32 } @compute(i32 %x) {
+  %pointer = load ptr, ptr @alias
+  %empty = icmp eq ptr %pointer, null
+  %cell = getelementptr inbounds %state, ptr @alias, i32 0, i32 1, i32 1
+  %old = load i32, ptr %cell
+  store i32 %x, ptr %cell
+  store ptr @state, ptr @state
+  %base = load ptr, ptr @alias
+  %updated = getelementptr inbounds %state, ptr %base, i32 0, i32 1, i32 1
+  %value = load i32, ptr %updated
+  %r0 = insertvalue { i1, i32, i32 } poison, i1 %empty, 0
+  %r1 = insertvalue { i1, i32, i32 } %r0, i32 %old, 1
+  %r2 = insertvalue { i1, i32, i32 } %r1, i32 %value, 2
+  ret { i1, i32, i32 } %r2
+}'''
+    with font(tmp_path,bitcode(source) if binary else source,function='compute',optimize=optimize) as machine:
+        assert machine.manifest['mutable_globals']==['state']
+        for x in (7,0xffffffff,0):
+            assert machine.invoke(x)==(1,0,x)
+
+
+@pytest.mark.parametrize('override',[False,True],ids=['retained-weak','strong-replacement'])
+def test_clang_prelinked_common_and_weak_symbols(tmp_path,override):
+    clang=shutil.which('clang')
+    if not clang: pytest.skip('Clang unavailable')
+    first,second=tmp_path/'first.c',tmp_path/'second.c'
+    first.write_text('''typedef unsigned U;
+U common_cells[4];
+U companion(U);
+__attribute__((weak,noinline)) U transform(U x) { return x + 3; }
+U compute(U x) {
+    U initial = common_cells[0];
+    common_cells[0] = x;
+    U result = companion(transform(x)) + initial;
+    common_cells[0] = 0;
+    return result;
+}
+''')
+    second.write_text('''typedef unsigned U;
+_Alignas(32) U common_cells[4];
+U companion(U x) { return x + common_cells[0] + common_cells[3]; }
+'''+('U transform(U x) { return x + 11; }\n' if override else ''))
+    flags=[clang,'-O1','-fcommon']
+    files=[str(first),str(second)]
+    library=tmp_path/'reference.dylib'
+    subprocess.run(flags+['-shared','-fPIC',*files,'-o',str(library)],check=True,capture_output=True)
+    native=ctypes.CDLL(str(library)).compute
+    native.argtypes=[ctypes.c_uint32];native.restype=ctypes.c_uint32
+    sources=[subprocess.run(flags+['-S','-emit-llvm',name,'-o','-'],check=True,capture_output=True,text=True).stdout
+             for name in files]
+    with llvm.parse_assembly(sources[0]) as linked, llvm.parse_assembly(sources[1]) as companion:
+        llvm.link_modules(linked,companion)
+        linked.verify()
+        common=linked.get_global_variable('common_cells')
+        assert common.linkage.name=='common' and 'align 32' in str(common)
+        assert linked.get_function('transform').linkage.name==('external' if override else 'weak_any')
+        source=linked.as_bitcode()
+    with font(tmp_path,source,function='compute',optimize=override) as machine:
+        for x in (0,17,0x80000000,0xffffffff):
+            assert machine.invoke(x)==native(x)==((2*x+(11 if override else 3))&0xffffffff)
 
 
 def test_extern_weak_builtin_declarations_are_rejected():

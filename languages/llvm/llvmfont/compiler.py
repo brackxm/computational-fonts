@@ -767,7 +767,9 @@ LIBRARY_SIGNATURES = {
 SIZE_T_LIBRARIES = frozenset((*BYTE_LIBRARY,*HEAP_LIBRARY,*CHECKED_MEMORY,*CHECKED_STRINGS))
 LP64_RUNTIME_LIBRARIES = frozenset((*CXX_HEAP,*CXX_PLACEMENT,*GNU_STRING_LIBRARY,*CXX_EXCEPTIONS,
                                    *EH_STANDARD_METHODS,*GUARD_LIBRARY,'__dynamic_cast','_ZSt11_Hash_bytesPKvmm'))
-DEFINED_LINKAGES = {'external','internal','private','linkonce_odr','weak_odr'}
+SYMBOL_LINKAGES = {'external','internal','private','linkonce','weak','linkonce_odr','weak_odr'}
+# LLVM's C API names the non-ODR weak and linkonce variants with an _any suffix.
+DEFINED_LINKAGES = (SYMBOL_LINKAGES-{'weak','linkonce'}) | {'weak_any','linkonce_any','common'}
 ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
@@ -1796,7 +1798,7 @@ class Lowering:
             if name in path: raise LLVMError('cyclic global aliases are unsupported')
             if len(path)>=64: raise ResourceLimit('global alias graph exceeds depth 64')
             qualifiers,parts = self.aliases[name]
-            if re.search(r'\b(?:weak|linkonce|available_externally|thread_local)\b',qualifiers):
+            if re.search(r'\b(?:available_externally|thread_local)\b',qualifiers):
                 raise LLVMError(f'unsupported alias linkage/storage: {symbol_spelling(name)}')
             if len(parts)!=2 or not parts[1].startswith(('ptr ','getelementptr ')):
                 raise LLVMError(f'only default-space aliases without partitions are supported: {symbol_spelling(name)}')
@@ -1822,7 +1824,7 @@ class Lowering:
         if llvm.get_triple_parts(triple).ObjectFormat!='ELF':
             raise LLVMError('ifunc resolution requires an ELF target')
         qualifiers,parts = self.ifuncs[name]
-        if set(qualifiers.split())-DEFINED_LINKAGES-{'dso_local','dso_preemptable','hidden','protected'}:
+        if set(qualifiers.split())-SYMBOL_LINKAGES-{'dso_local','dso_preemptable','hidden','protected'}:
             raise LLVMError(f'unsupported ifunc linkage: {symbol_spelling(name)}')
         if (len(parts)<2 or not parts[1].startswith('ptr @') or
                 any(not re.fullmatch(r'!type !\d+',part) for part in parts[2:])):
@@ -2101,8 +2103,10 @@ class Lowering:
         if keyword:
             member = re.match(r'comdat(?:\((\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))\))?',text[keyword.start():])
             group = member[1] or '$'+symbol_spelling(name)[1:]
-            if self.comdats.get(group) not in ('any','nodeduplicate'):
-                raise LLVMError(f'unsupported COMDAT selection: {group}')
+            # This group is already present in the supplied module. Selection
+            # kinds differ only when a linker compares groups across inputs.
+            if group not in self.comdats:
+                raise LLVMError(f'unknown COMDAT group: {group}')
             self.used_comdats.add(group)
 
     def add_initializer(self, name, priority, source, *, destructor=False):

@@ -69,8 +69,10 @@ def test_ifunc_startup_runs_once_before_constructors(binary, optimize, pointer_m
 
 
 @pytest.mark.parametrize('entry', ['selected fn', 'alias'])
-def test_ifunc_is_a_valid_entry_symbol(entry, tmp_path):
-    with font(tmp_path, STARTUP, function=entry) as machine:
+@pytest.mark.parametrize('linkage', ['', 'weak ', 'linkonce '])
+def test_ifunc_is_a_valid_entry_symbol(entry, linkage, tmp_path):
+    source = STARTUP.replace('= ifunc ', f'= {linkage}ifunc ')
+    with font(tmp_path, source, function=entry) as machine:
         assert machine.invoke(8) == 15
 
 
