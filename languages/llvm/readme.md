@@ -1147,6 +1147,10 @@ For unused rounding results and unused vector lanes, the proof checks the
 effects on exception flags and any result contract that can trigger a trap.
 An unused `nearbyint` lane can use dynamic denormals. An unused `rint` lane
 still needs a proof that flushing preserves its inexact status.
+For floating results, a return `nofpclass` contract can also establish that
+IEEE and flushed subnormal inputs both produce poison. When outward rounding
+could produce `1` or `-1`, the proof checks whether that result is forbidden
+too. Exception flags are checked independently.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

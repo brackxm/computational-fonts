@@ -685,6 +685,90 @@ def test_discarded_half_nearbyint_retains_invalid_status(tmp_path):
         compile_ir(source.replace('call noundef half', 'call noundef nofpclass(nzero) half'))
 
 
+@pytest.mark.parametrize('operation,rounding,classes,insufficient,normal', [
+    ('nearbyint', 'round.tonearest', 'zero', 'nzero', 0x4000),
+    ('nearbyint', 'round.dynamic', 'zero nnorm', 'zero', 0x4000),
+    ('floor', 'round.tonearest', 'zero nnorm', 'zero', 0x4000),
+    ('ceil', 'round.tonearest', 'zero pnorm', 'zero', 0xc000),
+])
+def test_constrained_half_rounding_proves_poisoned_denormal_results(
+        operation, rounding, classes, insufficient, normal, tmp_path):
+    source = rounding_ir(operation, 16, rounding=rounding, exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('call half', f'call nofpclass({classes}) half')
+    modes = [()]
+    if rounding == 'round.dynamic':
+        source = 'declare void @llvm.set.rounding(i32)\n' + source.replace(
+            '@compute(i16 %bits)', '@compute(i16 %bits, i1 %downward)',
+        ).replace('%value = bitcast', """%mode = select i1 %downward, i32 3, i32 1
+        call void @llvm.set.rounding(i32 %mode)
+        %value = bitcast""")
+        modes = [(0,), (1,)]
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        for mode in modes:
+            assert machine.invoke(normal, *mode) == normal
+            for subnormal in (0x0001, 0x8001):
+                with pytest.raises(WasmTrap, match='poison_result'):
+                    machine.invoke(subnormal, *mode)
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(source.replace(f'nofpclass({classes})', f'nofpclass({insufficient})'))
+
+
+def test_constrained_half_rounding_keeps_poisoned_lanes_independent(tmp_path):
+    source = rounding_ir('nearbyint', 16, lanes=2, exceptions='fpexcept.strict',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('define <2 x i16>', 'define i16')
+    source = source.replace('call <2 x half>', 'call nofpclass(zero) <2 x half>')
+    source = source.replace('ret <2 x i16> %encoded', """%lane = extractelement <2 x i16> %encoded, i32 0
+        ret i16 %lane""")
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0x3e00, 0x8001) == 0x4000
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(0x8001, 0x3e00)
+    program = compile_ir(source.replace('call nofpclass', 'call noundef nofpclass'))
+    assert 'trap.undefined_behavior' in evaluate(program, (0x3e00, 0x8001))[1]
+
+
+def test_constrained_half_poisoned_rounding_discards_origin_when_frozen(tmp_path):
+    source = """
+    declare half @llvm.experimental.constrained.nearbyint.f16(half, metadata, metadata)
+    define i32 @compute(i1 %subnormal) strictfp "denormal-fp-math"="ieee,dynamic" {
+        %p = alloca i32
+        store i32 42, ptr %p
+        %address = ptrtoint ptr %p to i16
+        %origin_bits = and i16 %address, 0
+        %magnitude = select i1 %subnormal, i16 1, i16 15360
+        %bits = or i16 %origin_bits, %magnitude
+        %value = bitcast i16 %bits to half
+        %rounded = call nofpclass(zero) half @llvm.experimental.constrained.nearbyint.f16(
+            half %value, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %frozen = freeze half %rounded
+        %payload = bitcast half %frozen to i16
+        %wide = zext i16 %payload to i64
+        %base_bits = and i64 %wide, 0
+        %recovered = or i64 %base_bits, 4294967296
+        %q = inttoptr i64 %recovered to ptr
+        %result = load i32, ptr %q
+        ret i32 %result
+    }"""
+    with font(tmp_path, source, pointer_model='virtual') as machine:
+        assert machine.invoke(0) == 42
+        with pytest.raises(WasmTrap, match='invalid_memory'):
+            machine.invoke(1)
+
+
+def test_constrained_half_rounding_preserves_denormal_status_and_return_traps():
+    source = rounding_ir('rint', 16, exceptions='fpexcept.ignore',
+                         attributes='strictfp "denormal-fp-math"="ieee,dynamic"')
+    source = source.replace('call half', 'call noundef nofpclass(zero) half')
+    program = compile_ir(source)
+    assert evaluate(program, (0x3e00,)) == ((0x4000,), set())
+    assert 'trap.undefined_behavior' in evaluate(program, (0x8001,))[1]
+    observes_status = source.replace('fpexcept.ignore', 'fpexcept.strict').replace('noundef ', '')
+    with pytest.raises(LLVMError, match='dynamic input denormal mode'):
+        compile_ir(observes_status)
+
+
 @pytest.mark.parametrize('exceptions', ['fpexcept.ignore', 'fpexcept.maytrap', 'fpexcept.strict'])
 def test_constrained_half_rint_checks_discarded_lanes_for_inexact(exceptions, tmp_path):
     source = f'''target triple = "x86_64-unknown-linux-gnu"

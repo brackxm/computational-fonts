@@ -4092,6 +4092,22 @@ class Lowering:
                 # Flushing can discard an origin even when the numeric result and flags match.
                 origin_classes = FLOAT_CLASS_MASKS['sub'] if self.virtual_pointers else 0
                 status_classes = FLOAT_CLASS_MASKS['sub'] if reports_inexact else 0
+                if not integer_result:
+                    declaration = syntax_text(header[:callee_span(header)[0]])
+                    forbidden = nofpclass_mask(declaration)
+                    # The declaration's class check can trap before the call-site class check.
+                    if not forbidden or not re.search(r'\bnoundef\b',declaration):
+                        forbidden |= nofpclass_mask(syntax_text(result_attributes))
+                    zeros = FLOAT_CLASS_MASKS['zero']
+                    if forbidden & zeros == zeros:
+                        # Both flushed zeros are poison. An IEEE-mode result is
+                        # observable only if it rounds to an allowed +/-1.
+                        observable_outward = ((nsub if not forbidden & FLOAT_CLASS_MASKS['nnorm'] else 0) |
+                                              (psub if not forbidden & FLOAT_CLASS_MASKS['pnorm'] else 0))
+                        directed = nsub if policy=='floor' else psub if policy=='ceil' else 0
+                        value_classes &= observable_outward & directed
+                        outward_classes &= observable_outward
+                        origin_classes = 0
                 checked = excluded|value_classes
                 denormal_classes = (value_classes & ~excluded,outward_classes & ~checked,
                                     origin_classes & ~checked,status_classes & ~excluded)
