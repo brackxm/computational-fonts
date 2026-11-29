@@ -1135,6 +1135,57 @@ def normalize_vector_intrinsic_text(source):
     return rename_global_tokens(source,refs,normalized) if normalized else source
 
 
+def verify_vector_atomic_module(module):
+    """Use LLVM 20 to verify the typed memory accesses and the rest of the module."""
+    accesses = []
+    for function in module.functions:
+        for block in function.blocks:
+            for inst in block.instructions:
+                if inst.opcode=='load':
+                    typ = inst.type
+                elif inst.opcode=='store':
+                    typ = next(inst.operands).type
+                else:
+                    continue
+                if typ.type_kind.name=='vector' and is_atomic(inst):
+                    accesses.append(typ)
+    if not accesses: return False
+
+    pointer_widths = {int(match[1] or 0):int(match[2]) for match in
+                      re.finditer(r'(?:^|-)p(\d*):(\d+):',module.data_layout)}
+    for typ in set(accesses):
+        element = next(iter(typ.elements))
+        if element.is_pointer:
+            address_space = re.search(r'addrspace\((\d+)\)',str(element))
+            lane_width = pointer_widths.get(int(address_space[1]) if address_space else 0,pointer_widths.get(0,64))
+        else:
+            lane_width = element.type_width
+        width = lane_width*typ.element_count
+        if width<8 or width&(width-1):
+            raise LLVMError('atomic vector accesses require a power-of-two value width of at least eight bits')
+
+    def verify_access(match):
+        prefix,operation,operands = match.groups()
+        ordering = re.search(r' (?:syncscope\(\s*\) )?([a-z_]+)(?=, align \d+\b)',mask_strings(operands))
+        permitted = 'acquire' if operation=='load' else 'release'
+        if ordering is None or ordering[1] not in ('unordered','monotonic','seq_cst',permitted):
+            raise LLVMError(f'invalid ordering on atomic vector {operation}')
+        return prefix+operation+' '+operands[:ordering.start()]+operands[ordering.end():]
+
+    # Canonical LLVM IR prints each memory instruction on a single line.
+    # The copy retains its operands, volatile modifier, alignment and metadata.
+    local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
+    pattern = rf'(?m)^([ \t]+(?:{local} = )?)(load|store) atomic ((?:volatile )?<\d+ x [^\n]+)$'
+    source,count = re.subn(pattern,verify_access,str(module))
+    if count!=len(accesses):
+        raise LLVMError('could not prepare fixed-vector atomic accesses for verification')
+    with llvm.create_context() as context, llvm.parse_assembly(source,context=context) as verified:
+        verified.verify()
+    # Lower the original instructions. LLVM 20's passes cannot verify them.
+    module._llvmfont_vector_atomics = True
+    return True
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -1166,7 +1217,10 @@ def parse(source):
             module = llvm.parse_assembly(normalized,context=context)
         normalize_vector_memory_overloads(module)
         if llvm.llvm_version_info<(21,): normalize_typed_memset_patterns(module)
-        module.verify()
+        try:
+            module.verify()
+        except RuntimeError:
+            if newer_intrinsics or not verify_vector_atomic_module(module): raise
         return module
     except (RuntimeError, UnicodeError, LLVMError, BitcodeError) as error:
         if module is not None: module.close()
@@ -13321,6 +13375,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # LLVM 20 alias analysis also misses histogram writes through pointer vectors.
     # SROA can expose atomic-copy or annotated pointer payloads as integer views
     # in opaque mode. Numeric byte representations are available in virtual mode.
+    # LLVM 20's passes expect IR that its verifier accepts.
     # A scalar load/store in place of a byte copy of packed vector memory
     # merges poison and pointer origins from otherwise independent lanes.
     # InstCombine can fold comparisons against an ifunc before its ELF
@@ -13342,7 +13397,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
-                            if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
+                            if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'vector-atomic-verification'}
+                            if getattr(module,'_llvmfont_vector_atomics',False) else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}

@@ -1,6 +1,6 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
-"""LLVM 22 fixed-vector atomic loads and stores."""
+"""Fixed-vector atomic loads and stores."""
 
 import pytest
 from llvmlite import binding as llvm
@@ -8,9 +8,6 @@ from llvmlite import binding as llvm
 from test_bits_hints import bitcode
 from test_llvm import LLVMError, WasmTrap, compile_ir, font
 from test_vectors import native_vector
-
-
-pytestmark = pytest.mark.skipif(llvm.llvm_version_info < (22, 0), reason='vector atomic loads and stores require LLVM 22')
 
 
 def roundtrip(element, lanes, width, *, scalar_atomics=False):
@@ -49,6 +46,8 @@ def test_atomic_vector_load_and_store_preserve_the_whole_value(element, lanes, w
     with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
         assert machine.invoke(*parts) == tuple(parts)
         assert machine.manifest['atomic_memory_model'] == 'single-thread-per-shape'
+        if llvm.llvm_version_info < (22,):
+            assert machine.manifest['optimization_skipped']['reason']=='vector-atomic-verification'
 
 
 @pytest.mark.parametrize('element,lanes,width', [('i1', 8, 8), ('i16', 4, 64), ('half', 4, 64)])
@@ -65,8 +64,9 @@ def test_atomic_vector_load_and_store_match_native_scalar_atomics(element, lanes
 
 
 @pytest.mark.parametrize('pointer_model', ['opaque', 'virtual'])
-def test_atomic_pointer_vector_retains_data_and_function_addresses(pointer_model, tmp_path):
-    source = '''
+@pytest.mark.parametrize('pointer_width', [32, 64])
+def test_atomic_pointer_vector_retains_data_and_function_addresses(pointer_model, pointer_width, tmp_path):
+    source = f'target datalayout="e-p:{pointer_width}:{pointer_width}"\n' + '''
     @data = constant [2 x i8] [i8 7, i8 41]
     @cell = global <2 x ptr> zeroinitializer, align 16
     define internal i8 @increment(i8 %x) {
@@ -84,6 +84,8 @@ def test_atomic_pointer_vector_retains_data_and_function_addresses(pointer_model
         %result = call i8 %function(i8 %value)
         ret i8 %result
     }'''
+    if pointer_width==32:
+        source = source.replace('align 16','align 8')
     with font(tmp_path, bitcode(source), pointer_model=pointer_model, optimize=True, function='compute') as machine:
         assert machine.invoke(0) == 42
         assert machine.invoke(1) == 8
@@ -135,3 +137,51 @@ def test_packed_atomic_payload_diagnoses_a_poison_lane_when_executed(operation, 
         assert machine.invoke(0) == 77
         with pytest.raises(WasmTrap, match='unsupported_poison_atomic'):
             machine.invoke(1)
+
+
+@pytest.mark.parametrize('binary', [False, True])
+def test_atomic_vector_load_retains_lane_range_metadata(binary, tmp_path):
+    source = '''
+    @"storage acquire, align 1" = constant <2 x i8> <i8 7, i8 9>, align 2
+    define i8 @compute(i1 %lane) {
+        %"read atomic bits" = load atomic <2 x i8>, ptr @"storage acquire, align 1"
+            syncscope("singlethread") acquire, align 2, !range !0
+        %result = extractelement <2 x i8> %"read atomic bits", i1 %lane
+        ret i8 %result
+    }
+    !0 = !{i8 0, i8 8}
+    '''
+    with font(tmp_path, bitcode(source) if binary else source) as machine:
+        assert machine.invoke(0)==7
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
+
+
+@pytest.mark.parametrize('typ', ['<4 x i1>', '<3 x i8>'])
+def test_invalid_vector_atomic_width_is_rejected_in_an_unused_function(typ):
+    source = f'''
+    @storage = global {typ} zeroinitializer, align 4
+    define void @unused() {{
+        store atomic {typ} zeroinitializer, ptr @storage release, align 4
+        ret void
+    }}
+    define i8 @compute() {{ ret i8 7 }}
+    '''
+    with pytest.raises(LLVMError, match='power-of-two|byte-sized'):
+        compile_ir(bitcode(source), function='compute')
+
+
+def test_vector_atomic_module_still_verifies_ssa_dominance():
+    source = '''
+    @storage = global <4 x i8> zeroinitializer, align 4
+    define <4 x i8> @compute(i1 %take) {
+        br i1 %take, label %access, label %done
+    access:
+        %value = load atomic <4 x i8>, ptr @storage acquire, align 4
+        br label %done
+    done:
+        ret <4 x i8> %value
+    }
+    '''
+    with pytest.raises(LLVMError, match='does not dominate'):
+        compile_ir(source)

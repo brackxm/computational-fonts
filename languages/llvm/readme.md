@@ -17,8 +17,7 @@ Tested: Python 3.12, LLVM 20.1.8, FontTools 4.63, HarfBuzz 15.
 A system HarfBuzz shared library is required (macOS: `brew install harfbuzz`;
 Debian/Ubuntu: `apt install libharfbuzz0b`).
 
-For LLVM 22 text or bitcode using `ptrtoaddr`, directional vector splices,
-fixed-vector atomic loads and stores, or
+For LLVM 22 text or bitcode using `ptrtoaddr`, directional vector splices, or
 `atomicrmw fminimum` and `fmaximum`, create a separate virtual environment, install the requirements
 below, then install `llvmlite==0.50.0` in that environment. This wheel supplies
 the LLVM 22 reader. The pinned LLVM 20 environment reproduces the bundled
@@ -275,7 +274,7 @@ tests and further backend work.
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
 | Nothrow/placement | Nothrow scalar/array and aligned operators with bounded null failure; imported non-allocating placement new/delete; readonly `std::nothrow` tag |
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
-| Atomic memory | Scalar atomic load/store and exchange, fixed-vector atomic load/store with LLVM 22, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
+| Atomic memory | Scalar atomic load/store and exchange, fixed-vector atomic load/store, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
 | Addressing | Scalar/vector `getelementptr`, data-layout index widths on 64-bit pointers, named/packed structs, array indices, LLVM ABI size/padding, `inbounds`, `nuw`, `nusw`, and constant GEP expressions with `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
@@ -1757,7 +1756,7 @@ numeric values.
 Atomic instructions execute sequentially within one fresh module instance per
 shape. There are no other LLVM threads, signal handlers or shared external
 memory in this execution model. Default-scope and `syncscope("singlethread")`
-operations are accepted. LLVM verifies the memory orderings. Volatile loads,
+operations are accepted. The compiler checks the memory orderings. Volatile loads,
 stores, read-modify-write operations, and compare-exchanges keep their program
 order on modeled memory, including under optional optimization. Fences have no additional effect
 in this closed single-thread model. This does not implement communication or
@@ -1767,9 +1766,13 @@ model with `atomic_memory_model: "single-thread-per-shape"`.
 Atomic scalar loads, stores, and exchange support i8/i16/i32/i64/i128,
 default-space pointers, and binary16, binary32, and binary64. Bitwise
 floating atomic loads, stores, and exchange preserve signed zeros and
-NaN payloads. With the LLVM 22 reader, atomic loads and stores also accept
-fixed vectors of these scalar types and packed integer lanes. The total
-vector width must be a power of two and at least eight bits.
+NaN payloads. Atomic loads and stores also accept fixed vectors of these scalar
+types and packed integer lanes in text IR and bitcode on LLVM 20 and LLVM 22.
+The total vector width must be a power of two and at least eight bits. On LLVM 20,
+the compiler verifies a copy of the module with the vector atomic qualifiers
+removed, checks the original atomic rules, and lowers the original instructions.
+It skips the optional LLVM passes for these modules. The corresponding manifest
+reason is `vector-atomic-verification`.
 Atomic values require alignment at least their store size.
 Runtime addresses must satisfy
 the stated alignment and ordinary bounds/lifetime checks. Integer RMWs support
