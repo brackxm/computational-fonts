@@ -1019,6 +1019,25 @@ ties-away mode reports `unsupported_rounding_mode`.
 [glibc Arm environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/arm/bits/fenv.h)
 [glibc Arm environment updates](https://sources.debian.org/src/glibc/2.44-3/sysdeps/arm/feupdateenv.c)
 
+LLVM's `llvm.arm.get.fpscr` and `llvm.arm.set.fpscr` use the same FPSCR
+state as the Arm C environment calls. The Arm `llvm.get.fpenv`,
+`llvm.set.fpenv`, `llvm.get.fpmode`, and `llvm.set.fpmode` forms use `i32`.
+Both getters read FPSCR. An environment write restores the full modeled word,
+including when only the condition flags change. A mode write preserves
+status, and `llvm.reset.fpenv` clears the modeled register.
+[LLVM Arm environment lowering](https://www.llvm.org/docs/doxygen/ARMLegalizerInfo_8cpp_source.html)
+
+On AArch64, `llvm.aarch64.get.fpcr`, `llvm.aarch64.set.fpcr`,
+`llvm.aarch64.get.fpsr`, and `llvm.aarch64.set.fpsr` use `i64` register
+operands. The named register intrinsics emitted by Clang's `__arm_rsr64`
+and `__arm_wsr64` also accept FPCR and FPSR, including their architectural
+numeric names. `llvm.get.fpmode.i32` and `llvm.set.fpmode.i32` access FPCR.
+On GNU AArch64, `llvm.get.fpenv.i64` and `llvm.set.fpenv.i64` use the
+same FPCR-then-FPSR layout as `fenv_t`. FPCR occupies the low word on
+little-endian targets and the high word on big-endian targets.
+Register writes use the masked-trap profile described above.
+[LLVM AArch64 environment lowering](https://lists.llvm.org/pipermail/llvm-commits/Week-of-Mon-20240108/1273913.html)
+
 Hard-float LoongArch32 and LoongArch64 support
 `llvm.loongarch.movfcsr2gr` and `llvm.loongarch.movgr2fcsr` with constant
 register numbers 0 through 3. FCSR0 contains the whole register. FCSR1 is the

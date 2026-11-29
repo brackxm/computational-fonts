@@ -341,6 +341,20 @@ LOONGARCH_FCSR_INTRINSICS = {
     'llvm.loongarch.movfcsr2gr':('i32',('i32',)),
     'llvm.loongarch.movgr2fcsr':('void',('i32','i32')),
 }
+ARM_FP_REGISTER_INTRINSICS = {
+    f'llvm.{arch}.{op}.{register}': (typ,()) if op=='get' else ('void',(typ,))
+    for arch,register,typ in (('arm','fpscr','i32'), ('aarch64','fpcr','i64'), ('aarch64','fpsr','i64'))
+    for op in ('get','set')
+}
+AARCH64_FP_SYSREG_INTRINSICS = {
+    'llvm.read_register.i64':('i64',('metadata',)),
+    'llvm.read_volatile_register.i64':('i64',('metadata',)),
+    'llvm.write_register.i64':('void',('metadata','i64')),
+}
+AARCH64_FP_SYSREG_NAMES = {
+    'fpcr':'fpcr','s3_3_c4_c4_0':'fpcr','3:3:4:4:0':'fpcr',
+    'fpsr':'fpsr','s3_3_c4_c4_1':'fpsr','3:3:4:4:1':'fpsr',
+}
 FP_ENVIRONMENT_INTRINSIC = re.compile(r'llvm\.(get|set)\.fp(env|mode)\.i([1-9][0-9]*)')
 RISCV_FP_STATUS_POSITIONS = (4,3,2,1,0)
 LOONGARCH_FP_STATUS_POSITIONS = (20,19,18,17,16)
@@ -506,7 +520,9 @@ def intrinsic_kind(name):
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
-    if name in FP_ROUNDING_INTRINSICS or name in LOONGARCH_FCSR_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
+    if (name in FP_ROUNDING_INTRINSICS or name in LOONGARCH_FCSR_INTRINSICS or
+            name in ARM_FP_REGISTER_INTRINSICS or name in AARCH64_FP_SYSREG_INTRINSICS or
+            FP_ENVIRONMENT_INTRINSIC.fullmatch(name)):
         return 'fp_rounding_state'
     if name in ('llvm.var.annotation.p0.p0','llvm.ptr.annotation.p0.p0') or re.fullmatch(r'llvm\.annotation\.i[1-9][0-9]*\.p0',name): return 'annotation'
     if name in ('llvm.allow.runtime.check','llvm.allow.ubsan.check','llvm.experimental.widenable.condition'): return 'check_control'
@@ -1527,7 +1543,8 @@ class Lowering:
                         callee = list(inst.operands)[-1]
                         metadata_argument = (callee.value_kind.name=='function' and
                                              (callee.name=='llvm.experimental.noalias.scope.decl' or
-                                              callee.name in TYPE_METADATA_INTRINSICS))
+                                              callee.name in TYPE_METADATA_INTRINSICS or
+                                              callee.name in AARCH64_FP_SYSREG_INTRINSICS))
                     if not metadata_tags(inst) and not metadata_argument: continue
                     text = str(inst).strip()
                     pattern,position = [],0
@@ -1719,6 +1736,9 @@ class Lowering:
                                               target.Arch.startswith(('riscv','loongarch')))
         fenv_arch = 'aarch64' if target.Arch=='aarch64_be' else target.Arch
         if target.Arch in ('arm','armeb','thumb','thumbeb'): fenv_arch = 'arm'
+        self.arm32_fpscr = fenv_arch=='arm'
+        self.aarch64_fp_registers = fenv_arch in ('aarch64','aarch64_32')
+        self.aarch64_fp_sysregs = {}
         fenv_env = 'gnueabihf' if target.Env=='gnueabihft64' else target.Env
         self.c_rounding_abi = (LINUX_C_ROUNDING_ABIS.get((fenv_arch,fenv_env))
                                if target.OS=='linux' else None)
@@ -3549,6 +3569,8 @@ class Lowering:
                         continue  # The intrinsic checks the number and values of the compile-time controls.
                     if kind in ('type_test','type_checked_load') and str(operand.type)=='metadata':
                         continue  # Type identifiers refer to module metadata, not runtime operands.
+                    if callee_name in AARCH64_FP_SYSREG_INTRINSICS and index==0 and str(operand.type)=='metadata':
+                        continue  # The system register is decoded from the module metadata.
                     if kind=='expect_probability' and index==2:
                         if (operand_kind!='constant_fp' or str(operand.type)!='double' or
                                 not 0<=operand.get_constant_value()<=1):
@@ -3843,31 +3865,7 @@ class Lowering:
                                     tuple(str(value.type) for value in operands[:-1])!=(typ,typ)):
                                 raise LLVMError('clmul requires matching integer operand and result types')
                         if kind=='fp_rounding_state':
-                            expected = FP_ROUNDING_INTRINSICS.get(callee_name)
-                            if callee_name in LOONGARCH_FCSR_INTRINSICS:
-                                expected = LOONGARCH_FCSR_INTRINSICS[callee_name]
-                                if not self.loongarch_fcsr:
-                                    raise LLVMError('LoongArch FCSR access requires a hard-float LoongArch target')
-                                if (len(operands)<2 or operands[0].value_kind.name!='constant_int' or
-                                        operands[0].get_constant_value()>3):
-                                    raise LLVMError('LoongArch FCSR access requires a constant register from 0 to 3')
-                                self.loongarch_fcsr_observed |= (callee_name=='llvm.loongarch.movfcsr2gr' and
-                                                                operands[0].get_constant_value() in (0,2))
-                            elif expected is None:
-                                operation = FP_ENVIRONMENT_INTRINSIC.fullmatch(callee_name)
-                                if self.riscv_fcsr_width is None:
-                                    raise LLVMError('floating-point environment access requires a RISC-V target')
-                                if int(operation[3])!=self.riscv_fcsr_width:
-                                    raise LLVMError('RISC-V floating-point environment access requires the XLEN integer type')
-                                word = f'i{self.riscv_fcsr_width}'
-                                expected = (word,()) if operation[1]=='get' else ('void',(word,))
-                                self.riscv_fcsr_written |= operation[1]=='set'
-                            declared = self.function_signature(definition)
-                            if ((str(declared[0]),tuple(map(str,declared[1])))!=expected or declared[2]!='ccc' or
-                                    declared[3] or any(declared[4]) or declared!=signature):
-                                raise LLVMError('floating-point rounding state requires its standard ccc signature')
-                            self.floating_bits_used = True
-                            self.floating_bit_intrinsics.add(callee_name)
+                            self.check_fp_rounding_state(inst,definition,operands,signature)
                         if kind=='constrained_arithmetic':
                             self.check_constrained_arithmetic(inst,definition,operands,function,parameters,instruction_map)
                             self.floating_bit_intrinsics.add(definition.name)
@@ -5801,8 +5799,62 @@ class Lowering:
         effective_exponent = c.mux(hidden,exponent,c.const(1,exponent.width))
         return Value(magnitude.bits[:fraction_width]+(hidden,)),effective_exponent
 
-    def floating_rounding_state(self, name, args, active):
+    def check_fp_rounding_state(self, inst, definition, operands, signature):
+        name = definition.name
+        expected = FP_ROUNDING_INTRINSICS.get(name)
+        if name in LOONGARCH_FCSR_INTRINSICS:
+            expected = LOONGARCH_FCSR_INTRINSICS[name]
+            if not self.loongarch_fcsr:
+                raise LLVMError('LoongArch FCSR access requires a hard-float LoongArch target')
+            if len(operands)<2 or operands[0].value_kind.name!='constant_int' or operands[0].get_constant_value()>3:
+                raise LLVMError('LoongArch FCSR access requires a constant register from 0 to 3')
+            self.loongarch_fcsr_observed |= (name=='llvm.loongarch.movfcsr2gr' and operands[0].get_constant_value() in (0,2))
+        elif name in ARM_FP_REGISTER_INTRINSICS:
+            expected = ARM_FP_REGISTER_INTRINSICS[name]
+            if not (self.arm32_fpscr if name.endswith('.fpscr') else self.aarch64_fp_registers):
+                raise LLVMError('Arm floating-point register access requires the matching Arm or AArch64 target')
+        elif name in AARCH64_FP_SYSREG_INTRINSICS:
+            expected = AARCH64_FP_SYSREG_INTRINSICS[name]
+            if not self.aarch64_fp_registers:
+                raise LLVMError('named floating-point register access requires an AArch64 target')
+            _,parameters,_ = call_parts(inst,text=self.metadata_texts[inst])
+            slot = re.fullmatch(r'metadata !(\d+)',parameters[0]) if parameters else None
+            node = self.metadata_nodes.get(slot[1],()) if slot else ()
+            label = re.fullmatch(r'!"([^"]*)"',node[0]) if len(node)==1 else None
+            register = AARCH64_FP_SYSREG_NAMES.get(label[1].lower()) if label else None
+            if register is None:
+                raise LLVMError('AArch64 named floating-point register access requires FPCR or FPSR metadata')
+            self.aarch64_fp_sysregs[inst] = register
+        elif expected is None:
+            operation = FP_ENVIRONMENT_INTRINSIC.fullmatch(name)
+            if self.riscv_fcsr_width is not None:
+                width = self.riscv_fcsr_width
+                if int(operation[3])!=width:
+                    raise LLVMError('RISC-V floating-point environment access requires the XLEN integer type')
+                self.riscv_fcsr_written |= operation[1]=='set'
+            elif self.arm32_fpscr:
+                width = 32
+            elif self.aarch64_fp_registers and (operation[2]=='mode' or self.c_fenv_abi=='aarch64'):
+                width = 32 if operation[2]=='mode' else 64
+            else:
+                raise LLVMError('floating-point environment access requires a RISC-V target or a supported Arm target ABI')
+            if int(operation[3])!=width:
+                raise LLVMError(f'Arm floating-point environment access requires i{width} for fp{operation[2]}')
+            word = f'i{width}'
+            expected = (word,()) if operation[1]=='get' else ('void',(word,))
+        declared = self.function_signature(definition)
+        if ((str(declared[0]),tuple(map(str,declared[1])))!=expected or declared[2]!='ccc' or
+                declared[3] or any(declared[4]) or declared!=signature):
+            raise LLVMError('floating-point rounding state requires its standard ccc signature')
+        self.floating_bits_used = True
+        self.floating_bit_intrinsics.add(name)
+
+    def floating_rounding_state(self, name, args, active, *, register=None):
         c = self.c
+        if name in ARM_FP_REGISTER_INTRINSICS:
+            register = name.rsplit('.',1)[-1]
+        if register:
+            return self.arm_fp_register(register,args,active)
         if name in LOONGARCH_FCSR_INTRINSICS:
             register = c.known(args[0].value)
             self.flag('trap.undefined_behavior',args[0].poison,active)
@@ -5814,6 +5866,8 @@ class Lowering:
             self.write_loongarch_fcsr(args[1],active,register=register)
             return ()
         if environment := FP_ENVIRONMENT_INTRINSIC.fullmatch(name):
+            if self.riscv_fcsr_width is None:
+                return self.arm_fp_environment(args,active,modes_only=environment[2]=='mode')
             if environment[1]=='get': return self.read_riscv_fcsr(self.riscv_fcsr_width)
             self.write_riscv_fcsr(args[0],active,status='keep' if environment[2]=='mode' else 'replace')
             return ()
@@ -5824,20 +5878,22 @@ class Lowering:
                 state = c.mux(self.valid_float_rounding(),state,c.const(0,3))
             return Scalar(self.resize(state,32))
         if not args:
-            if self.c_fenv_abi=='arm':
+            if self.arm32_fpscr:
                 status = 'replace' if name=='llvm.reset.fpenv' else 'keep'
-                self.write_arm_fenv(Scalar(c.const(0,32)),active,status=status,sentinel=1,nomask=0)
+                self.write_arm_fenv(Scalar(c.const(0,32)),active,status=status)
                 return ()
             self.rounding_state = c.mux(active,c.const(1,3),self.rounding_state)
-            if self.c_fenv_abi=='aarch64':
-                control = c.bitwise('and',self.aarch64_fpcr_context,c.const(AARCH64_FPCR_DEFAULT_PRESERVE,32))
+            if self.aarch64_fp_registers:
+                mask = AARCH64_FPCR_DEFAULT_PRESERVE if self.c_fenv_abi=='aarch64' else 0
+                control = c.bitwise('and',self.aarch64_fpcr_context,c.const(mask,32))
                 self.aarch64_fpcr_context = c.mux(active,control,self.aarch64_fpcr_context)
             if name=='llvm.reset.fpenv':
                 self.fp_status = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.fp_status)
                 if self.loongarch_fcsr_observed:
                     self.loongarch_fp_causes = c.mux(active,c.const(0,FP_STATUS_WIDTH),self.loongarch_fp_causes)
-                if self.c_fenv_abi=='aarch64':
-                    status = c.bitwise('and',self.aarch64_fpsr_context,c.const(AARCH64_FPSR_DEFAULT_PRESERVE,32))
+                if self.aarch64_fp_registers:
+                    mask = AARCH64_FPSR_DEFAULT_PRESERVE if self.c_fenv_abi=='aarch64' else 0
+                    status = c.bitwise('and',self.aarch64_fpsr_context,c.const(mask,32))
                     self.aarch64_fpsr_context = c.mux(active,status,self.aarch64_fpsr_context)
             return ()
         mode, = args
@@ -5929,14 +5985,65 @@ class Lowering:
         mode = self.c.add(self.resize(self.rounding_state,2),self.c.const(-1,2))
         return Value((0,)*22+mode.bits+(0,)*8)
 
+    def arm_fp_register(self, register, args, active):
+        c = self.c
+        if not args:
+            if register!='fpsr':
+                self.flag('trap.unsupported_rounding_mode',self.rounding_state.bits[2],active)
+            if register=='fpscr': return Scalar(self.read_arm_fpscr())
+            value = self.read_aarch64_fenv(True) if register=='fpcr' else self.read_aarch64_fpsr()
+            return Scalar(self.resize(value.value,64))
+
+        saved, = args
+        word = Scalar(self.resize(saved.value,32),saved.poison)
+        if register=='fpscr':
+            self.write_arm_fenv(word,active,status='replace')
+        elif register=='fpcr':
+            self.write_aarch64_fenv(word,active,status='keep')
+        else:
+            self.flag('trap.undefined_behavior',word.poison,active)
+            self.write_aarch64_fpsr(word.value,c.AND(active,c.NOT(word.poison)))
+        return ()
+
+    def arm_fp_environment(self, args, active, *, modes_only):
+        if not args:
+            self.flag('trap.unsupported_rounding_mode',self.rounding_state.bits[2],active)
+            if self.arm32_fpscr: return Scalar(self.read_arm_fpscr())
+            saved = self.read_aarch64_fenv(modes_only)
+            if modes_only: return saved
+            control,status = saved
+            low,high = (status,control) if self.big_endian else (control,status)
+            return Scalar(Value(low.value.bits+high.value.bits))
+
+        saved, = args
+        status = 'keep' if modes_only else 'replace'
+        if self.arm32_fpscr:
+            self.write_arm_fenv(saved,active,status=status)
+        else:
+            if not modes_only:
+                low = Scalar(Value(saved.value.bits[:32]),saved.poison)
+                high = Scalar(Value(saved.value.bits[32:]),saved.poison)
+                saved = (high,low) if self.big_endian else (low,high)
+            self.write_aarch64_fenv(saved,active,status=status)
+        return ()
+
+    def read_aarch64_fpsr(self):
+        flags = self.resize(self.fp_status,32)
+        return Scalar(self.c.bitwise('or',self.aarch64_fpsr_context,flags))
+
+    def write_aarch64_fpsr(self, fpsr, write):
+        c = self.c
+        self.fp_status = c.mux(write,self.resize(fpsr,FP_STATUS_WIDTH),self.fp_status)
+        context = c.bitwise('and',fpsr,c.const(ARM_FP_STATUS_CONTEXT,32))
+        self.aarch64_fpsr_context = c.mux(write,context,self.aarch64_fpsr_context)
+
     def read_aarch64_fenv(self, modes_only):
         c = self.c
         control = Scalar(c.bitwise('or',self.aarch64_fpcr_context,self.arm_rounding_control()))
         if modes_only: return control
-        flags = self.resize(self.fp_status,32)
-        return control,Scalar(c.bitwise('or',self.aarch64_fpsr_context,flags))
+        return control,self.read_aarch64_fpsr()
 
-    def write_aarch64_fenv(self, saved, active, *, status, sentinel, nomask):
+    def write_aarch64_fenv(self, saved, active, *, status, sentinel=0, nomask=0):
         c = self.c
         modes_only = status=='keep'
         control = saved if modes_only else saved[0]
@@ -5957,18 +6064,16 @@ class Lowering:
         self.aarch64_fpcr_context = c.mux(write,context,self.aarch64_fpcr_context)
         if modes_only: return c.const(0,32)
 
-        flags = self.resize(fpsr.value,FP_STATUS_WIDTH)
+        word = fpsr.value
         if status=='merge':
             # For an ordinary snapshot glibc can re-raise the old flags based
             # on the requested enables, even when the hardware ignores them.
             enables = Value(control.value.bits[8:13])
             reraise = c.nonzero(c.bitwise('and',enables,self.fp_status))
             extra_inexact = c.AND(reraise,c.OR(self.fp_status.bits[FP_OVERFLOW],self.fp_status.bits[FP_UNDERFLOW]))
-            flags = c.bitwise('or',flags,self.fp_status)
-            flags = Value(flags.bits[:FP_INEXACT]+(c.OR(flags.bits[FP_INEXACT],extra_inexact),))
-        self.fp_status = c.mux(write,flags,self.fp_status)
-        context = c.bitwise('and',fpsr.value,c.const(ARM_FP_STATUS_CONTEXT,32))
-        self.aarch64_fpsr_context = c.mux(write,context,self.aarch64_fpsr_context)
+            flags = c.bitwise('or',self.resize(word,FP_STATUS_WIDTH),self.fp_status)
+            word = Value(flags.bits[:FP_INEXACT]+(c.OR(flags.bits[FP_INEXACT],extra_inexact),)+word.bits[FP_STATUS_WIDTH:])
+        self.write_aarch64_fpsr(word,write)
         # The modeled hardware reads trap enables as zero. glibc reports the
         # failed enable after installing the sentinel's other state fields.
         failure = 1 if status=='merge' else ARM_FP_EXCEPTION_ENABLES
@@ -5980,7 +6085,7 @@ class Lowering:
         control = c.bitwise('or',self.arm_fpscr_context,self.arm_rounding_control())
         return c.bitwise('or',control,self.resize(self.fp_status,32))
 
-    def write_arm_fenv(self, saved, active, *, status, sentinel, nomask):
+    def write_arm_fenv(self, saved, active, *, status, sentinel=0, nomask=0, skip_nzcv_only=False):
         c = self.c
         default = c.mux(nomask,c.const(ARM_FP_EXCEPTION_ENABLES,32),c.const(0,32))
         value = self.mux(sentinel,Scalar(default),saved)
@@ -5996,9 +6101,11 @@ class Lowering:
 
         unsupported = c.nonzero(c.bitwise('and',requested,c.const(ARM_FPSCR_UNSUPPORTED,32)))
         self.flag('trap.unsupported_fp_control',unsupported,active)
-        # glibc skips a VMSR when the difference is confined to NZCV.
-        changed = c.bitwise('and',c.bitwise('xor',old,requested),c.const(~ARM_FPSCR_NZCV,32))
-        write = c.AND(c.AND(active,c.NOT(unsupported)),c.OR(c.nonzero(changed),self.rounding_state.bits[2]))
+        write = c.AND(active,c.NOT(unsupported))
+        if skip_nzcv_only:
+            # glibc skips a VMSR when the difference is confined to NZCV.
+            changed = c.bitwise('and',c.bitwise('xor',old,requested),c.const(~ARM_FPSCR_NZCV,32))
+            write = c.AND(write,c.OR(c.nonzero(changed),self.rounding_state.bits[2]))
         mode = c.add(Value(requested.bits[22:24]),c.const(1,2))
         self.rounding_state = c.mux(write,self.resize(mode,3),self.rounding_state)
         if status=='keep': return c.const(0,32)
@@ -6061,7 +6168,7 @@ class Lowering:
             if aarch64:
                 result = self.write_aarch64_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask)
             elif arm:
-                result = self.write_arm_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask)
+                result = self.write_arm_fenv(saved,write,status=status,sentinel=sentinel,nomask=nomask,skip_nzcv_only=True)
             elif loongarch:
                 initial = self.fp_status
                 replacement = c.mux(nomask,c.const(31,32),c.const(0,32))
@@ -13219,13 +13326,16 @@ class Lowering:
             name = self.direct_call_name(operands[-1])
             kind = intrinsic_kind(operands[-1].name) if name else None
             prefix,parameters,bundles = call_parts(inst)
+            fp_register = self.aarch64_fp_sysregs.get(inst)
             if kind=='eh_typeid':
                 return Scalar(c.const(self.exception_type_uses[inst],32))
             if kind=='swift_async_context':
                 return self.call_argument(self.result_metadata(inst,allocations[inst],active),prefix,active)
             # Compile-time metadata and probability hints have no glyph representation.
             runtime_operands = operands[:len(parameters)-(1 if kind=='expect_probability' else 0)]
-            if name in ('llvm.allow.runtime.check','llvm.reloc.none') or kind=='noalias_scope': runtime_operands = ()
+            if fp_register:
+                runtime_operands,parameters = runtime_operands[1:],parameters[1:]
+            elif name in ('llvm.allow.runtime.check','llvm.reloc.none') or kind=='noalias_scope': runtime_operands = ()
             elif kind in FLOAT_METADATA_CONTROLS or kind in ('type_test','type_checked_load'):
                 runtime_operands = [value for value in runtime_operands if str(value.type)!='metadata']
             type_id = self.exception_type_uses.get(inst)
@@ -13272,8 +13382,10 @@ class Lowering:
                                    'float_bits','fp_rounding_state','float_minmax','float_saturating','float_round','float_integer_round',
                                    'float_sqrt','float_fma','float_powi','float_ldexp','float_frexp','float_reduce','float_canonicalize',
                                    'float_half_conversion','float_matrix','vp_float','vp_structure'):
+                    declared_parameters = iter(definition.arguments)
+                    if fp_register: next(declared_parameters)
                     args = [self.call_argument(arg,' '.join(a.decode() for a in parameter.attributes),active)
-                            for arg,parameter in zip(args,definition.arguments)]
+                            for arg,parameter in zip(args,declared_parameters)]
                     if memory_kind in ('vp_memory','matrix_memory'):
                         alignments = self.vp_memory_alignments if memory_kind=='vp_memory' else self.matrix_memory_alignments
                         args.append(Scalar(c.const(alignments[inst],64)))
@@ -13291,7 +13403,7 @@ class Lowering:
                 elif kind=='pattern_memory':
                     result = self.pattern_memory(operands[1].type,args,self.live(active))
                 elif kind=='fp_rounding_state':
-                    result = self.floating_rounding_state(name,args,self.live(active))
+                    result = self.floating_rounding_state(name,args,self.live(active),register=fp_register)
                 elif kind in ('float_minmax','constrained_minmax'):
                     result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
                                                   propagate_snan=kind=='constrained_minmax',exceptions=exceptions)
@@ -14284,7 +14396,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'floating_exception_status':'ieee-sticky-masked-v1'}
                        if (lowering.float_exception_ops or C_FP_STATUS_LIBRARY.keys() & lowering.c_fenv_calls or
                            C_FP_ENVIRONMENT_LIBRARY.keys() & lowering.c_fenv_calls or
-                           any(name in LOONGARCH_FCSR_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name)
+                           any(name in LOONGARCH_FCSR_INTRINSICS or name in ARM_FP_REGISTER_INTRINSICS or
+                               name in AARCH64_FP_SYSREG_INTRINSICS or FP_ENVIRONMENT_INTRINSIC.fullmatch(name)
                                for name in lowering.floating_bit_intrinsics))
                        else {}),
                     **({'invariant_model':'conservative-regions-v1','invariant_intrinsics':sorted(lowering.invariant_intrinsics),
