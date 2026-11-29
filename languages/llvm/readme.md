@@ -880,7 +880,7 @@ See the [LLVM canonicalization rules](https://releases.llvm.org/20.1.0/docs/Lang
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
 round-to-nearest, ties-to-even. It supports gradual underflow, signed zero,
 and overflow to signed infinity. Both casts produce the preferred quiet NaN
-for NaN inputs and propagate poison per lane. Conversions apply the static
+for NaN inputs and propagate poison per lane. Conversions apply the
 input denormal mode of the source format and the output mode of the destination
 format. Numeric results retain the input's virtual pointer origin. Canonical
 NaNs and zeros produced by flushing carry no pointer origin.
@@ -914,8 +914,9 @@ integer fits. For example, `fptoui` of −0.5 yields zero, and `fptosi` of
 −128.5 to i8 yields −128. NaNs, infinities, and out-of-range results produce
 poison in the affected lane. Any floating subnormal truncates to integer zero,
 and an integer can only convert to zero, a normal float, or infinity, so
-denormal modes do not affect these four casts. Valid results retain the input's
-virtual pointer origin. The `half-integer-casts.ll` demo returns all four
+denormal modes preserve the numeric results of these four casts. Valid results
+retain the input's virtual pointer origin unless dynamic x86 DAZ flushes the
+input. The `half-integer-casts.ll` demo returns all four
 conversions through a typed binary16 entry. See the [LLVM integer/float cast rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptoui-to-instruction).
 
 `llvm.fptosi.sat` and `llvm.fptoui.sat` truncate toward zero and clamp the
@@ -1057,6 +1058,11 @@ inexact when exceptions are observable, including for exactly representable
 subnormals. It uses tininess after rounding with an unbounded exponent, so
 it can flush a result that would round to the smallest normal with FTZ off.
 Static denormal attributes still determine the behavior where specified.
+Binary32-to-binary64 widening uses DAZ, and binary64-to-binary32 narrowing
+uses both controls. The compiler looks up the source input mode and the
+destination output mode independently. Floating-to-integer casts and
+integral rounders use DAZ before conversion. DAZ can change whether these
+operations raise inexact. They leave the denormal-operand flag unchanged.
 [Intel MXCSR layout and exception behavior](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
 
 On GNU x86-64 and SSE-capable GNU i386, glibc `fegetmode` and `fesetmode` use
@@ -1209,15 +1215,18 @@ subnormal with zero under input flushing and tests a signaling NaN with an
 unordered predicate. [LLVM constrained floating-point contracts](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-floating-point-intrinsics)
 
 Constrained `fptrunc` supports the same format pairs and five static modes as
-`llvm.fptrunc.round`. The `half-directed-casts.ll` demo narrows a binary64
+`llvm.fptrunc.round`. Observable exceptions can use IEEE output denormals
+or dynamic FTZ for SSE2 binary64-to-binary32 narrowing. The
+`half-directed-casts.ll` demo narrows a binary64
 input in two directions and widens the upward-rounded half to binary32.
 Constrained `fptosi` and `fptoui` truncate toward zero and produce poison when
 the truncated value is unrepresentable. A subnormal raises inexact in IEEE
 input mode and converts exactly after flushing. Flushed inputs lose their
-virtual pointer origin. When a subnormal could affect inexact or pointer
-provenance, dynamic input denormals require a proof that the change cannot
-be observed. The compiler checks inexact in every defined, executing lane and
-pointer provenance in lanes whose converted values are used.
+virtual pointer origin. SSE binary32 and SSE2 binary64 casts use the current
+DAZ setting under dynamic input denormals. Other formats and targets need a
+proof when a subnormal could affect inexact or pointer provenance. The
+compiler checks inexact in every defined, executing lane and pointer
+provenance in lanes whose converted values are used.
 An `llvm.is.fpclass` guard can establish this for a scalar or a fixed vector.
 Two incoming paths can use separate class tests when each excludes
 subnormals before entering the block with the cast.

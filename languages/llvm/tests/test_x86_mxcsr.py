@@ -339,14 +339,14 @@ def test_mxcsr_intrinsics_require_an_x86_target():
         compile_ir(source)
 
 
-def test_x87_inexact_cannot_hide_an_observable_mxcsr_change():
+def test_x87_inexact_cannot_hide_an_observable_mxcsr_change_for_half():
     source = GNU_X86 + MXCSR + '''
     declare i32 @feraiseexcept(i32)
-    declare i8 @llvm.experimental.constrained.fptosi.i8.f32(float,metadata)
-    define i8 @compute(i32 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+    declare i8 @llvm.experimental.constrained.fptosi.i8.f16(half,metadata)
+    define i8 @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
       call i32 @feraiseexcept(i32 32)
-      %value = bitcast i32 %bits to float
-      %integer = call i8 @llvm.experimental.constrained.fptosi.i8.f32(float %value,
+      %value = bitcast i16 %bits to half
+      %integer = call i8 @llvm.experimental.constrained.fptosi.i8.f16(half %value,
           metadata !"fpexcept.strict") strictfp
       %slot = alloca i32,align 4
       call void @llvm.x86.sse.stmxcsr(ptr %slot)

@@ -3694,6 +3694,11 @@ class Lowering:
                                                    x86_runtime=inst.opcode in FLOAT_BINARY)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
+                    if self.virtual_pointers and self.x86_mxcsr and inst.opcode in ('fptosi','fptoui'):
+                        modes = self.floating_denormal_modes(
+                            function,operands[0].type,'integer/float conversions',allow_half=True,
+                            allow_dynamic_input=True,x86_runtime=True)
+                        if modes[1]=='x86-daz': self.float_conversion_modes[inst] = modes
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and self.vector_elements(compared)[0].is_pointer)
@@ -4033,7 +4038,7 @@ class Lowering:
                                 integer_width(target)
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=True)[1]
+                                    function,inst.type,operation,allow_half=True,x86_runtime=True)[1]
                                 self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0,0),None
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
@@ -4556,10 +4561,11 @@ class Lowering:
             output_mode = modes_for_type(result_type)[0]
         if (x86_runtime and self.x86_mxcsr and 'dynamic' in (output_mode,input_mode) and
                 strings.get('use-soft-float')!='true'):
-            element = self.vector_elements(typ)[0] if typ.is_vector else typ
             levels = {'float':1,'double':2}
-            level = levels.get(str(element))
-            if level is not None and self.x86_sse_level(function)>=level:
+            endpoints = (typ,) if result_type is None else (typ,result_type)
+            required = tuple(levels.get(str(self.vector_elements(endpoint)[0] if endpoint.is_vector else endpoint),0)
+                             for endpoint in endpoints)
+            if all(required) and self.x86_sse_level(function)>=max(required):
                 if input_mode=='dynamic': input_mode = 'x86-daz'
                 if output_mode=='dynamic': output_mode = 'x86-ftz'
         if input_mode=='dynamic' and not allow_dynamic_input:
@@ -4703,7 +4709,8 @@ class Lowering:
     def check_float_precision_cast(self, inst, source, function, *, allow_strictfp=False, allow_half=False,
                                    half_payload=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
-                                             allow_strictfp=allow_strictfp,allow_half=allow_half,half_payload=half_payload)
+                                             allow_strictfp=allow_strictfp,allow_half=allow_half,half_payload=half_payload,
+                                             x86_runtime=True)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
@@ -5224,7 +5231,8 @@ class Lowering:
         elif (not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
               (observable_exceptions and has_rounding_mode)):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
-                                                     allow_strictfp=True,allow_half=True,allow_dynamic_input=True)[1]
+                                                     allow_strictfp=True,allow_half=True,allow_dynamic_input=True,
+                                                     x86_runtime=True)[1]
             if input_mode=='dynamic':
                 excluded = self.float_value_class_mask(operands[0],function,instruction_map)
                 excluded |= nofpclass_mask(syntax_text(parameters[0]))
@@ -5586,7 +5594,7 @@ class Lowering:
         if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=True)
+                allow_dynamic_input=True,x86_runtime=True)
             if input_mode=='dynamic':
                 excluded = (nofpclass_mask(syntax_text(parameters[0])) |
                             self.float_value_class_mask(operands[0],function,instruction_map))
@@ -5599,7 +5607,7 @@ class Lowering:
             elif self.loongarch_fcsr: self.loongarch_exact_fp_ops.add(inst)
         if op=='fptrunc':
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
-            if observes_exceptions and self.float_conversion_modes[inst][0]!='ieee':
+            if observes_exceptions and self.float_conversion_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained fptrunc with observable exceptions requires IEEE output denormals')
             self.fptrunc_round_modes[inst] = self.float_rounding_metadata(operands[1],'constrained fptrunc')
         else:
@@ -7667,14 +7675,15 @@ class Lowering:
                           c.const(infinity,result_width-1),magnitude)
         return Value(magnitude.bits+data.bits[-1:])
 
-    def narrow_float(self, data, result_width, *, rounding='tonearest', exceptions=0, poison=0):
+    def narrow_float(self, data, result_width, *, rounding='tonearest', exceptions=0, output_mode='ieee'):
         """Narrow an IEEE format in a single rounding step."""
         c = self.c
-        fraction_width = FLOAT_FRACTION_WIDTHS[data.width]
+        source = data.value
+        fraction_width = FLOAT_FRACTION_WIDTHS[source.width]
         result_fraction_width = FLOAT_FRACTION_WIDTHS[result_width]
-        exponent_width = data.width-fraction_width-1
+        exponent_width = source.width-fraction_width-1
         result_exponent_width = result_width-result_fraction_width-1
-        fraction,exponent = data.bits[:fraction_width],Value(data.bits[fraction_width:-1])
+        fraction,exponent = source.bits[:fraction_width],Value(source.bits[fraction_width:-1])
         bias_delta = (1<<(exponent_width-1))-(1<<(result_exponent_width-1))
         min_normal = bias_delta+1
         normal = c.NOT(c.lt(exponent,c.const(min_normal,exponent_width)))
@@ -7694,7 +7703,7 @@ class Lowering:
         significand = self.shift_right_jam(retained,distance)
 
         directed = rounding not in ('tonearest','tonearestaway')
-        sign = data.bits[-1]
+        sign = source.bits[-1]
         away = self.floating_round_away(rounding,sign)
         increment = self.floating_round_increment(significand,rounding,away)
         # Adding to the packed magnitude lets a carry promote the largest
@@ -7708,24 +7717,28 @@ class Lowering:
         infinity = infinite_exponent<<result_fraction_width
         tiny = c.const(0,magnitude_width)
         huge = c.const(infinity,magnitude_width)
-        if exceptions!=0:
-            source_magnitude = Value(data.bits[:-1])
-            finite_nonzero = c.AND(c.nonzero(source_magnitude),c.NOT(c.eq(exponent,c.const(-1,exponent_width))))
+        flush_tiny = 0
+        if exceptions!=0 or output_mode=='x86-ftz':
+            source_magnitude = c.nonzero(Value(source.bits[:-1]))
+            finite_nonzero = c.AND(source_magnitude,c.NOT(c.eq(exponent,c.const(-1,exponent_width))))
             at_boundary = c.eq(exponent,c.const(min_normal-1,exponent_width))
             tiny_result = self.floating_tiny(retained,c.NOT(normal),at_boundary,rounding,away)
+            if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny_result)
+        if exceptions!=0:
             discarded_bits = c.OR(below_shift_range,c.OR(*significand.bits[:2]))
-            self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny_result,
+            self.raise_fp_rounded_status(exceptions,data.poison,finite=finite_nonzero,tiny=tiny_result,
                                          discarded=discarded_bits,overflow=c.OR(overflow,c.eq(magnitude,huge)))
         if directed:
             # A nonzero magnitude below half the smallest subnormal can
             # still round up. Preserve infinities in all rounding modes.
             if rounding!='towardzero':
-                tiny = Value((c.AND(away,c.nonzero(Value(data.bits[:-1]))),)+(0,)*(magnitude_width-1))
+                tiny = Value((c.AND(away,c.nonzero(Value(source.bits[:-1]))),)+(0,)*(magnitude_width-1))
             infinite = c.eq(exponent,c.const((1<<exponent_width)-1,exponent_width))
             huge = self.floating_overflow_magnitude(huge,rounding,away,infinite_operand=infinite)
         magnitude = c.mux(below_shift_range,tiny,magnitude)
         magnitude = c.mux(overflow,huge,magnitude)
-        return Value(magnitude.bits+(sign,))
+        result = Scalar(Value(magnitude.bits+(sign,)),data.poison,origins=data.origins)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
 
     def floating_convert(self, data, modes, *, result_width, rounding='tonearest', exceptions=0):
         if isinstance(data,tuple):
@@ -7733,10 +7746,11 @@ class Lowering:
                                                exceptions=exceptions) for lane in data)
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode)
-        width = data.value.width
-        value = (self.widen_float(data.value,result_width) if width<result_width else
-                 self.narrow_float(data.value,result_width,rounding=rounding,exceptions=exceptions,poison=data.poison))
-        result = Scalar(value,data.poison,origins=data.origins)
+        if data.value.width<result_width:
+            # Widening cannot produce a destination subnormal.
+            result = Scalar(self.widen_float(data.value,result_width),data.poison,origins=data.origins)
+        else:
+            result = self.narrow_float(data,result_width,rounding=rounding,exceptions=exceptions,output_mode=output_mode)
         result_fraction_width = FLOAT_FRACTION_WIDTHS[result_width]
         # All exponent bits and the top fraction (quiet) bit are set.
         preferred_nan = ((1<<(result_width-result_fraction_width))-1)<<(result_fraction_width-1)
@@ -7745,8 +7759,7 @@ class Lowering:
             snan = self.floating_is_snan(Value(data.value.bits[:-1]),nan)
             if result_width in (32,64): self.raise_x86_denormal_status(exceptions,(data,))
             self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=snan)
-        result = self.mux(nan,Scalar(self.c.const(preferred_nan,value.width),data.poison),result)
-        return self.flush_float_subnormal(result,output_mode)
+        return self.mux(nan,Scalar(self.c.const(preferred_nan,result_width),data.poison),result)
 
     def integer_float_cast(self, op, data, typ, *, nneg=False, rounding='tonearest', exceptions=0,
                            input_mode='ieee', active=1, demanded=None):
@@ -7853,6 +7866,9 @@ class Lowering:
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
                          exceptions=0, input_mode='ieee', discarded_fraction=None):
         c = self.c
+        if input_mode=='x86-daz':
+            data = self.flush_float_subnormal(data,input_mode)
+            input_mode = 'ieee'
         bits = data.value.bits
         fraction_width = FLOAT_FRACTION_WIDTHS[data.value.width]
         exponent = Value(bits[fraction_width:-1])
@@ -12512,7 +12528,7 @@ class Lowering:
             fraction = (0,)*29+data.value.bits[:23]
             exponent = (1,)*11
         else:
-            value = self.narrow_float(data.value,width)
+            value = self.narrow_float(data,width).value
             fraction = data.value.bits[29:52]
             fraction = (c.OR(fraction[0],c.NOT(c.nonzero(Value(fraction)))),)+fraction[1:]
             exponent = (1,)*8
@@ -14111,7 +14127,8 @@ class Lowering:
             return self.poison_float_classes(result,mask)
         if op in INT_FLOAT_CASTS:
             nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
-            return self.integer_float_cast(op,args[0],inst.type,nneg=nneg)
+            input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
+            return self.integer_float_cast(op,args[0],inst.type,nneg=nneg,input_mode=input_mode)
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
