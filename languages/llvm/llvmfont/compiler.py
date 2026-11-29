@@ -16,6 +16,8 @@ import time
 from llvmlite import binding as llvm
 from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
+from . import asm_goto
+
 
 class LLVMError(ValueError):
     """Invalid LLVM or an explicitly unsupported construct."""
@@ -912,6 +914,7 @@ class Lowering:
         self.block_lookups = {}
         self.indirect_branches = {}
         self.switch_cases = {}
+        self.asm_gotos = {}
         self.call_targets = {}
         self.callee_constraints = {}
         self.result_contracts = {}
@@ -2374,7 +2377,7 @@ class Lowering:
         if len(blocks)>256: raise ResourceLimit('function exceeds 256 basic blocks')
         allowed = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                    'icmp','fcmp','trunc','zext','sext','select','freeze','phi','br','switch','ret','unreachable',
-                   'call','invoke','landingpad','resume','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
+                   'call','callbr','invoke','landingpad','resume','indirectbr','alloca','load','store','va_arg','getelementptr','insertvalue','extractvalue',
                    'extractelement','insertelement','shufflevector','bitcast','fneg','fpext','fptrunc',
                    'sitofp','uitofp','fptosi','fptoui','fadd','fsub','fmul','fdiv','frem','atomicrmw','cmpxchg','fence'}
         if self.virtual_pointers: allowed |= {'ptrtoint','inttoptr'}
@@ -2390,6 +2393,9 @@ class Lowering:
                     continue
                 is_call = inst.opcode in ('call','invoke')
                 operands = call_operands(inst) if is_call else list(inst.operands)
+                if inst.opcode=='callbr':
+                    self.check_asm_goto(inst,operands,blocks[0])
+                    continue
                 if inst.opcode=='resume' and str(operands[0].type)!=EH_RESULT_TYPE:
                     raise LLVMError('Itanium resume requires a landingpad payload { ptr, i32 }')
                 callee_name = (self.symbol_key(operands[-1]) if is_call and
@@ -2908,6 +2914,96 @@ class Lowering:
                         self.check_function(self.functions[callee_name])
                 if str(inst.type) != 'void': self.zero(inst.type)
         if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
+
+    def check_asm_goto(self, inst, operands, entry):
+        callee = operands[-1]
+        if str(inst.type)!='void' or callee.value_kind.name!='inline_asm':
+            raise LLVMError('callbr requires void inline asm goto without outputs')
+        rendered = str(callee)
+        literal = re.fullmatch(r'ptr asm(?: sideeffect)? "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"',rendered)
+        if not literal:
+            raise LLVMError('unsupported asm goto dialect or modifier')
+        prefix = 'callbr void '+rendered[len('ptr '):]
+        text = rhs_text(inst)
+        if not text.startswith(prefix):
+            raise LLVMError('unsupported asm goto calling convention or attributes')
+        arguments = re.match(r'\((.*?)\)(?: #\d+)?\s+to label\b',text[len(prefix):],re.S)
+        attributes = ' '.join(attribute.decode() for attribute in inst.attributes)
+        if (not arguments or metadata_tags(inst)-{'!srcloc','!dbg','!prof','!llvm.loop'} or
+                re.search(r'\b(?:noreturn|returns_twice)\b',attributes)):
+            raise LLVMError('unsupported asm goto call syntax or metadata')
+        first_label = next(i for i,operand in enumerate(operands[:-1]) if operand.value_kind.name=='basic_block')
+        inputs,labels = operands[:first_label],operands[first_label:-1]
+        if entry in labels:
+            raise LLVMError('branches to entry are unsupported')
+        if len(set(labels[1:]))>self.limits.max_indirect_targets:
+            raise ResourceLimit(f'max_indirect_targets={self.limits.max_indirect_targets} exceeded')
+        parameters = split_top(arguments[1]) if arguments[1].strip() else []
+        if len(parameters)!=len(inputs):
+            raise LLVMError('unsupported asm goto argument syntax')
+        widths,constants,noundef = [],[],[]
+        for i,(parameter,operand) in enumerate(zip(parameters,inputs)):
+            match = re.fullmatch(r'i(8|16|32|64)(?:\s+(noundef))?(?:\s+(?:-?\d+|poison|undef))?',
+                                 syntax_text(parameter).strip())
+            if not match:
+                raise LLVMError('asm goto requires integer register-width arguments with optional noundef')
+            width = int(match[1])
+            widths.append(width)
+            if match[2]: noundef.append(i)
+            value = None
+            if operand.value_kind.name=='constant_int':
+                value = operand.get_constant_value()
+                if value & (1<<(width-1)): value -= 1<<width
+            constants.append(value)
+        target = llvm.get_triple_parts(self.module.triple or llvm.get_default_triple())
+        try:
+            template,constraints = (self.llvm_bytes(group).decode('ascii') for group in literal.groups())
+            steps = asm_goto.decode(template,constraints,widths,constants,len(labels)-1,arch=target.Arch)
+        except ValueError as error:
+            raise LLVMError(str(error)) from None
+        self.asm_gotos[inst] = inputs,labels,tuple(noundef),steps
+
+    def asm_goto_edges(self, inst, env, active):
+        inputs,labels,noundef,steps = self.asm_gotos[inst]
+        values = [self.operand(operand,env) for operand in inputs]
+        self.lowered += len(steps)
+        if self.lowered>self.limits.max_lowered_instructions:
+            raise ResourceLimit('max_lowered_instructions exceeded')
+        c = self.c
+        invalid = c.nonzero(Value(tuple(values[i].poison for i in noundef)))
+        self.flag('trap.undefined_behavior',invalid,active)
+        remaining = c.NOT(invalid)
+        edges = []
+        for step in steps:
+            if remaining==0: break
+            if isinstance(step,asm_goto.Comparison):
+                dest = values[step.destination]
+                source = (Scalar(c.const(step.source_immediate,step.width)) if step.source_register is None
+                          else values[step.source_register])
+                flags = asm_goto.condition_flags(c,step.operation,self.resize(dest.value,step.width),
+                                                 self.resize(source.value,step.width))
+                poison = c.OR(dest.poison,source.poison)
+            else:
+                tested_poison = 0
+                if isinstance(step,asm_goto.RegisterJump):
+                    register = values[step.register]
+                    tested_poison = register.poison
+                    taken = (c.nonzero(self.resize(register.value,step.width)) if step.bit is None
+                             else register.value.bits[step.bit])
+                    if not step.nonzero: taken = c.NOT(taken)
+                elif step.condition is not None:
+                    tested_poison = poison
+                    taken = flags[step.condition//2]
+                    if step.condition%2: taken = c.NOT(taken)
+                else:
+                    taken = 1
+                if tested_poison!=0:
+                    self.flag('trap.undefined_behavior',tested_poison,c.AND(active,remaining))
+                    remaining = c.AND(remaining,c.NOT(tested_poison))
+                edges.append((labels[step.destination+1],c.AND(remaining,taken)))
+                remaining = c.AND(remaining,c.NOT(taken))
+        edges.append((labels[0],remaining))
+        return edges
 
     def check_lifetime(self, definition, operands, instructions, static_allocas):
         name = definition.name
@@ -9787,6 +9883,9 @@ class Lowering:
                             hit = c.eq(condition.value,c.const(constant,condition.value.width))
                             edge(dst,hit); taken = c.OR(taken,hit)
                         edge(operands[1],c.NOT(taken))
+                    elif op=='callbr':
+                        for dst,predicate in self.asm_goto_edges(inst,local,enabled):
+                            edge(dst,predicate)
                     elif op=='indirectbr':
                         pointer = self.operand(operands[0],local)
                         targets = self.indirect_branches[inst]

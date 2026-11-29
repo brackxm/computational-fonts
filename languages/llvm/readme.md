@@ -250,7 +250,7 @@ tests and further backend work.
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
-| Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, parallel `phi`, `ret`, `unreachable` |
+| Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, `callbr` for supported `asm goto` templates, parallel `phi`, `ret`, `unreachable` |
 | Functions | Matching `ccc`/`fastcc` direct calls; integer/pointer/aggregate internal arguments and returns; bounded recursion; void returns |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
@@ -1481,7 +1481,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
 thread-local, partitioned and non-default-space aliases, ifuncs,
-`callbr`, unlisted floating arithmetic and conversions, scalable vectors,
+unlisted floating arithmetic and conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
@@ -1490,7 +1490,8 @@ expressions outside GEP, block addresses and the virtual-pointer expressions bel
 fields in entry `byval`/`sret` storage, pointer/integer casts in default opaque mode,
 zero-sized allocation element types/static zero-byte allocations, cross-thread
 atomic communication, target-specific synchronization scopes,
-volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below, inline assembly,
+volatile bulk-memory intrinsics, exception handling outside the Itanium C++ profile below,
+inline assembly outside the `asm goto` profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions
@@ -2243,6 +2244,22 @@ python languages/llvm/run.py languages/llvm/fonts/clang_threaded_code.ttf 10 36 
 python languages/llvm/run.py languages/llvm/fonts/llvm_indirect_loop.ttf 5
 # 10
 ~~~
+
+`callbr` supports branch-only `asm goto` templates with void results,
+integer register inputs, and declared indirect labels. The compiler evaluates
+the template in order. The first taken jump selects its LLVM successor.
+Otherwise execution continues along the fallthrough edge. Both kinds of edges
+support ordinary SSA joins and loops. Poison consumed by a branch test or a
+`noundef` input reports undefined behavior and enables no successor.
+Jump targets and modeled assembly steps respect the indirect-target and
+lowered-instruction limits. [LLVM callbr](https://releases.llvm.org/22.1.0/docs/LangRef.html#callbr-instruction)
+
+On x86-64 the supported AT&T instructions are width-qualified `cmp` and
+`test` with register or immediate sources, `jmp`, the sixteen condition codes
+and their aliases, and `nop`. AArch64 supports register tests with `cbz`,
+`cbnz`, `tbz`, and `tbnz`, plus `b` and `nop`. These templates have no
+memory accesses. [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
+[Arm A64 instruction set guide](https://documentation-service.arm.com/static/674d8b61c7fc0d1f211dc776)
 
 Strong aliases (`external`/default, `internal`, `private`) and defined ODR aliases
 (`linkonce_odr`, `weak_odr`) are alternate names
