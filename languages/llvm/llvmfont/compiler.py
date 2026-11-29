@@ -989,7 +989,7 @@ class Lowering:
             elif not any('x32' in part for part in triple) and any(
                     re.fullmatch(r'linux|(?:darwin|macosx?|freebsd)[\d.]*',part) for part in triple[1:]):
                 self.va_list_abi = 'sysv'
-        elif triple[0]=='aarch64' and 'linux' in triple and not any('ilp32' in part for part in triple):
+        elif triple[0] in ('aarch64','aarch64_be') and 'linux' in triple and not any('ilp32' in part for part in triple):
             self.va_list_abi = 'aapcs64'
         elif triple[0] in ('arm64','aarch64') and 'windows' in triple:
             self.va_list_abi = 'windows_arm64'
@@ -1707,7 +1707,7 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None or (self.big_endian and abi!='portable'):
+        if abi is None or (self.big_endian and abi not in ('portable','aapcs64')):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
                 self.target_abi not in REGISTER_SAVE_ABI_NAMES[abi]):
@@ -10130,6 +10130,11 @@ class Lowering:
         platform = 'Apple arm64' if self.va_list_abi=='darwin_arm64' else 'Linux AArch64'
         raise LLVMError(f'unsupported {platform} variadic ABI argument type: {typ}')
 
+    def aapcs64_slot_padding(self, typ, slot_size):
+        # Big-endian scalar and SIMD carriers occupy the low bits of a slot.
+        # Aggregate carriers on the stack start at the slot address.
+        return max(0,slot_size-self.store_size(typ)) if self.big_endian and not typ.is_array else 0
+
     def aapcs64_argument_area(self, function, args, variadic_types, parameters, active, owned):
         """Materialize the incoming argument banks and initialize the AAPCS64 cursor."""
         c = self.c
@@ -10145,34 +10150,45 @@ class Lowering:
             if abi:
                 if abi[0]=='sret': continue  # AAPCS64 passes the result address in x8.
                 raise LLVMError('Linux AArch64 variadic parameters require ABI-lowered argument types')
-            spelling = parameters[index]+(' '+attributes[index] if fixed else '')
-            alignments = AARCH64_STACK_ALIGNMENT.findall(syntax_text(spelling))
+            spelling = syntax_text(parameters[index]+(' '+attributes[index] if fixed else ''))
+            alignments = AARCH64_STACK_ALIGNMENT.findall(spelling)
             bank,extent,align = self.aapcs64_argument_layout(typ,max(map(int,alignments),default=0))
             register_align = 16 if bank=='gr' and align>=16 else 8
             offset = (cursors[bank]+register_align-1)&-register_align
             limit = AAPCS64_REGISTER_LIMITS[bank]
+            slot_size = 16 if bank=='vr' else extent
             if offset+extent<=limit:
                 cursors[bank] = offset+extent
             else:
                 cursors[bank] = limit
                 bank = 'stack'
                 offset = (cursors[bank]+align-1)&-align
-                cursors[bank] = offset+((self.layout.get_abi_size(typ)+7)&-8)
-            if not fixed: stores.append((bank,offset,typ,value))
+                slot_size = (self.layout.get_abi_size(typ)+7)&-8
+                cursors[bank] = offset+slot_size
+            if not fixed:
+                if re.fullmatch(r'i[0-9]+',str(typ)) and re.search(r'\bsignext\b',spelling):
+                    # LLVM promotes narrow integer carriers to at least i32.
+                    bits = integer_width(typ)
+                    width = max(32,1<<(bits-1).bit_length())
+                    typ = self.typed_source(f'i{width}')
+                    value = Scalar(self.resize(value.value,width,True),value.poison,origins=value.origins)
+                stores.append((bank,offset,slot_size,typ,value))
 
         if initial is None: initial = cursors
-        used = {bank for bank,_,_,_ in stores}
+        used = {bank for bank,_,_,_,_ in stores}
         tops = {bank:extent if bank in used else 0 for bank,extent in AAPCS64_REGISTER_LIMITS.items()}
         sizes = {**tops,'stack':cursors['stack']}
         areas = {bank:self.allocate_bytes(max(1,size),active) for bank,size in sizes.items()}
         owned.extend(c.known(area.object) for area in areas.values())
-        for bank,offset,typ,value in stores:
+        for bank,offset,slot_size,typ,value in stores:
             area = areas[bank]
             if bank=='vr' and typ.is_array:
                 for index,(member,element) in enumerate(zip(value,aggregate_elements(typ))):
-                    self.memory_access(Pointer(area.object,c.const(offset+16*index,64)),element,active,member)
+                    address = offset+slot_size*index+self.aapcs64_slot_padding(element,slot_size)
+                    self.memory_access(Pointer(area.object,c.const(address,64)),element,active,member)
             else:
-                self.memory_access(Pointer(area.object,c.const(offset,64)),typ,active,value)
+                address = offset+self.aapcs64_slot_padding(typ,slot_size)
+                self.memory_access(Pointer(area.object,c.const(address,64)),typ,active,value)
         return (Pointer(areas['stack'].object,c.const(initial['stack'],64)),
                 *(Pointer(areas[bank].object,c.const(tops[bank],64)) for bank in ('gr','vr')),
                 *(Scalar(c.const(initial[bank]-AAPCS64_REGISTER_LIMITS[bank],32)) for bank in ('gr','vr')))
@@ -10192,18 +10208,22 @@ class Lowering:
         from_register = c.AND(old.bits[-1],c.NOT(c.lt(c.const(0,32),next_register,True)))
         register_address = c.add(top.offset,self.resize(register_offset,64,True))
         stack_offset = c.bitwise('and',c.add(stack.offset,c.const(align-1,64)),c.const(-align,64))
-        register_arg = Pointer(top.object,register_address,top.poison,top.origins)
-        stack_arg = Pointer(stack.object,stack_offset,stack.poison,stack.origins)
+        stack_size = (self.layout.get_abi_size(typ)+7)&-8
+        stack_address = c.add(stack_offset,c.const(self.aapcs64_slot_padding(typ,stack_size),64))
+        stack_arg = Pointer(stack.object,stack_address,stack.poison,stack.origins)
         if bank=='vr' and typ.is_array:
             from_stack = self.memory_access(stack_arg,typ,c.AND(active,c.NOT(from_register)))
             from_bank = tuple(self.memory_access(
-                Pointer(top.object,c.add(register_address,c.const(16*i,64)),top.poison,top.origins),element,
+                Pointer(top.object,c.add(register_address,c.const(16*i+self.aapcs64_slot_padding(element,16),64)),
+                        top.poison,top.origins),element,
                 c.AND(active,from_register)) for i,element in enumerate(aggregate_elements(typ)))
             result = self.mux(from_register,from_bank,from_stack)
         else:
+            bias = self.aapcs64_slot_padding(typ,16 if bank=='vr' else extent)
+            register_arg = Pointer(top.object,c.add(register_address,c.const(bias,64)),top.poison,top.origins)
             result = self.memory_access(self.mux(from_register,register_arg,stack_arg),typ,active)
         advanced = Scalar(c.mux(old.bits[-1],next_register,old),cursor.poison)
-        next_offset = c.add(stack_offset,c.const((self.layout.get_abi_size(typ)+7)&-8,64))
+        next_offset = c.add(stack_offset,c.const(stack_size,64))
         stack = self.mux(from_register,stack,Pointer(stack.object,next_offset,stack.poison,stack.origins))
         fields = (stack,gr_top,vr_top,advanced,vr) if bank=='gr' else (stack,gr_top,vr_top,gr,advanced)
         self.memory_access(pointer,storage_type,active,fields,alignment=8)
