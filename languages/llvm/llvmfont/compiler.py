@@ -285,6 +285,8 @@ VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_SHAPE = r'(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
+MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
+MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
@@ -508,6 +510,9 @@ def intrinsic_kind(name):
     fixed = re.fullmatch(r'llvm\.[su](?:mul|div)\.fix(?:\.sat)?\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',name)
     if fixed and 1<=int(fixed[1])<=128: return 'fixed'
     if re.fullmatch(r'llvm\.[su]cmp\.(?:v[1-9][0-9]*)?i[1-9][0-9]*\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',name): return 'threeway'
+    if name.startswith(MASKED_ALIGNMENT_COMPAT):
+        original = 'llvm.masked.'+name.removeprefix(MASKED_ALIGNMENT_COMPAT)
+        return intrinsic_kind(original) if MASKED_WITH_ALIGNMENT.match(original) else None
     if re.fullmatch(r'llvm\.masked\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'masked_memory'
     if re.fullmatch(r'llvm\.masked\.(?:expandload|compressstore)\.'+memory_payload,name): return 'masked_memory'
@@ -860,6 +865,53 @@ def global_tokens(source):
         yield token,name
 
 
+def rename_global_tokens(source, tokens, replacements):
+    chunks = []
+    start = 0
+    for token,name in tokens:
+        if name not in replacements: continue
+        chunks.extend((source[start:token.start()],'@'+replacements[name]))
+        start = token.end()
+    chunks.append(source[start:])
+    return ''.join(chunks)
+
+
+def legacy_masked_name(op, signature):
+    parameters = signature.get_function_parameters()
+    message = f'legacy masked {op} requires its standard signature'
+    if len(parameters)!=4 or signature.is_function_vararg:
+        raise LLVMError(message)
+    result = signature.get_function_return()
+    load = op in ('load','gather')
+    data = result if load else parameters[0]
+    if not data.is_vector or (not load and str(result)!='void'):
+        raise LLVMError(message)
+    lanes = data.element_count
+    scalable = data.type_kind.name=='scalable_vector'
+    shape = f'{"nx" if scalable else ""}v{lanes}'
+    prefix = f'<{"vscale x " if scalable else ""}{lanes} x '
+    element = str(next(iter(data.elements)))
+    code = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+    indexed = op in ('gather','scatter')
+    pointer = prefix+'ptr>' if indexed else 'ptr'
+    mask = prefix+'i1>'
+    expected = (pointer,'i32',mask,str(data)) if load else (str(data),pointer,'i32',mask)
+    if tuple(map(str,parameters))!=expected:
+        raise LLVMError(message)
+    if not re.fullmatch(VECTOR_SHAPE,shape+code):
+        raise LLVMError(f'unsupported masked memory payload: {data}')
+    return f'{MASKED_ALIGNMENT_COMPAT}{op}.{shape}{code}.{shape if indexed else ""}p0'
+
+
+def check_masked_alignment(alignment, *, indexed=False):
+    if str(alignment.type)!='i32' or alignment.value_kind.name!='constant_int':
+        raise LLVMError('masked memory alignment must be a constant i32')
+    number = alignment.get_constant_value()
+    if number&(number-1) or (not number and not indexed):
+        allowed = 'zero or a power of two' if indexed else 'a positive power of two'
+        raise LLVMError(f'masked memory alignment must be {allowed}')
+
+
 def interleave_wide_type(name, result, parameters):
     operation, factor = VECTOR_INTERLEAVE.match(name).groups()
     factor = int(factor)
@@ -877,36 +929,36 @@ def interleave_wide_type(name, result, parameters):
     return wide
 
 
-def check_vector_intrinsic_text(source):
-    if 'splice' not in source and 'interleave' not in source and '\\' not in source: return
+def normalize_vector_intrinsic_text(source):
+    llvm22 = llvm.llvm_version_info>=(22,)
+    if not ('splice' in source or 'interleave' in source or '\\' in source or
+            (llvm22 and 'llvm.masked.' in source)):
+        return source
     refs = list(global_tokens(source))
     names = {name for _,name in refs}
     directional = re.compile(r'llvm\.vector\.splice\.(?:left|right)(?:\.|$)')
-    if llvm.llvm_version_info<(22,) and any(directional.match(name) for name in names):
+    if not llvm22 and any(directional.match(name) for name in names):
         raise LLVMError('directional vector splice requires LLVM 22 or newer')
     interleaves = {name for name in names if VECTOR_INTERLEAVE.match(name)}
-    legacy = {name for name in names if llvm.llvm_version_info>=(22,) and
+    legacy = {name for name in names if llvm22 and
               re.match(r'llvm\.(?:experimental\.)?vector\.splice',name) and not directional.match(name)}
-    checked = interleaves | legacy
-    if not checked: return
+    masked = {name:match[1] for name in names if llvm22 and (match := MASKED_WITH_ALIGNMENT.match(name))}
+    checked = interleaves | legacy | masked.keys()
+    if not checked: return source
 
     # LLVM can inspect intrinsic signatures or upgrade old calls before running
     # its verifier. Check these uses in a temporary copy with ordinary names.
     prefix = '__llvmfont_vector_intrinsic_'
     while any(name.startswith(prefix) for name in names): prefix += '_'
     replacements = {name:f'{prefix}{i}' for i,name in enumerate(sorted(checked))}
-    chunks = []
-    start = 0
-    for token,name in refs:
-        if name not in replacements: continue
-        chunks.extend((source[start:token.start()],'@'+replacements[name]))
-        start = token.end()
-    chunks.append(source[start:])
     # The probe retains intrinsic-only attributes such as immarg. Verify the
     # actual module after LLVM has upgraded the validated calls.
-    with llvm.create_context() as context, llvm.parse_assembly(''.join(chunks),context=context) as probe:
+    probe_text = rename_global_tokens(source,refs,replacements)
+    normalized = {}
+    with llvm.create_context() as context, llvm.parse_assembly(probe_text,context=context) as probe:
         original = {temporary:name for name,temporary in replacements.items()}
         uses = Counter(name for _,name in global_tokens(str(probe)) if name in original)
+        legacy_signatures = {}
         for function in probe.functions:
             name = original.get(function.name)
             if name and function.is_declaration:
@@ -914,7 +966,19 @@ def check_vector_intrinsic_text(source):
                     signature = function.global_value_type
                     if signature.is_function_vararg: raise LLVMError('vector interleave declarations cannot be variadic')
                     interleave_wide_type(name,signature.get_function_return(),signature.get_function_parameters())
+                if name in masked:
+                    signature = function.global_value_type
+                    arity = len(signature.get_function_parameters())
+                    if arity==4:
+                        compat = legacy_masked_name(masked[name],signature)
+                        if compat in names or compat in normalized.values():
+                            raise LLVMError('conflicting legacy masked memory declarations')
+                        normalized[name] = compat
+                        legacy_signatures[name] = signature
+                    elif arity!=3 or signature.is_function_vararg:
+                        raise LLVMError('masked memory requires its standard signature')
                 uses[function.name] -= 1
+        for function in probe.functions:
             for block in function.blocks:
                 for inst in block.instructions:
                     if inst.opcode!='call': continue
@@ -923,12 +987,24 @@ def check_vector_intrinsic_text(source):
                     name = original[callee.name]
                     if name in interleaves:
                         interleave_wide_type(name,inst.type,tuple(arg.type for arg in args))
+                    elif name in masked:
+                        if name in legacy_signatures:
+                            signature = legacy_signatures[name]
+                            if (signature.get_function_return()!=inst.type or
+                                    signature.get_function_parameters()!=tuple(arg.type for arg in args)):
+                                raise LLVMError('legacy masked memory requires a matching call signature')
+                            op = masked[name]
+                            check_masked_alignment(args[1 if op in ('load','gather') else 2],
+                                                   indexed=op in ('gather','scatter'))
+                        elif len(args)!=3:
+                            raise LLVMError('masked memory requires its standard call signature')
                     elif (len(args)!=3 or not inst.type.is_vector or
                             args[0].type!=inst.type or args[1].type!=inst.type or
                             str(args[2].type)!='i32' or args[2].value_kind.name!='constant_int'):
                         raise LLVMError('legacy vector splice requires matching vectors and a constant i32 index')
                     uses[callee.name] -= 1
-        if any(uses.values()): raise LLVMError('vector splice and interleave require direct intrinsic calls')
+        if any(uses.values()): raise LLVMError('vector splice, interleave and masked memory require direct intrinsic calls')
+    return rename_global_tokens(source,refs,normalized) if normalized else source
 
 
 def parse(source):
@@ -943,8 +1019,7 @@ def parse(source):
             module = llvm.parse_bitcode(source,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
-            check_vector_intrinsic_text(text)
-            module = llvm.parse_assembly(text,context=context)
+            module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
         if llvm.llvm_version_info[0]<22 and (normalized := normalize_sizeless_lifetimes(module)) is not None:
             module.close()
             module = None
@@ -7377,7 +7452,12 @@ class Lowering:
         return self.masked_memory('llvm.masked.'+op,arguments,active,element=element)
 
     def check_masked_memory(self, inst, name, operands, definition):
-        op = name.split('.')[2]
+        op = name.removeprefix('llvm.').removeprefix('fontcircuit.').split('.')[1]
+        if name.startswith(MASKED_ALIGNMENT_COMPAT):
+            signature = definition.global_value_type
+            if (legacy_masked_name(op,signature)!=name or signature.get_function_return()!=inst.type or
+                    signature.get_function_parameters()!=tuple(arg.type for arg in operands[:-1])):
+                raise LLVMError('legacy masked memory requires a matching call signature')
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
@@ -7395,14 +7475,12 @@ class Lowering:
                 align = re.search(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]))
                 self.masked_alignment_operands[inst] = pointer_index+1,int(align[1]) if align else 1
                 return
-            alignment = operands[pointer_index+1]
-            if alignment.value_kind.name!='constant_int': raise LLVMError('masked memory alignment must be constant')
-            number = alignment.get_constant_value()
-            if not number or number&(number-1): raise LLVMError('masked memory alignment must be a positive power of two')
+            check_masked_alignment(operands[pointer_index+1],indexed=op in ('gather','scatter'))
 
     def masked_memory(self, name, args, active, *, element=None):
         c = self.c
-        op = name.split('.')[2]
+        parts = name.removeprefix('llvm.').removeprefix('fontcircuit.').split('.')
+        op = parts[1]
         load = op in ('load','expandload','gather')
         packed = op in ('expandload','compressstore')
         if load:
@@ -7413,9 +7491,10 @@ class Lowering:
             mask = args[-1]
         indirect = op in ('gather','scatter')
         if element is None:
-            _,element = self.masked_memory_shape(name.split('.')[3])
+            _,element = self.masked_memory_shape(parts[2])
         stride = self.store_size(element)
         alignment = 1 if packed else c.known(args[1 if load else 2].value)
+        if indirect and alignment==0: alignment = self.layout.get_abi_alignment(element)
         # A poison predicate is outside this bounded memory subset. Diagnose
         # it explicitly rather than silently choosing which accesses happen.
         self.flag('trap.unsupported_poison_mask',self.any_poison(mask),active)

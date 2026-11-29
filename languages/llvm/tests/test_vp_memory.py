@@ -3,6 +3,7 @@
 """VP memory against native LLVM, including inactive addresses and pointer payloads."""
 import ctypes
 import itertools
+import json
 import os
 import random
 import shutil
@@ -276,4 +277,7 @@ def test_bundled_vp_memory_bitcodes(language,name,demo,args,expected,tmp_path):
     prefix = 'vp_mem' if language=='vp-memory' else language.replace('-memory','_mem').replace('-','_')
     with font(tmp_path,HERE/'examples'/(language+'.bc'),function=function,limits=Limits(max_steps=32)) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(prefix+'_'+demo+'.ttf')).read_bytes()
+        bundled = HERE/'fonts'/(prefix+'_'+demo+'.ttf')
+        producer = json.loads(bundled.with_suffix('.json').read_text())['llvm_version']
+        if machine.manifest['llvm_version']==producer:
+            assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()

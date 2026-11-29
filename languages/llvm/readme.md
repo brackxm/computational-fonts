@@ -1800,20 +1800,26 @@ Contiguous and packed masked memory accept standard integer widths, pointers,
 and binary16, binary32, and binary64 with no scalar allocation padding.
 Gather/scatter accept those types and odd integer widths. They access each lane through its scalar
 address, and addresses may refer to different allocations. Floating loads and
-stores preserve the payload bits. Alignment
-must be a constant positive power of two and is checked per enabled address;
-zero alignment is explicitly outside this subset. Scatter writes in ascending
+stores preserve the payload bits. An explicit alignment is a power of two.
+Loads and stores check the base when any lane is enabled. Gathers and scatters
+check the address of each enabled lane. A zero legacy gather or scatter
+alignment uses the scalar payload type's ABI alignment. Scatter writes in ascending
 lane order, so the highest enabled lane wins when destinations overlap. The
 `half-masked-memory.ll` demo exercises all six operations with raw binary16
 payloads and an indexed address that can be masked off. All existing
 memory/gate/block budgets still apply.
 
 LLVM 22 uses a pointer argument's `align` attribute for masked loads, stores,
-gathers, and scatters. The reader upgrades alignment operands from older IR
-to those attributes. With no attribute, the compiler uses one-byte alignment.
-Use the LLVM 20 reader for legacy calls with existing contracts such as
-`noundef`. The LLVM 22 upgrader can discard those call-site attributes.
+gathers, and scatters. With no attribute, the compiler uses one-byte alignment.
+For legacy textual IR, the compiler validates the alignment operand before
+LLVM upgrades the call. It retains the original operand and call-site
+contracts such as `noundef`. This keeps the legacy access alignment
+conditional on an enabled lane.
 [LLVM 22 masked memory](https://releases.llvm.org/22.1.0/docs/LangRef.html#masked-vector-load-and-store-intrinsics)
+
+LLVM 22 upgrades legacy bitcode in its reader. Call-site attributes discarded
+by that upgrade are unavailable to the compiler. LLVM 20 retains the legacy
+bitcode signature and those contracts. [LLVM 22 auto-upgrade](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/IR/AutoUpgrade.cpp)
 
 Poison memory masks are explicitly outside this subset and report
 `WasmTrap: unsupported_poison_mask` when executed. This is a support diagnostic,

@@ -16,6 +16,7 @@ from test_llvm import HERE, font
 from test_bits_hints import bitcode
 from test_vectors import native_vector
 from llvmfont import build, compile_ir, LLVMError, Limits
+from llvmfont.compiler import parse
 from fontcircuit.runtime import NativeFont, WasmTrap
 
 @contextmanager
@@ -139,6 +140,37 @@ def test_masked_alignment_applies_to_base_not_each_lane(op,tmp_path):
         assert machine.invoke(0,0,0,0,1,100,200,300,400)==((100,200,300,400) if op=='load' else (7,11,13,17))
 
 
+@pytest.mark.parametrize('op',['load','store'])
+@pytest.mark.parametrize('binary',[False,True])
+def test_legacy_masked_alignment_only_applies_to_enabled_accesses(op,binary,tmp_path):
+    source = masked_source(op,32,alignment=16).replace('ptr %p,i32 16','ptr noundef %p,i32 16')
+    original = f'@llvm.masked.{op}.v4i32.p0'
+    quoted = r'@"llvm.\6dasked.'+op+'.v4i32.p0"'
+    source = 'source_filename = "'+original+'"\n'+source.replace(original,quoted)
+    # Serialize through the compiler reader to retain the legacy call contracts.
+    if binary:
+        with parse(source) as module:
+            assert module.source_file==original
+            source = module.as_bitcode()
+    values = (100,200,300,400)
+    with font(tmp_path,source,optimize=binary) as machine:
+        assert machine.invoke(0,0,0,0,1,*values)==(values if op=='load' else (7,11,13,17))
+        with pytest.raises(WasmTrap,match='invalid_memory'):
+            machine.invoke(1,0,0,0,1,*values)
+
+
+@pytest.mark.skipif(llvm.llvm_version_info<(22,),reason='pointer alignment form requires LLVM 22')
+@pytest.mark.parametrize('binary',[False,True])
+def test_current_masked_pointer_alignment_remains_a_call_contract(binary,tmp_path):
+    source = masked_source('load',32,alignment=16)
+    source = source.replace('ptr,i32,','ptr,').replace('ptr %p,i32 16,','ptr noundef align 16 %p,')
+    with font(tmp_path,bitcode(source) if binary else source) as machine:
+        values = (100,200,300,400)
+        assert machine.invoke(1,0,0,0,0,*values)==(7,200,300,400)
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(0,0,0,0,1,*values)
+
+
 @pytest.mark.parametrize('op',OPS)
 def test_memory_mask_poison_is_explicitly_rejected_and_guarded(op,tmp_path):
     source=masked_source(op,8).replace('(<4 x i1> %mask,i8 %offset,','(i1 %take,i8 %offset,')
@@ -237,6 +269,73 @@ define i8 @compute(){{%v=call {returned}<4 x i8> @{intrinsic}(<4 x i8> {argument
 ret i8 7}}'''
     with font(tmp_path,source,function='compute') as machine:
         with pytest.raises(WasmTrap,match='undefined_behavior'): machine.invoke()
+
+
+@pytest.mark.parametrize('op',['gather','scatter'])
+@pytest.mark.parametrize('binary',[False,True])
+def test_legacy_indexed_masked_calls_keep_guarded_contracts(op,binary,tmp_path):
+    data,mask,pointers = '<2 x i8>','<2 x i1>','<2 x ptr>'
+    name = f'@llvm.masked.{op}.v2i8.v2p0'
+    if op=='gather':
+        declaration = f'declare {data} {name}({pointers}, i32 immarg, {mask}, {data})'
+        call = f'%value = call noundef {data} {name}({pointers} poison, i32 1, {mask} zeroinitializer, {data} poison)'
+    else:
+        declaration = f'declare void {name}({data}, {pointers}, i32 immarg, {mask})'
+        call = f'call void {name}({data} zeroinitializer, {pointers} noundef poison, i32 1, {mask} zeroinitializer)'
+    source = f'''{declaration}
+define i8 @compute(i1 %run) {{
+  br i1 %run, label %masked, label %done
+masked:
+  {call}
+  br label %done
+done:
+  ret i8 7
+}}'''
+    if binary:
+        with parse(source) as module:
+            source = module.as_bitcode()
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(0)==7
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(1)
+
+
+@pytest.mark.parametrize('op',['gather','scatter'])
+@pytest.mark.parametrize('serialization',['text','compiler bitcode','LLVM bitcode'])
+def test_legacy_indexed_zero_alignment_uses_scalar_abi(op,serialization,tmp_path):
+    if op=='gather':
+        declaration = 'declare <2 x i32> @llvm.masked.gather.v2i32.v2p0(<2 x ptr>, i32 immarg, <2 x i1>, <2 x i32>)'
+        body = '''store i32 %value, ptr %address, align 1
+  %lanes = call <2 x i32> @llvm.masked.gather.v2i32.v2p0(
+      <2 x ptr> %pointers, i32 0, <2 x i1> %mask, <2 x i32> <i32 67, i32 67>)
+  %result = extractelement <2 x i32> %lanes, i32 0'''
+    else:
+        declaration = 'declare void @llvm.masked.scatter.v2i32.v2p0(<2 x i32>, <2 x ptr>, i32 immarg, <2 x i1>)'
+        body = '''store i32 67, ptr %address, align 1
+  %lanes = insertelement <2 x i32> zeroinitializer, i32 %value, i32 0
+  call void @llvm.masked.scatter.v2i32.v2p0(
+      <2 x i32> %lanes, <2 x ptr> %pointers, i32 0, <2 x i1> %mask)
+  %result = load i32, ptr %address, align 1'''
+    source = f'''target datalayout = "e-p:64:64-i32:64"
+{declaration}
+define i32 @compute(i32 %value, i8 %offset, i1 %enabled) {{
+  %storage = alloca [16 x i8], align 8
+  %address = getelementptr i8, ptr %storage, i8 %offset
+  %pointers = insertelement <2 x ptr> poison, ptr %address, i32 0
+  %mask = insertelement <2 x i1> zeroinitializer, i1 %enabled, i32 0
+  {body}
+  ret i32 %result
+}}'''
+    if serialization=='compiler bitcode':
+        with parse(source) as module:
+            source = module.as_bitcode()
+    elif serialization=='LLVM bitcode':
+        source = bitcode(source)
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(999,8,1)==999
+        assert machine.invoke(999,4,0)==67
+        with pytest.raises(WasmTrap,match='invalid_memory'):
+            machine.invoke(999,4,1)
 
 
 @pytest.mark.parametrize('binary',[False,True])
