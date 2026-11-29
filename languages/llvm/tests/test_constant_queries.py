@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font
 from test_bits_hints import bitcode
@@ -31,10 +32,11 @@ def test_scalar_manifest_queries_native(width,kind,binary,optimize,tmp_path):
     mask=(1<<width)-1
     operand=str(mask) if kind=='literal' else '%x' if kind=='runtime' else kind
     text=query_source(f'i{width}',operand,f'i{width} %x')
+    expected=int(kind=='literal' or (kind in ('undef','poison') and llvm.llvm_version_info<(21,)))
     with native_vector(tmp_path,text,optimize=optimize) as native,font(tmp_path,bitcode(text) if binary else text,function='compute',optimize=optimize) as machine:
         for x in [0,1,mask,1<<(width-1)]:
             args=encode([x],width)
-            assert machine.invoke(*args)==native(*args)==int(kind!='runtime')
+            assert machine.invoke(*args)==native(*args)==expected
         assert machine.manifest.get('constant_query_model')=='manifest-ir-constants' or optimize
 
 
@@ -47,14 +49,16 @@ CONSTANTS=[
  ('ptr','@cb','define void @cb(){ret void}',0),
  ('ptr','getelementptr (i8,ptr null,i64 7)','',1),
  ('ptr','getelementptr (i8,ptr @g,i64 1)','@g=global i32 7',0),
- ('<3 x i8>','<i8 7,i8 poison,i8 undef>','',1),
+ ('<3 x i8>','<i8 7,i8 poison,i8 undef>','',int(llvm.llvm_version_info<(21,))),
  ('<2 x ptr>','<ptr null,ptr @g>','@g=global i32 7',0),
  ('{i32,ptr}','{i32 7,ptr null}','',1),
  ('{i32,ptr}','{i32 poison,ptr @g}','@g=global i32 7',0),
  ('[4 x i8]','c"@g\\00x"','',1),
+ ('[6 x i8]','c"poison"','',1),
+ ('%undef','{i32 7,ptr null}','%undef=type {i32,ptr}',1),
  ('%"type@data"','{i32 7,ptr null}','%"type@data"=type {i32,ptr}',1),
  ('ptr','@"has@sign"','@"has@sign"=private global i32 7',0),
- ('[2 x i65]','[i65 18446744073709551616,i65 poison]','',1),
+ ('[2 x i65]','[i65 18446744073709551616,i65 poison]','',int(llvm.llvm_version_info<(21,))),
 ]
 @pytest.mark.parametrize('typ,operand,definitions,expected',CONSTANTS)
 @pytest.mark.parametrize('binary,optimize',[(False,False),(True,True)])
@@ -68,6 +72,8 @@ def test_manifest_constant_queries_native(typ,operand,definitions,expected,binar
  ('ptr','inttoptr (i64 7 to ptr)','',1),
  ('i64','ptrtoint (ptr @g to i64)','@g=global i32 7',0),
  ('i64','sub (i64 ptrtoint (ptr @g to i64),i64 ptrtoint (ptr @g to i64))','@g=global i32 7',0),
+ ('i64','extractelement (<2 x i64> bitcast (i128 ptrtoint (ptr @g to i128) to <2 x i64>), i32 0)',
+  '@g=global i32 7',0),
 ])
 def test_virtual_pointer_expressions_do_not_make_relocations_manifest(typ,operand,definitions,expected,tmp_path):
     text=query_source(typ,operand,definitions=definitions)
@@ -118,8 +124,8 @@ def test_queries_do_not_propagate_operand_poison_but_honor_noundef(optimize,tmp_
         if machine.manifest.get('constant_query_intrinsics'):
             with pytest.raises(WasmTrap,match='undefined_behavior'):machine.invoke()
         else:
-            # LLVM may refine this undefined call to a literal true result.
-            assert machine.invoke()==1
+            # LLVM may fold the query before the call contract is lowered.
+            assert machine.invoke()==int(llvm.llvm_version_info<(21,))
 
 
 @pytest.mark.parametrize('optimize',[False,True])

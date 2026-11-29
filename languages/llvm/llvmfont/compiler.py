@@ -111,6 +111,8 @@ def integer_width(typ):
 
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
+CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
+CONSTANT_VALUE_TYPE = rf'(?:<[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
 
 
 def bit_width(typ):
@@ -245,6 +247,11 @@ def mask_strings(text):
 
 def rhs_text(inst):
     return re.sub(r'^\s*%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(inst)).strip()
+
+
+def integer_flags(inst):
+    modifiers = re.match(r'\w+((?:\s+(?:nsw|nuw|exact|disjoint)\b)*)',rhs_text(inst))[1]
+    return frozenset(modifiers.split())
 
 
 def metadata_tags(inst):
@@ -1518,6 +1525,11 @@ class Lowering:
         if not text.startswith(spelling+' '): raise LLVMError(f'unsupported constant spelling: {text}')
         return text[len(spelling)+1:].strip()
 
+    def typed_constant(self, text, alias_path):
+        match = re.match(rf'({CONSTANT_VALUE_TYPE})\s+',text)
+        if not match: raise LLVMError(f'unsupported constant operand: {text}')
+        return self.constant(self.typed_source(match[1]),text[match.end():],alias_path)
+
     def constant(self, typ, text, alias_path=()):
         """Decode LLVM-verified constants; never evaluate program input values."""
         zero = self.zero(typ)
@@ -1530,11 +1542,9 @@ class Lowering:
             return self.bitcast(self.constant(source,bitcast[2],alias_path),typ)
         cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
-            if not self.virtual_pointers: raise LLVMError("constant pointer casts require pointer_model='virtual'")
-            source_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',cast[2])
-            if not source_type: raise LLVMError('unsupported constant pointer cast')
-            source = self.typed_source(source_type[1])
-            value = self.constant(source,cast[2][source_type.end():],alias_path)
+            if cast[1]!='trunc' and not self.virtual_pointers:
+                raise LLVMError("constant pointer casts require pointer_model='virtual'")
+            value = self.typed_constant(cast[2],alias_path)
             if cast[1]=='trunc':
                 target = vector_elements(typ)[0] if typ.is_vector else typ
                 width = integer_width(target)
@@ -1542,14 +1552,19 @@ class Lowering:
                     return Scalar(self.resize(lane.value,width),lane.poison,origins=lane.origins)
                 return tuple(map(truncate,value)) if typ.is_vector else truncate(value)
             return self.pointer_cast(value,typ,capture_provenance=cast[1]!='ptrtoaddr')
-        operation = re.fullmatch(r'(add|sub|and|or|xor)\s*\((.*)\)',text,re.S)
-        if operation and self.virtual_pointers:
-            fields = split_top(operation[2])
+        operation = re.fullmatch(r'(add|sub|mul|and|or|xor)((?:\s+(?:nsw|nuw|disjoint))*)\s*\((.*)\)',text,re.S)
+        if operation:
+            fields = split_top(operation[3])
             if len(fields)!=2: raise LLVMError('unsupported integer constant expression')
             args = [self.constant(typ,self.untyped(typ,field),alias_path) for field in fields]
+            flags = frozenset(operation[2].split())
             if typ.is_vector:
-                return tuple(self.binary(None,a,b,0,opcode=operation[1]) for a,b in zip(*args))
-            return self.binary(None,*args,0,opcode=operation[1])
+                return tuple(self.binary(None,a,b,0,opcode=operation[1],flags=flags) for a,b in zip(*args))
+            return self.binary(None,*args,0,opcode=operation[1],flags=flags)
+        structure = re.fullmatch(r'(extractelement|insertelement)\s*\((.*)\)',text,re.S)
+        if structure:
+            args = [self.typed_constant(field,alias_path) for field in split_top(structure[2])]
+            return self.vector_element(structure[1],typ,args)
         if typ.is_pointer or (typ.is_vector and vector_elements(typ)[0].is_pointer):
             if typ.is_pointer and text.startswith('@'):
                 return self.symbol_pointer(self.global_name(text),alias_path)
@@ -1567,20 +1582,14 @@ class Lowering:
                 # the address or produce poison. Do not exploit that promise.
                 if match[2]: self.inrange_gep_used = True
                 parts = split_top(match[3])
-                args = []
-                for part in parts[1:]:
-                    # GEP bases and indices may be scalar or fixed vectors.
-                    match_type = re.match(r'(<[1-9][0-9]* x (?:ptr|i[1-9][0-9]*)>|ptr|i[1-9][0-9]*)\s+',part)
-                    if not match_type: raise LLVMError(f'unsupported constant GEP operand: {part}')
-                    t = self.typed_source(match_type[1])
-                    args.append(self.constant(t,part[match_type.end():],alias_path))
+                args = [self.typed_constant(part,alias_path) for part in parts[1:]]
                 return self.gep_values('getelementptr '+match[1]+', '.join(parts),args,typ)
             if typ.is_pointer: raise LLVMError(f'unsupported pointer constant: {text}')
         if typ.is_array or typ.is_struct or typ.is_vector:
             elements = aggregate_elements(typ)
             splat = re.fullmatch(r'splat \((.*)\)',text,re.S) if typ.is_vector else None
             if splat:
-                lane = self.constant(elements[0],self.untyped(elements[0],splat[1]))
+                lane = self.constant(elements[0],self.untyped(elements[0],splat[1]),alias_path)
                 return (lane,)*len(elements)
             if typ.is_array and text.startswith('c"') and text.endswith('"'):
                 if str(next(iter(typ.elements)))!='i8': raise LLVMError('byte-string initializer requires i8 elements')
@@ -1593,7 +1602,7 @@ class Lowering:
             body = text[len(opening):-len(closing)].strip()
             fields = split_top(body) if body else []
             if len(fields)!=len(elements): raise LLVMError('aggregate initializer has wrong element count')
-            return tuple(self.constant(t,self.untyped(t,part)) for t,part in zip(elements,fields))
+            return tuple(self.constant(t,self.untyped(t,part),alias_path) for t,part in zip(elements,fields))
         if str(typ) in FLOAT_BIT_WIDTHS:
             key = str(typ),text
             if key not in self.floating_constants:
@@ -3379,7 +3388,12 @@ class Lowering:
                             # Inspect IR constants, never invocation values or
                             # our synthetic numeric allocation addresses. Quoted
                             # byte strings can contain @ without a relocation.
-                            self.constant_queries[inst] = int(value.is_constant and '@' not in mask_strings(str(value)))
+                            spelling = str(value)
+                            manifest = value.is_constant and '@' not in mask_strings(spelling)
+                            if manifest and llvm.llvm_version_info>=(21,):
+                                # LLVM 21 excludes undef and poison, including inside aggregates.
+                                manifest = not re.search(r'\b(?:undef|poison)\b',syntax_text(spelling))
+                            self.constant_queries[inst] = int(manifest)
                             self.constant_query_intrinsics.add(definition.name)
                         if kind=='threadlocal':
                             value = operands[0]
@@ -6110,13 +6124,13 @@ class Lowering:
                 result = self.floating_minmax(operation,(result,lane),('ieee','ieee'))
         return self.flush_float_subnormal(result,output_mode)
 
-    def binary(self, inst, a, b, active, *, opcode=None):
+    def binary(self, inst, a, b, active, *, opcode=None, flags=None):
         c, op = self.c, opcode or inst.opcode
         x, y = a.value, b.value
         width = x.width
         poison = c.OR(a.poison,b.poison)
-        flags = (set(syntax_text(str(inst)).split('=',1)[1].strip().split()[1:]) & {'nsw','nuw','exact'}
-                 if opcode is None else set())
+        if flags is None:
+            flags = integer_flags(inst) if opcode is None else frozenset()
         if op in ('add','sub','mul'):
             compute = c.mul if op == 'mul' else lambda x,y: c.add(x,y,op == 'sub')
             result = compute(x,y)
@@ -6127,7 +6141,7 @@ class Lowering:
                 poison = c.OR(poison,overflow)
         elif op in ('and','or','xor'):
             result = c.bitwise(op,x,y)
-            if op=='or' and opcode is None and re.search(r'\bor disjoint\b',syntax_text(str(inst))):
+            if op=='or' and 'disjoint' in flags:
                 poison = c.OR(poison,c.nonzero(c.bitwise('and',x,y)))
         elif op in ('shl','lshr','ashr'):
             invalid = c.NOT(c.lt(y,c.const(width,width))) if width > 1 else c.nonzero(y)
@@ -11906,17 +11920,7 @@ class Lowering:
                 elements = vector_elements(inst.type)
                 return tuple(self.integer_instruction(inst,[x[i] for x in args],active,t) for i,t in enumerate(elements))
             return self.integer_instruction(inst,args,active,inst.type)
-        if op in ('extractelement','insertelement'):
-            vector,index = (args[0],args[-1])
-            size = len(vector)
-            index_value = self.resize(index.value,max(index.value.width,size.bit_length()))
-            if op=='extractelement':
-                result = self.zero(inst.type,1)
-                for i,lane in enumerate(vector): result = self.mux(c.eq(index_value,c.const(i,index_value.width)),lane,result)
-                return self.add_poison(result,index.poison)
-            invalid = c.OR(index.poison,c.NOT(c.lt(index_value,c.const(size,index_value.width))))
-            return tuple(self.add_poison(self.mux(c.eq(index_value,c.const(i,index_value.width)),args[1],lane),invalid)
-                         for i,lane in enumerate(vector))
+        if op in ('extractelement','insertelement'): return self.vector_element(op,inst.type,args)
         if op=='shufflevector':
             lanes = args[0]+args[1]
             element = vector_elements(inst.type)[0]
@@ -12002,14 +12006,26 @@ class Lowering:
             if op=='zext' and re.search(r'\bzext nneg\b',syntax_text(str(inst))):
                 poison = c.OR(poison,a.value.bits[-1])
             if op=='trunc':
-                flags = syntax_text(str(inst)).split('=',1)[1].split()[1:]
-                for flag in sorted(set(flags) & {'nsw','nuw'}):
+                for flag in sorted(integer_flags(inst) & {'nsw','nuw'}):
                     poison = c.OR(poison,c.NOT(c.eq(a.value,self.resize(result,a.value.width,flag=='nsw'))))
             return Scalar(result,poison,origins=a.origins)
 
     def shuffle_mask(self, inst):
         typ = self.typed_source(f'<{len(vector_elements(inst.type))} x i32>')
         return self.constant(typ,self.untyped(typ,split_top(rhs_text(inst))[2]))
+
+    def vector_element(self, op, typ, args):
+        c = self.c
+        vector,index = args[0],args[-1]
+        size = len(vector)
+        index_value = self.resize(index.value,max(index.value.width,size.bit_length()))
+        if op=='extractelement':
+            result = self.zero(typ,1)
+            for i,lane in enumerate(vector): result = self.mux(c.eq(index_value,c.const(i,index_value.width)),lane,result)
+            return self.add_poison(result,index.poison)
+        invalid = c.OR(index.poison,c.NOT(c.lt(index_value,c.const(size,index_value.width))))
+        return tuple(self.add_poison(self.mux(c.eq(index_value,c.const(i,index_value.width)),args[1],lane),invalid)
+                     for i,lane in enumerate(vector))
 
     def bitcast(self, data, typ):
         lanes = data if isinstance(data,tuple) else (data,)

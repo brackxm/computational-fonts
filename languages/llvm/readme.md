@@ -248,7 +248,7 @@ tests and further backend work.
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
-| Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
+| Values | SSA, integer/null/zero/undef/poison constants, literal aggregates and vectors, vector splats, byte strings, fixed-vector constant extraction and insertion, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
 | Pointer vectors | Internal fixed default-space pointer vectors; lane operations, equality, selects/phis, memory, GEPs and finite indirect dispatch after extraction |
 | Control | Blocks, conditional/unconditional `br`, `switch`, function-local `blockaddress`/`indirectbr`, `callbr` for supported `asm goto` templates, parallel `phi`, `ret`, `unreachable` |
@@ -446,8 +446,10 @@ python languages/llvm/run.py languages/llvm/fonts/clang_matrix_memory_pipeline.t
 
 `llvm.is.constant` returns a scalar i1 describing whether its operand is a
 manifest constant in the LLVM IR being lowered. Literal integers, nulls, zero
-initializers, `undef`/`poison` constants, and aggregates/vectors/byte strings
-built entirely from manifest constants return true. Global, function and block
+initializers, and aggregates, vectors and byte strings built entirely from
+manifest constants return true. LLVM 20 treats `undef` and `poison` as manifest.
+LLVM 21 and later return false for these values, including when nested in
+aggregates and vectors. Global, function and block
 addresses, and supported constant expressions referring to those addresses, return false.
 An `@` byte inside a string or quoted type name is not an address reference.
 Quoted overload names for named aggregate types are supported.
@@ -1540,8 +1542,8 @@ unlisted floating arithmetic and conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except `extern_weak` references, the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
 `externally_initialized`/absolute-address globals, TLS aliases and TLS addresses in global initializers,
-dynamic unload, process-exit APIs, unsupported startup-section formats, constant
-expressions outside GEP, block addresses and the virtual-pointer expressions below, ordinary scalar/vector pointer entry parameters/results and pointer
+dynamic unload, process-exit APIs, unsupported startup-section formats, unlisted
+constant expressions, ordinary scalar/vector pointer entry parameters/results and pointer
 fields in entry `byval`/`byref`/`sret` storage, pointer/integer casts in default opaque mode,
 cross-thread atomic communication, target-specific synchronization scopes,
 memory-mapped device I/O, exception handling outside the Itanium C++ profile below,
@@ -2935,12 +2937,19 @@ Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation o
 zero extension at the declared pointer width. All integer-style pointer
 `icmp` predicates compare modeled pointer bits. Scalar and fixed-vector
 `llvm.ptrmask` use an integer mask matching the pointer index width and preserve
-bits above that width. Global initializers accept pointer casts and the supported
-`add`, `sub`, `and`, `or`, `xor`, and `trunc` constant expressions, including
-integer-encoded function tables. Non-default address spaces and non-integral pointer layouts
+bits above that width. Global initializers accept pointer casts, `trunc`, and
+symbolic integer `add`, `sub`, `mul`, `and`, `or`, and `xor` expressions when
+the LLVM reader accepts the opcode. Arithmetic honors `nuw` and `nsw` and
+can retain pointer origins for integer-encoded function tables. Non-default address spaces and non-integral pointer layouts
 remain unsupported. Fixed VP pointer casts and numeric comparisons use this same
 virtual address map and lane-local provenance; equality also works in opaque mode.
 `inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
+
+Fixed-vector `extractelement` and `insertelement` constant expressions preserve
+lane poison and pointer origins. An out-of-range index produces poison, as it
+does for the corresponding instruction. LLVM folds fixed constant shuffles
+into vector literals that can contain symbolic `extractelement` expressions.
+[LLVM constant expressions](https://llvm.org/docs/LangRef.html#constant-expressions)
 
 The LLVM 22 reader also supports scalar and fixed-vector `ptrtoaddr` and its
 constant-expression form. In the virtual pointer model it extracts the low
