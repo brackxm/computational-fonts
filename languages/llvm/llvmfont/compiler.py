@@ -391,13 +391,15 @@ LOONGARCH_FE_NOMASK_ENV = -257
 # Arm status fields shared by FPSCR and FPSR outside the five C exception flags.
 ARM_FP_STATUS_CONTEXT = (0x1f<<27) | (1<<7)
 ARM_FP_EXCEPTION_ENABLES = 0x1f00
+AARCH64_FZ16_BIT = 19
+AARCH64_FZ16 = 1<<AARCH64_FZ16_BIT
 # AArch32 context in FPCR and the parts of each register glibc preserves.
 AARCH64_FPCR_CONTEXT = (3<<20) | (7<<16)
-AARCH64_FPCR_DEFAULT_PRESERVE = AARCH64_FPCR_CONTEXT & 0xfe0fe0f8
+AARCH64_FPCR_DEFAULT_PRESERVE = (AARCH64_FPCR_CONTEXT | AARCH64_FZ16) & 0xfe0fe0f8
 AARCH64_FPSR_DEFAULT_PRESERVE = ARM_FP_STATUS_CONTEXT & 0x0fffffe0
 # Alternate half precision, default NaN, flush controls and optional alternate
 # handling, merging and extended BF16 controls affect execution.
-AARCH64_FPCR_UNSUPPORTED = (7<<24) | (1<<19) | (1<<13) | 7
+AARCH64_FPCR_UNSUPPORTED = (7<<24) | AARCH64_FZ16 | (1<<13) | 7
 ARM_FPSCR_NZCV = 0xf0000000
 ARM_FPSCR_STATUS = ARM_FP_STATUS_CONTEXT | 0x1f
 # Alternate half precision, default NaN, flushing and legacy vector controls.
@@ -1783,6 +1785,15 @@ class Lowering:
         if target.Arch in ('arm','armeb','thumb','thumbeb'): fenv_arch = 'arm'
         self.arm32_fpscr = fenv_arch=='arm'
         self.aarch64_fp_registers = fenv_arch in ('aarch64','aarch64_32')
+        self.aarch64_half_functions = set()
+        if self.aarch64_fp_registers:
+            for function,attributes in self.function_attributes.items():
+                features = re.search(r'"target-features"="([^"]*)"',attributes)
+                if features:
+                    # Require the LLVM feature explicitly. Disabling the base FP ISA also disables FP16.
+                    fp16 = [feature for feature in features[1].split(',')
+                            if feature in ('+fullfp16','-fullfp16','-fp-armv8')]
+                    if fp16 and fp16[-1]=='+fullfp16': self.aarch64_half_functions.add(function)
         self.aarch64_fp_sysregs = {}
         fenv_env = 'gnueabihf' if target.Env=='gnueabihft64' else target.Env
         self.c_rounding_abi = (LINUX_C_ROUNDING_ABIS.get((fenv_arch,fenv_env))
@@ -4542,7 +4553,8 @@ class Lowering:
         return attributes
 
     def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
-                                allow_half=False, half_payload=False, allow_dynamic_input=False, x86_runtime=False):
+                                allow_half=False, half_payload=False, allow_dynamic_input=False, x86_runtime=False,
+                                aarch64_half_input=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
 
@@ -4567,6 +4579,10 @@ class Lowering:
             if all(required) and self.x86_sse_level(function)>=max(required):
                 if input_mode=='dynamic': input_mode = 'x86-daz'
                 if output_mode=='dynamic': output_mode = 'x86-ftz'
+        if (aarch64_half_input and input_mode=='dynamic' and function in self.aarch64_half_functions and
+                strings.get('use-soft-float')!='true'):
+            element = self.vector_elements(typ)[0] if typ.is_vector else typ
+            if str(element)=='half': input_mode = 'aarch64-fz16'
         if input_mode=='dynamic' and not allow_dynamic_input:
             raise LLVMError(f'dynamic input denormal mode is unsupported for {operation}')
         return output_mode,input_mode
@@ -4760,7 +4776,8 @@ class Lowering:
             # also prove that flushing the actual operands preserves the result.
             mode = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'),x86_runtime=True)[1]
+                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'),
+                x86_runtime=True,aarch64_half_input=True)[1]
             if mode=='dynamic' and predicate not in ('ord','uno'):
                 mode = self.constrained_comparison_modes(inst,predicate,operands,parameters,function,instruction_map,
                                                          result_attributes,result_uses)
@@ -4930,6 +4947,9 @@ class Lowering:
                         if data.value.bits[bit]==int(opcode=='or'):
                             continue
                     pending.append((user,lane,origin,path,bit))
+                elif bit is not None and opcode in ('add','sub','mul','xor') and not integer_flags(user):
+                    output_bits = self.comparison_arithmetic_bits(user,value,lane,bit)
+                    pending.extend((user,lane,origin,path,output) for output in output_bits)
                 elif bit is not None and opcode in ('shl','lshr','ashr') and not integer_flags(user):
                     shifted,amount = user.operands
                     if value!=shifted or not amount.is_constant:
@@ -4949,7 +4969,7 @@ class Lowering:
                         bits = range(out_bit,width) if opcode=='ashr' and bit==width-1 else (out_bit,)
                         pending.extend((user,lane,origin,path,output) for output in bits)
                 elif bit is not None and opcode=='call':
-                    output_bits = self.comparison_funnel_bits(user,value,lane,bit)
+                    output_bits = self.comparison_intrinsic_bits(user,value,lane,bit)
                     if output_bits is None:
                         demanded.add(origin)
                         break
@@ -4960,10 +4980,13 @@ class Lowering:
                         source = self.vector_elements(value.type)[0] if value.type.is_vector else value.type
                         target = self.vector_elements(user.type)[0] if user.type.is_vector else user.type
                         sign_bit = integer_width(source)-1
-                        if (integer_flags(user) or opcode=='zext' and rhs_text(user).startswith('zext nneg ') or
-                                opcode=='sext' and bit==sign_bit):
-                            # A flag can introduce value-dependent poison, and sign extension can copy the bit.
+                        if integer_flags(user) or opcode=='zext' and rhs_text(user).startswith('zext nneg '):
+                            # A flag can introduce value-dependent poison.
                             out_bit = None
+                        elif opcode=='sext' and bit==sign_bit:
+                            pending.extend((user,lane,origin,path,output)
+                                           for output in range(bit,integer_width(target)))
+                            continue
                         elif bit>=integer_width(target):
                             continue
                     pending.append((user,lane,origin,path,out_bit))
@@ -4974,27 +4997,70 @@ class Lowering:
                     break
         return demanded
 
-    def comparison_funnel_bits(self, call, value, lane, bit):
-        """Project a packed comparison bit through a constant-distance funnel shift."""
+    def comparison_arithmetic_bits(self, inst, value, lane, bit):
+        """Project a tracked bit through modular integer arithmetic."""
+        operation = inst.opcode
+        left,right = inst.operands
+        typ = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+        width = integer_width(typ)
+        if left==right:
+            if operation in ('sub','xor'): return ()
+            if operation=='add': return (bit+1,) if bit+1<width else ()
+        if operation=='xor': return (bit,)
+
+        other = right if value==left else left
+        constant = None
+        if other.is_constant:
+            data = self.operand(other,{})
+            data = data[lane] if isinstance(data,tuple) else data
+            constant = self.c.known(data.value)
+
+        if constant is None:
+            # Carries and partial products can affect bits toward the high end.
+            return range(bit,width)
+        if operation=='mul':
+            if not constant: return ()
+            factor = constant & -constant
+            first = bit+factor.bit_length()-1
+            if factor==constant: return (first,) if first<width else ()
+            return range(first,width)
+
+        if operation=='sub':
+            # a-b = a+(-b) = ~(b+~a), depending on which operand is constant.
+            constant = -constant if value==left else ~constant
+        # With no set bits in the low part of the addend, the tracked bit
+        # cannot change a carry into the high part.
+        if not constant & ((1<<(bit+1))-1): return (bit,)
+        return range(bit,width)
+
+    def comparison_intrinsic_bits(self, call, value, lane, bit):
+        """Project a tracked bit through a bit permutation or a funnel shift."""
         *args,callee = call_operands(call)
-        if callee.value_kind.name!='function' or len(args)!=3: return None
-        match = re.fullmatch(r'llvm\.(fshl|fshr)\.(?:v[1-9][0-9]*)?i[1-9][0-9]*',callee.name)
+        if callee.value_kind.name!='function': return None
+        match = re.fullmatch(r'llvm\.(fshl|fshr|bitreverse|bswap)\.(?:v[1-9][0-9]*)?i([1-9][0-9]*)',callee.name)
         if not match: return None
-        left,right,amount = args
-        if not amount.is_constant: return None
         # Input or output range promises can turn a discarded bit into poison.
         declaration = self.function_header(self.functions[self.symbol_key(callee)])
         if ('!range' in metadata_tags(call) or
                 re.search(r'\brange\(',syntax_text(str(call)+' '+declaration))):
             return None
+        operation,width = match[1],int(match[2])
+        if operation in ('bitreverse','bswap') and len(args)!=1: return None
+        if operation=='bitreverse': return (width-1-bit,)
+        if operation=='bswap':
+            byte,offset = divmod(bit,8)
+            return (8*(width//8-1-byte)+offset,)
+
+        if len(args)!=3: return None
+        left,right,amount = args
+        if not amount.is_constant: return None
         data = self.operand(amount,{})
         data = data[lane] if isinstance(data,tuple) else data
         if data.poison==1: return ()
         count = self.c.known(data.value)
         if count is None: return None
-        width = data.value.width
         count %= width
-        start = width-count if match[1]=='fshl' else count
+        start = width-count if operation=='fshl' else count
         # The concatenated operands are laid out with the right input in the low bits.
         return tuple(position-start for argument,position in ((left,width+bit),(right,bit))
                      if argument==value and start<=position<start+width)
@@ -5139,6 +5205,42 @@ class Lowering:
         bound = 1<<(result_width-1)
         return round_outward(negative)<=bound and round_outward(positive)<bound
 
+    def integer_clamp_interval(self, producer, lane, width, instruction_map, constant_lane):
+        """Return the wrapped bounds of a constant min/max chain, or None for the full range."""
+        constants = ('constant_int','constant_vector','constant_data_vector',
+                     'constant_aggregate_zero','poison_value')
+        clamps = []
+        clamp_signed = None
+        modulus = 1<<width
+        while producer is not None and producer.opcode=='call':
+            *args,callee = call_operands(producer)
+            if callee.value_kind.name!='function': break
+            operation = callee.name.split('.')[1] if callee.name.startswith('llvm.') else ''
+            if operation not in ('smin','smax','umin','umax') or intrinsic_kind(callee.name) not in ('scalar','vector'):
+                break
+            signed = operation.startswith('s')
+            if clamp_signed is not None and signed!=clamp_signed: break
+            if len(args)!=2: break
+            left,right = args
+            if right.value_kind.name not in constants:
+                left,right = right,left
+            if right.value_kind.name not in constants: break
+            limit = constant_lane(right,lane)
+            if limit.poison==1: return 0,0  # No defined value reaches the cast.
+            bound = self.c.known(limit.value)
+            if bound is None: break
+            if signed and bound>=modulus//2: bound -= modulus
+            clamp_signed = signed
+            clamps.append((min if operation.endswith('min') else max,bound))
+            producer = instruction_map.get(left)
+        lo = -(modulus//2) if clamp_signed else 0
+        hi = lo+modulus-1
+        # Each min/max with a constant is monotone in its signedness.
+        for clamp,bound in reversed(clamps):
+            lo,hi = clamp(lo,bound),clamp(hi,bound)
+        if hi-lo+1==modulus: return None
+        return lo%modulus,(hi+1)%modulus
+
     def integral_rounding_source_magnitudes(self, operand, lane, signed, instruction_map, function, constant_lane):
         producer = instruction_map.get(operand)
         # A sign extension preserves a signed range, and a zero extension
@@ -5161,6 +5263,11 @@ class Lowering:
                 intervals = ((int(bounds[2]),int(bounds[3])),)
         elif producer is not None and producer.opcode=='load':
             intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
+        elif producer is not None and producer.opcode=='call':
+            clamped = self.integer_clamp_interval(producer,lane,width,instruction_map,constant_lane)
+            if clamped is not None:
+                if clamped[0]==clamped[1]: return 0,0
+                intervals = (clamped,)
         if intervals:
             negative = positive = 0
             for lo,hi in intervals:
@@ -5232,7 +5339,7 @@ class Lowering:
               (observable_exceptions and has_rounding_mode)):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
                                                      allow_strictfp=True,allow_half=True,allow_dynamic_input=True,
-                                                     x86_runtime=True)[1]
+                                                     x86_runtime=True,aarch64_half_input=True)[1]
             if input_mode=='dynamic':
                 excluded = self.float_value_class_mask(operands[0],function,instruction_map)
                 excluded |= nofpclass_mask(syntax_text(parameters[0]))
@@ -5405,40 +5512,55 @@ class Lowering:
             data = constants[value]
             return data[lane] if isinstance(data,tuple) else data
 
-        def exact_clamped_range(producer, lane, width, signed, scale):
-            clamps = []
-            clamp_sign = None
-            modulus = 1<<width
-            while producer is not None and producer.opcode=='call':
-                *args,callee = call_operands(producer)
-                if callee.value_kind.name!='function': break
-                operation = callee.name.split('.')[1] if callee.name.startswith('llvm.') else ''
-                if operation not in ('smin','smax','umin','umax') or intrinsic_kind(callee.name) not in ('scalar','vector'):
-                    break
-                source_signed = operation.startswith('s')
-                if clamp_sign is not None and source_signed!=clamp_sign: break
-                if len(args)!=2: break
-                lhs,rhs = args
-                if rhs.value_kind.name not in constant_kinds:
-                    lhs,rhs = rhs,lhs
-                if rhs.value_kind.name not in constant_kinds: break
-                limit = constant_lane(rhs,lane)
-                if limit.poison==1: return True
-                bound = self.c.known(limit.value)
-                if bound is None: break
-                if source_signed and bound>=modulus//2: bound -= modulus
-                clamp_sign = source_signed
-                clamps.append((min if operation.endswith('min') else max,bound))
-                producer = instruction_map.get(lhs)
-            if not clamps: return False
-            lo = -(modulus//2) if clamp_sign else 0
-            hi = lo+modulus-1
-            # Each min/max with a constant is monotone, so applying the
-            # original sequence to both endpoints yields a range.
-            for clamp,bound in reversed(clamps):
-                lo,hi = clamp(lo,bound),clamp(hi,bound)
-            if hi-lo+1==modulus: return False
-            return exact_interval(width,lo%modulus,(hi+1)%modulus,signed,scale)
+        def exact_bitwise_mask(producer, lane, width, signed, scale):
+            bitwise = ('and','or','xor')
+            width_mask = (1<<width)-1
+            masks = []
+            while producer is not None and producer.opcode in bitwise:
+                left,right = producer.operands
+                if right.value_kind.name not in constant_kinds:
+                    left,right = right,left
+                if right.value_kind.name not in constant_kinds: break
+                data = constant_lane(right,lane)
+                if data.poison==1: return True
+                bits = self.c.known(data.value)
+                if bits is None: break
+                masks.append((producer.opcode,bits & width_mask))
+                source = left
+                producer = instruction_map.get(source)
+            if not masks: return False
+
+            required,possible = 0,width_mask
+            if source.value_kind.name in constant_kinds:
+                data = constant_lane(source,lane)
+                if data.poison==1: return True
+                bits = self.c.known(data.value)
+                if bits is not None:
+                    required = possible = bits & width_mask
+            for op,bits in reversed(masks):
+                if op=='and':
+                    required,possible = required & bits,possible & bits
+                elif op=='or':
+                    required,possible = required | bits,possible | bits
+                else:
+                    # Flipping a bit exchanges its required-one and possible-zero states.
+                    unchanged = width_mask ^ bits
+                    required,possible = ((required & unchanged) | (bits & ~possible),
+                                         (possible & unchanged) | (bits & ~required))
+
+            sign_bit = 1<<(width-1) if signed else 0
+            positive = 0 if required & sign_bit else possible & ~sign_bit
+            negative = (1<<width)-(required | sign_bit) if possible & sign_bit else 0
+            largest = max(positive,negative)
+            if not largest: return True
+            if largest.bit_length()+scale>max_magnitude_bits: return False
+            # A negative endpoint that is a power of two is exact and sits
+            # in a binade above every other negative magnitude.
+            negative_bits = negative.bit_length()
+            if negative and not negative & (negative-1): negative_bits -= 1
+            discarded = max(0,max(positive.bit_length(),negative_bits)-precision)
+            # Divisibility by a power of two is unchanged by two's-complement negation.
+            return not possible & ((1<<discarded)-1)
 
         source_width = lane_width(operand)
         if exact_range_attribute(parameter,source_width,signed,0): return True
@@ -5482,8 +5604,10 @@ class Lowering:
                 intervals = [(self.c.known(lo),self.c.known(hi)) for lo,hi in self.metadata_contracts(producer)[0]]
                 if intervals and all(lo!=hi and exact_interval(width,lo,hi,signed,scale) for lo,hi in intervals):
                     continue
-            if width==value_width and exact_clamped_range(producer,lane,width,signed,scale):
-                continue
+            if width==value_width and opcode=='call':
+                clamped = self.integer_clamp_interval(producer,lane,width,instruction_map,constant_lane)
+                if clamped is not None and exact_interval(width,*clamped,signed,scale):
+                    continue
             if opcode in ('zext','sext','trunc'):
                 incoming = next(producer.operands)
                 incoming_width = lane_width(incoming)
@@ -5554,10 +5678,9 @@ class Lowering:
                     source,at = divmod(self.c.known(selection.value),len(self.vector_elements(left.type)))
                     pending.append(((left,right)[source],at,projection))
                 continue
-            masked = opcode=='and'
-            if masked:
-                value = next((arg for arg in producer.operands if arg.value_kind.name in constant_kinds),None)
-                if value is None: return False
+            if opcode in ('and','or','xor'):
+                if exact_bitwise_mask(producer,lane,width,signed,scale): continue
+                return False
             if value.value_kind.name not in constant_kinds: return False
             data = constant_lane(value,lane)
             if data.poison==1: continue
@@ -5565,13 +5688,10 @@ class Lowering:
             if bits is None: return False
             bits &= (1<<width)-1
             negative = signed and bool(bits & (1<<(width-1)))
-            magnitude = (1<<width)-bits if negative and not masked else bits
+            magnitude = (1<<width)-bits if negative else bits
             bit_count = magnitude.bit_length()
             if bit_count and bit_count+scale>max_magnitude_bits: return False
-            # A mask bounds the magnitude and guarantees zeros in its
-            # trailing bit positions, including for signed magnitudes.
-            # Treat the signed minimum separately as an exact power of two.
-            discarded = max(0,bit_count-int(masked and negative)-precision)
+            discarded = max(0,bit_count-precision)
             if magnitude%(1<<discarded): return False
         return True
 
@@ -5602,7 +5722,7 @@ class Lowering:
         if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=True,x86_runtime=True)
+                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True)
             if input_mode=='dynamic':
                 excluded = (nofpclass_mask(syntax_text(parameters[0])) |
                             self.float_value_class_mask(operands[0],function,instruction_map))
@@ -5876,7 +5996,7 @@ class Lowering:
                 poison = c.OR(poison,forbidden)
         if constant: return Scalar(c.const(int(predicate=='true'),1),poison)
 
-        if input_mode=='x86-daz':
+        if input_mode in ('x86-daz','aarch64-fz16'):
             a,b = (self.flush_float_subnormal(value,input_mode) for value in (a,b))
         a_sign,b_sign = a.value.bits[-1],b.value.bits[-1]
         a_mag,b_mag = Value(a.value.bits[:-1]),Value(b.value.bits[:-1])
@@ -5936,7 +6056,9 @@ class Lowering:
         subnormal = self.floating_is_subnormal(data.value)
         if mode=='x86-daz':
             subnormal = self.c.AND(self.x86_mxcsr_daz,subnormal)
-        sign = bits[-1] if mode in ('preserve-sign','x86-daz') else 0
+        elif mode=='aarch64-fz16':
+            subnormal = self.c.AND(self.aarch64_fpcr_context.bits[AARCH64_FZ16_BIT],subnormal)
+        sign = bits[-1] if mode in ('preserve-sign','x86-daz','aarch64-fz16') else 0
         zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
         return self.mux(subnormal,zero,data)
 
@@ -6144,6 +6266,7 @@ class Lowering:
             self.rounding_state = c.mux(active,c.const(1,3),self.rounding_state)
             if self.aarch64_fp_registers:
                 mask = AARCH64_FPCR_DEFAULT_PRESERVE if self.c_fenv_abi=='aarch64' else 0
+                if name=='llvm.reset.fpmode': mask &= ~AARCH64_FZ16
                 control = c.bitwise('and',self.aarch64_fpcr_context,c.const(mask,32))
                 self.aarch64_fpcr_context = c.mux(active,control,self.aarch64_fpcr_context)
             if name=='llvm.reset.fpenv':
@@ -6518,12 +6641,13 @@ class Lowering:
         poison = control.poison if modes_only else c.OR(control.poison,fpsr.poison)
         self.flag('trap.undefined_behavior',poison,active)
         active = c.AND(active,c.NOT(poison))
-        unsupported = c.nonzero(c.bitwise('and',control.value,c.const(AARCH64_FPCR_UNSUPPORTED,32)))
+        half_control = AARCH64_FZ16 if self.aarch64_half_functions else 0
+        unsupported = c.nonzero(c.bitwise('and',control.value,c.const(AARCH64_FPCR_UNSUPPORTED & ~half_control,32)))
         self.flag('trap.unsupported_fp_control',unsupported,active)
         write = c.AND(active,c.NOT(unsupported))
         mode = c.add(Value(control.value.bits[22:24]),c.const(1,2))
         self.rounding_state = c.mux(write,self.resize(mode,3),self.rounding_state)
-        context = c.bitwise('and',control.value,c.const(AARCH64_FPCR_CONTEXT,32))
+        context = c.bitwise('and',control.value,c.const(AARCH64_FPCR_CONTEXT | half_control,32))
         self.aarch64_fpcr_context = c.mux(write,context,self.aarch64_fpcr_context)
         if modes_only: return c.const(0,32)
 
@@ -7874,7 +7998,7 @@ class Lowering:
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
                          exceptions=0, input_mode='ieee', discarded_fraction=None):
         c = self.c
-        if input_mode=='x86-daz':
+        if input_mode in ('x86-daz','aarch64-fz16'):
             data = self.flush_float_subnormal(data,input_mode)
             input_mode = 'ieee'
         bits = data.value.bits

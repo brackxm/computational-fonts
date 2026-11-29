@@ -997,12 +997,19 @@ The AArch64 profile models implementations with unimplemented exception enables.
 `fesetenv(FE_NOMASK_ENV)` returns `0x1f00` and
 `feupdateenv(FE_NOMASK_ENV)` returns `1` after installing the corresponding
 default fields. Both pointer models support the `FE_DFL_ENV`, `FE_DFL_MODE`
-and `FE_NOMASK_ENV` sentinel constants. Restore requests for other active
-FPCR controls, including flush-to-zero and default NaN, report
-`unsupported_fp_control`. Ties-away has no FPCR encoding, so a C snapshot
-read in that LLVM rounding mode reports `unsupported_rounding_mode`.
+and `FE_NOMASK_ENV` sentinel constants. A module that enables
+`+fullfp16` on a function can save and restore FPCR.FZ16. Within functions
+that enable this feature and use hardware floating point, constrained binary16
+comparisons, float-to-integer casts, and integral rounders use FZ16 for
+dynamic input denormals. FZ16 replaces a subnormal
+input with a zero of the same sign without setting the input-denormal flag.
+Restore requests for unmodeled controls, including binary32/binary64
+flush-to-zero and default NaN, report `unsupported_fp_control`. Ties-away
+has no FPCR encoding, so a C snapshot read in that LLVM rounding mode
+reports `unsupported_rounding_mode`.
 [glibc AArch64 environment layout](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/bits/fenv.h)
 [glibc AArch64 restore and update](https://github.com/bminor/glibc/blob/master/sysdeps/aarch64/fpu/feupdateenv.c)
+[Arm FPCR reference](https://support.arm.com/documentation/ddi0601/2023-12/AArch64-Registers/FPCR--Floating-point-Control-Register)
 
 Little- and big-endian hard-float GNU Arm and Thumb use one aligned 32-bit
 FPSCR word for both `fenv_t` and `femode_t`, including on `gnueabihft64`
@@ -1180,9 +1187,10 @@ Constrained `fcmp` and `fcmps` accept the fourteen ordered and unordered
 comparison predicates for scalar and vector binary16, binary32, and
 binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 `uno` predicates also accept a dynamic input mode because denormal flushing
-cannot change whether an operand is NaN. Other binary16 predicates accept a
-dynamic input mode when flushing preserves the result in each defined lane
-that can be observed. The compiler follows result lanes through extraction,
+cannot change whether an operand is NaN. Other binary16 predicates use
+FPCR.FZ16 on AArch64 with `+fullfp16` or accept a dynamic input mode when
+flushing preserves the result in each observable, defined lane.
+The compiler follows result lanes through extraction,
 insertion, shuffles, `phi`, `select`, `freeze`, integer width casts, and
 bitcasts, including those that regroup vector lanes. It also follows values
 through aggregate insertion and extraction, including nested fields.
@@ -1207,10 +1215,10 @@ operand to be subnormal.
 A binary16 comparison with an unused result accepts dynamic input denormals
 because flushing preserves the NaN classes used to update exception flags.
 A scalar comparison used as a `select` condition controls every field of an
-aggregate result. Constant integer masks, unflagged constant shifts,
-constant-distance funnel shifts, and unflagged truncations can discard
-comparison bits after packing while preserving their poison and exception
-effects.
+aggregate result. The compiler tracks which packed comparison bits remain
+observable through integer masks, unflagged arithmetic and casts,
+constant-distance shifts and funnel shifts, byte swaps, and bit reversal.
+Poison and comparison exception effects are preserved.
 Constrained
 `fpext` widens binary32 to binary64 or widens binary16 to either format.
 These operations accept `strictfp` with all three exception behaviors.
@@ -1230,8 +1238,9 @@ Constrained `fptosi` and `fptoui` truncate toward zero and produce poison when
 the truncated value is unrepresentable. A subnormal raises inexact in IEEE
 input mode and converts exactly after flushing. Flushed inputs lose their
 virtual pointer origin. SSE binary32 and SSE2 binary64 casts use the current
-DAZ setting under dynamic input denormals. Other formats and targets need a
-proof when a subnormal could affect inexact or pointer provenance. The
+DAZ setting under dynamic input denormals. AArch64 binary16 casts with
+`+fullfp16` use FPCR.FZ16. Other formats and targets need a proof when a
+subnormal could affect inexact or pointer provenance. The
 compiler checks inexact in every defined, executing lane and pointer
 provenance in lanes whose converted values are used.
 An `llvm.is.fpclass` guard can establish this for a scalar or a fixed vector.
@@ -1248,8 +1257,9 @@ Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
 It checks the full input type range, constants, integer extensions, and
-constant bit masks through `phi` and `select` merges. It follows the source
-lanes of vector insertions, extractions, and shuffles. The proof accounts for
+compositions of constant `and`, `or`, and `xor` masks through `phi` and
+`select` merges. It follows the source lanes of vector insertions,
+extractions, and shuffles. The proof accounts for
 the alignment of constant left shifts and the reduced range of constant right
 shifts, including shifts of extended inputs. Poison lanes can be excluded from
 the exactness proof. The proof also uses signed and unsigned integer min/max
@@ -1331,16 +1341,18 @@ modes and `round.dynamic`. Known finite integers that fit the destination
 can bypass the rounding state and exception updates. The proof follows
 integral literals and integer-to-float casts through `phi`, `select`, and
 vector lane operations. It checks only lanes reachable by the index or shuffle
-mask. Integer extensions, constants, masks, argument range attributes, and
-load range metadata can bound the cast input.
+mask. Integer extensions, constants, masks, constant min/max clamps, argument
+range attributes, and load range metadata can bound the cast input.
 The proof accounts for the cast rounding either end of that range outward
 before checking whether the integer result can represent it.
 Floating-result rounding can also bypass rounding state and exception updates
 for infinities, quiet NaNs, and results of earlier constrained integral
 rounding. Signaling NaN inputs still raise invalid when exceptions are
 observable.
-With dynamic input denormals, constrained rounding checks whether flushing
-can change the result, exception flags, or pointer origin. The check uses
+With dynamic input denormals, constrained binary16 rounding on AArch64 uses
+FPCR.FZ16 when the function enables `+fullfp16`. For an unmodeled control,
+constrained rounding checks whether flushing can change the result, exception
+flags, or pointer origin. The check uses
 class contracts, known sign and exponent bits, control flow, and the current
 rounding state. For example, `round.dynamic` can round a subnormal to an
 integer when rounding toward zero and the inexact flag is already set or

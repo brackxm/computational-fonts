@@ -707,6 +707,67 @@ def test_constrained_half_rounding_uses_extended_integer_bounds(extension, input
         assert evaluate(program, (4096, 2)) == ((4096, 0), set())
 
 
+@pytest.mark.parametrize('cast,signed_clamp', [('sitofp', True), ('sitofp', False), ('uitofp', False)])
+def test_constrained_half_integer_rounding_proves_bounds_from_integer_clamps(cast, signed_clamp):
+    upper = 'smin' if signed_clamp else 'umin'
+    lower = ('%lower = call i16 @llvm.smax.i16(i16 -4096, i16 %input)'
+             if signed_clamp else '')
+    lower_value = '%lower' if signed_clamp else '%input'
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i16 @llvm.smax.i16(i16, i16)
+    declare i16 @llvm.{upper}.i16(i16, i16)
+    declare half @llvm.experimental.constrained.{cast}.f16.i16(i16, metadata, metadata)
+    declare i13 @llvm.experimental.constrained.lrint.i13.f16(half, metadata, metadata)
+    define i13 @compute(i16 %input) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        {lower}
+        %clamped = call i16 @llvm.{upper}.i16(i16 {lower_value}, i16 4094)
+        %half = call half @llvm.experimental.constrained.{cast}.f16.i16(
+            i16 %clamped, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %rounded = call i13 @llvm.experimental.constrained.lrint.i13.f16(
+            half %half, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i13 %rounded
+    }}'''
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, (4093,)) == ((4092,), set())
+    assert evaluate(program, (32767,)) == ((4094,), set())
+    assert evaluate(program, (0x8000,)) == ((4096 if signed_clamp else 4094,), set())
+
+    # A clamp one integer higher can round to positive 4096 in binary16.
+    # That value cannot fit signed i13 and still raises invalid.
+    wider = source.replace('4094', '4095').replace(
+        'define i13 @compute', 'declare i32 @fetestexcept(i32)\n    define i32 @compute',
+    ).replace(
+        'ret i13 %rounded', '%flags = call i32 @fetestexcept(i32 -1)\n        ret i32 %flags',
+    )
+    program = compile_ir(wider, optimize=True)
+    assert evaluate(program, (4094,)) == ((0,), set())
+    assert evaluate(program, (4095,)) == ((1,), set())
+
+
+def test_constrained_half_integer_rounding_proves_only_selected_clamped_lane():
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare <2 x i16> @llvm.umin.v2i16(<2 x i16>, <2 x i16>)
+    declare <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i16(<2 x i16>, metadata, metadata)
+    declare i13 @llvm.experimental.constrained.llrint.i13.f16(half, metadata, metadata)
+    define i13 @compute(<2 x i16> %input) strictfp {
+        %clamped = call <2 x i16> @llvm.umin.v2i16(<2 x i16> %input, <2 x i16> <i16 4094, i16 4095>)
+        %half = call <2 x half> @llvm.experimental.constrained.uitofp.v2f16.v2i16(
+            <2 x i16> %clamped, metadata !"round.tonearest", metadata !"fpexcept.ignore") strictfp
+        %lane = extractelement <2 x half> %half, i32 0
+        %rounded = call i13 @llvm.experimental.constrained.llrint.i13.f16(
+            half %lane, metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+        ret i13 %rounded
+    }'''
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    assert evaluate(program, (32767, 4095)) == ((4094,), set())
+
+    program = compile_ir(source.replace('%half, i32 0', '%half, i32 1'))
+    assert 'floating_exception_status' in program.metadata
+    assert evaluate(program, (32767, 4095)) == ((0,), set())
+
+
 def test_constrained_half_rounding_scales_with_masked_integer_sources():
     count = 88
     arguments = ', '.join(f'i20 %input{index}' for index in range(count))

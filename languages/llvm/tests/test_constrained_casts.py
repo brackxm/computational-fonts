@@ -339,6 +339,47 @@ def test_constrained_integer_to_half_bounds_each_masked_lane():
         assert 'floating_exception_status' in compile_ir(potentially_inexact).metadata
 
 
+def test_constrained_unsigned_to_half_composes_bitwise_masks():
+    source = cast_ir('uitofp', 32, 16, rounding='dynamic', exceptions='strict')
+    source = source.replace('%value = bitcast i32 %bits to i32', """
+        %masked = and i32 %bits, 32736
+        %set = or i32 32768, %masked
+        %value = xor i32 %set, 32""")
+    program = compile_ir(source)
+    assert 'floating_exception_status' not in program.metadata
+    for bits in (0, 31, 32, 32704, 32736, 0xffffffff):
+        value = ((bits & 32736) | 32768) ^ 32
+        assert evaluate(program, [bits]) == ((float_bits(value, 16),), set())
+
+    inexact = source.replace('xor i32 %set, 32', 'xor i32 %set, 33')
+    overflow = source.replace('or i32 32768', 'or i32 65536')
+    for changed in (inexact, overflow):
+        assert 'floating_exception_status' in compile_ir(changed).metadata
+
+
+def test_constrained_signed_to_half_tracks_bitwise_masks_per_lane():
+    source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='maytrap')
+    source = source.replace('%value = bitcast <3 x i32> %bits to <3 x i32>', """
+        %masked = and <3 x i32> %bits, <i32 32736, i32 32704, i32 poison>
+        %set = or <3 x i32> <i32 32768, i32 -65504, i32 0>, %masked
+        %value = xor <3 x i32> %set, <i32 32, i32 64, i32 0>""")
+    source = source.replace('ret <3 x i16> %r', """
+        %result = freeze <3 x i16> %r
+        ret <3 x i16> %result""")
+    program = compile_ir(bitcode(source), optimize=True)
+    assert 'floating_exception_status' not in program.metadata
+    for bits, negative_bits in ((32704, 64), (32, 0), (0, 32704), (32736, 0xffffffff)):
+        positive = ((bits & 32736) | 32768) ^ 32
+        negative = ((negative_bits & 32704) | -65504) ^ 64
+        expected = float_bits(positive, 16), float_bits(negative, 16), 0
+        assert evaluate(program, [bits, negative_bits, 17]) == (expected, set())
+
+    inexact = source.replace('<i32 32, i32 64, i32 0>', '<i32 32, i32 65, i32 0>')
+    poison_is_live = source.replace('i32 32704, i32 poison', 'i32 32704, i32 65520')
+    for changed in (inexact, poison_is_live):
+        assert 'floating_exception_status' in compile_ir(bitcode(changed), optimize=True).metadata
+
+
 def test_constrained_integer_to_half_recognizes_exact_finite_constants():
     source = cast_ir('sitofp', 32, 16, lanes=3, rounding='dynamic', exceptions='strict')
     source = source.replace('<3 x i32> %value, metadata', '<3 x i32> <i32 -65504, i32 32768, i32 2048>, metadata')
