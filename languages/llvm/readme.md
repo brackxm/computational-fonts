@@ -1063,7 +1063,14 @@ uses both controls. The compiler looks up the source input mode and the
 destination output mode independently. Floating-to-integer casts and
 integral rounders use DAZ before conversion. DAZ can change whether these
 operations raise inexact. They leave the denormal-operand flag unchanged.
+The corresponding fixed and scalable VP operations use the same controls.
+They also apply to reductions, dot products, partial sums and floating atomic
+updates. Arithmetic reductions apply the controls at each step. SSE min/max and
+extrema reductions apply DAZ to their operands and can return subnormal
+selections with FTZ on. An empty VP reduction returns its original start value
+bit for bit.
 [Intel MXCSR layout and exception behavior](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
+[Intel SSE extrema instructions](https://cdrdv2-public.intel.com/789581/325383-sdm-vol-2abcd.pdf)
 
 On GNU x86-64 and SSE-capable GNU i386, glibc `fegetmode` and `fesetmode` use
 the same state as LLVM's `i64` mode intrinsics. The x87 control word occupies
@@ -1974,10 +1981,12 @@ Floating `atomicrmw fadd`, `fsub`, `fmin`, and `fmax` support binary16,
 binary32, and binary64 scalars and fixed vectors of power-of-two total width.
 Each lane uses the corresponding arithmetic or extrema operation. The entire
 access uses the vector's alignment, and the instruction returns its previous
-raw value. Static denormal handling applies to the computation. In
+raw value. The computation applies static denormal modes or the dynamic x86
+controls. In
 `strictfp` functions the update uses the current rounding mode and sets
 sticky masked IEEE flags. Strict extrema quiet signaling NaNs and raise
-invalid. Strict floating updates require IEEE output denormals.
+invalid. Strict floating updates support IEEE output denormals and dynamic
+x86 FTZ.
 [LLVM atomic RMW](https://releases.llvm.org/20.1.0/docs/LangRef.html#atomicrmw-instruction)
 [LLVM strict atomic expansion](https://github.com/llvm/llvm-project/blob/main/llvm/lib/CodeGen/AtomicExpandPass.cpp)
 
@@ -4500,7 +4509,7 @@ denormal modes. The `vp-half-minmax.ll` demo contrasts the results for opposite
 signed zeros and a numeric operand paired with a signaling NaN.
 
 `vp.sqrt` rounds to nearest with ties to even, preserves signed
-zero and applies the static input denormal mode. Binary16 VP arithmetic, fused
+zero and applies the input denormal mode. Binary16 VP arithmetic, fused
 multiply-add and square root use the generic denormal mode.
 The `vp-floating-extrema-sqrt.ll` demo selects among the four extrema operations
 and square root, then returns zero for disabled lanes.
@@ -4508,7 +4517,7 @@ The `vp-half-square-root.ll` demo can return the raw result to expose poison
 from disabled lanes or freeze those lanes to zero.
 
 `vp.reduce.fadd` and `vp.reduce.fmul` accumulate enabled lanes in vector
-order. Each step rounds to nearest with ties to even and applies the static
+order. Each step rounds to nearest with ties to even and applies the
 denormal modes. `vp.reduce.fmin` and `vp.reduce.fmax` prefer numbers over NaNs.
 `vp.reduce.fminimum` and `vp.reduce.fmaximum` propagate NaNs and order negative
 zero below positive zero. All four extrema reductions apply input denormal
@@ -4520,7 +4529,7 @@ demo shows how lane order affects rounding and how an empty reduction preserves
 a signaling NaN or subnormal start bit for bit.
 
 `llvm.vp.fcmp` supports the fourteen predicates accepted by LLVM 20.1 and uses
-the calling function's static input denormal mode. Binary16 uses the generic mode,
+the calling function's input denormal mode. Binary16 uses the generic mode,
 and binary32 can use its format-specific override.
 `llvm.vp.is.fpclass` tests the stored IEEE payload, including the sign of zeros
 and whether a NaN is signaling. The `vp-floating-predicates.ll` demo accepts
@@ -4530,8 +4539,8 @@ selection operations and shows how their tails differ. Native tests compare
 predicate results with ordinary LLVM comparisons and classification under the
 same mask and length.
 
-`vp.fpext` and `vp.fptrunc` use the source type's static input denormal mode
-and the destination type's static output mode. Binary64 to binary16 narrowing
+`vp.fpext` and `vp.fptrunc` use the source type's input denormal mode
+and the destination type's output mode. Binary64 to binary16 narrowing
 rounds directly to binary16. Integer-to-float casts round to nearest with ties
 to even. Float-to-integer casts truncate toward zero and produce lane-local
 poison for NaNs, infinities and values that cannot fit after truncation.
@@ -4540,7 +4549,7 @@ all six casts and return zero for disabled lanes. The binary16 demo includes
 narrowing from both wider formats near a binary16 midpoint.
 
 Floating-point VP rounding operates on enabled lanes and leaves masked and
-tail lanes poison. The floating-result forms use the function's static input
+tail lanes poison. The floating-result forms use the function's input
 denormal mode and preserve the sign of a zero result. `rint`, `nearbyint`,
 and `roundeven` round ties to even. `round` rounds ties away from zero.
 `roundtozero` truncates, and `lrint` and `llrint` round ties to even before

@@ -6,6 +6,7 @@ import json
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
@@ -129,5 +130,6 @@ def test_clang_ordered_reduction_bitcode_reproduces_font(function, inputs, expec
     bundled = HERE / 'fonts' / f'clang_{function}.ttf'
     with font(tmp_path, source, function=function, **demo_options(source.with_suffix('.ll').name)) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(*inputs) == expected

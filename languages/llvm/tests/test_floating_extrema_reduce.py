@@ -8,8 +8,9 @@ import math
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
-from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
+from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
@@ -178,18 +179,20 @@ def test_extrema_rejects_unsupported_environment(width, attributes, flags, call_
         compile_ir(source, optimize=True)
 
 
-@pytest.mark.parametrize('operation', ['fadd', 'fmul'])
-def test_half_ordered_reductions_remain_unsupported(operation):
+@pytest.mark.parametrize('operation,start,lanes,expected', [
+    ('fadd', 0x0401, (0x8400,0x0001), 0x0002),
+    ('fmul', 0x0400, (0x3800,0x4000), 0x0400),
+])
+def test_half_ordered_reductions_preserve_subnormal_intermediates(operation,start,lanes,expected):
     intrinsic = f'@llvm.vector.reduce.{operation}.v2f16'
     source = f'''declare half {intrinsic}(half, <2 x half>)
     define i16 @compute(<2 x i16> %bits) {{
         %values = bitcast <2 x i16> %bits to <2 x half>
-        %result = call half {intrinsic}(half 0.0, <2 x half> %values)
+        %result = call half {intrinsic}(half 0xH{start:04X}, <2 x half> %values)
         %raw = bitcast half %result to i16
         ret i16 %raw
     }}'''
-    with pytest.raises(LLVMError, match='unsupported intrinsic'):
-        compile_ir(source, optimize=True)
+    assert evaluate(compile_ir(source,optimize=True),lanes) == ((expected,),set())
 
 
 @pytest.mark.parametrize('width', [16, 64])
@@ -205,6 +208,7 @@ def test_clang_extrema_bitcode_reproduces_font(tmp_path):
     bundled = HERE / 'fonts/clang_floating_reduce_extrema.ttf'
     with font(tmp_path, source, function='floating_reduce_extrema', **demo_options(source.with_suffix('.ll').name)) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x3f800000, 0x7f800001, 0xbf800000, 1) == 0x3f800000
         assert machine.invoke(0x3f800000, 0x7f800001, 0xbf800000, 3) == 0x7fc00000

@@ -6,6 +6,7 @@ import math
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import evaluate, font
 from test_bits_hints import bitcode
@@ -180,6 +181,10 @@ def test_floating_matrix_shape_contract_poison_taints_result(op, tmp_path):
     source = (transpose_ir(32, 2, 2) if op == 'transpose' else
               multiply_ir(32, 2, 2, 1, unit_rhs=True))
     source = source.replace('i32 2, i32 2', 'i32 range(i32 0, 2) 2, i32 2')
+    if llvm.llvm_version_info >= (21,):
+        with pytest.raises(LLVMError,match=r'immarg value 2 out of range'):
+            compile_ir(source)
+        return
     with font(tmp_path, source) as machine:
         with pytest.raises(WasmTrap, match='^poison_result$'):
             machine.invoke(one, one, one, one)

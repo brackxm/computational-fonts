@@ -3694,11 +3694,8 @@ class Lowering:
                                                    x86_runtime=inst.opcode in FLOAT_BINARY)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
-                    if self.virtual_pointers and self.x86_mxcsr and inst.opcode in ('fptosi','fptoui'):
-                        modes = self.floating_denormal_modes(
-                            function,operands[0].type,'integer/float conversions',allow_half=True,
-                            allow_dynamic_input=True,x86_runtime=True)
-                        if modes[1]=='x86-daz': self.float_conversion_modes[inst] = modes
+                    if inst.opcode in ('fptosi','fptoui'):
+                        self.check_x86_integer_input_mode(inst,operands[0].type,function)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and self.vector_elements(compared)[0].is_pointer)
@@ -4022,7 +4019,8 @@ class Lowering:
                             if kind in ('float_minmax','float_fma','float_ldexp','float_reduce','float_canonicalize'):
                                 value_type = operands[-2].type if kind=='float_reduce' else inst.type
                                 modes = self.floating_denormal_modes(
-                                    function,value_type,operation,allow_half=True,x86_runtime=kind=='float_fma')
+                                    function,value_type,operation,allow_half=True,
+                                    x86_runtime=kind in ('float_minmax','float_fma','float_reduce'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4446,10 +4444,11 @@ class Lowering:
             raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
         if inst.opcode in ('load','store'): self.validate_memory_type(typ)
         if operation in ATOMIC_FLOAT_RMW:
-            self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,allow_half=True)
+            self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,
+                                           allow_half=True,x86_runtime=True)
             attributes = self.function_attributes.get(function,'')
             if re.search(r'\bstrictfp\b',mask_strings(attributes)):
-                if self.float_arithmetic_modes[inst][0]!='ieee':
+                if self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                     raise LLVMError('strictfp floating atomics require IEEE output denormals')
                 self.float_exception_ops.add(inst)
 
@@ -4690,10 +4689,11 @@ class Lowering:
             raise LLVMError(f'{operation} requires a valid exception behavior')
         if scaling:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
-        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True)
+        modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
+                                             x86_runtime=not scaling)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
-        if inst in self.float_exception_ops and modes[0]!='ieee':
+        if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
             raise LLVMError(f'{operation} with observable exceptions requires IEEE output denormals')
         mode_table = self.float_arithmetic_modes if scaling else self.float_minmax_modes
         mode_table[inst] = modes
@@ -5348,6 +5348,14 @@ class Lowering:
         integer_width(self.vector_elements(integer)[0] if integer.is_vector else integer)
         self.floating_type(floating,'integer/float conversions',allow_half=allow_half)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
+
+    def check_x86_integer_input_mode(self, inst, source, function):
+        # With ignored exceptions, only pointer origins can distinguish
+        # converting a subnormal from converting the zero produced by DAZ.
+        if self.virtual_pointers and self.x86_mxcsr:
+            modes = self.floating_denormal_modes(function,source,'integer/float conversions',allow_half=True,
+                                                 allow_dynamic_input=True,x86_runtime=True)
+            if modes[1]=='x86-daz': self.float_conversion_modes[inst] = modes
 
     def exact_integer_to_float_cast(self, operand, target, signed, instruction_map, function, parameter):
         """Prove that every defined source lane converts without rounding or overflow."""
@@ -8019,10 +8027,13 @@ class Lowering:
             preferred_nan = ((1<<(a.width-fraction_width))-1)<<(fraction_width-1)
             numeric = self.mux(take_left,left,right)
             result = self.mux(result_nan,Scalar(c.const(preferred_nan,a.width)),numeric)
-            result = self.flush_float_subnormal(result,output_mode)
+            # SSE extrema select an operand without producing a tiny rounded result.
+            result = self.finish_float_denormals(result,output_mode,0,tiny=0)
             poison = c.OR(left.poison,right.poison)
             if exceptions!=0:
                 invalid = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+                if input_mode=='x86-daz' or output_mode=='x86-ftz':
+                    self.raise_x86_denormal_status(exceptions,(left,right),suppressed=c.OR(a_nan,b_nan))
                 self.raise_fp_arithmetic_status(exceptions,poison,invalid=invalid)
             return self.add_poison(result,poison)
 
@@ -8054,7 +8065,7 @@ class Lowering:
         else:
             for lane in values[1:]:
                 result = self.floating_minmax(operation,(result,lane),('ieee','ieee'))
-        return self.flush_float_subnormal(result,output_mode)
+        return self.finish_float_denormals(result,output_mode,0,tiny=0)
 
     def binary(self, inst, a, b, active, *, opcode=None, flags=None):
         c, op = self.c, opcode or inst.opcode
@@ -8517,7 +8528,8 @@ class Lowering:
             if multiply:
                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                     raise LLVMError('strictfp floating matrix multiplication is unsupported')
-                self.check_floating_arithmetic(inst,function,'floating matrix multiplication',allow_half=True)
+                self.check_floating_arithmetic(inst,function,'floating matrix multiplication',
+                                               allow_half=True,x86_runtime=True)
         else:
             integer_width(element)
         dimensions = operands[len(data):-1]
@@ -8580,7 +8592,7 @@ class Lowering:
         if '.fadd.' in definition.name:
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError('strictfp floating partial reduction is unsupported')
-            self.check_floating_arithmetic(inst,function,'floating partial reduction',allow_half=True)
+            self.check_floating_arithmetic(inst,function,'floating partial reduction',allow_half=True,x86_runtime=True)
 
     def partial_reduction(self, args, active, modes):
         accumulator,values = args
@@ -8760,16 +8772,19 @@ class Lowering:
                 self.floating_environment(function,operation)
                 self.floating_type(operands[0].type,operation,allow_half=True)
                 integer_width(self.vector_elements(inst.type)[0])
+                self.check_x86_integer_input_mode(inst,operands[0].type,function)
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
-                    function,operands[0].type,operation,allow_half=True)
+                    function,operands[0].type,operation,allow_half=True,x86_runtime=True)
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
             elif op in INT_FLOAT_CASTS:
                 self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_half=True)
+                if op in ('fptosi','fptoui'):
+                    self.check_x86_integer_input_mode(inst,operands[0].type,function)
             else:
-                self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16')
+                self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',x86_runtime=op!='frem')
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16')
             if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
@@ -8835,11 +8850,11 @@ class Lowering:
             elif op in ('sitofp','uitofp'):
                 value = self.integer_to_float(values[0],width,signed=op=='sitofp',nneg=False)
             elif op in ('fptosi','fptoui'):
-                value = self.float_to_integer(values[0],width,signed=op=='fptosi')
+                value = self.float_to_integer(values[0],width,signed=op=='fptosi',input_mode=modes[1])
             elif op in VP_FLOAT_ROUND:
                 value = self.floating_round(VP_FLOAT_ROUND[op],values[0],modes[1])
             elif op in VP_FLOAT_INTEGER_ROUND:
-                value = self.floating_round_to_integer('roundeven',values[0],width,'ieee')
+                value = self.floating_round_to_integer('roundeven',values[0],width,modes[1])
             elif op=='fcmp':
                 a,b,predicate = values
                 value = self.floating_compare(predicate,a,b,modes[1])
@@ -8905,7 +8920,7 @@ class Lowering:
                 value = self.floating_minmax(extreme,(result,lane),('ieee','ieee'))
                 result = self.mux(on,value,result)
                 any_enabled = self.c.OR(any_enabled,on)
-        return self.mux(any_enabled,self.flush_float_subnormal(result,output_mode),start)
+        return self.mux(any_enabled,self.finish_float_denormals(result,output_mode,0,tiny=0),start)
 
     def check_vp_structure(self, inst, definition, operands, parameters):
         lanes = self.vector_elements(inst.type)
