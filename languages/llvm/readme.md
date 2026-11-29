@@ -1697,6 +1697,9 @@ on undefined executions. Diagnostics describe the normalized program; this is
 not a full source UB sanitizer. Unsupported ABI/semantic attributes are rejected.
 Optimization promises that do not change the implemented behavior are not
 exploited by the circuit backend.
+The optional optimizer uses the module's target triple. With an unspecified
+triple it uses the host target. If LLVM has no matching target, the manifest
+records `target-unavailable` and circuit lowering proceeds directly.
 
 Memory uses disjoint finite allocation identities and signed 64-bit byte
 offsets. Loads/stores compare addresses against candidate slots and multiplex
@@ -3194,6 +3197,19 @@ calls through member-function pointers. Clang's `typeid` lookup through the
 RTTI proxy can retrieve the dynamic type's RTTI address. Bounded C++ allocation
 and destructor registration are described above.
 [Clang relative vtable generation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/clang/lib/CodeGen/CGVTables.cpp#L584)
+
+The Itanium `__dynamic_cast` runtime reads the offset to the complete object
+and its class RTTI from classic or relative vtables. It resolves downcasts
+and sibling cross-casts using public inheritance paths and the identity of
+each subobject. Shared virtual bases count once, and repeated nonvirtual
+bases retain distinct identities. The runtime accepts source and target RTTI
+selected at run time from the closed module and can ignore the ABI's offset
+hint. A failed pointer cast returns null. Clang-generated failed reference
+casts use `__cxa_bad_cast`, which throws `std::bad_cast` through the same
+exception runtime used for other typed catches. Both vtable layouts support
+the exception's virtual `what()` method. Relative vtables and pointer-encoded
+offsets use `--pointer-model virtual`.
+[Itanium RTTI and dynamic cast algorithm](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#rtti)
 
 LLVM `!type` attachments associate global or function addresses at specific
 byte offsets with type identifiers. The closed module resolves string and

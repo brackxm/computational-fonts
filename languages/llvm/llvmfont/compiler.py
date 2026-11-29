@@ -522,6 +522,7 @@ CXX_EXCEPTIONS = {
     '__cxa_allocate_exception':('ptr',('i64',)), '__cxa_free_exception':('void',('ptr',)),
     '__cxa_throw':('void',('ptr','ptr','ptr')), '__cxa_get_exception_ptr':('ptr',('ptr',)),
     '__cxa_begin_catch':('ptr',('ptr',)), '__cxa_end_catch':('void',()),
+    '__cxa_bad_cast':('void',()),
     '__cxa_rethrow':('void',()), '_ZSt9terminatev':('void',()),
     '__cxa_init_primary_exception':('ptr',('ptr','ptr','ptr')),
     '__cxa_current_primary_exception':('ptr',()), '__cxa_rethrow_primary_exception':('void',('ptr',)),
@@ -532,6 +533,7 @@ CXX_EXCEPTIONS = {
     '__cxa_call_unexpected':('void',('ptr',)), '_ZSt10unexpectedv':('void',()),
     '_ZSt14get_unexpectedv':('ptr',()), '_ZSt14set_unexpectedPFvvE':('ptr',('ptr',)),
     '_ZNKSt13bad_exception4whatEv':('ptr',('ptr',)),
+    '_ZNKSt8bad_cast4whatEv':('ptr',('ptr',)),
     **{name:('void',('ptr',)) for name in EXCEPTION_PTR_RETHROW},
     **{name:(result,parameters) for name,(_,result,parameters) in EXCEPTION_PTR_METHODS.items()},
 }
@@ -539,8 +541,11 @@ EH_RESULT_TYPE = '{ ptr, i32 }'
 EH_CATCH_ALL = 0x7fffffff
 EH_UNWIND_HEADER_BYTES = 32
 EH_DEFAULT_UNEXPECTED = 0x50000000
-EH_BAD_EXCEPTION_WHAT = 0x50000001
 EH_BAD_EXCEPTION = '_ZTISt13bad_exception'
+EH_BAD_CAST = '_ZTISt8bad_cast'
+EH_WHAT_METHODS = {'_ZNKSt13bad_exception4whatEv':EH_BAD_EXCEPTION,'_ZNKSt8bad_cast4whatEv':EH_BAD_CAST}
+EH_WHAT_TARGETS = {EH_BAD_EXCEPTION:0x50000001,EH_BAD_CAST:0x50000002}
+EH_WHAT_MESSAGES = {EH_BAD_EXCEPTION:b'std::bad_exception\0',EH_BAD_CAST:b'std::bad_cast\0'}
 # Relative relocations need the whole address space within signed i32 reach.
 # Preserve the logical identity banks and give each object an 8 KiB slot.
 RELATIVE_ADDRESS_SHIFT = 13
@@ -549,7 +554,7 @@ RELATIVE_VTABLE_TYPE = re.compile(r'\{ \[\d+ x i32\](?:, \[\d+ x i32\])* \}')
 # Clang addresses the RTTI runtime vtable past two four-byte header entries.
 RELATIVE_RTTI_ADDRESS = re.compile(r'ptr getelementptr (?:inbounds (?:nuw )?)?'
                                   r'\(i8, ptr @_ZTVN10__cxxabiv1\w+, i(?:32|64) 8\)')
-EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception'}
+EH_RUNTIME_CLASSES = {'_ZTISt9exception':None, EH_BAD_EXCEPTION:'_ZTISt9exception', EH_BAD_CAST:'_ZTISt9exception'}
 EH_UNEXPECTED_CALLS = frozenset(('__cxa_call_unexpected','_ZSt10unexpectedv',
                                 '_ZSt14get_unexpectedv','_ZSt14set_unexpectedPFvvE'))
 EH_RTTI_VTABLES = {
@@ -576,6 +581,7 @@ LIBRARY_SIGNATURES = {
     **HEAP_LIBRARY,
     **CXX_PLACEMENT,
     **CXX_EXCEPTIONS,
+    '__dynamic_cast':('ptr',('ptr','ptr','ptr','i64')),
     **{name:('ptr' if allocate else 'void',
              (('i64',) if allocate else ('ptr',)+('i64',)*sized)+('i64',)*aligned+('ptr',)*nothrow)
        for name,(allocate,array,sized,aligned,nothrow) in CXX_HEAP.items()},
@@ -657,7 +663,8 @@ class Lowering:
                          any(name.startswith('llvm.load.relative.') for name in self.functions))
         syntax = mask_strings(module_text)
         self.relative_runtime_vtables = (relative_vtables or bool(RELATIVE_RTTI_ADDRESS.search(syntax)) or
-                                         relative_load and '__cxa_call_unexpected' in self.functions)
+                                         relative_load and any(name in self.functions for name in
+                                                               ('__cxa_call_unexpected','__cxa_bad_cast')))
         self.relative_addresses = self.virtual_pointers and (
             relative_addresses or self.relative_runtime_vtables or relative_load or
             bool(re.search(r'\bi32 trunc \(i64 sub \(i64 ptrtoint \(',syntax)))
@@ -807,11 +814,16 @@ class Lowering:
         self.exception_function_types = set()
         self.exception_null_members = {}
         self.exception_bases = {}
+        self.rtti_subobject_paths = {}
+        self.class_rtti_layouts = {}
         self.exception_base_paths = {}
         self.exception_throw_types = set()
         self.dynamic_exception_rtti = False
         self.dynamic_exception_destructor = False
         self.exception_rtti_pointers = {}
+        self.dynamic_cast_used = False
+        self.dynamic_cast_rtti = {}
+        self.dynamic_cast_headers = {}
         self.exception_type_uses = {}
         self.exception_destructors = set()
         self.landing_pads = {None:(False,(EH_CATCH_ALL,))}  # The runtime catch inside __cxa_call_unexpected.
@@ -822,8 +834,8 @@ class Lowering:
         self.default_unexpected = Pointer(self.c.const(self.function_ids.get('_ZSt9terminatev',EH_DEFAULT_UNEXPECTED),32),
                                           self.c.const(0,64))
         self.unexpected_handler = self.default_unexpected
-        self.bad_exception_vtable = None
-        self.bad_exception_message = None
+        self.standard_exception_vtables = {}
+        self.standard_exception_messages = {}
         self.exceptions_used = False
         self.terminators_used = set()
         self.ubsantrap_codes = set()
@@ -1674,20 +1686,28 @@ class Lowering:
                 for name in self.unexpected_targets: self.check_function(self.functions[name])
             if before==(len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds),
                         self.dynamic_exception_destructor,self.exception_unexpected_used): break
-        if self.dynamic_exception_rtti:
+        if self.dynamic_exception_rtti or self.dynamic_cast_used:
             for name,pointer in self.global_pointers.items():
                 if not name.startswith('_ZTI'): continue
                 try:
                     identity = self.exception_type_id(name)
                 except LLVMError:
                     continue  # RTTI for unrelated or unsupported types may also be address-taken.
-                self.exception_rtti_pointers[identity] = pointer
+                if self.dynamic_exception_rtti: self.exception_rtti_pointers[identity] = pointer
+                if self.dynamic_cast_used and identity in self.class_rtti_layouts:
+                    self.dynamic_cast_rtti[identity] = pointer
+        if self.dynamic_exception_rtti:
             if not self.exception_rtti_pointers:
                 raise LLVMError('__cxa_throw has no reachable supported RTTI globals')
             self.exception_throw_types.update(self.exception_rtti_pointers)
-        standard = set(self.exception_types.get(name) for name in EH_RUNTIME_CLASSES)
+        standard = {self.exception_types.get(name) for name in (EH_BAD_EXCEPTION,'_ZTISt9exception')}
         if self.exception_unexpected_used and any(standard.intersection(types) for types in self.exception_filters.values()):
             self.exception_throw_types.add(self.exception_type_id(EH_BAD_EXCEPTION))
+        if self.dynamic_cast_used:
+            for name in EH_RUNTIME_CLASSES:
+                identity = self.exception_types.get(name)
+                if identity is not None and (name not in self.globals or self.globals[name].is_declaration):
+                    self.dynamic_cast_rtti[identity] = Pointer(self.c.const(0x30000000+identity,32),self.c.const(0,64))
         self.collect_type_members()
 
     def global_pointer(self, name):
@@ -1838,7 +1858,9 @@ class Lowering:
         fields = []
         kind = 'leaf'
         pointer = None
-        if name in EH_RUNTIME_CLASSES and (info is None or info.is_declaration):
+        runtime_class = name in EH_RUNTIME_CLASSES and (info is None or info.is_declaration)
+        table = None
+        if runtime_class:
             base = EH_RUNTIME_CLASSES[name]
             if base is not None: bases = ((f'ptr @{base}',0,False,True),)
         elif suffix not in EH_FUNDAMENTAL_TYPES:
@@ -1881,6 +1903,8 @@ class Lowering:
         identity = len(self.exception_types)+1
         self.exception_types[name] = identity
         self.exception_bases[identity] = tuple(records)
+        if runtime_class or (table and table[1].endswith('_class_type_infoE')):
+            self.class_rtti_layouts[identity] = self.relative_runtime_vtables if runtime_class else relative
         if fields: self.exception_type_names[identity] = self.exception_rtti_name(fields[1])
         if pointer is not None: self.exception_pointer_types[identity] = pointer
         if kind=='function': self.exception_function_types.add(identity)
@@ -1927,29 +1951,34 @@ class Lowering:
             value = int(flags[1])
             yield base,value>>8,bool(value&1),bool(value&2)
 
-    def exception_paths(self, identity):
-        if identity not in self.exception_base_paths:
+    def rtti_subobjects(self, identity):
+        if identity not in self.rtti_subobject_paths:
             subobjects = {}
             pending = [(identity,(),(),True)]
             visited = 0
             while pending:
                 typ,key,path,public = pending.pop()
                 known = subobjects.setdefault(typ,{})
-                if key in known and (known[key] is not None or not public): continue
-                known[key] = path if public else None
+                if key in known and (known[key][1] or not public): continue
+                known[key] = path,public
                 visited += 1
                 if visited>self.limits.max_lowered_instructions:
-                    raise ResourceLimit('Itanium exception subobjects exceed max_lowered_instructions')
+                    raise ResourceLimit('Itanium RTTI subobjects exceed max_lowered_instructions')
                 for index,base in enumerate(self.exception_bases[typ]):
                     # A virtual edge names the single shared subobject of
                     # that type. Nonvirtual edges retain their distinct paths.
                     child = (-base.type_id,) if base.virtual else key+(index,)
                     pending.append((base.type_id,child,path+(base,),public and base.public))
+            self.rtti_subobject_paths[identity] = subobjects
+        return self.rtti_subobject_paths[identity]
+
+    def exception_paths(self, identity):
+        if identity not in self.exception_base_paths:
             matches = {}
-            for typ,objects in subobjects.items():
+            for typ,objects in self.rtti_subobjects(identity).items():
                 if len(objects)==1:
-                    path = next(iter(objects.values()))
-                    if path is not None: matches[typ] = path
+                    path,public = next(iter(objects.values()))
+                    if public: matches[typ] = path
             self.exception_base_paths[identity] = matches
         return self.exception_base_paths[identity]
 
@@ -5232,13 +5261,19 @@ class Lowering:
             self.check_library_signature(function,inst,'placement calls require the Itanium size_t64 ccc signature')
             self.check_builtin_control(inst,function,'C++ placement')
             self.cxx_placement_used = True
+        elif name=='__dynamic_cast':
+            self.check_library_signature(function,inst,'Itanium dynamic_cast requires the standard ccc signature')
+            self.check_builtin_control(inst,function,'Itanium dynamic_cast')
+            self.dynamic_cast_used = True
         elif name in CXX_EXCEPTIONS:
             self.check_library_signature(function,inst,'Itanium exception calls require the standard ccc signature',
                                          exception_sret=name in EXCEPTION_PTR_SRET)
             self.check_builtin_control(inst,function,'Itanium exception runtime')
             operands = call_operands(inst)
-            if operands[-1].value_kind.name!='function' and name not in ('_ZSt9terminatev','_ZNKSt13bad_exception4whatEv'):
+            if (operands[-1].value_kind.name!='function' and name!='_ZSt9terminatev' and
+                    name not in EH_WHAT_METHODS):
                 raise LLVMError('Itanium exception runtime requires direct calls')
+            if name=='__cxa_bad_cast': self.exception_throw_types.add(self.exception_type_id(EH_BAD_CAST))
             if name in EXCEPTION_INITIALIZERS:
                 type_id = self.exception_type_uses.get(inst)
                 if type_id==EH_CATCH_ALL:
@@ -5900,6 +5935,160 @@ class Lowering:
                 offset = c.add(offset,c.const(base.offset,64))
         return Pointer(pointer.object,offset,poison,pointer.origins)
 
+    def matching_class_rtti(self, pointer):
+        c = self.c
+        valid = c.NOT(c.OR(pointer.poison,c.nonzero(pointer.offset)))
+        matches = {}
+        for typ,candidate in self.dynamic_cast_rtti.items():
+            hit = c.AND(valid,c.eq(pointer.object,candidate.object))
+            if hit!=0: matches[typ] = hit
+        self.lowered += len(self.dynamic_cast_rtti)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        return matches
+
+    def dynamic_cast_header(self, vtable, active, relative, *, readonly=False):
+        c = self.c
+        typ = self.typed_source('ptr')
+        size = 4 if relative else 8
+        offset_slot = self.byte_offset(vtable,Scalar(c.const(-2*size,64)))
+        rtti_slot = self.byte_offset(vtable,Scalar(c.const(-size,64)))
+        if relative:
+            offset = self.memory_access(offset_slot,self.typed_source('i32'),active,alignment=4)
+            proxy = self.load_relative_pointer(vtable,rtti_slot,active)
+            if readonly:
+                identity = c.known(proxy.object)
+                if identity is None or (identity in self.memory and identity not in self.readonly): return None
+            rtti = self.memory_access(proxy,typ,active,alignment=8)
+        else:
+            offset_pointer = self.memory_access(offset_slot,typ,active,alignment=8)
+            bits = self.pointer_address(offset_pointer) if self.virtual_pointers else offset_pointer.offset
+            offset = Scalar(bits,offset_pointer.poison)
+            rtti = self.memory_access(rtti_slot,typ,active,alignment=8)
+        return offset,rtti
+
+    def readonly_cast_headers(self, identity, relative):
+        key = identity,relative
+        if key not in self.dynamic_cast_headers:
+            c = self.c
+            size = 4 if relative else 8
+            classes = {c.known(pointer.object):typ for typ,pointer in self.dynamic_cast_rtti.items()}
+            headers = []
+            addresses = range(2*size,len(self.memory[identity])+1,size)
+            self.lowered += len(addresses)
+            if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+            for address in addresses:
+                vtable = Pointer(c.const(identity,32),c.const(address,64))
+                header = self.dynamic_cast_header(vtable,0,relative,readonly=True)
+                if header is None:
+                    self.dynamic_cast_headers[key] = None
+                    return None
+                offset,rtti = header
+                if offset.poison==0 and rtti.poison==0 and c.known(rtti.offset)==0:
+                    typ = classes.get(c.known(rtti.object))
+                    if typ is not None: headers.append((address,typ,offset))
+            self.dynamic_cast_headers[key] = headers
+        return self.dynamic_cast_headers[key]
+
+    def dynamic_cast_roots(self, source, vtable, active, relative):
+        c = self.c
+        identity = c.known(vtable.object)
+        if identity is not None:
+            candidates = {identity}
+        else:
+            # A pointer reconstructed from memory can only select an
+            # originating object or null in the virtual address model.
+            candidates = {c.known(origin.object) for origin in vtable.origins}
+        candidates.discard(0)
+        cases = []
+        if candidates and candidates<=self.readonly:
+            for identity in sorted(candidates):
+                headers = self.readonly_cast_headers(identity,relative)
+                if headers is None: break
+                for address,typ,offset in headers:
+                    hit = c.AND(c.eq(vtable.object,c.const(identity,32)),c.eq(vtable.offset,c.const(address,64)))
+                    hit = c.AND(active,c.AND(hit,c.NOT(vtable.poison)))
+                    if hit!=0: cases.append((typ,hit,self.byte_offset(source,offset)))
+            else:
+                self.flag('trap.undefined_behavior',c.NOT(c.nonzero(Value(tuple(hit for _,hit,_ in cases)))),active)
+                return cases
+        offset,rtti = self.dynamic_cast_header(vtable,active,relative)
+        root = self.byte_offset(source,offset)
+        dynamic_types = self.matching_class_rtti(rtti)
+        self.flag('trap.undefined_behavior',c.NOT(c.nonzero(Value(tuple(dynamic_types.values())))),active)
+        return [(typ,c.AND(active,hit),root) for typ,hit in dynamic_types.items()]
+
+    def rtti_source_matches(self, root, source, paths, active):
+        c = self.c
+        self.lowered += len(paths)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        found,public = 0,0
+        for path,accessible in paths:
+            candidate = self.exception_adjustment(root,path,active)
+            valid = c.NOT(c.OR(source.poison,candidate.poison))
+            match = c.AND(valid,self.pointer_equal(source,candidate))
+            found = c.OR(found,match)
+            if accessible: public = c.OR(public,match)
+        return found,public
+
+    def cast_subobjects(self, root, source, dynamic_type, source_type, target_type, active):
+        c = self.c
+        null = self.zero(self.typed_source('ptr'))
+        layout = self.rtti_subobjects(dynamic_type)
+        targets = layout.get(target_type,{})
+        if not targets: return null
+        self.lowered += len(targets)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        source_paths = self.rtti_subobjects(target_type).get(source_type,{}).values()
+        seen,ambiguous,public = 0,0,0
+        downcast = null
+        for path,accessible in targets.values():
+            destination = self.exception_adjustment(root,path,active)
+            match,public_match = self.rtti_source_matches(destination,source,source_paths,active)
+            ambiguous = c.OR(ambiguous,c.AND(seen,match))
+            seen,public = c.OR(seen,match),c.OR(public,public_match)
+            downcast = self.mux(public_match,destination,downcast)
+        # Subobjects on private paths still contribute to ambiguity.
+        downcast_ok = c.AND(public,c.NOT(ambiguous))
+        crosscast = null
+        if len(targets)==1 and accessible:
+            cross_active = c.AND(active,c.NOT(downcast_ok))
+            if cross_active!=0:
+                _,source_public = self.rtti_source_matches(root,source,layout.get(source_type,{}).values(),cross_active)
+                crosscast = self.mux(source_public,destination,null)
+        return self.mux(downcast_ok,downcast,crosscast)
+
+    def cxx_dynamic_cast(self, function, args, active):
+        c = self.c
+        source,source_rtti,target_rtti,_ = [
+            self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
+            for value,parameter in zip(args,function.arguments)]
+        typ = self.typed_source('ptr')
+        result = self.zero(typ)
+        self.flag('trap.undefined_behavior',source.poison,active)
+        active = c.AND(active,c.NOT(c.OR(source.poison,self.pointer_is_null(source))))
+        if active==0: return result
+        sources = self.matching_class_rtti(source_rtti)
+        targets = self.matching_class_rtti(target_rtti)
+        valid = c.AND(c.nonzero(Value(tuple(sources.values()))),c.nonzero(Value(tuple(targets.values()))))
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        active = c.AND(active,valid)
+        if active==0: return result
+        vtable = self.memory_access(source,typ,active,alignment=8)
+        for relative in (False,True):
+            static_types = {typ:hit for typ,hit in sources.items() if self.class_rtti_layouts[typ]==relative}
+            enabled = c.AND(active,c.nonzero(Value(tuple(static_types.values()))))
+            if enabled==0: continue
+            for dynamic,dynamic_hit,root in self.dynamic_cast_roots(source,vtable,enabled,relative):
+                for static,static_hit in static_types.items():
+                    for target,target_hit in targets.items():
+                        hit = c.AND(dynamic_hit,c.AND(static_hit,target_hit))
+                        if hit==0: continue
+                        self.lowered += 1
+                        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+                        cast = self.cast_subobjects(root,source,dynamic,static,target,hit)
+                        result = self.mux(hit,cast,result)
+        return result
+
     def exception_catch_pointer(self, root, thrown, caught, path, active):
         c = self.c
         source = self.exception_pointer_types.get(thrown)
@@ -6035,21 +6224,23 @@ class Lowering:
             if enabled!=0: self.invoke(self.functions[name],[],self.live(enabled),depth+1)
         self.terminate_exception(self.normal(active))
 
-    def exception_message(self):
-        if self.bad_exception_message is None:
-            text = b'std::bad_exception\0'
-            self.bad_exception_message = self.allocate_bytes(len(text))
-            identity = self.c.known(self.bad_exception_message.object)
+    def exception_message(self, name):
+        if name not in self.standard_exception_messages:
+            text = EH_WHAT_MESSAGES[name]
+            message = self.allocate_bytes(len(text))
+            self.standard_exception_messages[name] = message
+            identity = self.c.known(message.object)
             self.memory[identity] = [Scalar(self.c.const(byte,8)) for byte in text]
             self.readonly.add(identity)
-        return self.bad_exception_message
+        return self.standard_exception_messages[name]
 
-    def bad_exception_address_point(self, type_id):
-        if self.bad_exception_vtable is None:
+    def standard_exception_address_point(self, name):
+        if name not in self.standard_exception_vtables:
             c = self.c
             storage = self.typed_source('ptr')
+            type_id = self.exception_types[name]
             rtti = Pointer(c.const(0x30000000+type_id,32),c.const(0,64))
-            what = Pointer(c.const(EH_BAD_EXCEPTION_WHAT,32),c.const(0,64))
+            what = Pointer(c.const(EH_WHAT_TARGETS[name],32),c.const(0,64))
             slot_size = 4 if self.relative_runtime_vtables else 8
             table = self.allocate_bytes(5*slot_size)
             # Offset-to-top, RTTI, two destructor slots, then what().
@@ -6068,8 +6259,19 @@ class Lowering:
             self.memory_access(Pointer(table.object,c.const(slot_size,64)),storage,1,rtti,alignment=slot_size)
             self.memory_access(Pointer(table.object,c.const(4*slot_size,64)),storage,1,what,alignment=slot_size)
             self.readonly.add(c.known(table.object))
-            self.bad_exception_vtable = address_point
-        return self.bad_exception_vtable
+            self.standard_exception_vtables[name] = address_point
+        return self.standard_exception_vtables[name]
+
+    def make_standard_exception(self, name, active):
+        storage = self.typed_source('ptr')
+        payload = self.allocate_exception(Scalar(self.c.const(8,64)),active)
+        active = self.live(active)
+        if active!=0:
+            vtable = self.standard_exception_address_point(name)
+            self.memory_access(payload,storage,active,vtable,alignment=8)
+        valid = self.initialize_exception(payload,self.zero(storage),self.zero(storage),active,
+                                          self.exception_types[name],throwing=True)
+        return payload,valid
 
     def call_unexpected(self, handle, active, depth):
         c = self.c
@@ -6114,14 +6316,7 @@ class Lowering:
 
         bad_exception = None
         if substitute!=0:
-            bad_exception = self.allocate_exception(Scalar(c.const(8,64)),substitute)
-            substitute = self.live(substitute)
-            storage = self.typed_source('ptr')
-            if substitute!=0:
-                vtable = self.bad_exception_address_point(bad_type)
-                self.memory_access(bad_exception,storage,substitute,vtable,alignment=8)
-            substitute = self.initialize_exception(bad_exception,self.zero(storage),self.zero(storage),
-                                                   substitute,bad_type,throwing=True)
+            bad_exception,substitute = self.make_standard_exception(EH_BAD_EXCEPTION,substitute)
 
         release_replacement = substitute
         if self.apple_exception_rtti:
@@ -6285,7 +6480,11 @@ class Lowering:
         args = [self.call_argument(value,' '.join(x.decode() for x in parameter.attributes),active)
                 for value,parameter in zip(args,function.arguments)]
         if name=='_ZSt9terminatev': return self.terminate_exception(active)
-        if name=='_ZNKSt13bad_exception4whatEv': return self.exception_message()
+        if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
+        if name=='__cxa_bad_cast':
+            payload,valid = self.make_standard_exception(EH_BAD_CAST,active)
+            self.raise_exception(payload,valid)
+            return ()
         if name=='__cxa_call_unexpected': return self.call_unexpected(args[0],active,depth)
         if name=='_ZSt10unexpectedv':
             self.invoke_unexpected_handler(self.unexpected_handler,active,depth)
@@ -6987,8 +7186,9 @@ class Lowering:
             if name in HEAP_LIBRARY: return self.heap_library(function,args,active)
             if name in CXX_HEAP: return self.cxx_heap(function,args,active)
             if name in CXX_PLACEMENT: return self.cxx_placement(function,args,active)
+            if name=='__dynamic_cast': return self.cxx_dynamic_cast(function,args,active)
             if name=='_ZSt9terminatev': return self.terminate_exception(active)
-            if name=='_ZNKSt13bad_exception4whatEv': return self.exception_message()
+            if name in EH_WHAT_METHODS: return self.exception_message(EH_WHAT_METHODS[name])
             if name in DESTRUCTOR_LIBRARY: return self.destructor_library(function,args,active,depth)
             if name in TERMINATION_LIBRARY: return self.terminate(name,active)
         return self.invoke(function,args,active,depth,call_contracts=call_contracts,variadic_types=variadic_types)
@@ -7643,13 +7843,14 @@ class Lowering:
                     self.terminate_exception(c.AND(self.live(active),default))
                     valid = c.OR(valid,default)
                 signature = self.indirect_calls[inst]
-                if (self.bad_exception_vtable is not None and str(signature[0])=='ptr' and
+                if (self.standard_exception_vtables and str(signature[0])=='ptr' and
                         tuple(map(str,signature[1]))==('ptr',) and signature[2:]==('ccc',False,(None,))):
-                    what = c.AND(c.eq(callee.object,c.const(EH_BAD_EXCEPTION_WHAT,32)),
-                                 c.NOT(c.OR(callee.poison,c.nonzero(callee.offset))))
-                    if what!=0:
-                        result = self.mux(what,self.exception_message(),result)
-                        valid = c.OR(valid,what)
+                    zero_offset = c.NOT(c.OR(callee.poison,c.nonzero(callee.offset)))
+                    for exception in self.standard_exception_vtables:
+                        what = c.AND(c.eq(callee.object,c.const(EH_WHAT_TARGETS[exception],32)),zero_offset)
+                        if what!=0:
+                            result = self.mux(what,self.exception_message(exception),result)
+                            valid = c.OR(valid,what)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
             if self.unwinding!=0:
                 attributes = list(inst.attributes)
@@ -8120,13 +8321,22 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'floating-bit-operations'}
                             if lowering.floating_bits_used else None)
-    optimized = bool(optimize and optimization_skipped is None)
+    target = None
+    if optimize and optimization_skipped is None:
+        triple = module.triple
+        if triple in ('','unknown-unknown-unknown'): triple = llvm.get_default_triple()
+        llvm.initialize_all_targets()
+        llvm.initialize_all_asmprinters()
+        try:
+            target = llvm.Target.from_triple(triple)
+        except RuntimeError:
+            optimization_skipped = {'reason':'target-unavailable','triple':triple}
+    optimized = target is not None
     if optimized:
         # Passes must use the same fallback layout as circuit lowering. LLVM's
         # empty layout gives wide integers different aggregate/GEP spacing.
         if not module.data_layout: module.data_layout = str(lowering.layout)
-        llvm.initialize_native_target(); llvm.initialize_native_asmprinter()
-        with llvm.Target.from_default_triple().create_target_machine() as machine:
+        with target.create_target_machine() as machine:
             with llvm.create_pipeline_tuning_options(speed_level=1) as options:
                 with llvm.create_pass_builder(machine,options) as builder:
                     with llvm.create_new_module_pass_manager() as passes:
@@ -8247,6 +8457,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'inert_personality_functions':sorted(lowering.inert_personality_functions)}
                        if lowering.inert_personality_functions else {}),
                     **({'exception_handling':'itanium-cxx'} if lowering.exceptions_used else {}),
+                    **({'dynamic_cast':'itanium-cxx'} if lowering.dynamic_cast_used else {}),
                     **({'vector_structure_intrinsics':sorted(lowering.vector_structure_intrinsics)}
                        if lowering.vector_structure_intrinsics else {}),
                     **({'vector_length_policy':'min-count-vf','vector_length_intrinsics':sorted(lowering.vector_length_intrinsics)}
