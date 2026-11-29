@@ -8,6 +8,7 @@ import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, font, evaluate
 from test_bits_hints import bitcode
@@ -252,6 +253,10 @@ def test_fpclass_propagates_poison_from_the_mask(contract, trap, tmp_path):
         skip:
             ret i1 false
     }}'''
+    if llvm.llvm_version_info >= (21,):
+        with pytest.raises(LLVMError, match='immarg value 64 out of range'):
+            compile_ir(source)
+        return
     with font(tmp_path, source) as machine:
         assert machine.invoke(0, 0) == 0
         with pytest.raises(WasmTrap, match=trap):
