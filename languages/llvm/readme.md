@@ -1044,6 +1044,10 @@ provenance, dynamic input denormals require a proof that it cannot do so in a
 defined, executing lane. An `llvm.is.fpclass` guard can establish this for a
 scalar or a fixed vector. Two incoming paths can use separate class tests
 when each excludes subnormals before entering the block with the cast.
+An `llvm.is.fpclass` test also narrows the possible classes in each `select` arm
+that returns the tested value, including per-lane selection in fixed vectors.
+A `phi` can use the same class information from an immediate conditional
+branch that supplies the tested value.
 Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.

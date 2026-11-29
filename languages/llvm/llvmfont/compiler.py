@@ -4106,29 +4106,66 @@ class Lowering:
         if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
             self.check_float_class_type(typ,'nofpclass')
 
+    def float_class_guard(self, condition, instruction_map):
+        test = instruction_map.get(condition)
+        if test is not None and test.opcode in ('call','invoke'):
+            args = call_operands(test)
+            if (len(args)==3 and args[-1].value_kind.name=='function' and
+                    args[-1].name.startswith('llvm.is.fpclass.') and args[1].value_kind.name=='constant_int'):
+                tested,mask,_ = args
+                return tested,mask.get_constant_value()
+        return None,0
+
     def float_value_class_mask(self, operand, function, instruction_map):
         """Return classes excluded from every defined lane of a floating operand."""
         excluded = FLOAT_CLASS_MASKS['all']
-        pending = [operand]
-        visited = set()
-        # These operations only select existing floating values. Follow each
-        # possible source once, including backedges through loop phis.
+        pending = [(operand,excluded)]
+        visited = {}
+        branch_guards = {}
+        # Follow the candidate classes back through the values that could reach
+        # the operand. A class test can narrow the candidates on a control-flow edge.
         while pending and excluded:
-            source = pending.pop()
-            if source in visited: continue
-            visited.add(source)
+            source,candidates = pending.pop()
+            seen = visited.get(source,0)
+            candidates &= excluded & ~seen
+            if not candidates: continue
+            visited[source] = seen | candidates
             producer = instruction_map.get(source)
             opcode = producer.opcode if producer is not None else None
             if opcode=='phi':
-                pending.extend(producer.operands)
+                for value,predecessor in zip(producer.operands,producer.incoming_blocks):
+                    if predecessor not in branch_guards:
+                        terminator = list(predecessor.instructions)[-1]
+                        edges = list(terminator.operands) if terminator.opcode=='br' else ()
+                        branch_guards[predecessor] = None
+                        if len(edges)==3:
+                            condition,if_false,if_true = edges
+                            if if_false!=if_true:
+                                tested,mask = self.float_class_guard(condition,instruction_map)
+                                branch_guards[predecessor] = tested,mask,if_true
+                    guard = branch_guards[predecessor]
+                    classes = candidates
+                    if guard is not None:
+                        tested,mask,if_true = guard
+                        if value==tested:
+                            classes &= mask if producer.block==if_true else ~mask
+                    pending.append((value,classes))
+                continue
             elif opcode=='select':
-                pending.extend(list(producer.operands)[1:])
+                condition,on_true,on_false = producer.operands
+                tested,mask = self.float_class_guard(condition,instruction_map)
+                true_classes = candidates & mask if on_true==tested else candidates
+                false_classes = candidates & ~mask if on_false==tested else candidates
+                pending.extend(((on_true,true_classes),(on_false,false_classes)))
+                continue
             elif opcode in ('insertelement','shufflevector'):
-                pending.extend(list(producer.operands)[:2])
+                values = list(producer.operands)[:2]
             elif opcode=='extractelement':
-                pending.append(next(producer.operands))
+                values = (next(producer.operands),)
             else:
-                excluded &= self.float_source_class_mask(source,function,producer)
+                excluded &= ~candidates | self.float_source_class_mask(source,function,producer)
+                continue
+            pending.extend((value,candidates) for value in values)
         return excluded
 
     def float_source_class_mask(self, operand, function, producer):

@@ -485,6 +485,86 @@ def test_constrained_half_to_integer_uses_subnormal_guards_on_all_incoming_edges
         compile_ir(source.replace('i32 147', 'i32 3'), optimize=True)
 
 
+@pytest.mark.parametrize('op,lanes,mask,exception', [
+    ('fptosi', 0, 144, 'strict'),
+    ('fptoui', 2, 879, 'maytrap'),
+])
+def test_constrained_half_to_integer_proves_classes_on_selected_arms(op, lanes, mask, exception, tmp_path):
+    shape = f'v{lanes}' if lanes else ''
+    bits, floating, boolean, integer = [
+        f'<{lanes} x {typ}>' if lanes else typ for typ in ('i16', 'half', 'i1', 'i8')
+    ]
+    true_value, false_value = ('zeroinitializer', '%raw') if mask == 144 else ('%raw', 'zeroinitializer')
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare {boolean} @llvm.is.fpclass.{shape}f16({floating}, i32 immarg)
+    declare {integer} @llvm.experimental.constrained.{op}.{shape}i8.{shape}f16({floating}, metadata)
+    declare i32 @fetestexcept(i32)
+    define {{{integer}, i32}} @compute({bits} %bits, i1 %replace) strictfp "denormal-fp-math"="ieee,dynamic" {{
+    entry:
+        %raw = bitcast {bits} %bits to {floating}
+        %test = call {boolean} @llvm.is.fpclass.{shape}f16({floating} %raw, i32 {mask})
+        %filtered = select {boolean} %test, {floating} {true_value}, {floating} {false_value}
+        br label %loop
+    loop:
+        %first = phi i1 [ true, %entry ], [ false, %loop ]
+        %current = phi {floating} [ %filtered, %entry ], [ %next, %loop ]
+        %next = select i1 %replace, {floating} %filtered, {floating} %current
+        br i1 %first, label %loop, label %cast
+    cast:
+        %converted = call {integer} @llvm.experimental.constrained.{op}.{shape}i8.{shape}f16(
+            {floating} %current, metadata !"fpexcept.{exception}") strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %first_field = insertvalue {{{integer}, i32}} poison, {integer} %converted, 0
+        %result = insertvalue {{{integer}, i32}} %first_field, i32 %flags, 1
+        ret {{{integer}, i32}} %result
+    }}'''
+    cases = [([bits] * (lanes or 1), [value] * (lanes or 1), flags)
+             for bits, value, flags in ((1, 0, 0), (0x8001, 0, 0), (0x3c00, 1, 0), (0x3e00, 1, 32))]
+    cases.append(([1, 0x3e00], [0, 1], 32) if lanes else ([0xbe00], [255], 32))
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for inputs, values, flags in cases:
+            for replace in (0, 1):
+                assert machine.invoke(*inputs, replace) == (*values, flags)
+
+    swapped = source.replace(f'{floating} {true_value}, {floating} {false_value}',
+                             f'{floating} {false_value}, {floating} {true_value}')
+    unguarded = source.replace('[ %filtered, %entry ]', '[ %raw, %entry ]')
+    for rejected in (swapped, unguarded):
+        with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+            compile_ir(rejected, optimize=True)
+
+
+def test_constrained_half_to_integer_proves_class_on_phi_incoming_edge(tmp_path):
+    source = '''target triple = "x86_64-unknown-linux-gnu"
+    declare i1 @llvm.is.fpclass.f16(half, i32 immarg)
+    declare i8 @llvm.experimental.constrained.fptosi.i8.f16(half, metadata)
+    declare i32 @fetestexcept(i32)
+    define {i8, i32} @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {
+    entry:
+        %raw = bitcast i16 %bits to half
+        %sub = call i1 @llvm.is.fpclass.f16(half %raw, i32 144)
+        br i1 %sub, label %replace, label %cast
+    replace:
+        br label %cast
+    cast:
+        %input = phi half [ %raw, %entry ], [ 0xH0000, %replace ]
+        %converted = call i8 @llvm.experimental.constrained.fptosi.i8.f16(
+            half %input, metadata !"fpexcept.strict") strictfp
+        %flags = call i32 @fetestexcept(i32 -1)
+        %first = insertvalue {i8, i32} poison, i8 %converted, 0
+        %result = insertvalue {i8, i32} %first, i32 %flags, 1
+        ret {i8, i32} %result
+    }'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for bits, value, flags in ((1, 0, 0), (0x8001, 0, 0), (0x3c00, 1, 0), (0xbe00, 255, 32)):
+            assert machine.invoke(bits) == (value, flags)
+
+    wrong_edge = source.replace('br i1 %sub, label %replace, label %cast',
+                                'br i1 %sub, label %cast, label %replace')
+    with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+        compile_ir(wrong_edge, optimize=True)
+
+
 def test_constrained_half_to_integer_combines_known_input_classes(tmp_path):
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare half @llvm.experimental.constrained.sitofp.f16.i8(i8, metadata, metadata)
