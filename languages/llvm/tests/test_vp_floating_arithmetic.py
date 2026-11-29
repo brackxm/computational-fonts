@@ -6,6 +6,7 @@ import json
 import math
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import DEMOS, demo_options
@@ -237,5 +238,6 @@ def test_vp_floating_arithmetic_bundle(example, tmp_path):
     bundled = HERE / 'fonts' / f'{name}.ttf'
     with font(tmp_path, example.with_suffix('.bc'), function=function, **demo_options(source)) as machine:
         assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(*inputs) == expected
