@@ -265,6 +265,7 @@ FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'
 FLOAT_MATH_FLAGS = {'nnan':FLOAT_CLASS_MASKS['nan'],'ninf':FLOAT_CLASS_MASKS['inf'],'nsz':0}
 FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|notail)\s+)?\w+\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)+)')
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
+ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
@@ -1060,6 +1061,7 @@ class Lowering:
         self.ubsan_check_kinds = set()
         self.inrange_gep_used = False
         self.standalone_gep_flags_used = False
+        self.pointer_samesign_used = False
         self.inert_personality_functions = set()
         self.vector_structure_intrinsics = set()
         self.vector_length_intrinsics = set()
@@ -2563,8 +2565,9 @@ class Lowering:
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and vector_elements(compared)[0].is_pointer)
                     if pointer:
-                        if 'samesign' in syntax.split(): raise LLVMError('icmp samesign requires integer operands in this subset')
-                        if not self.virtual_pointers and re.search(r'\bicmp\s+(eq|ne)\b',syntax) is None:
+                        comparison = ICMP_PREDICATE.search(syntax)
+                        if comparison[1]: self.pointer_samesign_used = True
+                        if not self.virtual_pointers and comparison[2] not in ('eq','ne'):
                             raise LLVMError('ordered pointer comparison is unsupported')
                 tags = metadata_tags(inst)
                 if '!absolute_symbol' in tags or ('!range' in tags and inst.opcode not in ('load','call','invoke')) or (
@@ -9945,13 +9948,14 @@ class Lowering:
             return self.binary(inst,*args,active)
         if op == 'icmp':
             a,b = args
-            comparison = re.search(r'\bicmp\s+(samesign\s+)?(\w+)',syntax_text(str(inst)))
+            comparison = ICMP_PREDICATE.search(syntax_text(str(inst)))
             predicate = comparison[2]
             if isinstance(a,Pointer):
                 opaque = c.OR(self.stack_token(a),self.stack_token(b))
                 if opaque!=0: self.flag('trap.stack_token_as_pointer',opaque,active)
-                if self.virtual_pointers:
+                if self.virtual_pointers or comparison[1]:
                     x,y = self.pointer_address(a),self.pointer_address(b)
+                if self.virtual_pointers:
                     if predicate in ('eq','ne'):
                         value = c.eq(x,y)
                         if predicate=='ne': value = c.NOT(value)
@@ -9972,7 +9976,9 @@ class Lowering:
                 value = c.lt(x,y,predicate.startswith('s'))
                 if predicate[1:] in ('le','ge'): value = c.NOT(value)
             poison = c.OR(a.poison,b.poison)
-            if comparison[1]: poison = c.OR(poison,c.XOR(a.value.bits[-1],b.value.bits[-1]))
+            if comparison[1]:
+                left,right = (x,y) if isinstance(a,Pointer) else (a.value,b.value)
+                poison = c.OR(poison,c.XOR(left.bits[-1],right.bits[-1]))
             return Scalar(Value((value,)),poison,origins=self.value_origins(tuple(args)))
         if op in ('trunc','sext','zext'):
             a = args[0]
@@ -10316,6 +10322,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # resolver supplies the actual address for the closed module.
     # InstCombine can replace a flagged GEP with integers that omit index
     # truncation and intermediate address no-wrap checks.
+    # It can also drop samesign when rewriting a pointer comparison.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
@@ -10327,7 +10334,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
                             if lowering.resolved_ifuncs else {'reason':'gep-no-wrap'}
-                            if lowering.standalone_gep_flags_used else {'reason':'variadic-calls'}
+                            if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
+                            if lowering.pointer_samesign_used else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}

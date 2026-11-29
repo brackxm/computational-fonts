@@ -148,6 +148,28 @@ ret i1 %r}}'''
         for x,y in itertools.product(range(9),repeat=2): assert machine.invoke(x,y)==native(x,y)
 
 
+@pytest.mark.parametrize('predicate', ['eq', 'ult', 'sge'])
+@pytest.mark.parametrize('optimize', [False, True])
+def test_pointer_samesign_compares_modeled_addresses(predicate, optimize, tmp_path):
+    source = f'''
+    define i1 @compute(i64 %a, i64 %b) {{
+      %left = inttoptr i64 %a to ptr
+      %right = inttoptr i64 %b to ptr
+      %result = icmp samesign {predicate} ptr %left, %right
+      ret i1 %result
+    }}'''
+    negative = 1 << 63
+    with native_vector(tmp_path, source) as native, font(
+            tmp_path, bitcode(source) if optimize else source, optimize=optimize, **VIRTUAL) as machine:
+        if optimize:
+            assert machine.manifest['optimization_skipped'] == {'reason': 'pointer-samesign'}
+        for left, right in [(0, 0), (7, 3), (3, 7), (negative, negative + 7), (negative + 7, negative)]:
+            assert machine.invoke(left, right) == native(left, right)
+        for left, right in [(1, negative), (negative, 1)]:
+            with pytest.raises(WasmTrap, match='poison_result'):
+                machine.invoke(left, right)
+
+
 @pytest.mark.parametrize('binary',[False,True])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_function_pointer_representations_global_expressions_native(binary,optimize,tmp_path):

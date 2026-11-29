@@ -246,7 +246,7 @@ tests and further backend work.
 | Saturating float-to-integer | Scalar and fixed-vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
-| Comparison | All ten integer `icmp` predicates including `samesign`, pointer equality, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
+| Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or fixed-vector binary16, binary32, and binary64 values |
 | Conversion | `trunc`, `zext`, `sext`; `trunc nsw/nuw` and `zext nneg`; integer/floating-bit scalar/vector `bitcast` with equal total bit width |
 | Values | SSA, integer/null/zero/undef/poison constants, literal integer aggregates/vectors, vector splats and byte strings, `freeze`, `select` |
 | Vectors | Fixed integer vectors of 1–16 lanes, each i1–i128; elementwise arithmetic, comparisons, conversions, scalar/vector `select`, `extractelement`, `insertelement`, constant `shufflevector` |
@@ -1517,7 +1517,7 @@ LP64/LP64F/LP64D, and Apple arm64, calling conventions
 other than `ccc`/`fastcc`, other ABI attributes such
 as `byref`, `inalloca`, `preallocated`, Swift-specific parameters, and `inreg`
 outside the Windows ARM64 `sret` convention,
-unsupported semantic metadata, pointer `icmp samesign`,
+unsupported semantic metadata,
 partial-object or unproven lifetime markers, and volatile or unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
 within a vector requires byte-addressable lanes. Unlisted intrinsics and
@@ -1584,8 +1584,14 @@ possibly wrapping intervals. Out-of-range results become poison. Loaded-pointer
 contract makes such poison an immediate undefined-behavior diagnostic.
 Loaded-pointer dereferenceability metadata requires a valid live byte span
 (or null for `!dereferenceable_or_null`) and diagnoses violations immediately.
-Integer `icmp samesign` produces poison when the operand sign bits differ,
-independent of the selected comparison predicate. `bitreverse` and `bswap`
+`icmp samesign` produces poison when operand sign bits differ, independently
+of the comparison predicate. For pointers it checks the sign of the modeled
+addresses. It applies to each vector lane. Pointer `samesign` comparisons
+bypass the optional LLVM passes because InstCombine can drop the flag while
+rewriting the comparison. The manifest records `pointer-samesign`.
+[LLVM `icmp` semantics](https://releases.llvm.org/22.1.0/docs/LangRef.html#icmp-instruction)
+
+`bitreverse` and `bswap`
 preserve operand poison while permuting its bit or byte wires. Output copies
 still execute through GSUB. This uses no input/output enumeration.
 The `expect` intrinsics return their first operand, including its poison;
@@ -1659,13 +1665,14 @@ See the [LLVM 20 vector rules](https://releases.llvm.org/20.1.0/docs/LangRef.htm
 
 Internal pointer vectors carry finite object identities, byte offsets and poison
 per lane. Vector GEPs broadcast scalar operands and operate independently on
-vector operands, retaining the scalar index-truncation and inbounds checks.
+vector operands, retaining the scalar no-wrap and inbounds checks.
 Pointer equality, extraction/insertion, shuffles, selects, phis and internal
 calls preserve these identities. `freeze` refines poison pointers to null.
 Ordinary and masked pointer-vector memory retains opaque pointer-byte
 provenance, including function pointers used for finite indirect dispatch.
-Pointer/integer casts, ordered pointer comparisons, non-default pointer address
-spaces and pointer-valued entry ABI fields remain unsupported.
+Pointer/integer casts and ordered pointer comparisons use virtual-pointer mode.
+These vector operations use default-space pointers and the entry ABI carries
+numeric values.
 
 Atomic instructions execute sequentially within one fresh module instance per
 shape. There are no other LLVM threads, signal handlers or shared external

@@ -213,11 +213,27 @@ define <4 x i32> @compute(<4 x i1> %mask){{
     'define i1 @f(<4 x ptr> %v){ret i1 true}',
     'define <4 x i64> @f(){%v=bitcast <4 x ptr> zeroinitializer to <4 x i64>\nret <4 x i64> %v}',
     'define <4 x i1> @f(){%v=icmp ult <4 x ptr> zeroinitializer,zeroinitializer\nret <4 x i1> %v}',
-    'define <4 x i1> @f(){%v=icmp samesign eq <4 x ptr> zeroinitializer,zeroinitializer\nret <4 x i1> %v}',
+    'define <4 x i1> @f(){%v=icmp samesign ult <4 x ptr> zeroinitializer,zeroinitializer\nret <4 x i1> %v}',
     'define i1 @f(){%v=freeze <4 x ptr addrspace(1)> poison\nret i1 true}',
 ])
 def test_pointer_vector_abi_and_numeric_views_remain_rejected(source):
     with pytest.raises(LLVMError): compile_ir(source)
+
+
+def test_opaque_pointer_vector_samesign_poison_is_lane_local(tmp_path):
+    source = '''
+    @data = global i8 7
+    define i1 @compute(i1 %lane) {
+      %raw = getelementptr i8, ptr null, i64 -1
+      %pointers = insertelement <2 x ptr> <ptr @data, ptr poison>, ptr %raw, i32 1
+      %different = icmp samesign ne <2 x ptr> %pointers, zeroinitializer
+      %result = extractelement <2 x i1> %different, i1 %lane
+      ret i1 %result
+    }'''
+    with font(tmp_path, bitcode(source)) as machine:
+        assert machine.invoke(0) == 1
+        with pytest.raises(WasmTrap, match='poison_result'):
+            machine.invoke(1)
 
 
 @pytest.mark.parametrize('op',['gather','scatter'])

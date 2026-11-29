@@ -279,7 +279,7 @@ def test_bitcode_and_llvm_optimization(tmp_path):
     ('define float @f(float %x) { ret float %x }','integer type'),
     ('define i32 @f(ptr %p) { %r = call i32 %p()\nret i32 %r }','integer type'),
     ('declare i32 @g(i32)\ndefine i32 @f(i32 %a) { %r = call i32 @g(i32 %a)\nret i32 %r }','external'),
-    ('define i32 @f(ptr %x) { %r = icmp samesign eq ptr %x, null\nret i32 0 }','samesign'),
+    ('define i32 @f(ptr %x) { %r = icmp samesign ult ptr %x, null\nret i32 0 }','ordered pointer comparison'),
     ('define i32 @f(i32 %x) { %p = alloca inalloca i8\nret i32 %x }','modifier'),
     ('define i129 @f(i129 %x) { ret i129 %x }','integer type'),
 ])
