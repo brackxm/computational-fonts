@@ -977,6 +977,7 @@ class Lowering:
         self.variadic_argument_types = {}
         self.variadic_frames = {}
         self.variadic_frame_stack = []
+        self.mips_vararg_stack_offsets = {}
         self.next_variadic_frame = 1
         triple = module.triple.split('-')
         self.apple_exception_rtti = triple[1:2]==['apple']
@@ -1207,10 +1208,10 @@ class Lowering:
             self.va_list_abi = 'loongarch64'
         elif target.Arch=='powerpc64le' and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'ppc64le'
-        elif target.Arch in ('mipsel','mips64el') and target.ObjectFormat=='ELF':
+        elif target.Arch in ('mips','mipsel','mips64','mips64el') and target.ObjectFormat=='ELF':
             if target.Env.endswith('abin32'):
                 stack32_abi = 'mips_n32'
-            elif target.Arch=='mipsel':
+            elif target.Arch in ('mips','mipsel'):
                 stack32_abi = 'mips_o32'
             else:
                 self.va_list_abi = 'mips_n64'
@@ -1694,8 +1695,7 @@ class Lowering:
         return sum(bool(typ.is_vector and re.search(r'\binreg\b',syntax_text(attrs))) for typ,attrs in parameters)
 
     def mips_inreg_count(self, parameters):
-        # Clang uses inreg for ABI-coerced pieces. On little endian, those
-        # pieces occupy the ordinary low bits of their argument slots.
+        # Clang uses inreg for ABI-coerced pieces.
         bits = 32 if self.va_list_abi=='mips_o32' else 64
         return sum(bool(re.search(r'\binreg\b',syntax_text(attrs)) and (
             str(typ) in ('float','double') or
@@ -1708,7 +1708,8 @@ class Lowering:
     def check_va_list(self, pointer, abi):
         if str(pointer.type)!='ptr':
             raise LLVMError('va_list storage requires a default-space pointer')
-        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64')):
+        if abi is None or (self.big_endian and abi not in ('portable','aapcs32','aapcs64')
+                           and abi not in MIPS_VA_LIST_ABIS):
             raise LLVMError('target-specific va_list layouts are unsupported')
         if (abi in REGISTER_SAVE_VA_LIST_ABIS and self.target_abi is not None and
                 self.target_abi not in REGISTER_SAVE_ABI_NAMES[abi]):
@@ -10611,6 +10612,7 @@ class Lowering:
         result,fixed_types,_,_,fixed_abi = self.function_signature(function)
         count = len(fixed_types)
         wasm = abi in WASM_VA_LIST_ABIS
+        mips_n = abi in ('mips_n32','mips_n64')
         if wasm and not types:
             return self.zero(self.typed_source('ptr'))
         stores = []
@@ -10618,6 +10620,7 @@ class Lowering:
             attribute = abi_attribute(parameter)
             inline = attribute is not None and not wasm
             size,alignment = self.stack_slot_layout(typ,abi,attribute)
+            spelling = syntax_text(parameter)
             if inline:
                 typ = self.abi_type(attribute)
             elif attribute and c.known(value.object) not in owned:
@@ -10628,15 +10631,23 @@ class Lowering:
                 address = self.pointer_cast(value,self.typed_source('i32'))
                 value = Scalar(self.resize(address.value,64,True),address.poison,origins=address.origins)
                 typ = self.typed_source('i64')
-            elif re.fullmatch(r'i\d+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter)):
-                typ = self.typed_source(f'i{size*8}')
-                value = Scalar(self.resize(value.value,size*8,True),value.poison,origins=value.origins)
+            elif re.fullmatch(r'i\d+',str(typ)):
+                width = size*8
+                if self.big_endian and abi in MIPS_VA_LIST_ABIS and re.search(r'\binreg\b',spelling):
+                    # Big-endian MIPS puts aggregate pieces in the upper register bits.
+                    bits = (0,)*(width-value.value.width)+value.value.bits
+                    value = Scalar(Value(bits),value.poison,origins=value.origins)
+                    typ = self.typed_source(f'i{width}')
+                elif re.search(r'\bsignext\b',spelling):
+                    typ = self.typed_source(f'i{width}')
+                    value = Scalar(self.resize(value.value,width,True),value.poison,origins=value.origins)
             stores.append((typ,value,size,alignment,inline))
 
         # Preserve alignment relative to the original incoming stack while
         # retaining only the unnamed span and the initial alignment padding.
         stack_alignment = max((entry[3] for entry in stores),default=4)
         initial = 0
+        registers_end = 0
         if abi=='ppc64le':
             stack_alignment = max(stack_alignment,16)
             initial = 8 if self.ppc64le_indirect_result(function,result) else 0
@@ -10660,16 +10671,28 @@ class Lowering:
             for typ,attribute in zip(fixed_types,fixed_abi):
                 size,alignment = self.stack_slot_layout(typ,abi,attribute)
                 initial = ((initial+alignment-1)&-alignment)+size
-            initial %= stack_alignment
+            phase = initial%stack_alignment
+            if self.big_endian and mips_n:
+                # Eight eight-byte argument registers precede the stack.
+                registers_end = max(0,8*8-(initial-phase))
+            initial = phase
         cursor = initial
         placed = []
         for typ,value,size,alignment,inline in stores:
             cursor = (cursor+alignment-1)&-alignment
-            padding = self.big_endian_slot_padding(typ,size) if abi=='aapcs32' and not inline else 0
+            padding = 0
+            if self.big_endian and not inline and (abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS):
+                # LLVM stores spilled N32/N64 f32 values at the stack slot base.
+                stack_float = mips_n and str(typ)=='float' and cursor>=registers_end
+                if not stack_float:
+                    padding = self.big_endian_slot_padding(typ,size)
             placed.append((cursor+padding,typ,value,inline))
             cursor += size
         area = self.allocate_bytes(cursor,active)
-        owned.append(c.known(area.object))
+        identity = c.known(area.object)
+        owned.append(identity)
+        if self.big_endian and mips_n:
+            self.mips_vararg_stack_offsets[identity] = registers_end
         for offset,typ,value,inline in placed:
             destination = Pointer(area.object,c.const(offset,64))
             if inline:
@@ -10688,11 +10711,20 @@ class Lowering:
         return argument,advanced
 
     def stack_va_arg(self, pointer, typ, active, size, alignment, *, padding=0):
+        c = self.c
         pointer_type = self.typed_source('ptr')
         cursor = self.memory_access(pointer,pointer_type,active,alignment=self.pointer_size)
         argument,advanced = self.stack_slot_pointers(cursor,size,alignment)
         if padding:
-            offset = self.c.add(argument.offset,self.c.const(padding,64))
+            offset = c.add(argument.offset,c.const(padding,64))
+            if str(typ)=='float':
+                # Saved registers carry f32 in their low bits. Stack spills
+                # carry it at the slot base, even after the cursor is copied.
+                for identity,start in self.mips_vararg_stack_offsets.items():
+                    same = c.eq(argument.object,c.const(identity,32))
+                    if same==0: continue
+                    on_stack = c.NOT(c.lt(argument.offset,c.const(start,64),True))
+                    offset = c.mux(c.AND(same,on_stack),argument.offset,offset)
             argument = Pointer(argument.object,offset,argument.poison,argument.origins)
             alignment = min(alignment,padding & -padding)
         result = self.memory_access(argument,typ,active,alignment=alignment)
@@ -10918,7 +10950,8 @@ class Lowering:
         if abi=='hexagon_musl': return self.hexagon_musl_va_arg(pointer,typ,active)
         if abi in STACK_VA_LIST_ABIS:
             carrier,size,alignment = self.stack_va_arg_layout(typ,abi)
-            padding = self.big_endian_slot_padding(carrier,size) if abi=='aapcs32' else 0
+            padding = (self.big_endian_slot_padding(carrier,size)
+                       if abi=='aapcs32' or abi in MIPS_VA_LIST_ABIS else 0)
             value = self.stack_va_arg(pointer,carrier,active,size,alignment,padding=padding)
             return value if carrier==typ else self.memory_access(value,typ,active)
         c = self.c
@@ -11490,6 +11523,7 @@ class Lowering:
     def release_frame_memory(self, owned):
         for identity in owned:
             del self.memory[identity]
+            self.mips_vararg_stack_offsets.pop(identity,None)
             self.alive.pop(identity,None)
             self.stack_live.pop(identity,None)
             self.stack_alloca_available.pop(identity,None)
