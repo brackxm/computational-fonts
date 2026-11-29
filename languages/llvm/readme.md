@@ -3405,6 +3405,7 @@ or copy the recorded bytes when the source already exposes mutable storage.
 The runtime models the libstdc++ allocation helpers, capacity growth, and
 `std::length_error` for requests beyond the library's size limit. Allocations
 within the library's size limit remain subject to the compiler's heap budget.
+Both libstdc++ string ABIs support registered destructors for static strings.
 [libstdc++ C++11 string implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/bits/basic_string.tcc)
 [libstdc++ copy-on-write string implementation](https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/bits/cow_string.h)
 

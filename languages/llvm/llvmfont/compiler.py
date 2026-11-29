@@ -560,14 +560,21 @@ EH_STANDARD_DESTRUCTORS = {f'_ZN{name[4:]}D{variant}Ev':name
                            for name in EH_WHAT_TARGETS for variant in (1,2)}
 GNU_STRING = 'NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE'
 GNU_STRING_CREATE = '_Z'+GNU_STRING[:-1]+'9_M_createERmm'
+GNU_STRING_LOCAL_BUFFER = 16
+GNU_STRING_DESTRUCTORS = frozenset(f'_Z{GNU_STRING[:-1]}D{variant}Ev' for variant in (1,2))
 GNU_COW_EMPTY = '_ZNSs4_Rep20_S_empty_rep_storageE'
 GNU_COW_HEADER = 24
-GNU_STRING_LIBRARY = {
-    GNU_STRING_CREATE:('ptr',('ptr','ptr','i64')),
+GNU_COW_DESTRUCTORS = frozenset(('_ZNSsD1Ev','_ZNSsD2Ev'))
+GNU_COW_LIBRARY = {
     '_ZNSs4_Rep9_S_createEmmRKSaIcE':('ptr',('i64','i64','ptr')),
     '_ZNSs4_Rep10_M_destroyERKSaIcE':('void',('ptr','ptr')),
     '_ZNSs12_M_leak_hardEv':('void',('ptr',)),
-    '_ZNSsD1Ev':('void',('ptr',)), '_ZNSsD2Ev':('void',('ptr',)),
+    **{name:('void',('ptr',)) for name in GNU_COW_DESTRUCTORS},
+}
+GNU_STRING_LIBRARY = {
+    GNU_STRING_CREATE:('ptr',('ptr','ptr','i64')),
+    **{name:('void',('ptr',)) for name in GNU_STRING_DESTRUCTORS},
+    **GNU_COW_LIBRARY,
 }
 EH_STRING_SOURCES = {
     GNU_STRING:'gnu_string', 'Ss':'gnu_cow',
@@ -949,7 +956,7 @@ class Lowering:
         self.empty_exception_message = None
         self.gnu_cow_empty = None
         self.gnu_cow_used = (GNU_COW_EMPTY in self.globals or any(
-            name in self.functions for name in GNU_STRING_LIBRARY if name!=GNU_STRING_CREATE) or any(
+            name in self.functions for name in GNU_COW_LIBRARY) or any(
             name in EH_STANDARD_METHODS and EH_STANDARD_METHODS[name][1]=='gnu_cow' for name in self.functions))
         self.exceptions_used = False
         self.terminators_used = set()
@@ -5783,7 +5790,9 @@ class Lowering:
                 convention=='ccc' and not varargs and not any(abi))
 
     def standard_destructor(self, function, arity):
-        if arity!=1 or self.symbol_key(function) not in EH_STANDARD_DESTRUCTORS: return False
+        name = self.symbol_key(function)
+        if arity!=1 or not (name in EH_STANDARD_DESTRUCTORS or name in GNU_STRING_DESTRUCTORS or
+                            name in GNU_COW_DESTRUCTORS): return False
         self.check_library_signature(function)
         return True
 
@@ -6386,6 +6395,20 @@ class Lowering:
         self.halted = c.OR(self.halted,c.AND(active,oversized))
         return self.allocate_cxx_storage(size,c.AND(active,c.NOT(oversized)))
 
+    def gnu_string_destroy(self, string, active):
+        c = self.c
+        data = self.memory_access(string,self.typed_source('ptr'),active,alignment=8)
+        self.flag('trap.undefined_behavior',data.poison,active)
+        local = self.byte_search_pointer(string,GNU_STRING_LOCAL_BUFFER)
+        release = c.AND(active,c.NOT(c.OR(data.poison,self.pointer_equal(data,local))))
+        if release!=0:
+            i64 = self.typed_source('i64')
+            capacity = self.memory_access(local,i64,release,alignment=8)
+            self.flag('trap.undefined_behavior',capacity.poison,release)
+            size = c.add(capacity.value,c.const(1,64))
+            self.cxx_delete(data,c.AND(release,c.NOT(capacity.poison)),size=size)
+        return ()
+
     def gnu_cow_empty_storage(self):
         if self.gnu_cow_empty is None:
             value = self.globals.get(GNU_COW_EMPTY)
@@ -6456,7 +6479,7 @@ class Lowering:
             return self.cxx_delete(args[0],active)
         string = args[0]
         data = self.memory_access(string,ptr,active,alignment=8)
-        if name in ('_ZNSsD1Ev','_ZNSsD2Ev'):
+        if name in GNU_COW_DESTRUCTORS:
             valid = self.change_cow_references(data,active,release=True)
             self.flag('trap.undefined_behavior',c.NOT(valid),active)
             return ()
@@ -8168,7 +8191,11 @@ class Lowering:
                 else:
                     poison = self.any_poison(tuple(args))
                     self.flag('trap.undefined_behavior',poison,active)
-                    result = self.gnu_cow_string_call(name,args,self.c.AND(active,self.c.NOT(poison)))
+                    live = self.c.AND(active,self.c.NOT(poison))
+                    if name in GNU_STRING_DESTRUCTORS:
+                        result = self.gnu_string_destroy(args[0],live)
+                    else:
+                        result = self.gnu_cow_string_call(name,args,live)
                 header = self.function_header(function)
                 return self.call_argument(result,header[:callee_span(header)[0]],self.normal(active))
             if name=='__dynamic_cast': return self.cxx_dynamic_cast(function,args,active)
