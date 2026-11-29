@@ -276,11 +276,11 @@ tests and further backend work.
 | Heap storage | Standard `malloc`, `calloc`, `realloc`, `free`; bounded fresh allocations that survive internal returns, copied pointer payloads and checked frees |
 | Atomic memory | Scalar atomic load/store and exchange, fixed-vector atomic load/store with LLVM 22, integer/pointer `cmpxchg`, integer RMW, floating scalar and fixed-vector RMW, and fences in the closed single-thread-per-shape model |
 | Stack scopes | `llvm.stacksave.p0`/`stackrestore.p0`, nested scopes, token `select`/`phi` and pointer-memory round trips within one invocation |
-| Addressing | Scalar/vector `getelementptr`, named/packed structs, array indices, LLVM ABI size/padding, `inbounds`, `nuw`, `nusw`, and constant GEP expressions with `inrange` use promises |
+| Addressing | Scalar/vector `getelementptr`, data-layout index widths on 64-bit pointers, named/packed structs, array indices, LLVM ABI size/padding, `inbounds`, `nuw`, `nusw`, and constant GEP expressions with `inrange` use promises |
 | Immutable globals | Defined constant integers, nested arrays/structures, byte strings and zero initializers; checked writes |
 | Mutable globals | Defined integer, aggregate and pointer storage; ordered writes shared across calls/loops in one fresh module instance |
 | Thread-local storage | Defined TLS globals, including integer/aggregate/pointer initializers; `llvm.threadlocal.address.p0`; one fresh instance per shape |
-| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, little-endian pointer bytes and 64-bit `llvm.ptrmask`; allocation provenance retained |
+| Virtual pointers (opt-in) | Scalar/fixed-vector pointer/integer casts, numeric comparisons, little-endian pointer bytes and index-width `llvm.ptrmask`; allocation provenance retained |
 | Pointer memory | Typed pointer load/store, pointer fields/arrays, nulls, global relocations (including cyclic graphs), full copies through `memcpy`/`memmove`, internal pointer returns |
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `bitreverse`; `bswap` at positive multiples of 16 bits through i128 |
 | Three-way comparisons | Scalar/vector `llvm.scmp` and `llvm.ucmp`; independently chosen result widths i2–i128, exact -1/0/1 results and per-lane poison |
@@ -1612,8 +1612,16 @@ LLVM width for poison checks and arithmetic sign extension. Funnel shifts reduce
 the count modulo the actual width, including `i33`; counts are not rounded to a
 power of two. Integer widths and wide-register adapters do not change the
 operation-level GSUB execution model.
-GEP indices are truncated or sign-extended to the 64-bit pointer index type
-before scaling. `nuw` checks unsigned preservation at truncation, scaling, and
+GEP indices are truncated or sign-extended to the index width in the data
+layout before scaling. Default-space pointers keep their 64-bit representation
+with index widths from 1 to 64. For `p:64:64:64:32`, GEP updates the low 32
+bits and preserves the upper 32 bits. Object sizes must fit the signed index
+range. The manifest records a nondefault `pointer_index_width`. LLVM readers
+older than 22 bypass the optional passes for these layouts to avoid an LLVM 20
+InstCombine crash. The manifest records `narrow-pointer-indices`.
+[LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
+
+`nuw` checks unsigned preservation at truncation, scaling, and
 every addition. `nusw` checks signed truncation, scaling, and accumulation of
 the byte offsets. It also checks each addition of a signed offset to the current
 unsigned address. `inbounds` adds allocation bounds and includes `nusw`.
@@ -2614,8 +2622,9 @@ pointer entry parameters and results remain unsupported.
 
 Scalar and fixed-vector `ptrtoint`/`inttoptr` accept i1–i128 with truncation or
 zero extension at the 64-bit pointer boundary. All integer-style pointer
-`icmp` predicates compare address bits. Scalar/fixed-vector `llvm.ptrmask`
-supports 64-bit masks. Global initializers accept pointer casts and the supported
+`icmp` predicates compare modeled pointer bits. Scalar and fixed-vector
+`llvm.ptrmask` use an integer mask matching the pointer index width and preserve
+bits above that width. Global initializers accept pointer casts and the supported
 `add`, `sub`, `and`, `or`, `xor`, and `trunc` constant expressions, including
 integer-encoded function tables. Non-default address spaces and non-integral pointer layouts
 remain unsupported. Fixed VP pointer casts and numeric comparisons use this same
@@ -2623,8 +2632,8 @@ virtual address map and lane-local provenance; equality also works in opaque mod
 `inttoptr` supports `!dereferenceable` and `!dereferenceable_or_null` contracts.
 
 The LLVM 22 reader also supports scalar and fixed-vector `ptrtoaddr` and its
-constant-expression form. In the virtual pointer model it extracts the 64-bit
-address and preserves lane poison. The resulting integer carries no allocation
+constant-expression form. In the virtual pointer model it extracts the low
+index-width bits and preserves lane poison. The resulting integer carries no allocation
 authority, so converting those bits with `inttoptr` alone cannot authorize
 a load, store, or callback. [LLVM ptrtoaddr](https://releases.llvm.org/22.1.0/docs/LangRef.html#ptrtoaddr-to-instruction)
 
@@ -4062,7 +4071,7 @@ Strided VP memory follows the
 Both operations share the mask/length checks, typed pointer payloads and
 bounded memory backend used by VP gather/scatter. Lane `i` accesses the byte
 address `base + i * stride`. Strides are signed integers of i1–i128, sign
-extended or truncated to the supported 64-bit pointer index width. Arithmetic
+extended or truncated to the data layout's pointer index width. Arithmetic
 wraps at that width, as ordinary non-inbounds byte GEP arithmetic does.
 Negative strides traverse backward; zero strides broadcast loads or make the
 last enabled stored lane win. Partially overlapping stores also run in lane

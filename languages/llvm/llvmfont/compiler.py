@@ -419,7 +419,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f(?:16|32|64))',name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.match\.v[1-9][0-9]*i[1-9][0-9]*\.v[1-9][0-9]*i[1-9][0-9]*',name): return 'vector_search'
-    if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i64|v[1-9][0-9]*p0\.v[1-9][0-9]*i64)',name): return 'ptrmask'
+    if re.fullmatch(r'llvm\.ptrmask\.(?:p0\.i[1-9][0-9]*|v[1-9][0-9]*p0\.v[1-9][0-9]*i[1-9][0-9]*)',name): return 'ptrmask'
     memory_payload = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64)|p0)'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
@@ -1096,13 +1096,19 @@ class Lowering:
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
         if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
         layout = module.data_layout or default_layout
-        if not layout.startswith('e') or re.search(r'(?:^|-)p(?:0)?:(?!64:)', layout):
+        if not layout.startswith('e'):
             raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
         if re.search(r'(?:^|-)(?:ni:|A[1-9]|G[1-9]|P[1-9])', layout):
             raise LLVMError('non-default/non-integral pointer address spaces are unsupported')
-        for pointer_layout in re.findall(r'(?:^|-)p(?:0)?:([0-9:]+)',layout):
-            fields = pointer_layout.split(':')
-            if len(fields)>3 and fields[3]!='64': raise LLVMError('only 64-bit pointer indices are supported')
+        pointer_size = self.pointer_index_width = 64
+        for pointer_layout in re.findall(r'(?:^|-)p0*:([0-9:]+)',layout):
+            fields = list(map(int,pointer_layout.split(':')))
+            pointer_size = fields[0]
+            self.pointer_index_width = fields[3] if len(fields)>3 else pointer_size
+        if pointer_size!=64:
+            raise LLVMError('only little-endian layouts with 64-bit default pointers are supported')
+        self.max_index_extent = (1<<(self.pointer_index_width-1))-1
+        self.heap_allocation_limit = min(limits.max_heap_alloc_bytes,self.max_index_extent)
         self.layout = llvm.create_target_data(layout)
 
     def flag(self, name, condition, active=1):
@@ -1208,6 +1214,16 @@ class Lowering:
     def pointer_address(self, pointer):
         return self.c.add(self.pointer_base(pointer.object),pointer.offset)
 
+    def indexed_offset(self, pointer, displacement):
+        """Apply a GEP byte displacement and retain the original object."""
+        c = self.c
+        width = self.pointer_index_width
+        step = self.resize(displacement,width,True)
+        if width==64: return c.add(pointer.offset,step)
+        base = self.pointer_address(pointer)
+        low = c.add(self.resize(base,width),step)
+        return c.add(Value(low.bits+base.bits[width:]),self.pointer_base(pointer.object),True)
+
     def check_relative_address_space(self):
         # Each counter represents indices in a distinct logical identity bank.
         if self.relative_addresses and max(
@@ -1229,7 +1245,9 @@ class Lowering:
             return tuple(self.pointer_cast(lane,t,capture_provenance=capture_provenance)
                          for lane,t in zip(data,vector_elements(typ)))
         if isinstance(data,Pointer):
-            return Scalar(self.resize(self.pointer_address(data),integer_width(typ)),data.poison,
+            address = self.pointer_address(data)
+            if not capture_provenance: address = self.resize(address,self.pointer_index_width)
+            return Scalar(self.resize(address,integer_width(typ)),data.poison,
                           origins=self.value_origins(data) if capture_provenance else ())
         if str(typ)!='ptr': raise LLVMError('only default-space pointer casts are supported')
         c = self.c
@@ -2087,6 +2105,8 @@ class Lowering:
 
     def reserve_memory(self, size):
         if size < 1: raise LLVMError('zero-sized allocations/globals are unsupported')
+        if size > self.max_index_extent:
+            raise ResourceLimit('allocation exceeds the signed pointer index range')
         if sum(len(x) for x in self.memory.values())+size > self.limits.max_memory_bytes:
             raise ResourceLimit(f'allocations exceed max_memory_bytes={self.limits.max_memory_bytes}')
 
@@ -2677,8 +2697,13 @@ class Lowering:
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
                         if kind=='eh_typeid': self.exceptions_used = True
-                        if kind=='ptrmask' and not self.virtual_pointers:
-                            raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
+                        if kind=='ptrmask':
+                            if not self.virtual_pointers:
+                                raise LLVMError("llvm.ptrmask requires pointer_model='virtual'")
+                            mask = operands[1].type
+                            mask_type = vector_elements(mask)[0] if mask.is_vector else mask
+                            if integer_width(mask_type)!=self.pointer_index_width:
+                                raise LLVMError('llvm.ptrmask mask width must match the pointer index width')
                         if kind=='load_relative': integer_width(operands[1].type)
                         if kind in ('type_test','type_checked_load'):
                             _,canonical_parameters,_ = call_parts(inst,text=self.metadata_texts[inst])
@@ -5451,8 +5476,10 @@ class Lowering:
         if kind=='ptrmask':
             pointer,mask = args
             if isinstance(pointer,tuple):
-                return tuple(self.intrinsic('llvm.ptrmask.p0.i64',[p,m],active) for p,m in zip(pointer,mask))
-            bits = c.bitwise('and',self.pointer_address(pointer),mask.value)
+                scalar_name = f'llvm.ptrmask.p0.i{self.pointer_index_width}'
+                return tuple(self.intrinsic(scalar_name,[p,m],active) for p,m in zip(pointer,mask))
+            full_mask = Value(mask.value.bits+(1,)*(64-mask.value.width))
+            bits = c.bitwise('and',self.pointer_address(pointer),full_mask)
             return self.pointer_cast(Scalar(bits,c.OR(pointer.poison,mask.poison),origins=self.value_origins(pointer)),
                                      self.typed_source('ptr'))
         if kind=='vp': return self.vector_predication(name,args,active)
@@ -5725,12 +5752,13 @@ class Lowering:
         valid = 1
         column_size = self.store_size(column_type)
         if column_size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
+        index_width = self.pointer_index_width
         for column in range(columns):
             # LLVM multiplies at the stride width, then GEP sign-extends or
-            # truncates its scalar index to the pointer's 64-bit index width.
+            # truncates its scalar index to the data layout's index width.
             index = c.mul(stride.value,c.const(column,stride.value.width))
-            offset = c.mul(self.resize(index,64,True),c.const(allocation_stride,64))
-            address = Pointer(pointer.object,c.add(pointer.offset,offset),pointer.poison,pointer.origins)
+            offset = c.mul(self.resize(index,index_width,True),c.const(allocation_stride,index_width))
+            address = Pointer(pointer.object,self.indexed_offset(pointer,offset),pointer.poison,pointer.origins)
             # Match LowerMatrixIntrinsics' conservative store-size alignment.
             byte_offset = column*known_stride*store_stride if known_stride is not None else store_stride
             align = (base_alignment if column==0 or byte_offset==0 else
@@ -6322,8 +6350,9 @@ class Lowering:
             align = c.known(alignment.value)
             misaligned = c.nonzero(Value(pointer.offset.bits[:align.bit_length()-1]))
             self.flag('trap.invalid_memory',misaligned,accessing)
-            step = self.resize(stride.value,64,True)
-            addresses = tuple(Pointer(pointer.object,c.add(pointer.offset,c.mul(step,c.const(i,64))),
+            index_width = self.pointer_index_width
+            step = self.resize(stride.value,index_width,True)
+            addresses = tuple(Pointer(pointer.object,self.indexed_offset(pointer,c.mul(step,c.const(i,index_width))),
                                       c.OR(pointer.poison,stride.poison)) for i in range(count))
             args = [addresses] if op=='load' else [args[0],addresses]
             op = 'gather' if op=='load' else 'scatter'
@@ -6388,7 +6417,7 @@ class Lowering:
         result = []
         for i,(condition,value) in enumerate(zip(mask,payload)):
             displacement = position if packed else c.const(i*stride,64)
-            address = pointer[i] if indirect else Pointer(pointer.object,c.add(pointer.offset,displacement),pointer.poison)
+            address = pointer[i] if indirect else Pointer(pointer.object,self.indexed_offset(pointer,displacement),pointer.poison)
             lane_active = c.AND(active,condition.value.bits[0])
             # Scatter lanes execute in increasing index order. The highest
             # enabled lane wins when destinations overlap, as LLVM requires.
@@ -7135,7 +7164,7 @@ class Lowering:
             product = c.mul(self.resize(args[0].value,128),self.resize(size,128))
             overflow = c.nonzero(Value(product.bits[64:]))
             size = Value(product.bits[:64])
-        allowed = self.limits.max_heap_alloc_bytes
+        allowed = self.heap_allocation_limit
         too_large = c.lt(c.const(allowed,64),size)
         self.flag('limit.heap_alloc_bytes',c.AND(c.NOT(overflow),too_large),active)
         success = c.AND(active,c.AND(c.NOT(overflow),c.AND(c.NOT(too_large),c.nonzero(size))))
@@ -7187,7 +7216,7 @@ class Lowering:
                 self.flag('trap.undefined_behavior',c.NOT(power),active)
                 if not nothrow: self.flag('limit.heap_alignment',c.AND(power,excessive),active)
                 valid_align = c.AND(power,c.NOT(excessive))
-            too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+            too_large = c.lt(c.const(self.heap_allocation_limit,64),size)
             if not nothrow:
                 # Clang passes SIZE_MAX for an overflowing array size. The
                 # native allocator also rejects other sizes above PTRDIFF_MAX.
@@ -7209,7 +7238,7 @@ class Lowering:
         null = self.zero(self.typed_source('ptr'))
         if active==0: return null
         upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
-        capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+        capacity = max(1,min(self.heap_allocation_limit,upper))
         result = self.allocate_bytes(capacity,active)
         identity = c.known(result.object)
         self.heap_objects.add(identity)
@@ -7246,7 +7275,7 @@ class Lowering:
 
     def gnu_string_allocate(self, size, active):
         c = self.c
-        oversized = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+        oversized = c.lt(c.const(self.heap_allocation_limit,64),size)
         self.flag('limit.heap_alloc_bytes',oversized,active)
         self.halted = c.OR(self.halted,c.AND(active,oversized))
         return self.allocate_cxx_storage(size,c.AND(active,c.NOT(oversized)))
@@ -7770,7 +7799,7 @@ class Lowering:
         null = self.zero(self.typed_source('ptr'))
         if active==0: return null,0
         self.heap_runtime_used = True
-        limit = self.limits.max_heap_alloc_bytes
+        limit = self.heap_allocation_limit
         capacity = min(self.byte_search_capacity(source),limit)
         bytes_ = []
         running,length = active,c.const(0,64)
@@ -7812,8 +7841,8 @@ class Lowering:
     def snapshot_counted_message(self, source, length, active):
         c = self.c
         self.heap_runtime_used = True
-        limit = self.limits.max_heap_alloc_bytes-1
-        too_large = c.lt(c.const(limit,64),length.value)
+        limit = self.heap_allocation_limit-1
+        too_large = 1 if limit<0 else c.lt(c.const(limit,64),length.value)
         self.flag('trap.undefined_behavior',length.poison,active)
         self.flag('limit.heap_alloc_bytes',c.AND(too_large,c.NOT(length.poison)),active)
         readable = c.AND(active,c.NOT(c.OR(length.poison,too_large)))
@@ -8222,10 +8251,10 @@ class Lowering:
         c = self.c
         size = amount.value
         self.flag('trap.undefined_behavior',amount.poison,active)
-        too_large = c.lt(c.const(self.limits.max_heap_alloc_bytes,64),size)
+        too_large = c.lt(c.const(self.heap_allocation_limit,64),size)
         self.flag('limit.heap_alloc_bytes',too_large,active)
         upper = sum((bit!=0)<<i for i,bit in enumerate(size.bits))
-        capacity = max(1,min(self.limits.max_heap_alloc_bytes,upper))
+        capacity = max(1,min(self.heap_allocation_limit,upper))
         invalid = c.OR(too_large,amount.poison)
         self.halted = c.OR(self.halted,c.AND(active,invalid))
         alive = c.AND(active,c.NOT(invalid))
@@ -8374,7 +8403,7 @@ class Lowering:
         if not stride: raise LLVMError('zero-sized dynamic alloca elements are unsupported')
         # Constant high zero bits can reduce the bank, independently of inputs.
         upper = sum((bit!=0)<<i for i,bit in enumerate(count.value.bits))
-        capacity = max(1,min(self.limits.max_dynamic_alloca_bytes,upper*stride))
+        capacity = max(1,min(self.limits.max_dynamic_alloca_bytes,self.max_index_extent,upper*stride))
         allowed = capacity//stride
         too_large = (c.lt(c.const(allowed,count.value.width),count.value)
                      if allowed<(1<<count.value.width) else 0)
@@ -8738,18 +8767,20 @@ class Lowering:
                 cells[start+i] = self.mux(self.c.AND(active,hit),cell,cells[start+i])
 
     def byte_offset(self, base, index):
-        c = self.c
-        return Pointer(base.object,c.add(base.offset,self.resize(index.value,64,signed=True)),
-                       c.OR(base.poison,index.poison),base.origins)
+        return Pointer(base.object,self.indexed_offset(base,index.value),
+                       self.c.OR(base.poison,index.poison),base.origins)
 
     def load_relative_pointer(self, base, slot, active):
         c = self.c
         delta = self.memory_access(slot,self.typed_source('i32'),active,alignment=4)
-        displacement = self.resize(delta.value,64,signed=True)
         poison = c.OR(slot.poison,delta.poison)
         if not delta.origins:
-            return Pointer(base.object,c.add(base.offset,displacement),poison,base.origins)
-        address = c.add(self.pointer_address(base),displacement)
+            return Pointer(base.object,self.indexed_offset(base,delta.value),poison,base.origins)
+        if self.pointer_index_width==64:
+            address = c.add(self.pointer_address(base),self.resize(delta.value,64,signed=True))
+        else:
+            offset = self.indexed_offset(base,delta.value)
+            address = c.add(self.pointer_base(base.object),offset)
         origins = self.merge_origins(self.pointer_origins(base),delta.origins)
         return self.pointer_cast(Scalar(address,poison,origins=origins),self.typed_source('ptr'))
 
@@ -9012,17 +9043,21 @@ class Lowering:
         prefix = GEP_PREFIX.match(text)
         flags = set(prefix[1].split())
         inbounds = 'inbounds' in flags
-        nuw,nusw = 'nuw' in flags,'nusw' in flags
+        nuw,nusw = 'nuw' in flags,inbounds or 'nusw' in flags
         standalone = not inbounds and (nuw or nusw)
+        width = self.pointer_index_width
+        narrow = width<64
+        use_address = standalone or narrow
         typ = self.typed_source(split_top(text[prefix.end():])[0])
         self.zero(typ)
         pointer = args[0]
         facts = self.pointer_facts(pointer)
         offset = pointer.offset
-        if standalone:
-            self.standalone_gep_flags_used = True
-            address = self.pointer_address(pointer)
-            accumulated = c.const(0,64)
+        if standalone: self.standalone_gep_flags_used = True
+        if use_address:
+            representation = self.pointer_address(pointer)
+            address = self.resize(representation,width)
+            accumulated = c.const(0,width)
         poison = pointer.poison
         def valid_offset(offset):
             valid = 0
@@ -9038,7 +9073,7 @@ class Lowering:
             if i and typ.is_struct:
                 known = c.known(index.value)
                 if known is None or known >= len(list(typ.elements)): raise LLVMError('nonconstant structure index')
-                step = c.const(self.layout.get_element_offset(typ,known),64)
+                step = c.const(self.layout.get_element_offset(typ,known),width)
                 typ = list(typ.elements)[known]
             else:
                 vector_index = bool(i and typ.is_vector)
@@ -9053,44 +9088,51 @@ class Lowering:
                 # Inbounds requires that truncation to preserve the signed
                 # value; nuw also requires preserving the unsigned value.
                 # Check these independently of overflow in the scaled offset.
-                index64 = self.resize(index.value,64,True)
-                if index.value.width>64:
-                    if inbounds or nusw:
-                        signed_truncation = c.NOT(c.eq(index.value,self.resize(index64,index.value.width,True)))
+                resized = self.resize(index.value,width,True)
+                if index.value.width>width:
+                    if nusw:
+                        signed_truncation = c.NOT(c.eq(index.value,self.resize(resized,index.value.width,True)))
                         if inbounds: inbounds_bad = c.OR(inbounds_bad,signed_truncation)
                         else: poison = c.OR(poison,signed_truncation)
-                    if nuw: poison = c.OR(poison,c.NOT(c.eq(index.value,self.resize(index64,index.value.width))))
-                if standalone:
-                    step = c.mul(index64,c.const(scale,64))
+                    if nuw: poison = c.OR(poison,c.NOT(c.eq(index.value,self.resize(resized,index.value.width))))
+                if use_address:
+                    step = c.mul(resized,c.const(scale,width))
                     if scale>1:
                         # Check the constant product's range without emitting
                         # a second multiplier for discarded high bits.
                         if nuw:
-                            last = c.const(((1<<64)-1)//scale,64)
-                            poison = c.OR(poison,c.lt(last,index64))
+                            last = c.const(((1<<width)-1)//scale,width)
+                            poison = c.OR(poison,c.lt(last,resized))
                         if nusw:
-                            first = c.const(-((1<<63)//scale),64)
-                            last = c.const(((1<<63)-1)//scale,64)
-                            poison = c.OR(poison,c.OR(c.lt(index64,first,True),c.lt(last,index64,True)))
+                            first = c.const(-((1<<(width-1))//scale),width)
+                            last = c.const(self.max_index_extent//scale,width)
+                            poison = c.OR(poison,c.OR(c.lt(resized,first,True),c.lt(last,resized,True)))
                 else:
-                    wide = c.mul(self.resize(index64,128,True),c.const(scale,128))
+                    wide = c.mul(self.resize(resized,128,True),c.const(scale,128))
                     step = Value(wide.bits[:64])
                     if inbounds: inbounds_bad = c.OR(inbounds_bad,c.NOT(c.eq(wide,self.resize(step,128,True))))
-            if standalone:
-                total_sum = c.add(self.resize(accumulated,65),self.resize(step,65))
-                address_sum = c.add(self.resize(address,65),self.resize(step,65))
-                if nuw: poison = c.OR(poison,c.OR(total_sum.bits[-1],address_sum.bits[-1]))
-                if nusw:
-                    sign = accumulated.bits[-1]
-                    same_sign = c.NOT(c.XOR(sign,step.bits[-1]))
-                    signed_wrap = c.AND(same_sign,c.XOR(sign,total_sum.bits[-2]))
-                    # Adding a signed offset to an unsigned address wraps if
-                    # the unsigned carry disagrees with the offset's sign.
-                    address_wrap = c.XOR(address_sum.bits[-1],step.bits[-1])
-                    poison = c.OR(poison,c.OR(signed_wrap,address_wrap))
-                accumulated = self.resize(total_sum,64)
-                address = self.resize(address_sum,64)
-                offset = c.add(offset,step)
+            if use_address:
+                if nuw or nusw:
+                    total_sum = c.add(self.resize(accumulated,width+1),self.resize(step,width+1))
+                    address_sum = c.add(self.resize(address,width+1),self.resize(step,width+1))
+                    if nuw: poison = c.OR(poison,c.OR(total_sum.bits[-1],address_sum.bits[-1]))
+                    if nusw:
+                        sign = accumulated.bits[-1]
+                        same_sign = c.NOT(c.XOR(sign,step.bits[-1]))
+                        signed_wrap = c.AND(same_sign,c.XOR(sign,total_sum.bits[-2]))
+                        # Adding a signed offset to an unsigned address wraps
+                        # when the carry disagrees with the offset's sign.
+                        address_wrap = c.XOR(address_sum.bits[-1],step.bits[-1])
+                        poison = c.OR(poison,c.OR(signed_wrap,address_wrap))
+                    accumulated = self.resize(total_sum,width)
+                    address = self.resize(address_sum,width)
+                else:
+                    address = c.add(address,step)
+                if narrow:
+                    full_address = Value(address.bits+representation.bits[width:])
+                    offset = c.add(full_address,self.pointer_base(pointer.object),True)
+                else:
+                    offset = c.add(offset,step)
             else:
                 summed = c.add(self.resize(offset,65,True),self.resize(step,65,True))
                 # Within a finite inbounds object, nuw excludes negative
@@ -9099,10 +9141,20 @@ class Lowering:
                 offset = Value(summed.bits[:64])
             known_step = c.known(step)
             if facts is not None:
-                facts = (frozenset((identity,(before+known_step)&((1<<64)-1)) for identity,before in facts)
-                         if known_step is not None else None)
+                if known_step is None: facts = None
+                elif narrow:
+                    mask = (1<<width)-1
+                    updated = []
+                    for identity,before in facts:
+                        base = c.known(self.pointer_base(c.const(identity,32)))
+                        previous = (base+before)&mask
+                        change = ((previous+known_step)&mask)-previous
+                        updated.append((identity,(before+change)&((1<<64)-1)))
+                    facts = frozenset(updated)
+                else:
+                    facts = frozenset((identity,(before+known_step)&((1<<64)-1)) for identity,before in facts)
             if inbounds:
-                inbounds_bad = c.OR(inbounds_bad,c.XOR(summed.bits[64],summed.bits[63]))
+                if not narrow: inbounds_bad = c.OR(inbounds_bad,c.XOR(summed.bits[64],summed.bits[63]))
                 inbounds_bad = c.OR(inbounds_bad,c.NOT(valid_offset(offset)))
         # An all-zero GEP is inbounds even for a non-allocated base address.
         if inbounds: poison = c.OR(poison,c.AND(c.NOT(all_zero),inbounds_bad))
@@ -10323,6 +10375,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # InstCombine can replace a flagged GEP with integers that omit index
     # truncation and intermediate address no-wrap checks.
     # It can also drop samesign when rewriting a pointer comparison.
+    # Before LLVM 22 the GEP-to-integer fold can build an add with mismatched
+    # operand widths when pointer indices are narrower than pointers.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
@@ -10335,7 +10389,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
                             if lowering.resolved_ifuncs else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
-                            if lowering.pointer_samesign_used else {'reason':'variadic-calls'}
+                            if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
+                            if lowering.pointer_index_width<64 and llvm.llvm_version_info<(22,) else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
@@ -10414,6 +10469,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                    {'language':'llvm','llvm_subset':'bounded-integer-v1','function':function,
                     'parameters':parameter_names,
                     'llvm_version':list(llvm.llvm_version_info), 'optimized':optimized,
+                    **({'pointer_index_width':lowering.pointer_index_width} if lowering.pointer_index_width<64 else {}),
                     **({'optimization_skipped':optimization_skipped} if optimize and optimization_skipped else {}),
                     'limits':limit_values, 'lowered_instructions':lowering.lowered,
                     **({'destructor_runtime':'bounded-shape-local-v1','destructor_order':'reverse-registration-then-module-priority',
