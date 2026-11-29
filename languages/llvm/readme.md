@@ -259,6 +259,7 @@ tests and further backend work.
 | Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and RV64, and Apple arm64 |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
+| ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
 | ODR linkage | Defined `linkonce_odr`/`weak_odr` functions, globals and aliases in one closed module; shared identities and mutable state |
 | COMDATs | Retained `any`/`nodeduplicate` groups, including ODR-associated constructors; named/implicit groups and quoted keys |
 | Callback metadata | `!callees` restricts compatible targets, deduplicating aliases; executed violations produce an invalid-call diagnostic |
@@ -1498,7 +1499,7 @@ python languages/llvm/run.py languages/llvm/fonts/vector_search_callback.ttf 10 
 
 Explicitly rejected: external calls/addresses outside the supported library profile, non-ODR
 `weak`/`linkonce`, `common`, `available_externally` and `extern_weak` linkage,
-thread-local, partitioned and non-default-space aliases, ifuncs,
+thread-local, partitioned and non-default-space aliases, ifuncs outside the ELF profile below,
 unlisted floating arithmetic and conversions, scalable vectors,
 integer widths above 128 bits, global declarations without definitions except the
 module's `__dso_handle` token and the one-byte `std::nothrow` tag,
@@ -2136,6 +2137,22 @@ targets report `trap.invalid_indirect_call`. External function addresses are
 limited to the supported library, and intrinsic addresses are rejected. The ordinary
 call-depth and block budgets also apply to indirect recursion. Manifests expose
 the function identities, candidate sets and constructor order for inspection.
+
+ELF `ifunc` symbols use a defined default-space `ptr ()` resolver with the C
+calling convention. The closed module resolves each referenced symbol once
+before constructors. Resolver writes to initialized globals are visible to
+constructors and the entry function. Dependencies between resolvers resolve
+first. A resolved function must match the ifunc's declared type. A resolver
+may also return null, which gives the usual invalid-indirect-call diagnostic
+if called. Cyclic dependencies and accesses to globals still being initialized
+are rejected during startup.
+
+The resolved address flows through direct calls, aliases, callback tables,
+entry selection, and LLVM 22 `!type` metadata. Manifests list the selected
+bodies in `ifunc_targets`. The compiler skips the optional LLVM passes for
+these modules because InstCombine can fold an address comparison before
+load-time resolution. The manifest reports `ifunc-resolution`.
+[LLVM ifuncs](https://releases.llvm.org/22.1.0/docs/LangRef.html#ifuncs)
 
 Closed-module variadic functions use an explicit function type at each call,
 such as `call i32 (i32, ...) @sum(i32 2, i32 10, i32 20)`. For indirect calls,
@@ -4250,10 +4267,8 @@ The capacity extensions fit these scalar examples at the default limits.
 | Binary64 remainder of two runtime values widened from binary32 | 17,141 | 50,487 |
 | Binary32 `powi` with a runtime exponent from 0 through 3 | 5,073 | 15,366 |
 
-Indirect calls now use closed target sets and predicated dispatch; dynamically linked
-targets, non-ODR weak aliases and richer ABI variants remain outside the supported subset.
-Next frontend extensions include additional widths, ifunc resolvers,
-external/library calls and broader ABI handling.
+Indirect calls use closed target sets and predicated dispatch. Next frontend
+extensions include additional widths, external/library calls and broader ABI handling.
 
 References: [LLVM 20.1 language reference](https://releases.llvm.org/20.1.0/docs/LangRef.html),
 [LLVM UB manual](https://llvm.org/docs/UndefinedBehavior.html),

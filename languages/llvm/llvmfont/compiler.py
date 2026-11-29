@@ -787,10 +787,14 @@ class Lowering:
         self.symbol_keys = {}
         self.functions = {self.symbol_key(f):f for f in module.functions}
         self.globals = {self.symbol_key(g):g for g in module.global_variables}
-        # llvmlite does not expose alias/metadata iterators. Read their canonical,
-        # LLVM-verified spelling; addresses still lower through ordinary pointers.
+        # llvmlite does not expose alias, ifunc or metadata iterators. Read
+        # their canonical, LLVM-verified spelling.
         self.aliases = {}
         self.used_aliases = set()
+        self.ifuncs = {}
+        self.resolved_ifuncs = {}
+        self.resolving_ifuncs = set()
+        self.checking_functions = set()
         self.metadata_nodes = {}
         self.symbol_type_metadata = {}
         self.type_checks = {}
@@ -819,8 +823,11 @@ class Lowering:
         for line in module_text.splitlines():
             comdat = re.fullmatch(r'(\$(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = comdat (\w+)',line)
             if comdat: self.comdats[comdat[1]] = comdat[2]
-            alias = re.fullmatch(r'(@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = ((?:[a-z_]+(?:\([^)]*\))?\s+)*)alias (.*)',line)
-            if alias: self.aliases[self.global_name(alias[1])] = (alias[2],split_top(alias[3]))
+            symbol = re.fullmatch(r'(@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)) = ((?:[a-z_]+(?:\([^)]*\))?\s+)*)'
+                                  r'(alias|ifunc) (.*)',line)
+            if symbol:
+                symbols = self.aliases if symbol[3]=='alias' else self.ifuncs
+                symbols[self.global_name(symbol[1])] = (symbol[2],split_top(symbol[4]))
             node = re.fullmatch(r'!(\d+) = (?:distinct )?!\{(.*)\}',line)
             if node: self.metadata_nodes[node[1]] = split_top(node[2]) if node[2].strip() else []
             attributes = re.fullmatch(r'attributes #(\d+) = \{\s*(.*?)\s*\}',line)
@@ -1280,7 +1287,7 @@ class Lowering:
             return self.zero(operand.type, int(kind == 'poison_value'))
         if kind == 'constant_fp': return self.constant(operand.type,self.untyped(operand.type,str(operand)))
         if kind == 'global_variable': return self.global_pointer(self.symbol_key(operand))
-        if kind == 'global_alias': return self.symbol_pointer(self.symbol_key(operand))
+        if kind in ('global_alias','global_ifunc'): return self.symbol_pointer(self.symbol_key(operand))
         if (kind in ('block_address','constant_expr','constant_array','constant_data_array','constant_struct',
                      'constant_vector','constant_data_vector') or kind=='instruction' and operand.is_constant):
             # LLVM's C API reports dso_local_equivalent as an instruction.
@@ -1503,6 +1510,10 @@ class Lowering:
         return Pointer(self.c.const(self.function_ids[name],32),self.c.const(0,64))
 
     def symbol_pointer(self, name, path=()):
+        if name in self.ifuncs:
+            if name not in self.resolved_ifuncs: self.resolve_ifunc(name)
+            target = self.resolved_ifuncs[name]
+            return self.function_pointer(target) if target is not None else self.zero(self.typed_source('ptr'))
         if name in self.aliases:
             if name in path: raise LLVMError('cyclic global aliases are unsupported')
             if len(path)>=64: raise ResourceLimit('global alias graph exceeds depth 64')
@@ -1522,8 +1533,45 @@ class Lowering:
             return pointer
         return self.function_pointer(name) if name in self.functions else self.global_pointer(name)
 
+    def resolve_ifunc(self, name):
+        """Resolve an ELF symbol in the module's startup state."""
+        if name in self.resolving_ifuncs:
+            raise LLVMError(f'cyclic ifunc resolver dependency: {symbol_spelling(name)}')
+        if len(self.resolving_ifuncs)>=self.limits.max_call_depth:
+            raise ResourceLimit('ifunc resolver dependency exceeds max_call_depth')
+        triple = self.module.triple
+        if triple in ('','unknown-unknown-unknown'): triple = llvm.get_default_triple()
+        if llvm.get_triple_parts(triple).ObjectFormat!='ELF':
+            raise LLVMError('ifunc resolution requires an ELF target')
+        qualifiers,parts = self.ifuncs[name]
+        if set(qualifiers.split())-DEFINED_LINKAGES-{'dso_local','dso_preemptable','hidden','protected'}:
+            raise LLVMError(f'unsupported ifunc linkage: {symbol_spelling(name)}')
+        if (len(parts)<2 or not parts[1].startswith('ptr @') or
+                any(not re.fullmatch(r'!type !\d+',part) for part in parts[2:])):
+            raise LLVMError(f'ifunc requires a default-space resolver and supported metadata: {symbol_spelling(name)}')
+        self.resolving_ifuncs.add(name)
+        resolver = self.function_symbol(self.global_name(parts[1][4:]))
+        result,args,convention,varargs,_ = self.function_signature(resolver)
+        if (resolver.is_declaration or str(resolver.type)!='ptr' or str(result)!='ptr' or
+                args or convention!='ccc' or varargs):
+            raise LLVMError('ifunc requires a defined default-space ptr () resolver using ccc')
+        self.prepare(resolver,include_initializers=False)
+        pointer = self.invoke(resolver,[])
+        diagnostic = next((key for key,condition in self.flags.items() if condition!=0),None)
+        if diagnostic or self.halted!=0 or self.unwinding!=0:
+            raise LLVMError(f'ifunc resolver failed at startup: {symbol_spelling(name)} ({diagnostic or "abnormal return"})')
+        identity = self.c.known(pointer.object)
+        if pointer.poison!=0 or identity is None or self.c.known(pointer.offset)!=0:
+            raise LLVMError(f'ifunc resolver must return a defined function base or null: {symbol_spelling(name)}')
+        target = next((key for key,code in self.function_ids.items() if code==identity),None)
+        if identity!=0 and (target is None or self.functions[target].is_declaration or
+                            str(self.functions[target].global_value_type)!=parts[0]):
+            raise LLVMError(f'ifunc resolver returned an incompatible function: {symbol_spelling(name)}')
+        self.resolved_ifuncs[name] = target
+        self.resolving_ifuncs.remove(name)
+
     def function_symbol(self, name):
-        """Resolve a statically named callback/entry, including aliases, to code."""
+        """Resolve a named callback or entry to code."""
         if name in self.functions: return self.functions[name]
         pointer = self.symbol_pointer(name)
         identity = self.c.known(pointer.object)
@@ -1562,6 +1610,8 @@ class Lowering:
                 identity = self.c.known(self.global_pointers[name].object)
             elif name in self.address_taken:
                 identity = self.function_ids[name]
+            elif self.resolved_ifuncs.get(name) is not None:
+                identity = self.function_ids[self.resolved_ifuncs[name]]
             else:
                 continue
             for attachment in attachments:
@@ -1833,11 +1883,12 @@ class Lowering:
         self.destructors.reverse()
         self.destructors.sort(key=lambda item:item['priority'],reverse=True)
 
-    def prepare(self, entry):
+    def prepare(self, entry, *, include_initializers=True):
         if entry.global_value_type.is_function_vararg:
             raise LLVMError('variadic entry functions require an explicit fixed-signature wrapper')
-        self.discover_initializers()
-        for item in self.initializers+self.destructors: self.check_function(self.functions[item['function']])
+        if include_initializers:
+            self.discover_initializers()
+            for item in self.initializers+self.destructors: self.check_function(self.functions[item['function']])
         self.check_function(entry)
         # Address-taken functions and indirect call sites can introduce each
         # other through tables, parameters, globals and callbacks. Reach closure
@@ -1846,7 +1897,11 @@ class Lowering:
             before = (len(self.validated),len(self.address_taken),len(self.indirect_calls),len(self.destructor_kinds),
                       self.dynamic_exception_destructor,self.exception_unexpected_used)
             for inst,signature in list(self.indirect_calls.items()):
-                candidates = [candidate for name,candidate in self.functions.items() if name in self.address_taken
+                callee = call_operands(inst)[-1]
+                targets = self.address_taken
+                if callee.value_kind.name=='global_ifunc':
+                    targets = {self.resolved_ifuncs[self.symbol_key(callee)]}
+                candidates = [candidate for name,candidate in self.functions.items() if name in targets
                               and (self.function_signature(candidate)==signature or
                                    (name in VIRTUAL_FAILURES and candidate.is_declaration and signature[2]=='ccc'))
                               and (inst not in self.callee_constraints or name in self.callee_constraints[inst])]
@@ -2341,6 +2396,7 @@ class Lowering:
         key = self.symbol_key(function)
         if key in self.validated: return
         self.validated.add(key)
+        self.checking_functions.add(key)
         if function.is_declaration: raise LLVMError(f'external function: {symbol_spelling(key)}')
         self.check_definition(function)
         if function.global_value_type.is_function_vararg: self.variadic_ir_used = True
@@ -2448,7 +2504,7 @@ class Lowering:
                         continue  # Compile-time branch hint, never a floating-point runtime value.
                     if operand_kind=='function' and not (is_call and index==len(operands)-1):
                         self.function_pointer(self.symbol_key(operand))
-                    if (operand_kind in {'global_variable','global_alias','block_address','constant_expr','constant_fp',
+                    if (operand_kind in {'global_variable','global_alias','global_ifunc','block_address','constant_expr','constant_fp',
                                          'constant_array','constant_data_array','constant_struct',
                                          'constant_vector','constant_data_vector'} or
                             operand_kind=='instruction' and operand.is_constant):
@@ -2928,6 +2984,7 @@ class Lowering:
                         self.check_function(self.functions[callee_name])
                 if str(inst.type) != 'void': self.zero(inst.type)
         if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
+        self.checking_functions.remove(key)
 
     def check_inline_asm(self, inst, operands, entry):
         callee = operands[-1]
@@ -8646,6 +8703,7 @@ class Lowering:
         """Yield possible aligned locations with their address predicates."""
         c = self.c
         if active!=0: self.materialize_runtime_rtti(pointer)
+        pending = {c.known(self.global_pointers[name].object) for name in self.global_initializing} if self.resolving_ifuncs else ()
         for identity, cells in self.memory.items():
             same = c.eq(pointer.object,c.const(identity,32))
             if same == 0: continue
@@ -8661,7 +8719,10 @@ class Lowering:
                 else:
                     hit = c.AND(hit,self.alive.get(identity,1))
                 hit = c.AND(hit,c.NOT(c.lt(self.object_extent(identity),c.const(offset+size,64))))
-                if hit != 0: yield identity,start,hit
+                if hit!=0:
+                    if identity in pending and c.AND(active,hit)!=0:
+                        raise LLVMError('ifunc resolver accesses a global with an unfinished initializer')
+                    yield identity,start,hit
 
     def write_memory_location(self, identity, start, hit, active, stored):
         cells = self.memory[identity]
@@ -9946,6 +10007,8 @@ class Lowering:
         result_type = function.global_value_type.get_function_return()
         result = self.zero(result_type)
         if active == 0: return result
+        if self.resolving_ifuncs and self.symbol_key(function) in self.checking_functions:
+            raise LLVMError('ifunc resolver calls a function whose validation is in progress')
         if depth > self.limits.max_call_depth:
             self.flag('limit.call_depth',active)
             return result
@@ -10190,16 +10253,17 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     lowering = Lowering(module,limits,pointer_model)
     lowerings.append(lowering)
     definitions = [f for f in module.functions if not f.is_declaration]
+    entry_symbols = lowering.functions.keys() | lowering.aliases.keys() | lowering.ifuncs.keys()
     if function is None:
         if len(definitions)!=1: raise LLVMError('select an entry function with --function')
         function = lowering.symbol_key(definitions[0])
-    elif function not in lowering.functions and function not in lowering.aliases:
+    elif function not in entry_symbols:
         if function.startswith('@'): function = lowering.global_name(function)
         else:
             named = named_symbol_key(function)
-            if named in lowering.functions or named in lowering.aliases: function = named
+            if named in entry_symbols: function = named
             else: function = '@'+function if function.isdecimal() else named
-    if function not in lowering.functions and function not in lowering.aliases:
+    if function not in entry_symbols:
         raise LLVMError(f'entry function not found: {symbol_spelling(function)}')
     entry = lowering.function_symbol(function)
     if function in lowering.aliases and lowering.aliases[function][1][0]!=str(entry.global_value_type):
@@ -10215,6 +10279,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # in opaque mode. Numeric byte representations are available in virtual mode.
     # A scalar load/store in place of a byte copy of packed vector memory
     # merges poison and pointer origins from otherwise independent lanes.
+    # InstCombine can fold comparisons against an ifunc before its ELF
+    # resolver supplies the actual address for the closed module.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
@@ -10224,7 +10290,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
-                            if lowering.packed_vector_memory_used else {'reason':'variadic-calls'}
+                            if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
+                            if lowering.resolved_ifuncs else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
@@ -10396,6 +10463,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     **({'library_function_addresses':sorted(name for name in lowering.address_taken if lowering.functions[name].is_declaration)}
                        if any(lowering.functions[name].is_declaration for name in lowering.address_taken) else {}),
                     **({'aliases':sorted(lowering.used_aliases)} if lowering.used_aliases else {}),
+                    **({'ifunc_targets':dict(sorted(lowering.resolved_ifuncs.items()))} if lowering.resolved_ifuncs else {}),
                     **({'odr_definitions':dict(sorted(lowering.odr_definitions.items()))} if lowering.odr_definitions else {}),
                     **({'comdats':{name:lowering.comdats[name] for name in sorted(lowering.used_comdats)}} if lowering.used_comdats else {}),
                     **({'indirect_calls':[{'function':lowering.symbol_key(inst.function),'instruction':inst.name,'targets':[lowering.symbol_key(f) for f in targets],
