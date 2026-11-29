@@ -3373,6 +3373,17 @@ destructors. Compiler-selected destructor pointers work in `__cxa_throw`,
 exception-pointer ownership, and registered finalization.
 [Itanium C++ virtual table layout](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#vtable)
 
+The message-bearing `std::logic_error` and `std::runtime_error` families
+support construction from a C string, copying, assignment, and the GNU move
+entry points. This includes `domain_error`, `invalid_argument`, `length_error`,
+`out_of_range`, `range_error`, `overflow_error`, and `underflow_error`.
+Construction copies the bytes through the first NUL, including that byte in
+`max_heap_alloc_bytes`. Copies share the immutable message until its last
+owner is destroyed. Assignment changes the message and preserves the object's
+dynamic type. Virtual `what()` and the libstdc++ `__throw_*` C-string helpers
+use the same storage and ownership rules.
+[libc++ standard exception message storage](https://github.com/llvm/llvm-project/blob/main/libcxx/src/support/runtime/stdexcept_default.ipp)
+
 `landingpad` filters take constant RTTI arrays and match exceptions outside
 the list. Catch and filter clauses run in source order. A matching filter
 produces a negative selector, including when its list is empty.
