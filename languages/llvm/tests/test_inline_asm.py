@@ -281,3 +281,46 @@ def test_intel_inline_asm_checks_width_and_template_syntax(template, diagnostic)
     }}'''
     with pytest.raises(LLVMError, match=diagnostic):
         compile_ir(source)
+
+
+@pytest.mark.parametrize('instruction', ['subl', 'xorl'])
+def test_x86_zero_idiom_uses_the_output_and_its_matching_register(instruction):
+    source = X86 + f'''
+    define i32 @compute() {{
+        %out = call i32 asm "{instruction} $1, $0", "=r,0,~{{cc}}"(i32 poison)
+        ret i32 %out
+    }}'''
+    assert evaluate(compile_ir(source), ()) == ((0,), set())
+
+
+def test_clang_intel_logical_instructions_and_flags_match_native(tmp_path):
+    clang = shutil.which('clang')
+    target = llvm.get_triple_parts(llvm.get_default_triple())
+    if clang is None or (target.Arch, target.OS) != ('x86_64', 'linux'):
+        pytest.skip('native x86-64 Linux Clang required')
+    source = r'''
+    unsigned compute(unsigned input) {
+        unsigned output;
+        asm goto("xor %0, %0; jne %l[unexpected]; or %0, %1; jz %l[zero]\n\tand %0, 0xf000ffff"
+                 "\n\txor %0, 0x80000000; not %0; js %l[negative]; jp %l[even]"
+            : "=&r"(output) : "r"(input) : "cc" : unexpected, zero, negative, even);
+        return output;
+    unexpected: return 0x13579bdf;
+    zero: return output ^ 0x87654321;
+    negative: return output ^ 0x16384a01;
+    even: return output ^ 0x24789abc;
+    }
+    '''
+    base = [clang, '-masm=intel', '-O1', '-x', 'c', '-']
+    path = tmp_path / 'logic.bc'
+    library = tmp_path / 'logic.so'
+    subprocess.run(base + ['-emit-llvm', '-c', '-o', str(path)], input=source,
+                   text=True, capture_output=True, check=True)
+    subprocess.run(base + ['-shared', '-fPIC', '-o', str(library)], input=source, text=True,
+                   capture_output=True, check=True)
+    native = ctypes.CDLL(str(library)).compute
+    native.argtypes = [ctypes.c_uint32]
+    native.restype = ctypes.c_uint32
+    with font(tmp_path, path, optimize=True) as machine:
+        for value in (0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0xfffedcba):
+            assert machine.invoke(value) == native(value)

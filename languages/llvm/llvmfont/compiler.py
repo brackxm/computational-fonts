@@ -3028,13 +3028,14 @@ class Lowering:
                 value,updated_flags = inline_asm.register_operation(c,step.operation,self.resize(dest.value,step.width),
                                                                    self.resize(source.value,step.width))
                 if updated_flags is None:
-                    origins = source.origins if step.operation=='mov' else ()
+                    origins = source.origins if step.operation in ('mov','not') else ()
                     values[step.destination] = Scalar(self.resize(value,dest.value.width),source.poison,origins=origins)
                 else:
                     flags = updated_flags
-                    poison = c.OR(dest.poison,source.poison)
-                    if step.operation in ('add','sub'):
-                        origins = self.merge_origins(dest.origins,source.origins)
+                    zero = step.operation=='zero'
+                    poison = 0 if zero else c.OR(dest.poison,source.poison)
+                    if step.writes_output:
+                        origins = () if zero else self.merge_origins(dest.origins,source.origins)
                         values[step.destination] = Scalar(self.resize(value,dest.value.width),poison,origins=origins)
             else:
                 tested_poison = 0

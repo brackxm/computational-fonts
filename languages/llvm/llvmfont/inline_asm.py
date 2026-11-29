@@ -16,6 +16,10 @@ class RegisterOperation:
     source_register: int | None
     source_immediate: int = 0
 
+    @property
+    def writes_output(self):
+        return self.operation in SOURCE_WRITES or self.operation in FLAG_WRITES
+
 
 @dataclass(frozen=True)
 class Jump:
@@ -59,7 +63,9 @@ INTEGER_LITERAL = re.compile(r'[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)')
 INTEL_HEX_LITERAL = re.compile(r'[+-]?[0-9][0-9a-fA-F]*[hH]')
 TEMPLATE_MARKERS = re.compile(r'\$\$|\$\(|\$\||\$\)|\$\{:comment\}')
 BYTE_REVERSES = {'bswap': None, 'rev': None, 'rev16': 16, 'rev32': 32, 'rev64': 64}
-SOURCE_WRITES = frozenset(('mov', *BYTE_REVERSES))
+SOURCE_WRITES = frozenset(('mov', 'not', *BYTE_REVERSES))
+LOGICAL = frozenset(('and', 'or', 'xor'))
+FLAG_WRITES = LOGICAL | {'add', 'sub', 'zero'}
 
 
 def prepare_template(template, dialect, comment):
@@ -251,14 +257,18 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
 
     def add_operation(operation, width, dest, source, immediate=0):
         nonlocal has_flags, late_output_written
-        writes = operation in SOURCE_WRITES or operation in ('add', 'sub')
-        if writes:
+        if operation in ('xor', 'sub') and dest == source:
+            # These instructions set both the register and flags independently of its entry bits.
+            operation, source = 'zero', None
+        step = RegisterOperation(operation, width, dest, source, immediate)
+        if step.writes_output:
             if dest >= output_count or (width != widths[dest] and (width, widths[dest]) != (32, 64)):
                 raise ValueError('inline asm register writes require a full output register')
-        check_reads(source, None if operation in SOURCE_WRITES else dest)
-        steps.append(RegisterOperation(operation, width, dest, source, immediate))
+        if operation != 'zero':
+            check_reads(source, None if operation in SOURCE_WRITES else dest)
+        steps.append(step)
         has_flags |= operation not in SOURCE_WRITES
-        if writes:
+        if step.writes_output:
             written.add(dest)
             late_output_written |= outputs[dest] == '=r'
 
@@ -312,7 +322,7 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
                         check_reads(jump.register)
                     steps.append(jump)
                 continue
-            operation = re.fullmatch(r'(cmp|test|movabs|mov|add|sub)([bwlq]?)', name)
+            operation = re.fullmatch(r'(cmp|test|movabs|mov|add|sub|and|or|xor)([bwlq]?)', name)
             if operation:
                 operands = args.split(',')
                 if len(operands) != 2:
@@ -328,18 +338,20 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
                 if mnemonic == 'movabs' and (width != 64 or source is not None):
                     raise ValueError('inline asm movabs requires a 64-bit register and an immediate')
                 add_operation('mov' if move else mnemonic, width, dest, source, immediate)
-            elif name in ('bswap', 'bswapl', 'bswapq'):
-                if intel and name != 'bswap':
+            elif unary := re.fullmatch(r'(bswap|not)([bwlq]?)', name):
+                mnemonic, suffix = unary.groups()
+                if intel and suffix:
                     raise ValueError(f'inline asm Intel instruction {name} requires an unsuffixed mnemonic')
-                width = WIDTHS[name[-1]] if name != 'bswap' else x86_register_width(args)
-                if width not in (32, 64):
+                width = WIDTHS[suffix] if suffix else x86_register_width(args)
+                if mnemonic == 'bswap' and width not in (32, 64):
                     raise ValueError('inline asm bswap requires a 32- or 64-bit register')
                 dest, _ = operand(args, width, destination=True)
-                add_operation('bswap', width, dest, dest)
+                add_operation(mnemonic, width, dest, dest)
             elif name == 'jmp' or name in CONDITIONS:
                 target = label(args)
                 if name != 'jmp' and not has_flags:
-                    raise ValueError('inline asm conditional jump requires a preceding cmp or test, add, or sub')
+                    raise ValueError('inline asm conditional jump requires a preceding cmp or test '
+                                     'or a flag-setting register update')
                 steps.append(Jump(CONDITIONS.get(name), target))
             else:
                 raise ValueError(f'unsupported inline asm instruction {name}')
@@ -349,6 +361,8 @@ def decode(template, constraints, input_widths, constants, destination_count, *,
 def register_operation(circuit, operation, dest, source):
     if operation == 'mov':
         return source, None
+    if operation == 'not':
+        return circuit.bitwise('xor', source, circuit.const(-1, source.width)), None
     if operation in BYTE_REVERSES:
         return source.reverse_bytes(BYTE_REVERSES[operation]), None
     if operation in ('cmp', 'sub'):
@@ -364,7 +378,10 @@ def register_operation(circuit, operation, dest, source):
         different_signs = circuit.XOR(dest.bits[-1], source.bits[-1])
         overflow = circuit.AND(circuit.NOT(different_signs), circuit.XOR(dest.bits[-1], result.bits[-1]))
     else:
-        result = circuit.bitwise('and', dest, source)
+        if operation == 'zero':
+            result = circuit.const(0, dest.width)
+        else:
+            result = circuit.bitwise(operation if operation in LOGICAL else 'and', dest, source)
         carry = int(operation == 'tst')
         overflow = 0
     zero = circuit.NOT(circuit.nonzero(result))
