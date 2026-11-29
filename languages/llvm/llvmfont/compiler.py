@@ -189,8 +189,6 @@ def call_parts(inst, *, text=None):
             opening = re.search(r'\[',mask_strings(tail))
             if opening:
                 callee = list(inst.operands)[-1]
-                if callee.value_kind.name!='function' or callee.name!='llvm.assume':
-                    raise LLVMError('call operand bundles are supported only on llvm.assume')
                 depth,quoted,escape = 1,False,False
                 for close in range(opening.end(),len(tail)):
                     char = tail[close]
@@ -207,13 +205,20 @@ def call_parts(inst, *, text=None):
                     match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"\((.*)\)',bundle,re.S)
                     if not match: raise LLVMError('unsupported call operand bundle syntax')
                     bundles.append((match[1],split_top(match[2]) if match[2].strip() else []))
+                if (callee.value_kind.name!='function' or callee.name!='llvm.assume') and not (
+                        len(bundles)==1 and bundles[0][0]=='preallocated' and len(bundles[0][1])==1):
+                    raise LLVMError('call operand bundles are supported only on llvm.assume or preallocated calls')
             return text[:callee_start],split_top(text[start:end]) if text[start:end].strip() else [],bundles
     raise LLVMError('unsupported call syntax')
 
 
 def call_operands(inst):
     operands = list(inst.operands)
-    return operands[:-3]+operands[-1:] if inst.opcode=='invoke' else operands
+    if inst.opcode=='invoke': operands = operands[:-3]+operands[-1:]
+    if len(operands)>1 and str(operands[-2].type)=='token':
+        _,_,bundles = call_parts(inst)
+        if bundles and bundles[0][0]=='preallocated': return operands[:-2]+operands[-1:]
+    return operands
 
 
 def syntax_text(text):
@@ -361,7 +366,15 @@ TYPE_METADATA_INTRINSICS = {'llvm.type.test':'type_test', 'llvm.public.type.test
                             'llvm.type.checked.load.relative':'type_checked_load'}
 
 
+PREALLOCATED_INTRINSICS = {
+    'llvm.call.preallocated.setup':('token',('i32',)),
+    'llvm.call.preallocated.arg':('ptr',('token','i32')),
+    'llvm.call.preallocated.teardown':('void',('token',)),
+}
+
+
 def intrinsic_kind(name):
+    if name in PREALLOCATED_INTRINSICS: return 'preallocated'
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
     if name in TYPE_METADATA_INTRINSICS: return TYPE_METADATA_INTRINSICS[name]
     if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
@@ -742,12 +755,19 @@ def is_atomic(inst):
 def abi_attribute(parameter):
     """Read the storage type or static chain, ABI alignment, and sret register choice."""
     syntax = mask_strings(parameter)
-    match = re.search(r'\b(byval|byref|sret|inalloca)\(([^()]*)\)',syntax)
+    match = re.search(r'\b(byval|byref|sret|inalloca|preallocated)\(',syntax)
     if not match:
         if 'nest' in syntax and re.search(r'\bnest\b',syntax_text(parameter)): return 'nest',None,None,False
         return None
+    start = match.end()
+    depth = 1
+    for delimiter in re.finditer(r'[()]',syntax[start:]):
+        depth += 1 if delimiter[0]=='(' else -1
+        if depth==0:
+            pointee = parameter[start:start+delimiter.start()]
+            break
+    else: raise LLVMError('unterminated ABI storage type')
     align = re.search(r'\balign (\d+)\b',syntax)
-    pointee = parameter[match.start(2):match.end(2)]
     abi_alignment = int(align[1]) if align and match[1] in ('byval','byref') else None
     inreg = match[1]=='sret' and re.search(r'\binreg\b',syntax_text(parameter)) is not None
     return match[1],pointee,abi_alignment,inreg
@@ -1115,6 +1135,9 @@ class Lowering:
         self.inalloca_allocations = set()
         self.inalloca_calls = {}
         self.stack_alloca_available = {}  # Actual allocas, with a use predicate for argument slots.
+        self.preallocated_setups = {}  # Instruction -> slot types in preallocated-argument order.
+        self.preallocated_arguments = {}  # Intrinsic call -> slot index.
+        self.preallocated_calls = {}  # Bundled call -> setup operand and argument positions.
         self.pointer_cases = {}  # Optional bounded static size-analysis facts.
         self.readonly = set()
         self.alive = {}
@@ -1823,6 +1846,39 @@ class Lowering:
         self.assumptions[inst] = contracts
         return contracts
 
+    def register_preallocated_slot(self, setup, index, attribute):
+        slots = self.preallocated_setups[setup]
+        typ = self.abi_type(attribute)
+        if slots.setdefault(index,typ)!=typ:
+            raise LLVMError('preallocated slot type must agree between its argument intrinsic and call')
+
+    def check_preallocated_bundle(self, inst, signature):
+        position = -4 if inst.opcode=='invoke' else -2
+        setup = list(inst.operands)[position]
+        if setup not in self.preallocated_setups:
+            raise LLVMError('preallocated bundle requires a setup token')
+        arguments = []
+        for i,attribute in enumerate(signature[4]):
+            if attribute and attribute[0]=='preallocated':
+                self.register_preallocated_slot(setup,len(arguments),attribute)
+                arguments.append(i)
+        if not arguments: raise LLVMError('preallocated bundle requires preallocated parameters')
+        self.preallocated_calls[inst] = setup,arguments
+
+    def check_preallocated_intrinsic(self, inst, definition, operands, signature):
+        expected = PREALLOCATED_INTRINSICS[definition.name]
+        result,types,convention,variadic,abi = signature
+        if (inst.opcode!='call' or (str(result),tuple(map(str,types)))!=expected or
+                convention!='ccc' or variadic or any(abi) or self.function_signature(definition)!=signature):
+            raise LLVMError('preallocated intrinsics require their standard ccc call signatures')
+        if definition.name=='llvm.call.preallocated.arg':
+            attribute = abi_attribute(' '.join(a.decode() for a in inst.attributes))
+            if not attribute or attribute[0]!='preallocated':
+                raise LLVMError('preallocated.arg requires a preallocated call-site type')
+            index = operands[1].get_constant_value()
+            self.register_preallocated_slot(operands[0],index,attribute)
+            self.preallocated_arguments[inst] = index
+
     def apply_assumptions(self, inst, env, active):
         for tag,operand,number,offset in self.assumption_bundles(inst):
             value = self.operand(operand,env)
@@ -2479,7 +2535,7 @@ class Lowering:
             sret_inreg = sum(bool(abi and abi[3]) for abi in parameters[:2])
             if sret_inreg==len(re.findall(r'\binreg\b',header)):
                 header = re.sub(r'\binreg\b','',header)
-        if re.search(r'\b(?:gc|prefix|prologue|preallocated|swiftself|swifterror|inreg|alignstack)\b', header):
+        if re.search(r'\b(?:gc|prefix|prologue|swiftself|swifterror|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
         va_list_abi = self.va_list_abi_for_cc(definition_cc)
@@ -2492,7 +2548,7 @@ class Lowering:
             self.check_nofpclass_type(arg.type,attributes)
             attribute = abi_attribute(attributes)
             if attribute:
-                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','inalloca','nest'):
+                if function.global_value_type.is_function_vararg and attribute[0] in ('byref','inalloca','nest','preallocated'):
                     raise LLVMError(f'{attribute[0]} requires a fixed-arity function')
                 if attribute[1] is not None: self.abi_type(attribute)
         result_type = function.global_value_type.get_function_return()
@@ -2502,6 +2558,11 @@ class Lowering:
         instruction_map = {inst:inst for block in blocks for inst in block.instructions}
         self.inalloca_allocations.update(inst for inst in instruction_map if inst.opcode=='alloca' and
                                          rhs_text(inst).startswith('alloca inalloca '))
+        for inst in instruction_map:
+            if inst.opcode=='call':
+                callee = list(inst.operands)[-1]
+                if callee.value_kind.name=='function' and callee.name=='llvm.call.preallocated.setup':
+                    self.preallocated_setups[inst] = {}
         used_results = None
         has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
         if has_eh:
@@ -2544,6 +2605,9 @@ class Lowering:
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
                 for index,operand in enumerate(operands):
                     operand_kind = operand.value_kind.name
+                    if str(operand.type)=='token':
+                        if kind=='preallocated' and index==0 and operand in self.preallocated_setups: continue
+                        raise LLVMError('unsupported token operand')
                     if (kind=='eh_typeid' and index==0) or (callee_name in EXCEPTION_INITIALIZERS and index==1 and
                             self.functions[callee_name].is_declaration and
                             operand_kind in ('global_variable','constant_pointer_null')):
@@ -2699,17 +2763,18 @@ class Lowering:
                     callee_name = self.symbol_key(callee) if callee.value_kind.name=='function' else ''
                     parts = call_parts(inst)
                     prefix,parameters,bundles = parts
-                    if bundles: self.assumption_bundles(inst)
                     direct = callee.value_kind.name=='function'
                     kind = intrinsic_kind(callee.name) if direct else None
+                    if bundles and callee_name=='llvm.assume': self.assumption_bundles(inst)
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
-                    prohibited = r'\b(?:preallocated|swiftself|swifterror)\b'
+                    prohibited = r'\b(?:swiftself|swifterror)\b'
                     if re.search(prohibited,call_attributes):
                         raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     signature = self.call_signature(inst,parts)
                     convention = signature[2]
                     tail = prefix.startswith('musttail ')
-                    if not tail and prefix.startswith('tail ') and definition_cc==convention and convention in ('tailcc','swifttailcc'):
+                    if (not tail and not bundles and prefix.startswith('tail ') and
+                            definition_cc==convention and convention in ('tailcc','swifttailcc')):
                         following = list(block.instructions)[-2:]
                         tail = following[0]==inst and following[1].opcode=='ret' and (
                             str(inst.type)=='void' or next(following[1].operands,None)==inst)
@@ -2746,10 +2811,14 @@ class Lowering:
                         self.check_nofpclass_type(operand.type,parameter)
                         attribute = abi_attribute(parameter)
                         if attribute:
-                            if signature[3] and attribute[0] in ('byref','inalloca','nest'):
+                            if signature[3] and attribute[0] in ('byref','inalloca','nest','preallocated'):
                                 raise LLVMError(f'{attribute[0]} requires a fixed-arity call')
                             if attribute[1] is not None: self.abi_type(attribute)
                             if attribute[0]=='inalloca': self.inalloca_calls[inst] = index,attribute
+                    if bundles and callee_name!='llvm.assume':
+                        if signature[3] or kind is not None:
+                            raise LLVMError('preallocated operand bundles require an ordinary fixed-arity call')
+                        self.check_preallocated_bundle(inst,signature)
                     if '!callees' in tags:
                         if direct: raise LLVMError('!callees is supported only on indirect calls')
                         self.callee_constraints[inst] = self.callee_constraint(inst)
@@ -2765,14 +2834,16 @@ class Lowering:
                     if convention!=calling_convention(declaration): raise LLVMError('call/definition calling convention mismatch')
                     if definition.name.startswith('llvm.'):
                         attributes = self.function_header(definition)
-                        if re.search(r'\b(?:byref|inalloca|nest)\b',syntax_text(attributes)+' '+call_attributes):
-                            raise LLVMError('byref, inalloca, and nest on intrinsics are unsupported')
+                        if re.search(r'\b(?:byref|inalloca|nest|preallocated)\b',syntax_text(attributes)+' '+call_attributes):
+                            raise LLVMError('unsupported ABI attributes on intrinsics')
                         if kind not in NOFPCLASS_INTRINSICS:
                             attributes += ' '+prefix+' '+' '.join(parameters)
                         if 'nofpclass' in attributes and re.search(r'\bnofpclass\b',syntax_text(attributes)):
                             raise LLVMError('nofpclass on intrinsics is unsupported')
                         if kind is None:
                             raise LLVMError(f'unsupported intrinsic: @{callee_name}')
+                        if kind=='preallocated':
+                            self.check_preallocated_intrinsic(inst,definition,operands,signature)
                         if kind=='eh_typeid': self.exceptions_used = True
                         if kind=='ptrmask':
                             if not self.virtual_pointers:
@@ -3091,7 +3162,7 @@ class Lowering:
                         if self.function_signature(definition)!=signature:
                             raise LLVMError('call/definition signature mismatch')
                         self.check_function(self.functions[callee_name])
-                if str(inst.type) != 'void': self.zero(inst.type)
+                if str(inst.type)!='void' and inst not in self.preallocated_setups: self.zero(inst.type)
         if self.noalias_scope_declarations: self.check_scope_dominance(blocks)
         self.checking_functions.remove(key)
 
@@ -8584,6 +8655,77 @@ class Lowering:
         self.flag('trap.undefined_behavior',c.NOT(valid),active)
         return c.AND(active,valid),claimed
 
+    def same_argument_pointer(self, actual, expected):
+        c = self.c
+        same = c.AND(c.eq(actual.object,expected.object),c.eq(actual.offset,expected.offset))
+        return c.AND(same,c.NOT(c.OR(actual.poison,expected.poison)))
+
+    def preallocated_scope_matches(self, scopes, setup, token, active, arguments=None):
+        c = self.c
+        latest,valid = 1,0
+        matches = []
+        for identity,(origin,slots) in reversed(scopes.items()):
+            live = self.stack_live[identity]
+            hit = c.AND(latest,c.AND(live,c.eq(token.value,c.const(identity,32)))) if origin==setup else 0
+            latest = c.AND(latest,c.NOT(live))
+            if hit!=0:
+                if arguments is not None:
+                    if len(arguments)!=len(slots): hit = 0
+                    else:
+                        for i,pointer in enumerate(arguments):
+                            hit = c.AND(hit,self.same_argument_pointer(pointer,slots[i]))
+                hit = c.AND(hit,c.NOT(token.poison))
+                valid = c.OR(valid,hit)
+                enabled = c.AND(active,hit)
+                if enabled!=0: matches.append((identity,slots,enabled))
+            if latest==0: break
+        self.flag('trap.undefined_behavior',c.NOT(valid),active)
+        return c.AND(active,valid),matches
+
+    def release_preallocated_scopes(self, scopes, matches):
+        c = self.c
+        released = set()
+        for identity,slots,enabled in matches:
+            objects = [identity,*(c.known(p.object) for p in slots.values())]
+            for obj in objects:
+                self.alive[obj] = c.AND(self.alive[obj],c.NOT(enabled))
+                self.stack_live[obj] = c.AND(self.stack_live[obj],c.NOT(enabled))
+            if self.stack_live[identity]==0:
+                released.update(objects)
+                del scopes[identity]
+        if released:
+            self.release_frame_memory(released)
+            frame = self.frames[-1]
+            frame[:] = [obj for obj in frame if obj not in released]
+
+    def preallocated_intrinsic(self, inst, name, args, scopes, active):
+        c = self.c
+        if name=='llvm.call.preallocated.setup':
+            # The zero-byte marker shares stack-save/restore liveness with its slots.
+            marker = c.known(self.allocate_bytes(0,active).object)
+            self.frames[-1].append(marker)
+            self.stack_live[marker] = active
+            slots = {}
+            for index,typ in sorted(self.preallocated_setups[inst].items()):
+                pointer = self.allocate_bytes(self.layout.get_abi_size(typ),active)
+                identity = c.known(pointer.object)
+                self.frames[-1].append(identity)
+                self.stack_live[identity] = active
+                slots[index] = pointer
+            if slots and self.inalloca_calls: self.stack_alloca_available[marker] = 0
+            scopes[marker] = inst,slots
+            return Scalar(c.const(marker,32))
+        setup = next(inst.operands)
+        _,matches = self.preallocated_scope_matches(scopes,setup,args[0],active)
+        if name=='llvm.call.preallocated.teardown':
+            self.release_preallocated_scopes(scopes,matches)
+            return ()
+        slot = self.preallocated_arguments[inst]
+        pointer = self.zero(inst.type,1)
+        for _,slots,enabled in matches:
+            pointer = self.mux(enabled,slots[slot],pointer)
+        return pointer
+
     def abi_pointer_contract(self, pointer, typ, attributes, active, *, writable):
         c = self.c
         size = self.store_size(typ)
@@ -8635,6 +8777,8 @@ class Lowering:
                 raise LLVMError('entry nest pointers require a caller-provided static chain')
             if attribute and attribute[0]=='inalloca':
                 raise LLVMError('entry inalloca pointers require a caller stack allocation')
+            if attribute and attribute[0]=='preallocated':
+                raise LLVMError('entry preallocated pointers require a caller argument setup')
             if attribute is None:
                 if parameter.type.is_vector:
                     start = len(types)
@@ -9923,7 +10067,7 @@ class Lowering:
         self.memory_access(pointer,storage_type,c.AND(active,valid),advanced,alignment=8)
         return result
 
-    def instruction(self, inst, env, active, depth, allocations):
+    def instruction(self, inst, env, active, depth, allocations, preallocated):
         c, op = self.c, inst.opcode
         operands = call_operands(inst) if op in ('call','invoke') else list(inst.operands)
         if op == 'alloca':
@@ -9954,6 +10098,14 @@ class Lowering:
                     Pointer(c.const(0x30000000+type_id,32),c.const(0,64)) if type_id is not None and i==1 else
                     self.operand(x,env) for i,x in enumerate(runtime_operands)]
             args = [self.call_argument(arg,parameter,active) for arg,parameter in zip(args,parameters)]
+            if kind=='preallocated':
+                value = self.preallocated_intrinsic(inst,name,args,preallocated,active)
+                return self.call_argument(self.result_metadata(inst,value,active),prefix,active)
+            preallocated_matches = ()
+            if inst in self.preallocated_calls:
+                setup,positions = self.preallocated_calls[inst]
+                active,preallocated_matches = self.preallocated_scope_matches(
+                    preallocated,setup,self.operand(setup,env),active,[args[i] for i in positions])
             claimed = ()
             if inst in self.inalloca_calls:
                 index,attribute = self.inalloca_calls[inst]
@@ -9963,7 +10115,7 @@ class Lowering:
                 position,alignment = self.masked_alignment_operands[inst]
                 args.insert(position,Scalar(c.const(alignment,64)))
             variadic_types = self.variadic_argument_types.get(inst,())
-            if bundles: self.apply_assumptions(inst,env,active)
+            if bundles and name=='llvm.assume': self.apply_assumptions(inst,env,active)
             if operands[-1].value_kind.name=='function':
                 definition = self.functions[name]
                 exceptions = self.live(active) if inst in self.float_exception_ops else 0
@@ -10133,6 +10285,7 @@ class Lowering:
                         result = self.mux(hit,value,result)
                         valid = c.OR(valid,hit)
                 self.flag('trap.invalid_indirect_call',c.OR(callee.poison,c.NOT(valid)),active)
+            self.release_preallocated_scopes(preallocated,preallocated_matches)
             # Callee cleanup may clobber the argument bytes. Keep the physical
             # stack reservation until stackrestore and refine the bytes to zero.
             for identity,enabled in claimed:
@@ -10384,15 +10537,12 @@ class Lowering:
         prefix,parameters,_ = call_parts(inst)
         args = [self.call_argument(self.operand(value,env),parameter,active)
                 for value,parameter in zip(values,parameters)]
-        if inst in self.inalloca_calls:
-            index,attribute = self.inalloca_calls[inst]
+        for index,attribute in enumerate(map(abi_attribute,parameters)):
+            if not attribute or attribute[0] not in ('inalloca','preallocated'): continue
             incoming = self.function_signature(frame.function)[4]
             valid = 0
             if index<len(incoming) and incoming[index]==attribute:
-                original,forwarded = frame.args[index],args[index]
-                valid = c.AND(c.eq(original.object,forwarded.object),
-                              c.eq(original.offset,forwarded.offset))
-                valid = c.AND(valid,c.NOT(c.OR(original.poison,forwarded.poison)))
+                valid = self.same_argument_pointer(args[index],frame.args[index])
             self.flag('trap.undefined_behavior',c.NOT(valid),active)
             active = c.AND(active,valid)
         variadic_types = self.variadic_argument_types.get(inst,())
@@ -10494,7 +10644,8 @@ class Lowering:
             env[parameter] = self.call_argument(arg,attributes,active,float_attributes=caller)
         for block in blocks:
             for inst in instructions[block]:
-                if str(inst.type)!='void': env[inst] = self.zero(inst.type,1)
+                if inst in self.preallocated_setups: env[inst] = Scalar(c.const(0,32),1)
+                elif str(inst.type)!='void': env[inst] = self.zero(inst.type,1)
         self.frames.append(owned)
         variadic_frame = 0
         if function.global_value_type.is_function_vararg:
@@ -10525,7 +10676,7 @@ class Lowering:
             elif abi=='portable':
                 self.variadic_frames[variadic_frame] = tuple(zip(variadic_types,args[fixed_count:]))
         self.variadic_frame_stack.append(variadic_frame)
-        allocations = {}
+        allocations,preallocated = {},{}
         for inst in instructions[blocks[0]]:
             if (inst.opcode=='alloca' and inst not in self.inalloca_allocations and
                     list(inst.operands)[0].value_kind.name=='constant_int'):
@@ -10580,7 +10731,7 @@ class Lowering:
                         normal,unwind = operands[-3:-1]
                         pad = next(candidate for candidate in instructions[unwind] if candidate.opcode!='phi')
                         self.exception_continuations.append((enabled,pad))
-                        local[inst] = self.instruction(inst,local,enabled,depth,allocations)
+                        local[inst] = self.instruction(inst,local,enabled,depth,allocations,preallocated)
                         normal_edge = self.normal(enabled)
                         if self.unwinding!=0:
                             routed,payload = self.route_exception(pad,self.live(enabled))
@@ -10640,7 +10791,7 @@ class Lowering:
                         result = self.mux(enabled,value,result)
                         if tail_frame is not None: returned = c.OR(returned,enabled)
                     elif op == 'unreachable': self.flag('trap.undefined_behavior',1,enabled)
-                    else: local[inst] = self.instruction(inst,local,enabled,depth,allocations)
+                    else: local[inst] = self.instruction(inst,local,enabled,depth,allocations,preallocated)
                     if str(inst.type)!='void': env[inst] = self.mux(enabled,local[inst],previous[inst])
             edges = next_edges
             landing_values = next_landing_values
@@ -10776,6 +10927,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
     # SROA may remove intervening allocations that determine inalloca stack order.
+    # Keep preallocated argument setup and cleanup explicit for lowered bundles.
     optimization_skipped = ({'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
@@ -10789,7 +10941,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<64 and llvm.llvm_version_info<(22,) else {'reason':'variadic-calls'}
                             if lowering.variadic_ir_used else {'reason':'inalloca-stack-order'}
-                            if lowering.inalloca_calls or lowering.inalloca_allocations else {'reason':'exception-handling'}
+                            if lowering.inalloca_calls or lowering.inalloca_allocations else {'reason':'preallocated-arguments'}
+                            if lowering.preallocated_setups else {'reason':'exception-handling'}
                             if lowering.exceptions_used else {'reason':'type-metadata'}
                             if lowering.type_checks else {'reason':'sizeless-lifetime-markers'}
                             if lowering.sizeless_lifetime_allocas else {'reason':'floating-bit-operations'}

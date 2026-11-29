@@ -268,7 +268,7 @@ tests and further backend work.
 | C/C++ exit callbacks | Bounded `__cxa_atexit`, `__cxa_finalize`, `atexit`; reverse registration order, DSO filtering, repeated/reentrant finalization and callbacks registered during cleanup |
 | Thread cleanup | `__cxa_thread_atexit`/`__cxa_thread_atexit_impl`; reverse registration order before ordinary exit callbacks and module destructors, using the current shape's TLS instance |
 | Aggregates | Nested structures/arrays; `insertvalue`/`extractvalue`; aggregate load/store; flattened results |
-| Aggregate ABI | `sret(T)` result buffers, `byval(T)` private copies, `byref(T)` caller storage, and `inalloca(T)` outgoing argument slots, with direct/indirect ABI matching |
+| Aggregate ABI | `sret(T)` result buffers, `byval(T)` private copies, `byref(T)` caller storage, and `inalloca(T)` and `preallocated(T)` outgoing argument slots, with direct/indirect ABI matching and flattened entry adapters |
 | Memory | Constant entry-block `alloca`, bounded variable-count and non-entry allocas, zero-byte allocations, ordinary `load`/`store`, dynamic byte addressing, aliasing, pointer `select`/`phi`, caller memory passed to callees |
 | C++ initialization | Direct/finite-indirect `__cxa_guard_acquire/release/abort` for aligned 8-byte guards in the closed single-thread model |
 | C++ allocation | Itanium 64-bit scalar/array `new` and `delete`, sized and aligned forms, zero-size nonnull storage, matching size/alignment/family checks |
@@ -1522,7 +1522,7 @@ external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, Linux RV64
 LP64/LP64F/LP64D, and Apple arm64, calling conventions outside the closed-call
 profile below, and other ABI attributes such
-as `preallocated`, Swift-specific parameters, and `inreg`
+as Swift-specific parameters and `inreg`
 outside the Windows ARM64 `sret` convention,
 unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
@@ -1532,8 +1532,9 @@ target-specific SIMD intrinsics remain unsupported. Unlisted floating arithmetic
 floating formats, other fast-math flags and floating entry values without
 `--float-entry` remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
-Other operand bundles remain rejected, including `separate_storage`, `cold`,
-and bundles attached to calls other than `llvm.assume`. Bundle sizes, alignments
+Operand bundles are supported for `llvm.assume` and for the `"preallocated"`
+call protocol below. Other bundle tags, including `separate_storage` and
+`cold`, are rejected. Assume bundle sizes, alignments
 and offsets must be constants of supported integer types. Alignments must be
 powers of two up to 2^32; zero/non-power-of-two alignments are rejected, including
 LLVM's special null-pointer cases. Dereferenceability metadata and bundles
@@ -1954,6 +1955,16 @@ The stack reservation persists until `llvm.stackrestore` or caller return.
 This support uses the compiler's little-endian 64-bit default pointer layout
 profile. The optional LLVM optimization pipeline is bypassed to preserve the
 order of outgoing and intervening allocations. See [LLVM's InAlloca design](https://llvm.org/docs/InAlloca.html).
+
+`llvm.call.preallocated.setup` opens a scope of typed caller argument slots.
+`llvm.call.preallocated.arg` selects a slot by its index among preallocated
+parameters. Closed fixed-arity calls and invokes with the `"preallocated"`
+operand bundle pass their corresponding slots directly. Setup scopes nest in
+stack order, and the bundled call or `llvm.call.preallocated.teardown` ends
+the scope and invalidates its pointers. A `musttail` thunk forwards its
+incoming slots. Types, pointer identity, and token order are checked. The
+optional LLVM optimizer is bypassed to preserve the setup and cleanup operations.
+See the [LLVM preallocated intrinsics](https://releases.llvm.org/22.1.0/docs/LangRef.html#llvm-call-preallocated-setup-intrinsic).
 
 `sret(T)` passes caller-owned result storage through ordinary bounded pointer
 memory. Calls check that the result span is live and properly aligned, even if
