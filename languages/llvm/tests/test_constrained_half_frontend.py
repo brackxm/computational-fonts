@@ -127,6 +127,54 @@ def test_constrained_half_closed_fp_proofs_compose(tmp_path):
         assert machine.invoke(0x81, 0x7C01) == 0x081
 
 
+def test_constrained_half_unused_lanes_and_sticky_status_compose(tmp_path):
+    source = '''
+    target triple = "x86_64-unknown-linux-gnu"
+    declare void @llvm.set.rounding(i32)
+    declare i32 @fetestexcept(i32)
+    declare half @llvm.experimental.constrained.rint.f16(half, metadata, metadata)
+    declare <2 x half> @llvm.experimental.constrained.nearbyint.v2f16(<2 x half>, metadata, metadata)
+    declare <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(<2 x half>, <2 x half>, metadata, metadata)
+    declare i16 @llvm.experimental.constrained.fptosi.i16.f16(half, metadata)
+    define {i16, i1, i16, i32} @compute(i16 %round_bits, i16 %compare_bits, i16 %cast_bits, i1 %negative)
+        strictfp "denormal-fp-math"="ieee,dynamic" {
+      call void @llvm.set.rounding(i32 2) strictfp
+      %round_input = bitcast i16 %round_bits to half
+      %known_normal = select i1 %negative, half 0xHBE00, half 0xH3E00
+      %round0 = insertelement <2 x half> poison, half %round_input, i32 0
+      %round1 = insertelement <2 x half> %round0, half %known_normal, i32 1
+      %rounded = call <2 x half> @llvm.experimental.constrained.nearbyint.v2f16(<2 x half> %round1,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %round_swapped = shufflevector <2 x half> %rounded, <2 x half> poison, <2 x i32> <i32 1, i32 0>
+      %kept_round = extractelement <2 x half> %round_swapped, i32 0
+      %compare_input = bitcast i16 %compare_bits to half
+      %compare0 = insertelement <2 x half> poison, half %compare_input, i32 0
+      %compare1 = insertelement <2 x half> %compare0, half %kept_round, i32 1
+      %compared = call <2 x i1> @llvm.experimental.constrained.fcmps.v2f16(
+          <2 x half> %compare1, <2 x half> <half 0.0, half 2.0>, metadata !"oeq", metadata !"fpexcept.strict") strictfp
+      %compare_swapped = shufflevector <2 x i1> %compared, <2 x i1> poison, <2 x i32> <i32 1, i32 0>
+      %kept_compare = extractelement <2 x i1> %compare_swapped, i32 0
+      %seed_inexact = call half @llvm.experimental.constrained.rint.f16(half 0xH3800,
+          metadata !"round.dynamic", metadata !"fpexcept.strict") strictfp
+      %cast_input = bitcast i16 %cast_bits to half
+      %cast = call i16 @llvm.experimental.constrained.fptosi.i16.f16(half %cast_input,
+          metadata !"fpexcept.strict") strictfp
+      %flags = call i32 @fetestexcept(i32 33) strictfp
+      %round_result = bitcast half %kept_round to i16
+      %r0 = insertvalue {i16, i1, i16, i32} poison, i16 %round_result, 0
+      %r1 = insertvalue {i16, i1, i16, i32} %r0, i1 %kept_compare, 1
+      %r2 = insertvalue {i16, i1, i16, i32} %r1, i16 %cast, 2
+      %result = insertvalue {i16, i1, i16, i32} %r2, i32 %flags, 3
+      ret {i16, i1, i16, i32} %result
+    }
+    '''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        assert machine.invoke(0x0001, 0x0001, 0x8001, 0) == (0x4000, 1, 0, 32)
+        assert machine.invoke(0x8001, 0x8001, 0x0001, 1) == (0xBC00, 0, 0, 32)
+        assert machine.invoke(0x7C01, 0x0001, 0x3E00, 0) == (0x4000, 1, 1, 33)
+        assert machine.invoke(0x7E01, 0x7E01, 0xBE00, 1) == (0xBC00, 0, 0xFFFF, 33)
+
+
 def test_strict_half_mode_independent_denormals_compose(tmp_path):
     source = '''
     target triple = "x86_64-unknown-linux-gnu"

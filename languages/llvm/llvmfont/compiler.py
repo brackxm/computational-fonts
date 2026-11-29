@@ -2665,6 +2665,16 @@ class Lowering:
                 if callee.value_kind.name=='function' and callee.name=='llvm.call.preallocated.setup':
                     self.preallocated_setups[inst] = {}
         result_users = None
+
+        def result_use_map():
+            nonlocal result_users
+            if result_users is None:
+                result_users = {}
+                for user in instruction_map:
+                    for operand in user.operands:
+                        if operand in instruction_map: result_users.setdefault(operand,[]).append(user)
+            return result_users
+
         has_eh = any(inst.opcode in ('invoke','landingpad','resume') for inst in instruction_map)
         if has_eh:
             self.check_exception_personality(declaration)
@@ -2999,13 +3009,16 @@ class Lowering:
                             self.check_constrained_compare_extend(
                                 inst,definition,operands,function,parameters,kind,instruction_map)
                             if (self.fcmp_modes.get(inst)=='dynamic' and
-                                    self.constrained_fcmp_predicates[inst] not in ('ord','uno')):
-                                if result_users is None:
-                                    result_users = {}
-                                    for user in instruction_map:
-                                        for operand in user.operands:
-                                            if operand in instruction_map: result_users.setdefault(operand,[]).append(user)
-                                self.fcmp_modes[inst] = self.dynamic_compare_modes(inst,result_users.get(inst,()))
+                                    self.constrained_fcmp_predicates[inst] not in ('ord','uno') and
+                                    not self.result_contract_observes_value(inst,prefix+' '+declaration)):
+                                demanded = self.demanded_result_lanes(inst,result_use_map())
+                                # All lanes can raise invalid independently of result demand.
+                                if not demanded:
+                                    self.fcmp_modes[inst] = 'ieee'
+                                elif inst.type.is_vector:
+                                    self.fcmp_modes[inst] = tuple(
+                                        'dynamic' if lane in demanded else 'ieee'
+                                        for lane in range(len(vector_elements(inst.type))))
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='float_fptrunc_round':
                             self.check_fptrunc_round(inst,definition,operands,parameters,function)
@@ -3014,7 +3027,9 @@ class Lowering:
                             self.check_half_conversion(inst,definition,operands,parameters,function)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_round','constrained_integer_round'):
-                            self.check_constrained_rounding(inst,definition,operands,function,parameters,kind,instruction_map)
+                            self.check_constrained_rounding(
+                                inst,definition,operands,function,parameters,kind,instruction_map,
+                                result_attributes=prefix+' '+declaration,result_uses=result_use_map)
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind in ('constrained_cast','constrained_fptrunc'):
                             self.check_constrained_cast(inst,definition,operands,parameters,function,instruction_map)
@@ -3099,10 +3114,10 @@ class Lowering:
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
-                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0,0)
+                                self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0,0),None
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
-                                self.float_rounding[inst] = policy,'ieee',(0,0,0,0)
+                                self.float_rounding[inst] = policy,'ieee',(0,0,0,0),None
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True)[1]
@@ -3815,26 +3830,67 @@ class Lowering:
         else:
             self.check_float_precision_cast(inst,operands[0].type,function,allow_strictfp=True,allow_half=True)
 
-    def dynamic_compare_modes(self, inst, users):
-        # Denormal flushing changes neither NaN class nor result poison.
-        if not users: return 'ieee'
-        if not inst.type.is_vector: return 'dynamic'
-        lane_count = len(vector_elements(inst.type))
-        demanded_lanes = set()
-        for user in users:
-            if user.opcode=='extractelement':
-                _,index = user.operands
-                if index.value_kind.name!='constant_int': return 'dynamic'
-                demanded_lanes.add(index.get_constant_value())
-            elif user.opcode=='shufflevector':
-                sources = tuple(user.operands)
-                for selection in self.shuffle_mask(user):
-                    if selection.poison: continue
-                    source,lane = divmod(self.c.known(selection.value),lane_count)
-                    if sources[source]==inst: demanded_lanes.add(lane)
-            else:
-                return 'dynamic'
-        return tuple('dynamic' if lane in demanded_lanes else 'ieee' for lane in range(lane_count))
+    def result_contract_observes_value(self, inst, attributes):
+        # A value constraint can poison an unused result. With noundef,
+        # that poison can also trigger a trap at the call boundary.
+        attributes = syntax_text(attributes)
+        return bool(re.search(r'\bnoundef\b',attributes) and (
+            self.metadata_contracts(inst)[0] or nofpclass_mask(attributes) or re.search(r'\brange\(',attributes)))
+
+    def demanded_result_lanes(self, inst, users):
+        """Find result lanes that can reach a use beyond lane routing, independently of effects."""
+        def lane_count(value):
+            return len(vector_elements(value.type)) if value.type.is_vector else 1
+
+        pending = [(inst,lane,lane) for lane in range(lane_count(inst))]
+        seen = set()
+        demanded = set()
+        shuffle_sources = {}
+        while pending:
+            value,lane,origin = pending.pop()
+            if origin in demanded or (value,lane,origin) in seen: continue
+            seen.add((value,lane,origin))
+            for user in users.get(value,()):
+                opcode = user.opcode
+                if opcode=='extractelement':
+                    _,index = user.operands
+                    if index.value_kind.name!='constant_int' or index.get_constant_value()==lane:
+                        pending.append((user,0,origin))
+                elif opcode=='insertelement':
+                    vector,_,index = user.operands
+                    if index.value_kind.name!='constant_int':
+                        lanes = (lane,) if value==vector else range(lane_count(user))
+                    else:
+                        at = index.get_constant_value()
+                        if at>=lane_count(user): continue
+                        if value==vector:
+                            if lane==at: continue
+                            lanes = (lane,)
+                        else:
+                            lanes = (at,)
+                    pending.extend((user,output,origin) for output in lanes)
+                elif opcode=='shufflevector':
+                    if user not in shuffle_sources:
+                        sources = tuple(user.operands)
+                        size = lane_count(value)
+                        projections = []
+                        for selection in self.shuffle_mask(user):
+                            if selection.poison:
+                                projections.append(None)
+                            else:
+                                source,element = divmod(self.c.known(selection.value),size)
+                                projections.append((sources[source],element))
+                        shuffle_sources[user] = projections
+                    pending.extend((user,output,origin) for output,source in enumerate(shuffle_sources[user])
+                                   if source==(value,lane))
+                elif opcode in ('phi','select','freeze'):
+                    # A scalar select condition controls the entire result.
+                    lanes = (lane,) if value.type.is_vector else range(lane_count(user))
+                    pending.extend((user,output,origin) for output in lanes)
+                else:
+                    demanded.add(origin)
+                    break
+        return demanded
 
     def check_fptrunc_round(self, inst, definition, operands, parameters, function):
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
@@ -3899,7 +3955,8 @@ class Lowering:
         # The signed minimum is an exact power of two even at full precision.
         return magnitude_width<=fraction_width+1 and (result_width is None or magnitude_width<result_width)
 
-    def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map):
+    def check_constrained_rounding(self, inst, definition, operands, function, parameters, kind, instruction_map,
+                                   *, result_attributes, result_uses):
         parts = definition.name.split('.')
         operation, overload = parts[3],parts[-1]
         source = overloaded_type(overload)
@@ -3926,7 +3983,8 @@ class Lowering:
             if not exact: self.float_exception_ops.add(inst)
         elif exceptions!='!"fpexcept.ignore"':
             raise LLVMError('constrained rounding requires a valid exception behavior')
-        attributes = ' '.join(parameters)+' '+self.function_header(definition)
+        header = self.function_header(definition)
+        attributes = ' '.join(parameters)+' '+header
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on constrained rounding intrinsic')
         operation = 'constrained floating-to-integer rounding' if integer_result else 'constrained floating rounding'
@@ -3958,16 +4016,19 @@ class Lowering:
                 status_classes = FLOAT_CLASS_MASKS['sub'] if reports_inexact else 0
                 checked = excluded|value_classes
                 denormal_classes = (value_classes & ~excluded,outward_classes & ~checked,
-                                    origin_classes & ~checked,status_classes & ~checked)
+                                    origin_classes & ~checked,status_classes & ~excluded)
                 input_mode = 'ieee'
         else:
             # Nearest and toward-zero integer rounding map every subnormal to zero.
             self.floating_type(operands[0].type,operation,allow_half=True)
             input_mode = 'ieee'
-        self.float_rounding[inst] = policy,input_mode,denormal_classes
+        demanded = None
+        if any(denormal_classes) and not self.result_contract_observes_value(inst,result_attributes):
+            demanded = self.demanded_result_lanes(inst,result_uses())
+        self.float_rounding[inst] = policy,input_mode,denormal_classes,demanded
 
     def integral_rounding_controls(self, inst, data, active):
-        policy,input_mode,(value_classes,outward_classes,origin_classes,status_classes) = self.float_rounding[inst]
+        policy,input_mode,(value_classes,outward_classes,origin_classes,status_classes),demanded = self.float_rounding[inst]
         if value_classes or outward_classes or origin_classes or status_classes:
             # The circuit can establish exponent and sign facts about the
             # concrete lanes even when their LLVM operands have no class facts.
@@ -3989,19 +4050,22 @@ class Lowering:
                 i1_upward = 1 if policy=='ceil' else self.rounding_is(rounding,'upward')
             inexact_set = self.fp_status.bits[FP_INEXACT]
             invalid_set = self.fp_status.bits[FP_INVALID]
-            for lane in data if isinstance(data,tuple) else (data,):
+            for index,lane in enumerate(data if isinstance(data,tuple) else (data,)):
+                result_used = demanded is None or index in demanded
                 sign = lane.value.bits[-1]
-                sensitive = affected_sign(value_classes,sign)
-                if lane.origins and origin_classes:
+                sensitive = affected_sign(value_classes,sign) if result_used else 0
+                if result_used and lane.origins and origin_classes:
                     authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
                     sensitive = c.OR(sensitive,c.AND(authority,affected_sign(origin_classes,sign)))
-                status_sign = affected_sign(status_classes,sign)
-                if sensitive==downward==upward==status_sign==0: continue
+                # A discarded result still contributes exception flags.
+                status_sign = affected_sign(status_classes & ~value_classes if result_used else status_classes,sign)
+                down,up = (downward,upward) if result_used else (0,0)
+                if sensitive==down==up==status_sign==0: continue
                 subnormal = self.floating_is_subnormal(lane.value)
                 live_subnormal = (active,1),(lane.poison,0),(subnormal,1)
                 # Separate sign and direction requirements let the proof
                 # follow cases where the runtime mode depends on the sign.
-                differences = [((sensitive,1),),((sign,1),(downward,1)),((sign,0),(upward,1))]
+                differences = [((sensitive,1),),((sign,1),(down,1)),((sign,0),(up,1))]
                 if status_sign:
                     # A masked exception has no further effect if its sticky
                     # flag is already set on this path.
@@ -5458,17 +5522,20 @@ class Lowering:
                 mode = input_mode
                 if mode=='dynamic':
                     c = self.c
-                    # A subnormal can affect the status or the result's pointer origins.
-                    sensitive = exceptions
-                    if sensitive==0 and lane.origins:
-                        authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
-                        sensitive = c.AND(active,authority)
-                    if sensitive!=0:
+                    if exceptions!=0 or lane.origins:
                         subnormal = self.floating_is_subnormal(lane.value)
-                        if not c.conflicting_requirements((lane.poison,0),(subnormal,1),(sensitive,1)):
-                            effect = 'inexact' if exceptions!=0 else 'pointer origins'
+                        live_subnormal = (lane.poison,0),(subnormal,1)
+                        # Subnormals truncate to zero. IEEE input mode can
+                        # set inexact if it is clear, or preserve an origin.
+                        if exceptions!=0 and not c.conflicting_requirements(
+                                *live_subnormal,(exceptions,1),(self.fp_status.bits[FP_INEXACT],0)):
                             raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
-                                            f'when {effect} may depend on subnormal inputs')
+                                            'when inexact may depend on subnormal inputs')
+                        if lane.origins:
+                            authority = c.nonzero(Value(tuple(origin.valid for origin in lane.origins)))
+                            if not c.conflicting_requirements(*live_subnormal,(active,1),(authority,1)):
+                                raise LLVMError('dynamic input denormal mode is unsupported for constrained integer casts '
+                                                'when pointer origins may depend on subnormal inputs')
                     mode = 'ieee'
                 return self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
                                              input_mode=mode)

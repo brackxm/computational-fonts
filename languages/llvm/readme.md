@@ -1007,8 +1007,9 @@ binary64 values. Binary16 uses the generic input denormal mode. The `ord` and
 `uno` predicates also accept a dynamic input mode because denormal flushing
 cannot change whether an operand is NaN. Other binary16 predicates accept a
 dynamic input mode when flushing preserves the result in each defined lane
-that can be observed. Constant `extractelement` indices and shuffle masks
-identify which result lanes are used. All lanes can still update exception flags.
+that can be observed. The compiler follows result lanes through extraction,
+insertion, shuffles, `phi`, `select`, and `freeze` to identify which lanes
+are used. All defined lanes can still update exception flags.
 This includes comparisons of identical operands, comparisons against a known
 normal value, and comparisons whose operand classes exclude values that could
 change the result. For example, `ogt` against zero is mode-independent with
@@ -1048,6 +1049,8 @@ An `llvm.is.fpclass` test also narrows the possible classes in each `select` arm
 that returns the tested value, including per-lane selection in fixed vectors.
 A `phi` can use the same class information from an immediate conditional
 branch that supplies the tested value.
+An executing subnormal can also truncate under dynamic input denormals when
+inexact is already set on that path and there is no live pointer origin to lose.
 Constrained `sitofp` and `uitofp` accept all five static rounding modes and
 `round.dynamic`, with all three exception behaviors.
 The compiler can omit status updates for known exact, finite conversions.
@@ -1138,6 +1141,10 @@ exceptions are ignored. With masked traps, raising an already-set flag leaves
 the status unchanged.
 In the virtual pointer model, static denormal flushing drops the flushed
 operand's allocation origin even if the rounded integer bits stay the same.
+For unused rounding results and unused vector lanes, the proof checks the
+effects on exception flags and any result contract that can trigger a trap.
+An unused `nearbyint` lane can use dynamic denormals. An unused `rint` lane
+still needs a proof that flushing preserves its inexact status.
 In IEEE denormal mode, rounding
 toward positive or negative infinity can turn a subnormal input into `1` or
 `-1`. The

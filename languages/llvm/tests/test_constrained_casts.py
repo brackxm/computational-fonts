@@ -450,6 +450,59 @@ def test_constrained_half_to_integer_uses_subnormal_control_guard(operation, exc
             assert machine.invoke(0x7e00, 0x3e00) == 33
 
 
+@pytest.mark.parametrize('op,exception,vector', [
+    ('fptosi', 'strict', False),
+    ('fptoui', 'maytrap', True),
+])
+def test_constrained_half_to_integer_uses_path_dependent_sticky_inexact(op, exception, vector, tmp_path):
+    bits = '<2 x i16>' if vector else 'i16'
+    floating = '<2 x half>' if vector else 'half'
+    integer = '<2 x i8>' if vector else 'i8'
+    boolean = '<2 x i1>' if vector else 'i1'
+    shape = 'v2' if vector else ''
+    reduction = 'declare i1 @llvm.vector.reduce.or.v2i1(<2 x i1>)' if vector else ''
+    any_subnormal = ('%subnormal = call i1 @llvm.vector.reduce.or.v2i1(<2 x i1> %classes)'
+                     if vector else '%subnormal = or i1 %classes, false')
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    {reduction}
+    declare i32 @feraiseexcept(i32)
+    declare i32 @feclearexcept(i32)
+    declare i32 @fetestexcept(i32)
+    declare {boolean} @llvm.is.fpclass.{shape}f16({floating}, i32)
+    declare {integer} @llvm.experimental.constrained.{op}.{shape}i8.{shape}f16({floating}, metadata)
+    define {{{integer}, i32}} @compute({bits} %bits, i1 %use) strictfp "denormal-fp-math"="ieee,dynamic" {{
+        %input = bitcast {bits} %bits to {floating}
+        %classes = call {boolean} @llvm.is.fpclass.{shape}f16({floating} %input, i32 144)
+        {any_subnormal}
+        %preset = select i1 %subnormal, i32 32, i32 0
+        call i32 @feraiseexcept(i32 %preset) strictfp
+        %converted = call {integer} @llvm.experimental.constrained.{op}.{shape}i8.{shape}f16(
+            {floating} %input, metadata !"fpexcept.{exception}") strictfp
+        %value = select i1 %use, {integer} %converted, {integer} zeroinitializer
+        %flags = call i32 @fetestexcept(i32 -1) strictfp
+        %result = insertvalue {{{integer}, i32}} poison, {integer} %value, 0
+        %out = insertvalue {{{integer}, i32}} %result, i32 %flags, 1
+        ret {{{integer}, i32}} %out
+    }}'''
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        if vector:
+            assert machine.invoke(1, 0x3e00, 1) == (0, 1, 32)
+            assert machine.invoke(0x3c00, 0x8001, 1) == (1, 0, 32)
+            assert machine.invoke(0, 0x3c00, 1) == (0, 1, 0)
+            assert machine.invoke(0x7e00, 1, 0) == (0, 0, 33)
+        else:
+            assert machine.invoke(1, 1) == (0, 32)
+            assert machine.invoke(0x8001, 1) == (0, 32)
+            assert machine.invoke(0x3c00, 1) == (1, 0)
+            assert machine.invoke(0x3e00, 1) == (1, 32)
+            assert machine.invoke(0x7e00, 0) == (0, 1)
+
+    cleared = source.replace('%converted = call',
+                             'call i32 @feclearexcept(i32 32) strictfp\n        %converted = call')
+    with pytest.raises(LLVMError, match='inexact may depend on subnormal inputs'):
+        compile_ir(cleared, optimize=True)
+
+
 def test_constrained_half_to_integer_uses_subnormal_guards_on_all_incoming_edges(tmp_path):
     source = '''target triple = "x86_64-unknown-linux-gnu"
     declare i1 @llvm.is.fpclass.f16(half, i32 immarg)
@@ -714,7 +767,9 @@ def test_constrained_cast_roundtrip_preserves_virtual_pointer_origin(mode, tmp_p
 @pytest.mark.parametrize('operation,exception', [('fptosi', 'strict'), ('fptoui', 'ignore')])
 @pytest.mark.parametrize('mode', ['ieee', 'ieee,positive-zero', 'preserve-sign', 'dynamic'])
 def test_constrained_half_to_integer_pointer_origin_depends_on_input_mode(operation, exception, mode, tmp_path):
-    source = f'''declare i64 @llvm.experimental.constrained.{operation}.i64.f16(half, metadata)
+    source = f'''target triple = "x86_64-unknown-linux-gnu"
+    declare i32 @feraiseexcept(i32)
+    declare i64 @llvm.experimental.constrained.{operation}.i64.f16(half, metadata)
     define i32 @compute(i32 %stored, i1 %normal) strictfp "denormal-fp-math"="{mode}" {{
         %base = alloca i32
         store i32 %stored, ptr %base
@@ -734,6 +789,11 @@ def test_constrained_half_to_integer_pointer_origin_depends_on_input_mode(operat
         effect = 'inexact' if exception == 'strict' else 'pointer origins'
         with pytest.raises(LLVMError, match=f'{effect} may depend on subnormal inputs'):
             compile_ir(source, pointer_model='virtual')
+        if exception == 'strict':
+            preset = source.replace('%converted = call',
+                                    'call i32 @feraiseexcept(i32 32) strictfp\n        %converted = call')
+            with pytest.raises(LLVMError, match='pointer origins may depend on subnormal inputs'):
+                compile_ir(preset, pointer_model='virtual')
         source = source.replace('select i1 %normal, i16 %normal_bits, i16 %subnormal', 'or i16 %normal_bits, 0')
     with font(tmp_path, source, pointer_model='virtual', optimize=True) as machine:
         assert machine.invoke(42, 1) == 42

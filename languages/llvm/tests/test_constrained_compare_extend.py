@@ -461,22 +461,44 @@ def test_dynamic_half_comparison_allows_subnormals_against_guarded_exponent(tmp_
 
 
 @pytest.mark.parametrize('op,behavior,quiet_invalid', [('fcmp', 'strict', 0), ('fcmps', 'maytrap', 1)])
-@pytest.mark.parametrize('shuffle', [False, True])
-def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_invalid, shuffle, tmp_path):
+@pytest.mark.parametrize('flow', ['extract', 'shuffle', 'composed_shuffle', 'insert_and_join'])
+def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_invalid, flow, tmp_path):
     intrinsic = f'@llvm.experimental.constrained.{op}.v3f16'
-    projection = (
-        '''%subset = shufflevector <3 x i1> zeroinitializer, <3 x i1> %cmp, <2 x i32> <i32 3, i32 5>
-      %low = extractelement <2 x i1> %subset, i32 0
-      %high = extractelement <2 x i1> %subset, i32 1'''
-        if shuffle else
-        '''%low = extractelement <3 x i1> %cmp, i32 0
-      %high = extractelement <3 x i1> %cmp, i32 2'''
-    )
+    projections = {
+        'extract': '''%low = extractelement <3 x i1> %cmp, i32 0
+          %high = extractelement <3 x i1> %cmp, i32 2''',
+        'shuffle': '''%subset = shufflevector <3 x i1> zeroinitializer, <3 x i1> %cmp, <2 x i32> <i32 3, i32 5>
+          %low = extractelement <2 x i1> %subset, i32 0
+          %high = extractelement <2 x i1> %subset, i32 1''',
+        'composed_shuffle': '''%reversed = shufflevector <3 x i1> %cmp, <3 x i1> poison, <3 x i32> <i32 2, i32 1, i32 0>
+          %subset = shufflevector <3 x i1> %reversed, <3 x i1> poison, <2 x i32> <i32 2, i32 0>
+          %low = extractelement <2 x i1> %subset, i32 0
+          %high = extractelement <2 x i1> %subset, i32 1''',
+        'insert_and_join': '''%reversed = shufflevector <3 x i1> %cmp, <3 x i1> poison, <3 x i32> <i32 2, i32 1, i32 0>
+          %copy = extractelement <3 x i1> %reversed, i32 0
+          %replaced = insertelement <3 x i1> %reversed, i1 %copy, i32 1
+          br i1 %poison, label %freeze, label %join
+        freeze:
+          %frozen = freeze <3 x i1> %replaced
+          br label %join
+        join:
+          %merged = phi <3 x i1> [ %replaced, %entry ], [ %frozen, %freeze ]
+          %selected = select i1 %poison, <3 x i1> %merged, <3 x i1> %replaced
+          %low = extractelement <3 x i1> %selected, i32 2
+          %high = extractelement <3 x i1> %selected, i32 1''',
+    }
+    observe_subnormal_sensitive_lane = {
+        'extract': ('%cmp, i32 2', '%cmp, i32 1'),
+        'shuffle': ('i32 3, i32 5', 'i32 3, i32 4'),
+        'composed_shuffle': ('i32 2, i32 0>', 'i32 2, i32 1>'),
+        'insert_and_join': ('i1 %copy, i32 1', 'i1 %copy, i32 0'),
+    }
     source = f'''
     target triple = "x86_64-unknown-linux-gnu"
     declare i32 @fetestexcept(i32)
     declare <3 x i1> {intrinsic}(<3 x half>, <3 x half>, metadata, metadata)
     define i8 @compute(<3 x i16> %bits, i1 %poison) strictfp "denormal-fp-math"="dynamic" {{
+    entry:
       %a = bitcast <3 x i16> %bits to <3 x half>
       %middle = extractelement <3 x half> %a, i32 1
       %value = select i1 %poison, half poison, half %middle
@@ -484,7 +506,7 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
       %cmp = call <3 x i1> {intrinsic}(
           <3 x half> %input, <3 x half> <half 1.0, half 0.0, half 2.0>,
           metadata !"oeq", metadata !"fpexcept.{behavior}") strictfp
-      {projection}
+      {projections[flow]}
       %a_bit = zext i1 %low to i8
       %b_bit = zext i1 %high to i8
       %high_bit = shl i8 %b_bit, 1
@@ -503,10 +525,10 @@ def test_dynamic_half_comparison_checks_only_demanded_lanes(op, behavior, quiet_
         assert machine.invoke(0x4000, 0x7C01, 0x4000, 0) == 6
         assert machine.invoke(0x4000, 0x7C01, 0x4000, 1) == 2
 
-    middle = source.replace('i32 3, i32 5', 'i32 3, i32 4') if shuffle else source.replace('%cmp, i32 2', '%cmp, i32 1')
+    middle = source.replace(*observe_subnormal_sensitive_lane[flow])
     with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
         compile_ir(middle, optimize=True)
-    if not shuffle:
+    if flow == 'extract':
         variable = source.replace('i1 %poison)', 'i1 %poison, i32 %index)').replace(
             '%cmp, i32 2', '%cmp, i32 %index')
         with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
@@ -539,6 +561,33 @@ def test_status_only_half_comparison_with_dynamic_input_denormals(op, behavior, 
     live = source.replace('ret i32 %status', '%result = zext i1 %cmp to i32\n      ret i32 %result')
     with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
         compile_ir(live, optimize=True)
+
+
+@pytest.mark.parametrize('contract', ['attribute', 'metadata'])
+def test_unused_half_comparison_still_checks_result_contract(contract, tmp_path):
+    attribute = ' range(i1 0, 1)' if contract == 'attribute' else ''
+    metadata = ', !range !0' if contract == 'metadata' else ''
+    source = f'''
+    declare i1 @llvm.experimental.constrained.fcmp.f16(half, half, metadata, metadata)
+    define i32 @compute(i16 %bits) strictfp "denormal-fp-math"="ieee,dynamic" {{
+      %value = bitcast i16 %bits to half
+      %cmp = call noundef{attribute} i1 @llvm.experimental.constrained.fcmp.f16(
+          half %value, half 0.0, metadata !"oeq", metadata !"fpexcept.strict") strictfp{metadata}
+      ret i32 17
+    }}
+    !0 = !{{i1 false, i1 true}}
+    '''
+    with pytest.raises(LLVMError, match='dynamic input denormal mode is unsupported'):
+        compile_ir(source, optimize=True)
+
+    without_range = source.replace(f'noundef{attribute}', 'noundef').replace(', !range !0', '')
+    with font(tmp_path, without_range, optimize=True) as machine:
+        assert machine.invoke(0x0001) == 17
+
+    with font(tmp_path, source.replace('ieee,dynamic', 'ieee,positive-zero'), optimize=True) as machine:
+        assert machine.invoke(0x3c00) == 17
+        with pytest.raises(WasmTrap, match='undefined_behavior'):
+            machine.invoke(0x0001)
 
 
 @pytest.mark.parametrize('level,denormals', [(0, 'ieee'), (1, 'preserve-sign')])
