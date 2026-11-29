@@ -289,6 +289,9 @@ VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 MASKED_WITH_ALIGNMENT = re.compile(r'llvm\.masked\.(load|store|gather|scatter)(?:\.|$)')
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
+VP_FAULT_FIRST = 'llvm.vp.load.ff.'
+VP_FAULT_FIRST_COMPAT = 'llvm.fontcircuit.vp.load.ff.'
+LOOP_DEPENDENCE_MASK = re.compile(rf'llvm\.(?:fontcircuit\.)?loop\.dependence\.(raw|war)\.mask\.({VECTOR_OVERLOAD}i1)(?:\.(i[1-9][0-9]*))?')
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
@@ -382,6 +385,8 @@ REGISTER_SAVE_ABI_NAMES = RISCV_ABI_FLOAT_WIDTHS | LOONGARCH_ABI_NAMES
 
 
 def vp_memory_parts(name):
+    if name.startswith((VP_FAULT_FIRST,VP_FAULT_FIRST_COMPAT)):
+        return 'load.ff',name.rsplit('.',2)[-2],False
     parts = name.split('.')
     strided = parts[1]=='experimental'
     return parts[4 if strided else 2],parts[5 if strided else 3],strided
@@ -489,6 +494,7 @@ def intrinsic_kind(name):
     pointer_vector = r'\.(?:nx)?v[1-9][0-9]*p0'
     if re.fullmatch(r'llvm\.experimental\.vp\.strided\.(?:load|store)\.'+memory_payload+r'\.p0\.i[1-9][0-9]*',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
+    if re.fullmatch(r'llvm\.(?:fontcircuit\.)?vp\.load\.ff\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'vp_memory'
     vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name)
     if vp_float:
@@ -516,6 +522,7 @@ def intrinsic_kind(name):
         if re.fullmatch(types,name[wiring.end():]): return 'vector_shape'
     if re.fullmatch(r'llvm\.stepvector\.(?:nx)?v[1-9][0-9]*i[1-9][0-9]*',name): return 'stepvector'
     if re.fullmatch(r'llvm\.get\.active\.lane\.mask\.(?:nx)?v[1-9][0-9]*i1\.i[1-9][0-9]*',name): return 'active_mask'
+    if LOOP_DEPENDENCE_MASK.fullmatch(name): return 'dependence_mask'
     if name in ('llvm.trap','llvm.ubsantrap'): return 'terminate'
     if name in ('llvm.launder.invariant.group.p0','llvm.strip.invariant.group.p0'): return 'copy'
     if name.startswith('llvm.ssa.copy.'): return 'copy'
@@ -871,6 +878,21 @@ def normalize_typed_memset_patterns(module):
             function.name = MEMSET_PATTERN_COMPAT+function.name.removeprefix(MEMSET_PATTERN)
 
 
+def normalize_vector_memory_overloads(module):
+    # Readers can recognize an overload from a different LLVM release
+    # by name while imposing their own release's signature.
+    version = llvm.llvm_version_info
+    for function in module.functions:
+        name = function.name
+        if not function.is_declaration or name.startswith('llvm.fontcircuit.'): continue
+        dependence = LOOP_DEPENDENCE_MASK.fullmatch(name)
+        if ((version<(22,) and name.startswith(VP_FAULT_FIRST)) or
+                (dependence and bool(dependence[3])!=(version>=(23,)))):
+            temporary = 'llvm.fontcircuit.'+name.removeprefix('llvm.')
+            function.name = temporary
+            if function.name!=temporary: raise LLVMError(f'conflicting intrinsic declarations for @{name}')
+
+
 def global_tokens(source):
     pattern = r';[^\n]*|(?P<global>@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+))|"(?:[^"\\]|\\.)*"'
     for token in re.finditer(pattern,source):
@@ -1043,7 +1065,8 @@ def parse(source):
             # A fresh context preserves the original names of identified types.
             context = llvm.create_context()
             module = llvm.parse_assembly(normalized,context=context)
-        if llvm.llvm_version_info[0]<21: normalize_typed_memset_patterns(module)
+        normalize_vector_memory_overloads(module)
+        if llvm.llvm_version_info<(21,): normalize_typed_memset_patterns(module)
         module.verify()
         return module
     except (RuntimeError, UnicodeError, LLVMError) as error:
@@ -3663,7 +3686,7 @@ class Lowering:
                             self.matrix_intrinsics.add(callee_name)
                         if kind=='vp_memory':
                             self.check_vp_memory(inst,callee_name,operands,definition)
-                            self.vp_intrinsics.add(callee_name)
+                            self.vp_intrinsics.add(callee_name.replace(VP_FAULT_FIRST_COMPAT,VP_FAULT_FIRST,1))
                         if kind=='vp':
                             self.check_vp(inst,callee_name,operands)
                             self.vp_intrinsics.add(callee_name)
@@ -3677,6 +3700,9 @@ class Lowering:
                         if kind in ('vector_shape','stepvector','active_mask'):
                             self.check_vector_structure(inst,callee_name,operands)
                             self.vector_structure_intrinsics.add(callee_name)
+                        if kind=='dependence_mask':
+                            self.check_dependence_mask(inst,definition,operands)
+                            self.vector_structure_intrinsics.add(callee_name.replace('llvm.fontcircuit.','llvm.',1))
                         if kind=='fixed':
                             scale = operands[2]
                             typ = operands[0].type
@@ -6465,7 +6491,7 @@ class Lowering:
         kind = intrinsic_kind(name)
         # Recursive lane lowering and structural/memory operations already
         # carry their own provenance. Never merge unrelated vector lanes here.
-        if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','masked_memory','vp_memory',
+        if kind in ('vector','vp','vp_search','vector_shape','vector_search','partial_reduction','matrix','matrix_memory','histogram','stepvector','active_mask','dependence_mask','masked_memory','vp_memory',
                     'compress','copy','threadlocal','stack','memory','atomic_memory','lifetime','objectsize','terminate','noop','prefetch',
                     'assume','expect','expect_probability','ptrmask','constant_query','check_control','annotation','noalias_scope','invariant',
                     'float_bits','float_saturating'): return result
@@ -6535,6 +6561,7 @@ class Lowering:
                                      self.typed_source('ptr'))
         if kind=='vp': return self.vector_predication(name,args,active)
         if kind=='vp_memory': return self.vp_memory(name,args,active)
+        if kind=='dependence_mask': return self.dependence_mask(name,args,active)
         if kind=='vector_shape':
             op = VECTOR_WIRING.match(name)[1]
             if op=='reverse': return args[0][::-1]
@@ -7455,18 +7482,29 @@ class Lowering:
         return Scalar(result,poison)
 
     def check_vp_memory(self, inst, name, operands, definition):
-        op,_,strided = vp_memory_parts(name)
-        typ = inst.type if op in ('load','gather') else operands[0].type
+        op,shape,strided = vp_memory_parts(name)
+        load = op in ('load','load.ff','gather')
+        typ = inst.type if load else operands[0].type
+        if op=='load.ff':
+            result = f'{{ {overloaded_type(shape)}, i32 }}'
+            mask = overloaded_type(re.match(VECTOR_OVERLOAD,shape)[0]+'i1')
+            signature = definition.global_value_type
+            if (not definition.is_declaration or str(typ)!=result or
+                    str(signature.get_function_return())!=result or signature.is_function_vararg or
+                    tuple(map(str,signature.get_function_parameters()))!=('ptr',mask,'i32') or
+                    tuple(str(x.type) for x in operands[:-1])!=('ptr',mask,'i32')):
+                raise LLVMError('fault-only-first loads require a vector and i32 result with a matching mask')
+            typ = next(iter(typ.elements))
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
-        if not strided and op in ('load','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
+        if not strided and op in ('load','load.ff','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
             raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP memory intrinsic')
-        pointer_index = 0 if op in ('load','gather') else 1
+        pointer_index = 0 if load else 1
         if strided: integer_width(operands[pointer_index+1].type)
         declaration_attrs = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
         aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration_attrs))]
@@ -7485,6 +7523,8 @@ class Lowering:
         self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
         self.flag('trap.undefined_behavior',c.AND(c.NOT(evl.poison),c.lt(c.const(count,32),evl.value)),active)
         active = c.AND(active,c.NOT(evl.poison))
+        if op=='load.ff':
+            return self.vp_fault_first_load(args[0],element,mask,evl,c.known(alignment.value),active)
         enabled = []
         for i,condition in enumerate(mask):
             within = c.lt(c.const(i,32),evl.value)
@@ -7518,6 +7558,81 @@ class Lowering:
             arguments = [args[0],alignment,tuple(enabled),tuple(self.zero(element,1) for _ in range(count))]
         else: arguments = [args[0],args[1],alignment,tuple(enabled)]
         return self.masked_memory('llvm.masked.'+op,arguments,active,element=element)
+
+    def vp_fault_first_load(self, pointer, element, mask, evl, alignment, active):
+        c = self.c
+        stride = self.store_size(element)
+        unreadable = self.zero(element,1)
+        values = []
+        length,stopped,base_readable = evl.value,0,0
+        for i,condition in enumerate(mask):
+            within = c.lt(c.const(i,32),evl.value)
+            visit = c.AND(within,c.NOT(stopped))
+            self.flag('trap.unsupported_poison_vp_control',condition.poison,c.AND(active,visit))
+            enabled = c.AND(visit,c.AND(c.NOT(condition.poison),condition.value.bits[0]))
+            when = c.AND(active,enabled)
+            if i==0:
+                value,base_readable = self.memory_access(pointer,element,when,alignment=alignment,probe_load=True)
+                self.flag('trap.invalid_memory',c.NOT(base_readable),when)
+                readable = base_readable
+            elif c.AND(enabled,base_readable)!=0:
+                address = self.byte_offset(pointer,Scalar(c.const(i*stride,64)))
+                value,readable = self.memory_access(address,element,c.AND(when,base_readable),probe_load=True)
+                readable = c.AND(base_readable,readable)
+            else:
+                value,readable = unreadable,0
+            values.append(self.mux(c.AND(enabled,readable),value,unreadable))
+            if i:
+                failed = c.AND(enabled,c.NOT(readable))
+                length = c.mux(failed,c.const(i,32),length)
+                stopped = c.OR(stopped,failed)
+        origins = self.guard_origins(evl.origins,c.NOT(stopped))
+        return tuple(values),Scalar(length,evl.poison,origins=origins)
+
+    def check_dependence_mask(self, inst, definition, operands):
+        _,overload,address_type = LOOP_DEPENDENCE_MASK.fullmatch(definition.name).groups()
+        result = overloaded_type(overload)
+        if address_type:
+            integer_width(address_type)
+            expected = (address_type,)*3
+        else:
+            if not self.virtual_pointers:
+                raise LLVMError("pointer loop dependence masks require pointer_model='virtual'")
+            expected = ('ptr','ptr','i64')
+        signature = definition.global_value_type
+        if (not definition.is_declaration or str(inst.type)!=result or
+                str(signature.get_function_return())!=result or signature.is_function_vararg or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(x.type) for x in operands[:-1])!=expected or operands[2].value_kind.name!='constant_int'):
+            raise LLVMError('loop dependence masks require matching address types and a constant element size')
+        self.vector_elements(inst.type)
+
+    def dependence_mask(self, name, args, active):
+        c = self.c
+        a,b,element = args
+        operation,overload,address_type = LOOP_DEPENDENCE_MASK.fullmatch(name).groups()
+        if address_type:
+            left,right = a.value,b.value
+        else:
+            self.flag('trap.stack_token_as_pointer',c.OR(self.stack_token(a),self.stack_token(b)),active)
+            left,right = (self.resize(self.pointer_address(p),self.pointer_width) for p in (a,b))
+        count,_ = self.masked_memory_shape(overload)
+        stride = c.known(element.value)
+        span = stride*count
+        before = c.lt(right,left)
+        equal = c.eq(left,right)
+        low,high = c.mux(before,right,left),c.mux(before,left,right)
+        # Widen the distance so an element size and vector span can exceed
+        # the modeled address space without truncating the comparisons.
+        width = max(left.width+1,span.bit_length())
+        distance = self.resize(c.add(high,low,True),width)
+        limit = 1<<left.width
+        wraps = 1 if span>=limit else c.NOT(c.lt(high,c.const(limit-span,high.width)))
+        overlap = c.lt(distance,c.const(span,width))
+        poison = c.OR(self.any_poison(tuple(args)),c.AND(wraps,overlap))
+        safe = c.OR(before,equal) if operation=='war' else equal
+        return tuple(Scalar(Value((c.OR(safe,c.lt(c.const(i*stride,width),distance)),)),poison)
+                     for i in range(count))
 
     def check_masked_memory(self, inst, name, operands, definition):
         op = name.removeprefix('llvm.').removeprefix('fontcircuit.').split('.')[1]
@@ -10215,8 +10330,9 @@ class Lowering:
         # keep the failed check's memory access inactive.
         return self.add_poison(pointer,match.poison),match
 
-    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False, lifetime_load=False):
-        """Finite byte-addressed RAM: predicates select each candidate byte."""
+    def memory_access(self, pointer, typ, active, data=None, alignment=1, *, raw=False, lifetime_load=False,
+                      probe_load=False):
+        """Select candidate bytes in bounded RAM. A probe also returns addressability."""
         c = self.c
         size = self.store_size(typ)
         if size > self.limits.max_memory_bytes: raise ResourceLimit('memory access exceeds byte budget')
@@ -10241,7 +10357,11 @@ class Lowering:
                         loaded[i] = self.mux(hit,cells[start+i],loaded[i])
             else:
                 self.write_memory_location(identity,start,hit,active,stored)
-        self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
+        if probe_load:
+            readable = c.AND(c.NOT(pointer.poison),valid)
+            active = c.AND(active,readable)
+        else:
+            self.flag('trap.invalid_memory',c.OR(pointer.poison,c.NOT(valid)),active)
         if stored is not None: return ()
         separate_pointers = self.exception_message_runtime_used and typ.is_pointer and len(locations)>1
         if len(locations)>16 or separate_pointers:
@@ -10250,14 +10370,16 @@ class Lowering:
             # exclusive addresses without repeatedly guarding old origins.
             if typ.is_pointer and not raw:
                 value = self.load_virtual_pointer(locations,typ)
-                return self.add_poison(value,dead) if dead!=0 else value
+                value = self.add_poison(value,dead) if dead!=0 else value
+                return (value,readable) if probe_load else value
             loaded = [self.load_virtual_byte((hit,cells[i]) for hit,cells in locations) for i in range(size)]
         else:
             for hit,cells in locations:
                 for i,cell in enumerate(cells):
                     loaded[i] = self.mux(hit,cell,loaded[i])
         value = loaded[0] if raw else self.unpack(loaded,typ,active)
-        return self.add_poison(value,dead) if dead!=0 else value
+        value = self.add_poison(value,dead) if dead!=0 else value
+        return (value,readable) if probe_load else value
 
     def load_virtual_byte(self, choices):
         c = self.c
