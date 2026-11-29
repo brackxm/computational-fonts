@@ -261,7 +261,8 @@ CLOSED_CALLING_CONVENTIONS = ARM32_AAPCS_CONVENTIONS | {
 }
 X86_64_VARIADIC_CONVENTIONS = {'x86_64_sysvcc':'sysv', 'win64cc':'win64'}
 WASM_VA_LIST_ABIS = frozenset(('wasm32','wasm64'))
-STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64le'}
+MIPS_VA_LIST_ABIS = frozenset(('mips_o32','mips_n32','mips_n64'))
+STACK_VA_LIST_ABIS = WASM_VA_LIST_ABIS | MIPS_VA_LIST_ABIS | {'i386','win32','aapcs32','ppc64le'}
 RISCV_VA_LIST_ABIS = frozenset(('riscv32','riscv64'))
 LOONGARCH_VA_LIST_ABIS = frozenset(('loongarch32','loongarch64'))
 REGISTER_SAVE_VA_LIST_ABIS = RISCV_VA_LIST_ABIS | LOONGARCH_VA_LIST_ABIS
@@ -1202,6 +1203,13 @@ class Lowering:
             self.va_list_abi = 'loongarch64'
         elif target.Arch=='powerpc64le' and target.ObjectFormat=='ELF' and target.OS=='linux':
             self.va_list_abi = 'ppc64le'
+        elif target.Arch in ('mipsel','mips64el') and target.ObjectFormat=='ELF':
+            if target.Env.endswith('abin32'):
+                stack32_abi = 'mips_n32'
+            elif target.Arch=='mipsel':
+                stack32_abi = 'mips_o32'
+            else:
+                self.va_list_abi = 'mips_n64'
         elif target.Arch in ('arm','thumb') and (
                 target.OS in ('linux','freebsd','windows') or target.Env in ARM32_AAPCS_ENVS):
             stack32_abi = 'aapcs32'
@@ -1210,6 +1218,9 @@ class Lowering:
         if self.va_list_abi=='darwin_arm64': default_layout = 'e-m:o-i64:64-i128:128-n32:64-S128-Fn32'
         if self.va_list_abi=='windows_arm64': default_layout = 'e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32'
         if self.va_list_abi=='ppc64le': default_layout = 'e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512'
+        if self.va_list_abi=='mips_n64': default_layout = 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
+        if stack32_abi=='mips_n32': default_layout = 'e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
+        if stack32_abi=='mips_o32': default_layout = 'e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64'
         if stack32_abi=='i386': default_layout = 'e-m:e-p:32:32-i128:128-f64:32:64-f80:32-n8:16:32-S128'
         if stack32_abi=='win32':
             f80_alignment = 128 if target.Env=='msvc' else 32
@@ -1659,6 +1670,14 @@ class Lowering:
         # Clang marks these carriers inreg, while the Win32 variadic backend
         # assigns them to four-byte-aligned stack slots.
         return sum(bool(typ.is_vector and re.search(r'\binreg\b',syntax_text(attrs))) for typ,attrs in parameters)
+
+    def mips_inreg_count(self, parameters):
+        # Clang uses inreg for ABI-coerced pieces. On little endian, those
+        # pieces occupy the ordinary low bits of their argument slots.
+        bits = 32 if self.va_list_abi=='mips_o32' else 64
+        return sum(bool(re.search(r'\binreg\b',syntax_text(attrs)) and (
+            str(typ) in ('float','double') or
+            (re.fullmatch(r'i\d+',str(typ)) and integer_width(typ)<=bits))) for typ,attrs in parameters)
 
     def check_wasm_variadic_vector(self, typ, function, abi):
         if typ.is_vector and '+simd128' not in self.target_features(function):
@@ -2639,6 +2658,12 @@ class Lowering:
             parameters = ((arg.type,' '.join(a.decode() for a in arg.attributes)) for arg in function.arguments)
             supported = self.win32_variadic_inreg_count(function.global_value_type.is_function_vararg,parameters)
             if supported==len(re.findall(r'\binreg\b',header)): header = re.sub(r'\binreg\b','',header)
+        if self.va_list_abi in MIPS_VA_LIST_ABIS and re.search(r'\binreg\b',header):
+            parameters = ((arg.type,' '.join(a.decode() for a in arg.attributes)) for arg in function.arguments)
+            prefix = declaration[:callee_span(declaration)[0]]
+            result_inreg = bool(re.search(r'\binreg\b',syntax_text(prefix)))
+            if self.mips_inreg_count(parameters)+result_inreg==len(re.findall(r'\binreg\b',header)):
+                header = re.sub(r'\binreg\b','',header)
         if re.search(r'\b(?:gc|prefix|prologue|inreg|alignstack)\b', header):
             raise LLVMError(f'unsupported ABI/semantic attribute on {symbol_spelling(key)}')
         definition_cc = calling_convention(header)
@@ -2913,8 +2938,12 @@ class Lowering:
                         self.musttail_functions.add(key)
                     if inreg := re.findall(r'\binreg\b',call_attributes):
                         sret_inreg = sum(bool(abi and abi[3]) for abi in signature[4][:2])
-                        supported = sret_inreg if self.va_list_abi=='windows_arm64' else self.win32_variadic_inreg_count(
-                            signature[3],((operand.type,param) for operand,param in zip(operands,parameters)))
+                        parameter_types = ((operand.type,param) for operand,param in zip(operands,parameters))
+                        if self.va_list_abi=='windows_arm64': supported = sret_inreg
+                        elif self.va_list_abi in MIPS_VA_LIST_ABIS:
+                            result_inreg = bool(re.search(r'\binreg\b',syntax_text(prefix)))
+                            supported = self.mips_inreg_count(parameter_types)+result_inreg
+                        else: supported = self.win32_variadic_inreg_count(signature[3],parameter_types)
                         if len(inreg)!=supported:
                             raise LLVMError(f'unsupported call attribute: {text.strip()}')
                     if signature[3] and callee_name!='llvm.fake.use':
@@ -10373,6 +10402,51 @@ class Lowering:
                 gprs += size//8
         return gprs>4 or fprs>8 or vectors>8
 
+    def mips_argument_layout(self, typ, abi, attribute=None):
+        word = 4 if abi=='mips_o32' else 8
+        if attribute and attribute.kind=='byval':
+            typ = self.abi_type(attribute)
+            alignment = max(word,attribute.alignment or self.layout.get_abi_alignment(typ))
+            if alignment>2*word:
+                raise LLVMError('MIPS variadic byval alignment exceeds the ABI stack alignment')
+            size = self.layout.get_abi_size(typ)
+            return max(word,(size+word-1)&-word),alignment
+        spelling = str(typ)
+        if (spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling) or
+                (typ.is_vector and self.store_size(typ)==16 and
+                 str(vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double'))):
+            size = (self.store_size(typ)+word-1)&-word
+            # LLVM aligns O32's wide register pieces. On N32/N64 Clang adds
+            # an explicit padding operand before over-aligned source values.
+            return size,8 if word==4 and size>4 else word
+        raise LLVMError(f'unsupported MIPS variadic ABI argument type: {typ}')
+
+    def mips_indirect_result(self, function, typ, word):
+        header = self.function_header(function)
+        inreg = re.search(r'\binreg\b',syntax_text(header[:callee_span(header)[0]]))
+        soft_float = '"use-soft-float"="true"' in self.function_attributes.get(function,'')
+        gprs = fprs = 0
+        pending = [typ]
+        while pending:
+            part = pending.pop()
+            spelling = str(part)
+            if part.is_array or part.is_struct:
+                pending.extend(reversed(aggregate_elements(part)))
+                continue
+            if spelling=='void': continue
+            if spelling in FLOAT_BIT_WIDTHS and not soft_float:
+                fprs += 1
+                if fprs>2: return True
+                continue
+            if part.is_vector and word==4 and str(vector_elements(part)[0]) in FLOAT_BIT_WIDTHS:
+                return True
+            size = self.store_size(part)
+            gprs += (size+word-1)//word
+            # The N conventions use v0/v1 for i64 and can fall back to
+            # the four O32 return registers for unpromoted narrow integers.
+            if gprs>(2 if word==8 and (size>4 or inreg) else 4): return True
+        return False
+
     def stack_slot_layout(self, typ, abi, attribute=None):
         """Stack size and alignment for one ABI-lowered carrier."""
         if abi in WASM_VA_LIST_ABIS:
@@ -10381,6 +10455,8 @@ class Lowering:
             return self.aapcs32_argument_layout(typ,attribute)
         if abi=='ppc64le':
             return self.ppc64le_argument_layout(typ,attribute)
+        if abi in MIPS_VA_LIST_ABIS:
+            return self.mips_argument_layout(typ,abi,attribute)
         if attribute and attribute.kind=='byval':
             extent = self.layout.get_abi_size(self.abi_type(attribute))
             return max(4,(extent+3)&-4),max(4,attribute.alignment or 4)
@@ -10408,6 +10484,11 @@ class Lowering:
         return size,alignment
 
     def stack_va_arg_layout(self, typ, abi):
+        if abi in MIPS_VA_LIST_ABIS and (typ.is_struct or typ.is_array):
+            word = 4 if abi=='mips_o32' else 8
+            size = self.layout.get_abi_size(typ)
+            alignment = min(2*word,max(word,self.layout.get_abi_alignment(typ)))
+            return typ,(size+word-1)&-word,alignment
         if abi=='ppc64le' and typ.is_struct:
             size,alignment = self.layout.get_abi_size(typ),self.layout.get_abi_alignment(typ)
             return typ,(size+7)&-8,min(16,max(8,alignment))
@@ -10437,6 +10518,12 @@ class Lowering:
                 typ = self.abi_type(attribute)
             elif attribute and c.known(value.object) not in owned:
                 value = self.byval_copy(value,self.abi_type(attribute),active,self.frames[-2])
+            elif abi=='mips_n32' and str(typ)=='ptr' and self.virtual_pointers:
+                # The in-memory slot has the sign-extended pointer bits, with
+                # the same provenance as the original 32-bit virtual pointer.
+                address = self.pointer_cast(value,self.typed_source('i32'))
+                value = Scalar(self.resize(address.value,64,True),address.poison,origins=address.origins)
+                typ = self.typed_source('i64')
             elif re.fullmatch(r'i\d+',str(typ)) and re.search(r'\bsignext\b',syntax_text(parameter)):
                 typ = self.typed_source(f'i{size*8}')
                 value = Scalar(self.resize(value.value,size*8,True),value.poison,origins=value.origins)
@@ -10449,6 +10536,10 @@ class Lowering:
         if abi=='ppc64le':
             stack_alignment = max(stack_alignment,16)
             initial = 8 if self.ppc64le_indirect_result(function,result) else 0
+        elif abi in MIPS_VA_LIST_ABIS:
+            word = 4 if abi=='mips_o32' else 8
+            stack_alignment = max(stack_alignment,2*word)
+            initial = word if self.mips_indirect_result(function,result,word) else 0
         elif abi=='aapcs32':
             stack_alignment = max(stack_alignment,8)
             # r0-r3 are saved in four words immediately below incoming SP.

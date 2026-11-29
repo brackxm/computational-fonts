@@ -256,7 +256,7 @@ tests and further backend work.
 | Inline assembly | Register-only x86-64 and AArch64 templates through `call`, `invoke`, and `callbr`, with tied and independent integer outputs |
 | Indirect calls | Signature/CC-checked dispatch over a bounded, closed set of address-taken definitions and supported library declarations; parameters, returns, selects, phis and pointer memory |
 | Exceptions | Itanium C++ `invoke`, `landingpad`, and `resume` with cleanup, typed catches, catch-all, filters, rethrow, `std::exception_ptr` ownership, and exception-object destruction |
-| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32, RV32 ELF, and LoongArch ELF |
+| Variadic calls | Closed-module direct and indirect dispatch with an explicit variadic call signature. Supports `va_start`, `va_arg`, `va_copy`, and `va_end` for target-neutral IR, x86-64 System V on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64, RV64 and PowerPC64LE, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64, little-endian Arm AAPCS32 and MIPS ELF, RV32 ELF, and LoongArch ELF |
 | Function tables | Constant/mutable function-pointer tables and globals, copied callbacks, global/data-pointer identity separation, guarded side effects |
 | Aliases | Defined strong function/data aliases, alias chains, interior data GEP aliases, aliased entries and constructors; shared storage/code identity |
 | ELF ifuncs | Load-time resolution of closed indirect functions before constructors, with resolved addresses in calls, aliases, tables, and entry symbols |
@@ -1536,9 +1536,9 @@ inline assembly outside the register-only profile,
 external variadic calls and platform `va_list` layouts outside x86-64 System V
 on Linux, macOS and FreeBSD, Windows x64 and ARM64, Linux AArch64 and PowerPC64LE, Linux RV64
 LP64/LP64F/LP64D, Apple arm64, Linux i386, Windows x86, wasm32 and wasm64,
-little-endian Arm AAPCS32, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
+little-endian Arm AAPCS32 and MIPS ELF O32/N32/N64, RV32 ELF ILP32/ILP32F/ILP32D/ILP32E, and LoongArch ELF, calling
 conventions outside the closed-call profile below, and `inreg` outside the
-Windows ARM64 `sret` and Windows x86 variadic vector conventions,
+Windows ARM64 `sret`, Windows x86 variadic vector, and little-endian MIPS carrier conventions,
 unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
@@ -2429,6 +2429,19 @@ Explicit `byval` payloads are copied inline. The backing area counts toward
 requires `--pointer-model virtual`.
 [OpenPOWER ELFv2 ABI](https://openpower.foundation/specifications/64bitelfabi/)
 [LLVM PowerPC stack slot placement](https://llvm.org/doxygen/PPCISelLowering_8cpp_source.html#l04007)
+
+Little-endian MIPS ELF supports O32, N32, and N64. The cursor spans the remaining
+integer register save slots and the incoming stack. O32 uses four-byte slots
+and aligns wide carriers to eight bytes. N32 and N64 use eight-byte slots.
+N32 keeps four-byte pointers and sign-extends their virtual addresses in the
+argument area. The compiler accounts for named argument slots and hidden result
+pointers, accepts Clang's `inreg` aggregate pieces, and copies explicit `byval`
+payloads inline. Clang can emit an explicit padding operand before aligned
+N32 or N64 arguments. The layout retains that operand and uses LLVM's actual
+placement for raw split integers. Clang IR that masks the cursor or converts an
+N32 pointer slot back to a pointer uses `--pointer-model virtual`.
+[LLVM MIPS argument conventions](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/Mips/MipsCallingConv.td#L128-L183)
+[Clang MIPS ABI lowering](https://github.com/llvm/llvm-project/blob/main/clang/lib/CodeGen/Targets/Mips.cpp#L210-L285)
 
 Apple arm64 uses a pointer cursor over unnamed stack arguments. The compiler
 accounts for packed named spills, odd register pairs for named `i128`, and the
