@@ -17,13 +17,14 @@ from test_vectors import native_vector
 
 def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_attributes='',
             base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore', extension=None,
-            bfloat=False):
-    element = 'bfloat' if bfloat else FLOATS[width][0]
+            bfloat=False, exponent_width=32):
+    element = 'bfloat' if bfloat else 'fp128' if width==128 else FLOATS[width][0]
     suffix = 'bf16' if bfloat else f'f{width}'
     floating, integer, overload = element, f'i{width}', suffix
     if lanes:
         floating, integer, overload = f'<{lanes} x {element}>', f'<{lanes} x i{width}>', f'v{lanes}{suffix}'
-    name = f'llvm.powi.{overload}.i32'
+    exponent_type = f'i{exponent_width}'
+    name = f'llvm.powi.{overload}.{exponent_type}'
     metadata, controls = '', ''
     if constrained:
         name = f'llvm.experimental.constrained.powi.{overload}'
@@ -36,13 +37,13 @@ def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_
     if extension:
         opcode, source_width = extension
         parameters += f', i{source_width} %power'
-        setup = f'  %exponent = {opcode} i{source_width} %power to i32\n'
+        setup = f'  %exponent = {opcode} i{source_width} %power to {exponent_type}\n'
     elif exponent == '%exponent':
-        parameters += ', i32 %exponent'
-    return f'''declare {floating} @{name}({floating}, i32{metadata})
+        parameters += f', {exponent_type} %exponent'
+    return f'''declare {floating} @{name}({floating}, {exponent_type}{metadata})
 define {integer} @compute({parameters}) {attributes} {{
   %base = bitcast {integer} %bits to {floating}
-{setup}  %result = call {floating} @{name}({floating} {base}, i32 {exponent}{controls}) {call_attributes}
+{setup}  %result = call {floating} @{name}({floating} {base}, {exponent_type} {exponent}{controls}) {call_attributes}
   %result_bits = bitcast {floating} %result to {integer}
   ret {integer} %result_bits
 }}'''
@@ -228,13 +229,13 @@ def test_runtime_exponent_obeys_the_existing_gate_budget():
         compile_ir(source)
 
 
-def powi_status_ir(exponent, *, behavior='strict', **options):
-    source = powi_ir(16, exponent, constrained=True, exceptions=f'fpexcept.{behavior}', **options)
-    source = source.replace('define i16 @compute', 'define {i16,i32} @compute')
-    source = source.replace('ret i16 %result_bits', '''%flags = call i32 @fetestexcept(i32 -1)
-        %bits_pair = insertvalue {i16,i32} poison,i16 %result_bits,0
-        %pair = insertvalue {i16,i32} %bits_pair,i32 %flags,1
-        ret {i16,i32} %pair''')
+def powi_status_ir(exponent, *, behavior='strict', width=16, **options):
+    source = powi_ir(width, exponent, constrained=True, exceptions=f'fpexcept.{behavior}', **options)
+    source = source.replace(f'define i{width} @compute', f'define {{i{width},i32}} @compute')
+    source = source.replace(f'ret i{width} %result_bits', f'''%flags = call i32 @fetestexcept(i32 -1)
+        %bits_pair = insertvalue {{i{width},i32}} poison,i{width} %result_bits,0
+        %pair = insertvalue {{i{width},i32}} %bits_pair,i32 %flags,1
+        ret {{i{width},i32}} %pair''')
     return 'target triple = "x86_64-unknown-linux-gnu"\ndeclare i32 @fetestexcept(i32)\n' + source
 
 

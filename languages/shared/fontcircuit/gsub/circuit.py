@@ -297,9 +297,19 @@ class Circuit:
         def resize(value, bits):
             return Value(value.bits[:bits] + (0,)*max(0,bits-value.width))
 
-        # Below this width, the fused partial-product adder is cheaper than
-        # the additions for splitting.
-        if width <= 24:
+        square = a==b
+        if square and width<=32:
+            # A diagonal term x[i]**2 is x[i] in column 2*i. Each
+            # off-diagonal product occurs twice, one column higher.
+            result = self.const(0,2*width)
+            for i,bit in enumerate(a.bits):
+                offset = 2*i
+                row = resize(Value((1,0)+a.bits[i+1:]),2*width-offset)
+                tail = self.add_if(Value(result.bits[offset:]),row,bit)
+                result = Value(result.bits[:offset]+tail.bits)
+            return result
+        # The partial-product adder is cheaper than splitting small operands.
+        if width<=24:
             return self.mul(resize(a,2*width),resize(b,2*width))
         a_constant, b_constant = self.known(a), self.known(b)
         if a_constant is not None and b_constant is not None:
@@ -322,7 +332,7 @@ class Circuit:
         high = self.widening_mul(a_high,b_high)
         sum_width = split+1
         a_sum = self.add(resize(a_low,sum_width),resize(a_high,sum_width))
-        b_sum = self.add(resize(b_low,sum_width),resize(b_high,sum_width))
+        b_sum = a_sum if square else self.add(resize(b_low,sum_width),resize(b_high,sum_width))
         combined = self.widening_mul(a_sum,b_sum)
         cross_width = width+1
         cross = self.add(resize(combined,cross_width),resize(low,cross_width),subtract=True)

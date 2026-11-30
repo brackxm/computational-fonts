@@ -481,7 +481,7 @@ INT_TO_FLOAT_FLAGS = frozenset((*CAST_FAST_MATH_FLAGS,'fast'))
 FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52,128:112}
 BFLOAT_FRACTION_WIDTH = 7
 BFLOAT_ONE_BITS = 0x3f80
-FLOAT_ONE_BITS = {16:0x3c00,32:0x3f800000,64:0x3ff0000000000000}
+FLOAT_ONE_BITS = {16:0x3c00,32:0x3f800000,64:0x3ff0000000000000,128:0x3fff<<112}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
 IEEE_ROUNDING_MODES = ('towardzero','tonearest','upward','downward','tonearestaway')
 FP_ROUNDING_INTRINSICS = {
@@ -674,8 +674,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
     if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_fma'
-    if re.fullmatch(rf'llvm\.powi\.{FLOAT_OVERLOAD_WITH_BFLOAT}\.i[1-9][0-9]*',name): return 'float_powi'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name):
+    if re.fullmatch(rf'llvm\.powi\.{FLOAT_IEEE_OVERLOAD}\.i[1-9][0-9]*',name): return 'float_powi'
+    if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_IEEE_OVERLOAD,name):
         return 'constrained_powi'
     if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
@@ -5435,7 +5435,7 @@ class Lowering:
         elif any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
             raise LLVMError('strictfp powi is unsupported')
         self.check_floating_arithmetic(inst,function,'powi',allow_strictfp=constrained,allow_half=True,
-                                       allow_bfloat=True)
+                                       allow_bfloat=True,allow_quad=True)
         if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0]!='ieee':
             raise LLVMError('constrained powi with observable exceptions requires IEEE output denormals')
 
@@ -7958,6 +7958,12 @@ class Lowering:
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
 
+        if width==128:
+            if c.known(a_mag)==FLOAT_ONE_BITS[128]:
+                return self.floating_unit_product(left,right,b_mag,sign,output_mode,exceptions,fraction_width)
+            if c.known(b_mag)==FLOAT_ONE_BITS[128]:
+                return self.floating_unit_product(left,right,a_mag,sign,output_mode,exceptions,fraction_width)
+
         normalized,exponent = self.normalized_float_product(a_mag,b_mag,fraction_width,exponent_width)
         exponent_bits = exponent.width
         one = c.const(1,exponent_bits)
@@ -8004,6 +8010,20 @@ class Lowering:
         return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny,
                                            fraction_width=fraction_width)
 
+    def floating_unit_product(self, left, right, magnitude, sign, output_mode, exceptions, fraction_width):
+        """Multiplication by a unit magnitude is exact after denormal input handling."""
+        c = self.c
+        width = left.value.width
+        poison = c.OR(left.poison,right.poison)
+        nan = self.floating_is_nan(magnitude,fraction_width)
+        numeric = Scalar(Value(magnitude.bits+(sign,)),poison,origins=self.merge_origins(left.origins,right.origins))
+        preferred_nan = ((1<<(width-fraction_width))-1)<<(fraction_width-1)
+        result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),numeric)
+        if exceptions!=0:
+            invalid = self.floating_is_snan(magnitude,nan,fraction_width)
+            self.raise_fp_arithmetic_status(exceptions,poison,invalid=invalid)
+        return self.finish_float_denormals(result,output_mode,exceptions,fraction_width=fraction_width)
+
     def floating_powi(self, base, exponent, modes, *, rounding='tonearest', exceptions=0,
                       fraction_width=None):
         if isinstance(base,tuple):
@@ -8046,6 +8066,19 @@ class Lowering:
         exponent = Value(power.value.bits[:exponent_width])
         negative = exponent.bits[-1] if signed else 0
         magnitude = c.add_subtract(c.const(0,exponent_width),exponent,negative) if signed else exponent
+        if width==128 and modes==('ieee','ieee') and rounding in ('tonearest','tonearestaway'):
+            fraction_bits = FLOAT_FRACTION_WIDTHS[width]
+            encoded = c.known(Value(base.value.bits[:-1]))
+            if encoded is not None and 0<encoded<(0x7fff<<fraction_bits):
+                exponent_field,fraction = divmod(encoded,1<<fraction_bits)
+                bias = one_bits>>fraction_bits
+                factor = None
+                if exponent_field and fraction==0:
+                    factor = exponent_field-bias
+                elif not exponent_field and fraction.bit_count()==1:
+                    factor = fraction.bit_length()-bias-fraction_bits
+                if factor is not None:
+                    return self.floating_powi_power_of_two(base,magnitude,negative,one,factor,rounding,exceptions)
         # Extensions and other integer operations can leave upper bits known zero.
         bits = magnitude.bits
         used = len(bits)
@@ -8074,6 +8107,48 @@ class Lowering:
                                               exceptions=c.AND(exceptions,negative),fraction_width=fraction_width)
             result = self.mux(negative,reciprocal,result)
         return result
+
+    def floating_powi_power_of_two(self, base, magnitude, negative, one, factor, rounding, exceptions):
+        """Preserve the exponentiation phase and final reciprocal of a nearest-mode power."""
+        c = self.c
+        width = base.value.width
+        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        bias = (1<<(width-fraction_width-2))-1
+        max_scale = bias if factor>=0 else bias+fraction_width-1
+        limit = max_scale//abs(factor) if factor else (1<<magnitude.width)-1
+        exceeded = (c.lt(c.const(limit,magnitude.width),magnitude)
+                    if limit<(1<<magnitude.width)-1 else 0)
+        scale_width = width-fraction_width
+        scale = c.mul(self.resize(magnitude,scale_width),c.const(abs(factor),scale_width))
+        invert = negative if factor>=0 else c.NOT(negative)
+        scale = c.add_subtract(c.const(0,scale_width),scale,invert)
+        infinity = ((1<<(width-fraction_width-1))-1)<<fraction_width
+        nonzero = c.nonzero(magnitude)
+        active = c.AND(exceptions,nonzero)
+        if factor>=0:
+            # An overflowing positive phase produces infinity; its reciprocal is zero.
+            saturated = c.mux(negative,c.const(0,width),c.const(infinity,width))
+            exact = self.floating_ldexp(one,Scalar(scale),('ieee','ieee'))
+            if active!=0:
+                self.raise_fp_arithmetic_status(active,base.poison,overflow=exceeded,inexact=exceeded)
+        else:
+            # The first underflowing square cannot land on the half-minimum
+            # subnormal, whose exponent is odd. A multiply that lands there
+            # rounds up in ties-away mode, and any later factor is at most 1/4.
+            midpoint_power,remainder = divmod(max_scale+1,-factor)
+            midpoint = (c.eq(magnitude,c.const(midpoint_power,magnitude.width))
+                        if rounding=='tonearestaway' and remainder==0 and midpoint_power<1<<magnitude.width else 0)
+            saturated = c.mux(negative,c.const(infinity,width),self.resize(Value((midpoint,)),width))
+            exact = self.floating_ldexp(one,Scalar(scale,base.poison),('ieee','ieee'),
+                                        exceptions=c.AND(active,c.NOT(exceeded)))
+            if active!=0:
+                self.raise_fp_arithmetic_status(active,base.poison,overflow=c.AND(negative,midpoint),
+                                                underflow=exceeded,inexact=exceeded,
+                                                dividebyzero=c.AND(negative,c.AND(exceeded,c.NOT(midpoint))))
+        payload = c.mux(exceeded,saturated,exact.value)
+        sign = c.AND(base.value.bits[-1],magnitude.bits[0])
+        result = Scalar(Value(payload.bits[:-1]+(sign,)),base.poison,origins=base.origins)
+        return self.mux(nonzero,result,one)
 
     def floating_fma(self, left, right, addend, modes, *, rounding='tonearest', exceptions=0,
                      fraction_width=None):
