@@ -232,7 +232,7 @@ tests and further backend work.
 | --- | --- |
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, plus `i256` values in fixed-arity IR |
-| Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
+| Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers. `x86_fp80` supports classification, comparisons, and canonicalization. |
 | Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, binary64, and binary128 |
 | Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
@@ -249,7 +249,7 @@ tests and further backend work.
 | LLVM `bfloat` values | Scalar and vector comparisons, classification, sign operations, and precision casts with `float` and `double`. Constrained and vector-predicated forms cover comparisons and precision casts. |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags. Binary128 includes addition, subtraction, multiplication, division, fused multiply-add, square root, and integer powers. |
-| Floating-point contracts | Scalar and fixed-vector bfloat, binary16, binary32, binary64, and binary128 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on supported formats for `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
+| Floating-point contracts | Scalar and fixed-vector bfloat, binary16, binary32, binary64, binary128, and `x86_fp80` `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on supported formats for `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between supported integer widths and bfloat, binary16, binary32, binary64, or binary128 |
 | Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from bfloat, binary16, binary32, binary64, or binary128 to supported integer widths |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -717,7 +717,7 @@ stores its leading double before its trailing double on both byte orders.
 Sign changes flip both components while keeping their magnitudes. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
 
 `fcmp` implements all sixteen predicates for scalar and vector binary16,
-bfloat, binary32, binary64, and binary128 values.
+bfloat, binary32, binary64, binary128, and `x86_fp80` values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
 unordered, and each vector lane has its own result and poison. The constant
 predicates `true` and `false` return their corresponding bits and also honor
@@ -727,6 +727,17 @@ subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
 The `half-sign-class-compare.ll` demo exercises the three sign operations,
 comparison and classification through a typed binary16 entry.
 See the [LLVM comparison specification](https://releases.llvm.org/23.1.0/docs/LangRef.html#fcmp-instruction).
+
+`x87-numeric.ll` and its LLVM 23 bitcode exercise `x86_fp80` comparison,
+classification, and canonicalization through integer bit carriers. A pseudo-denormal
+compares equal to its corresponding normal encoding and is classified as normal.
+Classification uses LLVM's APFloat rules for unsupported encodings. Comparisons
+treat them as unordered, constrained comparisons report invalid when enabled,
+and canonicalization emits the x87 indefinite quiet NaN. Canonicalization also
+quietens signaling NaNs while preserving their payloads. Fixed and scalable VP
+comparison and classification use the same decoding for enabled lanes.
+[LLVM APFloat decoding](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Support/APFloat.cpp)
+[Intel x87 floating-point encodings](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
 
 Text IR and bitcode support LLVM 23's function attribute
 `denormal_fpenv(output|input, float: output|input)` alongside the legacy
