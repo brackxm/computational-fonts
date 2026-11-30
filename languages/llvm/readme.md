@@ -233,16 +233,16 @@ tests and further backend work.
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, plus `i256` values in fixed-arity IR |
 | Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
-| Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for binary16, binary32, and binary64 |
-| Floating extrema reductions | Fixed and scalable binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
-| Ordered floating reductions | Fixed and scalable binary16/binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
+| Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, and binary64 |
+| Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
+| Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, and binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, and binary64 to signed integers |
 | Floating arithmetic | Scalar and vector bfloat, binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
-| Floating canonicalization | Scalar and vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Exact scalar and vector binary16 and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
+| Floating canonicalization | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
+| Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
@@ -1465,6 +1465,11 @@ Vector predication applies the active mask and vector length to each lane.
 Atomic `fadd` and `fsub` use the same rounding in the single-thread memory
 model. `bfloat-arithmetic.ll` and its LLVM 23.1.7 bitcode exercise these paths.
 [LLVM floating-point instructions](https://releases.llvm.org/23.1.0/docs/LangRef.html#binary-operations)
+
+`bfloat` also supports min/max intrinsics, atomic extrema, ordered add and
+multiply reductions, floating extrema reductions, and `llvm.canonicalize`.
+The `bfloat-extrema.ll` example and its bitcode exercise signed-zero ordering,
+NaN handling, and reductions with inactive lanes. [LLVM reduction semantics](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-vector-reduce-fadd-intrinsic)
 
 `nofpclass` checks raw binary16, bfloat, binary32, and binary64 classes before denormal
 flushing on function arguments and results, including typed entries. The
