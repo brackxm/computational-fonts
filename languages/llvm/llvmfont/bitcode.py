@@ -14,6 +14,11 @@ _LEGACY_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (
 _DIRECTIONAL_SPLICE_PREFIXES = (b'llvm.vector.splice.left',b'llvm.vector.splice.right')
 _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
 _DATA_LAYOUT = 3
+_INTEGER_TYPE, _BYTE_TYPE = 7,27
+BYTE_TYPE_BASE = 1024
+_TYPE_TABLE_HEADERS, _SEQUENTIAL_TYPES = (1,19),(11,12)
+_SET_CONSTANT_TYPE, _DATA_CONSTANTS = 1,(8,9,22)
+_BYTE_CONSTANT_CODES = {35:4,36:5}  # BYTE/WIDEBYTE to INTEGER/WIDE_INTEGER.
 _FUNCTION, _FUNCTION_TYPE = 8,21
 _PARAMATTR_GROUP, _ATTR_GROUP_ENTRY = 10,3
 _VALUE_SYMTAB, _VST_OFFSET, _VST_FNENTRY = 14,13,3
@@ -66,6 +71,13 @@ class Record:
     values: list[int]
     blob: tuple[int,int] | None = None
     fields: list[tuple[int,int,int,int]] | None = None
+    code_field: tuple[int,int,int,int] | None = None
+
+
+@dataclass
+class Abbreviation:
+    operands: list[tuple[int,int]]
+    literal_code: tuple[int,int,int,int] | None
 
 
 class Bitstream:
@@ -110,9 +122,13 @@ class Bitstream:
 
     def abbreviation(self):
         values = []
+        literal_code = None
         for _ in range(self.vbr(5)):
             if self.bits(1):
-                values.append((0,self.vbr(8)))
+                start = self.pos
+                value = self.vbr(8)
+                if not values: literal_code = (start,self.pos,2,8)
+                values.append((0,value))
                 continue
             kind = self.bits(3)
             if not 1<=kind<=5:
@@ -121,7 +137,7 @@ class Bitstream:
             if (kind==1 and width>64) or (kind==2 and not 2<=width<=32):
                 raise BitcodeError('invalid bitcode operand width')
             values.append((kind,width))
-        return values
+        return Abbreviation(values,literal_code)
 
     def scalar(self,kind,width):
         if kind==0: return width
@@ -135,9 +151,14 @@ class Bitstream:
         values.append(self.scalar(kind,width))
         if fields is not None: fields.append((start,self.pos,kind,width))
 
-    def abbreviated_record(self,operands,tracked):
+    def abbreviated_record(self,abbreviation,tracked,track_codes):
+        operands = abbreviation.operands
         if not operands: raise BitcodeError('missing bitcode record code')
+        code_start = self.pos
         code = self.scalar(*operands[0])
+        code_field = None
+        if code in track_codes:
+            code_field = abbreviation.literal_code or (code_start,self.pos,*operands[0])
         values = []
         fields = [] if code in tracked else None
         blob = None
@@ -160,9 +181,9 @@ class Bitstream:
                 blob = start,size
                 break
             self.record_operand(kind,width,values,fields)
-        return Record(code,values,blob,fields)
+        return Record(code,values,blob,fields,code_field)
 
-    def entries(self,width,block_info,code=None,*,tracked=()):
+    def entries(self,width,block_info,code=None,*,tracked=(),track_codes=()):
         abbreviations = list(block_info.get(code,()))
         target = None
         while self.pos<self.end:
@@ -184,7 +205,9 @@ class Bitstream:
                     abbreviations.append(self.abbreviation())
                 continue
             if tag==3:
+                code_start = self.pos
                 record_code = self.vbr(6)
+                code_field = (code_start,self.pos,2,6) if record_code in track_codes else None
                 count = self.vbr(6)
                 if record_code in tracked:
                     values,fields = [],[]
@@ -192,8 +215,9 @@ class Bitstream:
                     record = Record(record_code,values,fields=fields)
                 else:
                     record = Record(record_code,[self.vbr(6) for _ in range(count)])
+                record.code_field = code_field
             elif tag-4<len(abbreviations):
-                record = self.abbreviated_record(abbreviations[tag-4],tracked)
+                record = self.abbreviated_record(abbreviations[tag-4],tracked,track_codes)
             else:
                 raise BitcodeError('unknown bitcode abbreviation')
             if code!=_BLOCKINFO:
@@ -416,7 +440,7 @@ def preserve_modern_attribute_group(values, attributes, markers):
 
 def preserve_modern_function_attributes_bitcode(data):
     """Downlevel LLVM 23 function attributes while keeping lazy-reader offsets valid."""
-    base,stream = bitcode_stream(data)
+    _,stream = bitcode_stream(data)
     occupied = set()
     groups = {}
     for entries,block_info in module_records(stream):
@@ -429,9 +453,23 @@ def preserve_modern_function_attributes_bitcode(data):
                 attributes = list(decode_attribute_group(record.values))
                 occupied.update(name.decode('latin1') for name,_ in attributes if name is not None)
                 records.append((record,attributes))
-            groups[block.stream.start] = records
+            groups[block.stream.start] = block.width,records
     markers = function_attribute_markers(occupied)
-    _,stream = bitcode_stream(data)
+    replacements = {}
+    for start,(width,records) in groups.items():
+        converted = []
+        for record,attributes in records:
+            values = preserve_modern_attribute_group(record.values,attributes,markers)
+            converted.append((record.code,values))
+        if any(values is not record.values for (_,values),(record,_) in zip(converted,records)):
+            replacements[start] = record_block(width,converted)
+    if not replacements: return data,{}
+    return replace_module_prefix_blocks(data,replacements),markers
+
+
+def replace_module_prefix_blocks(data, replacements):
+    """Replace module-prefix blocks and fix the lazy reader's word offsets."""
+    base,stream = bitcode_stream(data)
     payload = bytearray(stream.data)
     patches = []
     block_info = {}
@@ -450,18 +488,11 @@ def preserve_modern_function_attributes_bitcode(data):
             if entry.code in (_FUNCTION_BLOCK,_VALUE_SYMTAB):
                 offset_blocks_started = True
                 if entry.code==_VALUE_SYMTAB: vst = entry
-            if entry.code!=_PARAMATTR_GROUP: continue
-            records = []
-            changed = False
-            for record,attributes in groups[entry.stream.start]:
-                values = preserve_modern_attribute_group(record.values,attributes,markers)
-                changed |= values is not record.values
-                records.append((record.code,values))
-            if not changed: continue
+            replacement = replacements.get(entry.stream.start)
+            if replacement is None: continue
             if offset_blocks_started:
-                raise BitcodeError('attribute groups must precede bitcode function bodies')
+                raise BitcodeError('rewritten bitcode blocks must precede function bodies')
             start,end = entry.stream.start//8-4,entry.stream.end//8
-            replacement = record_block(entry.width,records)
             shift += (len(replacement)-(end-start))//4
             module_patches.append((start,end,replacement))
         if not module_patches: continue
@@ -485,11 +516,65 @@ def preserve_modern_function_attributes_bitcode(data):
         words += sum((len(chunk)-(end-start))//4 for start,end,chunk in module_patches)
         length = module.stream.start//8-4
         patches.extend(((length,length+4,pack('<I',words)),*module_patches))
-    if not patches: return data,{}
     for start,end,chunk in reversed(patches):
         payload[start:end] = chunk
-    if not base: return bytes(payload),markers
-    return data[:12]+pack('<I',len(payload))+data[16:base]+payload+data[base+stream.end//8:],markers
+    if not base: return bytes(payload)
+    return bytes(data[:12]+pack('<I',len(payload))+data[16:base]+payload+data[base+stream.end//8:])
+
+
+def preserve_byte_types_bitcode(data):
+    """Use distinct integer carriers for byte types in the old bitcode reader."""
+    base,stream = bitcode_stream(data)
+    replacements = {}
+    output = None
+    for entries,block_info in module_records(stream):
+        blocks = [entry for entry in entries if isinstance(entry,Block)]
+        for block in blocks:
+            if block.code!=_TYPES: continue
+            types = list(block.stream.entries(block.width,block_info,block.code))
+            entries = [record for record in types if isinstance(record,Record) and record.code not in _TYPE_TABLE_HEADERS]
+            byte_types = {i for i,record in enumerate(entries) if record.code==_BYTE_TYPE}
+            if not byte_types: continue
+            packed = {i for i,record in enumerate(entries) if record.code in _SEQUENTIAL_TYPES and
+                      len(record.values)>=2 and record.values[1] in byte_types}
+            records = []
+            for record in types:
+                if not isinstance(record,Record) or record.blob is not None:
+                    raise BitcodeError('unsupported bitcode type record containing byte values')
+                code,values = record.code,record.values
+                if code==_BYTE_TYPE:
+                    if len(values)!=1 or not 8<=values[0]<=256 or values[0]%8:
+                        raise BitcodeError('byte types require a byte-aligned width from 8 to 256 bits')
+                    code,values = _INTEGER_TYPE,[BYTE_TYPE_BASE+values[0]]
+                elif (code==_INTEGER_TYPE and len(values)==1 and
+                      BYTE_TYPE_BASE<values[0]<=BYTE_TYPE_BASE+256 and values[0]%8==0):
+                    raise BitcodeError('integer type collides with a byte type carrier')
+                records.append((code,values))
+            replacements[block.stream.start] = record_block(block.width,records)
+            if output is None: output = bytearray(data)
+            for child in blocks:
+                if child.code==_CONSTANTS:
+                    preserve_byte_constants(child,block_info,output,base,byte_types,packed)
+                elif child.code==_FUNCTION_BLOCK:
+                    for entry in child.stream.entries(child.width,block_info,child.code):
+                        if isinstance(entry,Block) and entry.code==_CONSTANTS:
+                            preserve_byte_constants(entry,block_info,output,base,byte_types,packed)
+    if not replacements: return data,False
+    return replace_module_prefix_blocks(output,replacements),True
+
+
+def preserve_byte_constants(block, block_info, output, base, byte_types, packed):
+    current_type = None
+    records = block.stream.entries(block.width,block_info,block.code,track_codes=_BYTE_CONSTANT_CODES)
+    for record in records:
+        if not isinstance(record,Record): continue
+        if record.code==_SET_CONSTANT_TYPE and len(record.values)==1:
+            current_type = record.values[0]
+        elif record.code in _BYTE_CONSTANT_CODES:
+            if current_type not in byte_types: raise BitcodeError('byte constant has an invalid type')
+            replace_record_field(output,base,record.code_field,_BYTE_CONSTANT_CODES[record.code])
+        elif current_type in packed and record.code in _DATA_CONSTANTS:
+            raise BitcodeError('packed byte aggregate literals are unsupported in bitcode')
 
 
 def check_address_constants(block, block_info):

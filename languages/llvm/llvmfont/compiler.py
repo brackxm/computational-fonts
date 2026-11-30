@@ -20,9 +20,10 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_MODES, DIRECTIONAL_SPLICE,
+    BYTE_TYPE_BASE, BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_MODES, DIRECTIONAL_SPLICE,
     LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, MODERN_ATTRIBUTE_KINDS, function_attribute_markers,
-    normalize_null_pointer_layout, preserve_intrinsic_names, preserve_modern_function_attributes_bitcode,
+    normalize_null_pointer_layout, preserve_byte_types_bitcode, preserve_intrinsic_names,
+    preserve_modern_function_attributes_bitcode,
     preserve_newer_instructions, preserve_null_pointer_layout_bitcode, temporary_intrinsic_name,
 )
 from .floating_literals import FloatingLiteralError, normalize_floating_literals
@@ -70,6 +71,7 @@ class Scalar:
     provenance: PointerByte | None = None
     origins: tuple[PointerOrigin,...] = ()
     byte_parts: tuple[Scalar,...] = ()  # Per-bit state for bytes shared by packed lanes.
+    raw_bytes: tuple[Scalar,...] = ()  # Raw memory in least-significant-byte order.
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,8 @@ def integer_width(typ):
 
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
+BYTE_TYPES_METADATA = '!fontcircuit.byte.types'
+BYTE_CARRIER = re.compile(r'i([1-9][0-9]{3})')
 INTEGER_RANGE_ATTRIBUTE = re.compile(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)')
 CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
 CONSTANT_VALUE_TYPE = rf'(?:<(?:vscale x )?[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
@@ -127,7 +131,17 @@ CONSTANT_VALUE_TYPE = rf'(?:<(?:vscale x )?[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}
 
 def bit_width(typ):
     """Scalar storage width; floating values are exact IEEE bit payloads."""
-    return FLOAT_BIT_WIDTHS.get(str(typ)) or integer_width(typ)
+    return FLOAT_BIT_WIDTHS.get(str(typ)) or byte_width(typ) or integer_width(typ)
+
+
+def byte_width(typ):
+    carrier = BYTE_CARRIER.fullmatch(str(typ))
+    width = int(carrier[1])-BYTE_TYPE_BASE if carrier else 0
+    return width if 8<=width<=256 and width%8==0 else 0
+
+
+def is_byte_value_type(typ):
+    return bool(byte_width(next(iter(typ.elements)) if typ.is_vector else typ))
 
 
 def named_symbol_key(name):
@@ -1537,6 +1551,52 @@ _IR_COMPAT_TOKEN = re.compile(
 NULL_POINTER_LAYOUT_METADATA = '!fontcircuit.pointer.null.ones'
 
 
+def normalize_byte_types_text(source):
+    if not re.search(r'\bb[0-9]+\b',source): return source,False
+    chunks = []
+    start = 0
+    reserved = False
+    for token in _IR_COMPAT_TOKEN.finditer(source):
+        if source.startswith(':',token.end()): continue
+        if byte_width(token[0]): reserved = True
+        match = re.fullmatch(r'b([0-9]+)',token[0])
+        if not match: continue
+        digits = match[1].lstrip('0')
+        width = int(digits) if 0<len(digits)<=3 else 0
+        if not 8<=width<=256 or width%8:
+            raise LLVMError('byte types require a byte-aligned width from 8 to 256 bits')
+        chunks.extend((source[start:token.start()],f'i{BYTE_TYPE_BASE+width}'))
+        start = token.end()
+    if not chunks: return source,False
+    if reserved: raise LLVMError('integer type collides with a byte type carrier')
+    return ''.join((*chunks,source[start:])),True
+
+
+def byte_layout_text(source):
+    """Use the storage-equivalent integer types when asking LLVM for sizes and alignments."""
+    pattern = r';[^\n]*|"(?:[^"\\]|\\.)*"|(?<![-a-zA-Z0-9$._%@!])i[0-9]{4}(?![-a-zA-Z0-9$._]|:)'
+    return re.sub(pattern,lambda match:f'i{byte_width(match[0])}' if byte_width(match[0]) else match[0],source)
+
+
+def byte_type_alignments(source, canonical):
+    # The assembly reader prints inferred alignments for the wider carrier
+    # types. Read the original alignment using the storage-equivalent types.
+    local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
+    pattern = rf'(?m)^[ \t]+(?:{local} = )?(?:alloca|load|store)\b[^\n]*$'
+    with llvm.create_context() as context, llvm.parse_assembly(byte_layout_text(source),context=context) as layout:
+        alignments = iter(re.findall(r'\balign (\d+)\b',mask_strings(item[0]))[-1]
+                          for item in re.finditer(pattern,str(layout)))
+        def align(match):
+            alignment = re.search(r'\balign (\d+)\b',mask_strings(match[0]))
+            width = next(alignments,None)
+            if width is None or not alignment: raise LLVMError('could not read byte memory alignment')
+            return match[0][:alignment.start(1)]+width+match[0][alignment.end(1):]
+
+        canonical = re.sub(pattern,align,canonical)
+        if next(alignments,None) is not None: raise LLVMError('could not match byte memory alignments')
+        return canonical
+
+
 def preserve_null_pointer_layout_text(source):
     if 'datalayout' not in source: return source,False
     tokens = (token for token in _IR_COMPAT_TOKEN.finditer(source) if not token[0].startswith(';'))
@@ -1770,10 +1830,12 @@ def parse(source):
         newer_intrinsics = llvm.llvm_version_info>=(22,)
         modern_cast_flags = llvm.llvm_version_info>=(23,)
         attribute_markers = {}
+        byte_types = False
         rewrites = {}
         is_bitcode = isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
         if is_bitcode:
             source,null_ones = preserve_null_pointer_layout_bitcode(source)
+            source,byte_types = preserve_byte_types_bitcode(source)
             source,aliases,auxiliary = preserve_intrinsic_names(source,older_reader=not newer_intrinsics)
             if not modern_cast_flags:
                 source,rewrites = preserve_newer_instructions(source,older_reader=not newer_intrinsics)
@@ -1797,6 +1859,7 @@ def parse(source):
                 text = normalize_vector_atomic_rmw_text(text)
                 text,rewrites = preserve_newer_instructions_text(text,older_reader=not newer_intrinsics)
             text = normalize_vector_intrinsic_text(text)
+            text,byte_types = normalize_byte_types_text(text)
             if llvm.llvm_version_info<(23,):
                 # Old APFloat readers can abort before reporting a parse
                 # error on a long decimal significand.
@@ -1810,7 +1873,8 @@ def parse(source):
                 context.close()
                 context = llvm.create_context()
                 module = llvm.parse_assembly(compatible,context=context)
-        if null_ones or attribute_markers or rewrites or is_bitcode and not modern_cast_flags:
+                text = compatible
+        if byte_types or null_ones or attribute_markers or rewrites or is_bitcode and not modern_cast_flags:
             original = str(module)
             compatible = (restore_modern_function_attributes_text(module,attribute_markers,upgrade_legacy=is_bitcode)
                           if attribute_markers else original)
@@ -1823,6 +1887,11 @@ def parse(source):
                 if re.search(rf'(?m)^{re.escape(NULL_POINTER_LAYOUT_METADATA)} = ',compatible):
                     raise LLVMError('conflicting null pointer layout metadata')
                 compatible += f'\n{NULL_POINTER_LAYOUT_METADATA} = !{{}}\n'
+            if byte_types:
+                if re.search(rf'(?m)^{re.escape(BYTE_TYPES_METADATA)} = ',compatible):
+                    raise LLVMError('conflicting byte type metadata')
+                if not is_bitcode: compatible = byte_type_alignments(text,compatible)
+                compatible += f'\n{BYTE_TYPES_METADATA} = !{{}}\n'
             if compatible is not original: reparse(compatible)
         normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         if not newer_intrinsics:
@@ -1891,6 +1960,9 @@ class Lowering:
         self.function_attributes = {}
         attribute_groups = {}
         module_text = str(module)
+        self.byte_types = f'\n{BYTE_TYPES_METADATA} = !{{}}\n' in module_text
+        if not self.byte_types and byte_layout_text(module_text)!=module_text:
+            raise LLVMError('unsupported integer type reserved for byte values')
         relative_vtables = any(name.startswith('_ZTV') and (not value.is_declaration or name in EH_STANDARD_VTABLES) and
                                RELATIVE_VTABLE_TYPE.fullmatch(str(value.global_value_type))
                                for name,value in self.globals.items())
@@ -2400,6 +2472,9 @@ class Lowering:
             a,b = self.pointer_facts(yes),self.pointer_facts(no)
             if a is not None and b is not None: self.record_pointer_facts(pointer,a|b)
             return pointer
+        if yes.raw_bytes or no.raw_bytes:
+            return self.raw_byte_value(tuple(self.mux(condition,a,b)
+                                             for a,b in zip(self.raw_cells(yes),self.raw_cells(no))))
         provenance = None
         if yes.provenance is not None or no.provenance is not None:
             empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
@@ -2594,7 +2669,7 @@ class Lowering:
         if operand in env: return env[operand]
         kind = operand.value_kind.name
         if kind=='function': return self.function_pointer(self.symbol_key(operand))
-        if kind == 'constant_int': return Scalar(self.c.const(operand.get_constant_value(), integer_width(operand.type)))
+        if kind == 'constant_int': return Scalar(self.c.const(operand.get_constant_value(),bit_width(operand.type)))
         if kind in ('poison_value', 'undef_value', 'constant_aggregate_zero', 'constant_pointer_null'):
             # A fixed zero is a valid refinement of undef; poison stays distinct.
             return self.zero(operand.type, int(kind == 'poison_value'))
@@ -2717,7 +2792,7 @@ class Lowering:
             return Scalar(self.c.const(self.floating_constants[key],bit_width(typ)))
         try: number = {'true':1,'false':0}[text] if text in ('true','false') else int(text)
         except ValueError: raise LLVMError(f'unsupported integer constant: {text}') from None
-        return Scalar(self.c.const(number,integer_width(typ)))
+        return Scalar(self.c.const(number,bit_width(typ)))
 
     @staticmethod
     def llvm_bytes(text):
@@ -3585,15 +3660,17 @@ class Lowering:
         result = self.c.shift(op,self.resize(value,padded,op=='shr_s'),self.resize(amount,padded))
         return Value(result.bits[:width])
 
-    def typed_source(self, text):
+    def typed_source(self, text, *, byte_layout=False):
         """Read GEP/alloca's source element type via LLVM, including named structs."""
-        if text in self.source_types: return self.source_types[text]
+        key = text,byte_layout
+        if key in self.source_types: return self.source_types[key]
         definitions = '\n'.join(str(t) for t in self.module.struct_types if t.name)
+        if byte_layout: definitions = byte_layout_text(definitions)
         try:
             module = llvm.parse_assembly(definitions + '\n@__llvmfont_type = external global ' + text,context=llvm.create_context())
             self.type_modules.append(module)
             typ = module.get_global_variable('__llvmfont_type').global_value_type
-            self.source_types[text] = typ
+            self.source_types[key] = typ
             return typ
         except RuntimeError as error: raise LLVMError(f'unsupported memory type {text}: {error}') from None
 
@@ -4014,6 +4091,11 @@ class Lowering:
                     continue
                 is_call = inst.opcode in ('call','invoke')
                 operands = call_operands(inst) if is_call else list(inst.operands)
+                if (self.byte_types and inst.opcode not in ('load','store','phi','select','freeze','ret','call','invoke',
+                                                            'extractelement','insertelement','shufflevector',
+                                                            'extractvalue','insertvalue') and
+                        any(is_byte_value_type(value.type) for value in (inst,*operands))):
+                    raise LLVMError(f'unsupported byte value operation: {inst.opcode}')
                 if inst.opcode=='callbr' or is_call and operands[-1].value_kind.name=='inline_asm':
                     self.check_inline_asm(inst,list(inst.operands),blocks[0])
                     continue
@@ -9027,7 +9109,7 @@ class Lowering:
         for pointer,condition in zip(pointers,mask):
             self.flag('trap.invalid_memory',pointer.poison,c.AND(active,condition.value.bits[0]))
         typ = self.typed_source(f'i{increment.value.width}')
-        alignment = self.layout.get_abi_alignment(typ)
+        alignment = self.abi_alignment(typ)
         size = self.store_size(typ)
         # Histogram buckets must be identical or disjoint. If the scalar ABI
         # permits partial overlap, diagnose it before any bucket is modified.
@@ -9088,7 +9170,7 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on matrix memory intrinsic')
         declaration = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
         aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration))]
-        self.matrix_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element)
+        self.matrix_memory_alignments[inst] = max(aligns) if aligns else self.abi_alignment(element)
 
     def matrix_memory(self, name, args, active):
         """Packed row vectors separated by scalar-GEP column strides."""
@@ -9779,7 +9861,7 @@ class Lowering:
         if strided: integer_width(operands[pointer_index+1].type)
         declaration_attrs = ' '.join(a.decode() for a in list(definition.arguments)[pointer_index].attributes)
         aligns = [int(m[1]) for m in re.finditer(r'\balign (\d+)\b',syntax_text(parameters[pointer_index]+' '+declaration_attrs))]
-        self.vp_memory_alignments[inst] = max(aligns) if aligns else self.layout.get_abi_alignment(element if strided or op in ('gather','scatter') else typ)
+        self.vp_memory_alignments[inst] = max(aligns) if aligns else self.abi_alignment(element if strided or op in ('gather','scatter') else typ)
 
     def masked_memory_shape(self, shape):
         lanes = self.vector_elements(self.typed_source(overloaded_type(shape)))
@@ -9951,7 +10033,7 @@ class Lowering:
             _,element = self.masked_memory_shape(parts[2])
         stride = self.store_size(element)
         alignment = 1 if packed else c.known(args[1 if load else 2].value)
-        if indirect and alignment==0: alignment = self.layout.get_abi_alignment(element)
+        if indirect and alignment==0: alignment = self.abi_alignment(element)
         # A poison predicate is outside this bounded memory subset. Diagnose
         # it explicitly rather than silently choosing which accesses happen.
         self.flag('trap.unsupported_poison_mask',self.any_poison(mask),active)
@@ -10037,7 +10119,7 @@ class Lowering:
             if not abi or not abi[0] or abi[0][0]!='sret' or any(abi[1:]): raise LLVMError(message)
             storage = self.abi_type(abi[0])
             invalid_abi = (not storage.is_struct or tuple(map(str,storage.elements))!=('ptr',) or
-                           self.abi_size(storage)!=8 or self.layout.get_abi_alignment(storage)!=8)
+                           self.abi_size(storage)!=8 or self.abi_alignment(storage)!=8)
         if (str(result)!=expected_result or tuple(map(str,parameters))!=expected_parameters or convention!='ccc' or
                 varargs or invalid_abi or unsupported or
                 (inst is not None and self.call_signature(inst)!=self.function_signature(function))):
@@ -12133,7 +12215,7 @@ class Lowering:
         if not size and not writable: return
         valid = self.valid_span(pointer,c.const(size,64))
         alignment = re.search(r'\balign (\d+)\b',attributes)
-        align = self.layout.get_abi_alignment(typ) if writable else 1
+        align = self.abi_alignment(typ) if writable else 1
         if alignment: align = int(alignment[1])
         valid = c.AND(valid,c.NOT(c.nonzero(Value(pointer.offset.bits[:align.bit_length()-1]))))
         if size and writable:
@@ -12149,6 +12231,7 @@ class Lowering:
         entry_width = bit_width if float_entry else integer_width
         def scalar(typ, name):
             nonlocal input_bits
+            if byte_width(typ): raise LLVMError('byte type entry parameters are unsupported')
             width = entry_width(typ)
             input_bits += width
             if input_bits>MAX_ENTRY_INPUT_BITS:
@@ -12195,7 +12278,9 @@ class Lowering:
             def validate_entry_fields(t):
                 if t.is_struct or t.is_array or t.is_vector:
                     for element in self.aggregate_elements(t): validate_entry_fields(element)
-                else: entry_width(t)
+                else:
+                    if byte_width(t): raise LLVMError('byte type entry ABI fields are unsupported')
+                    entry_width(t)
             validate_entry_fields(typ)
             pointer = self.allocate_bytes(self.abi_size(typ))
             self.frames[0].append(self.c.known(pointer.object))
@@ -12473,8 +12558,20 @@ class Lowering:
             raise LLVMError('scalable struct storage requires identical scalable vector fields')
         return elements
 
+    def layout_type(self, typ):
+        if not self.byte_types: return typ
+        if typ.is_struct and typ.name:
+            text = '%'+symbol_spelling(named_symbol_key(typ.name))[1:]
+        else:
+            text = str(typ)
+            if not (typ.is_vector or typ.is_array or typ.is_struct or byte_width(typ)): return typ
+        return self.typed_source(byte_layout_text(text),byte_layout=True)
+
+    def abi_alignment(self, typ):
+        return self.layout.get_abi_alignment(self.layout_type(typ))
+
     def abi_size(self, typ):
-        if not self.has_scalable_size(typ): return self.layout.get_abi_size(typ)
+        if not self.has_scalable_size(typ): return self.layout.get_abi_size(self.layout_type(typ))
         if typ.is_array:
             return array_length(typ)*self.abi_size(next(iter(typ.elements)))
         scale = self.vector_scale()
@@ -12483,13 +12580,13 @@ class Lowering:
         else:
             elements = self.scalable_struct_elements(typ)
             minimum = len(elements)*(self.abi_size(elements[0])//scale)
-        alignment = self.layout.get_abi_alignment(typ)
+        alignment = self.abi_alignment(typ)
         # LLVM rounds up the known minimum TypeSize before applying vscale.
         return ((minimum+alignment-1)//alignment*alignment)*scale
 
     def element_offset(self, typ, index):
         if self.has_scalable_size(typ): return self.abi_size(self.scalable_struct_elements(typ)[0])*index
-        return self.layout.get_element_offset(typ,index)
+        return self.layout.get_element_offset(self.layout_type(typ),index)
 
     def validate_memory_type(self, typ):
         if typ.is_pointer: self.pointer_storage_used = True
@@ -12526,7 +12623,7 @@ class Lowering:
                 elements = self.aggregate_elements(typ)
                 if elements:
                     end = self.element_offset(typ,len(elements)-1)+self.abi_size(elements[-1])
-                    align = 1 if typ.is_packed_struct else max(self.layout.get_abi_alignment(t) for t in elements)
+                    align = 1 if typ.is_packed_struct else max(self.abi_alignment(t) for t in elements)
                     size = (end+align-1)//align*align
                 else: size = 0
             else: size = (bit_width(typ)+7)//8
@@ -12609,7 +12706,7 @@ class Lowering:
         if load_active!=0:
             slot = self.byte_offset(base,index)
             candidate = (self.load_relative_pointer(base,slot,load_active) if relative else
-                         self.memory_access(slot,typ,load_active,alignment=self.layout.get_abi_alignment(typ)))
+                         self.memory_access(slot,typ,load_active,alignment=self.abi_alignment(typ)))
             pointer = self.mux(load,candidate,pointer)
         # When the check fails the pointer field is undefined. Use null and
         # keep the failed check's memory access inactive.
@@ -12626,7 +12723,7 @@ class Lowering:
         dead = 0
         loaded = [Scalar(c.const(0,8)) for _ in range(size)]
         stored = ([data] if raw else self.pack(data,typ)) if data is not None else None
-        collect = self.relative_runtime_vtables and self.standard_exception_virtual_targets
+        collect = self.relative_runtime_vtables and self.standard_exception_virtual_targets and not self.byte_types
         locations = []
         for identity,start,hit in self.memory_locations(pointer,size,alignment,active,lifetime_load=lifetime_load):
             valid = c.OR(valid,hit)
@@ -12708,6 +12805,15 @@ class Lowering:
         return cell.byte_parts or tuple(Scalar(Value((bit,)),cell.poison,origins=cell.origins)
                                         for bit in cell.value.bits)
 
+    def raw_cells(self, data):
+        if data.raw_bytes: return data.raw_bytes
+        return tuple(Scalar(Value(data.value.bits[i:i+8]),data.poison,origins=data.origins)
+                     for i in range(0,data.value.width,8))
+
+    def raw_byte_value(self, cells):
+        bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
+        return Scalar(bits,self.any_poison(cells),raw_bytes=cells)
+
     def endian_order(self, sequence):
         """Reverse the order between memory and least-significant-first values on big endian."""
         return sequence[::-1] if self.big_endian else sequence
@@ -12743,6 +12849,7 @@ class Lowering:
     def pack(self, data, typ):
         c = self.c
         size = self.store_size(typ)
+        if byte_width(typ): return list(self.endian_order(self.raw_cells(data)))
         if typ.is_pointer:
             self.pointer_memory_used = True
             if self.virtual_pointers:
@@ -12778,6 +12885,7 @@ class Lowering:
 
     def unpack(self, cells, typ, active=1):
         c = self.c
+        if byte_width(typ): return self.raw_byte_value(tuple(self.endian_order(cells)))
         if typ.is_vector:
             self.validate_memory_type(typ)
             lanes = self.vector_elements(typ)
@@ -13059,7 +13167,7 @@ class Lowering:
             byval = attribute and attribute[0]=='byval'
             if byval:
                 typ = self.abi_type(attribute)
-                alignment = max(8,attribute[2] or self.layout.get_abi_alignment(typ))
+                alignment = max(8,attribute[2] or self.abi_alignment(typ))
                 on_stack = True
             else:
                 bank,slot,alignment = self.sysv_argument_class(typ)
@@ -13495,7 +13603,7 @@ class Lowering:
     def pointer_va_list_intrinsic(self, name, args, active):
         if name=='llvm.va_end.p0': return ()
         pointer_type = self.typed_source('ptr')
-        alignment = min(self.pointer_size,self.layout.get_abi_alignment(pointer_type))
+        alignment = min(self.pointer_size,self.abi_alignment(pointer_type))
         if name=='llvm.va_start.p0':
             cursor = self.variadic_frames[self.variadic_frame_stack[-1]]
         else:
@@ -13519,7 +13627,7 @@ class Lowering:
     def aapcs64_argument_layout(self, typ, alignment=0):
         member = next(iter(typ.elements)) if typ.is_array else typ
         count = array_length(typ) if typ.is_array else 1
-        align = max(8,alignment,self.layout.get_abi_alignment(typ))
+        align = max(8,alignment,self.abi_alignment(typ))
         simd = str(member) in FLOAT_BIT_WIDTHS
         if member.is_vector:
             self.validate_memory_type(member)
@@ -13639,7 +13747,7 @@ class Lowering:
         size = (self.abi_size(typ)+7)&-8
         # LLVM assigns contiguous array carriers to eight-byte stack slots.
         # Scalar i128 and 128-bit vectors use sixteen-byte alignment instead.
-        alignment = 8 if typ.is_array else max(8,self.layout.get_abi_alignment(typ))
+        alignment = 8 if typ.is_array else max(8,self.abi_alignment(typ))
         return size,alignment
 
     def darwin_arm64_argument_area(self, function, args, variadic_types, active, owned):
@@ -13655,7 +13763,7 @@ class Lowering:
             if abi:
                 pointee = self.abi_type(abi)
                 size = max(8,self.abi_size(pointee))
-                alignment = max(8,abi[2] or self.layout.get_abi_alignment(pointee))
+                alignment = max(8,abi[2] or self.abi_alignment(pointee))
             else:
                 bank,extent,_ = self.aapcs64_argument_layout(typ)
                 limit = AAPCS64_REGISTER_LIMITS[bank]
@@ -13666,7 +13774,7 @@ class Lowering:
                 size = self.abi_size(typ)
                 attributes = ' '.join(attribute.decode() for attribute in parameter.attributes)
                 alignments = map(int,AARCH64_STACK_ALIGNMENT.findall(attributes))
-                alignment = min(16,max(self.layout.get_abi_alignment(typ),max(alignments,default=0)))
+                alignment = min(16,max(self.abi_alignment(typ),max(alignments,default=0)))
             named_stack = ((named_stack+alignment-1)&-alignment)+size
 
         initial = (named_stack+7)&-8
@@ -13733,7 +13841,7 @@ class Lowering:
         if word==4 and size>2*word:
             return self.typed_source('ptr'),word,word
         limit = word if self.target_abi=='ilp32e' else 2*word
-        alignment = min(limit,max(word,self.layout.get_abi_alignment(typ)))
+        alignment = min(limit,max(word,self.abi_alignment(typ)))
         return typ,size,alignment
 
     def register_save_return_pieces(self, typ, native_double):
@@ -13800,7 +13908,7 @@ class Lowering:
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
             size = self.abi_size(typ)
-            alignment = max(4,attribute.alignment or self.layout.get_abi_alignment(typ))
+            alignment = max(4,attribute.alignment or self.abi_alignment(typ))
             return max(4,(size+3)&-4),alignment
 
         spelling = str(typ)
@@ -13834,7 +13942,7 @@ class Lowering:
     def wasm_slot_layout(self, typ, abi):
         spelling = str(typ)
         if spelling in ('float','double'):
-            return self.store_size(typ),max(4,self.layout.get_abi_alignment(typ))
+            return self.store_size(typ),max(4,self.abi_alignment(typ))
         if spelling=='ptr':
             size = self.pointer_size
         elif re.fullmatch(r'i\d+',spelling):
@@ -13843,11 +13951,11 @@ class Lowering:
             size = 4 if width<=32 else 8 if width<=64 else 16
         elif (typ.is_vector and self.store_size(typ)==16 and
               str(self.vector_elements(typ)[0]) in ('i8','i16','i32','i64','float','double')):
-            return 16,self.layout.get_abi_alignment(typ)
+            return 16,self.abi_alignment(typ)
         else:
             raise LLVMError(f'unsupported {abi} variadic carrier: {typ}')
         carrier = self.typed_source('i32' if size==4 else 'i64')
-        return size,max(self.layout.get_abi_alignment(typ),self.layout.get_abi_alignment(carrier))
+        return size,max(self.abi_alignment(typ),self.abi_alignment(carrier))
 
     def ppc64_vector_carrier(self, typ):
         return (typ.is_vector and self.store_size(typ)==16 and
@@ -13871,7 +13979,7 @@ class Lowering:
     def ppc64_argument_layout(self, typ, attribute=None):
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
-            alignment = max(8,attribute.alignment or self.layout.get_abi_alignment(typ))
+            alignment = max(8,attribute.alignment or self.abi_alignment(typ))
             if alignment>16:
                 raise LLVMError('PowerPC64 variadic byval requires at most sixteen-byte alignment')
             return (self.abi_size(typ)+7)&-8,alignment
@@ -13918,7 +14026,7 @@ class Lowering:
         word = 4 if abi=='mips_o32' else 8
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
-            alignment = max(word,attribute.alignment or self.layout.get_abi_alignment(typ))
+            alignment = max(word,attribute.alignment or self.abi_alignment(typ))
             if alignment>2*word:
                 raise LLVMError('MIPS variadic byval alignment exceeds the ABI stack alignment')
             size = self.abi_size(typ)
@@ -13992,7 +14100,7 @@ class Lowering:
         if abi=='m68k' and attribute and attribute.kind=='byval':
             payload = self.abi_type(attribute)
             size = self.abi_size(payload)
-            alignment = attribute.alignment or self.layout.get_abi_alignment(payload)
+            alignment = attribute.alignment or self.abi_alignment(payload)
             return max(4,(size+3)&-4),max(4,alignment)
         spelling = str(typ)
         if spelling in ('ptr','float','double') or re.fullmatch(r'i\d+',spelling):
@@ -14061,9 +14169,9 @@ class Lowering:
                 # Other wide integers legalize to reads with different cursor strides.
                 raise LLVMError(f'unsupported Lanai variadic read carrier: {typ}')
             size,_ = self.word_stack_argument_layout(typ,abi)
-            return typ,size,self.layout.get_abi_alignment(typ)
+            return typ,size,self.abi_alignment(typ)
         if abi=='m68k':
-            alignment = self.layout.get_abi_alignment(typ)
+            alignment = self.abi_alignment(typ)
             if typ.is_struct or typ.is_array:
                 size = self.abi_size(typ)
                 return typ,max(4,(size+3)&-4),max(4,alignment)
@@ -14077,20 +14185,20 @@ class Lowering:
             size = self.abi_size(typ)
             if abi=='sparc32' or size>16:
                 return self.typed_source('ptr'),self.pointer_size,self.pointer_size
-            return typ,max(8,(size+7)&-8),min(16,max(8,self.layout.get_abi_alignment(typ)))
+            return typ,max(8,(size+7)&-8),min(16,max(8,self.abi_alignment(typ)))
         if abi in MIPS_VA_LIST_ABIS and (typ.is_struct or typ.is_array):
             word = 4 if abi=='mips_o32' else 8
             size = self.abi_size(typ)
-            alignment = min(2*word,max(word,self.layout.get_abi_alignment(typ)))
+            alignment = min(2*word,max(word,self.abi_alignment(typ)))
             return typ,(size+word-1)&-word,alignment
         if abi=='ppc64' and typ.is_struct:
-            size,alignment = self.abi_size(typ),self.layout.get_abi_alignment(typ)
+            size,alignment = self.abi_size(typ),self.abi_alignment(typ)
             return typ,(size+7)&-8,min(16,max(8,alignment))
         if typ.is_struct or typ.is_array:
             if abi in WASM_VA_LIST_ABIS:
                 typ = self.typed_source('ptr')
             elif abi!='ppc64':
-                alignment = min(8,max(4,self.layout.get_abi_alignment(typ))) if abi=='aapcs32' else 4
+                alignment = min(8,max(4,self.abi_alignment(typ))) if abi=='aapcs32' else 4
                 return typ,max(4,(self.abi_size(typ)+3)&-4),alignment
         size,alignment = self.stack_slot_layout(typ,abi)
         return typ,size,alignment
@@ -14148,7 +14256,7 @@ class Lowering:
         elif abi in ('lanai','m68k'):
             # Calls use four-byte word slots, but VAARG may align the cursor
             # to the result type (for example to eight bytes for double).
-            read_alignment = max(self.layout.get_abi_alignment(t)
+            read_alignment = max(self.abi_alignment(t)
                                  for t in (*types,self.typed_source('double')))
             stack_alignment = max(stack_alignment,read_alignment)
             initial = 4 if self.word_stack_indirect_result(result,abi) else 0
@@ -14219,7 +14327,7 @@ class Lowering:
     def stack_va_arg(self, pointer, typ, active, size, alignment, *, padding=0):
         c = self.c
         pointer_type = self.typed_source('ptr')
-        cursor_alignment = min(self.pointer_size,self.layout.get_abi_alignment(pointer_type))
+        cursor_alignment = min(self.pointer_size,self.abi_alignment(pointer_type))
         cursor = self.memory_access(pointer,pointer_type,active,alignment=cursor_alignment)
         argument,advanced = self.stack_slot_pointers(cursor,size,alignment)
         if padding:
@@ -14241,7 +14349,7 @@ class Lowering:
     def hexagon_argument_layout(self, typ, attribute=None, *, split_stack=False):
         if attribute and attribute.kind=='byval':
             typ = self.abi_type(attribute)
-            return max(8,self.abi_size(typ)),attribute.alignment or self.layout.get_abi_alignment(typ)
+            return max(8,self.abi_size(typ)),attribute.alignment or self.abi_alignment(typ)
         spelling = str(typ)
         if spelling=='ptr' or spelling=='float': return 4,4
         if spelling=='double': return 8,8
@@ -14261,7 +14369,7 @@ class Lowering:
     def hexagon_va_arg_layout(self, typ):
         if typ.is_struct or typ.is_array:
             size = (self.abi_size(typ)+3)&-4
-            return size,max(4,self.layout.get_abi_alignment(typ))
+            return size,max(4,self.abi_alignment(typ))
         return self.hexagon_argument_layout(typ,split_stack=True)
 
     def hexagon_result_words(self, typ):
@@ -14382,7 +14490,7 @@ class Lowering:
             if byval:
                 typ = self.abi_type(attributes)
                 size = max(8,self.abi_size(typ))
-                alignment = max(8,attributes[2] or self.layout.get_abi_alignment(typ))
+                alignment = max(8,attributes[2] or self.abi_alignment(typ))
             else:
                 size,alignment = self.windows_arm64_argument_layout(typ)
             offset = (register_offset+alignment-1)&-alignment
@@ -14822,7 +14930,7 @@ class Lowering:
             pointer = args[-1]
             alignment = re.search(r'\balign (\d+)',syntax_text(str(inst)))
             typ = inst.type if op=='load' else operands[0].type
-            align = int(alignment[1]) if alignment else self.layout.get_abi_alignment(typ)
+            align = int(alignment[1]) if alignment else self.abi_alignment(typ)
             result = self.memory_access(pointer,typ,active,None if op=='load' else args[0],align,lifetime_load=op=='load')
             return self.result_metadata(inst,result,active) if op=='load' else result
         if op in ('extractvalue','insertvalue'):
@@ -14931,7 +15039,9 @@ class Lowering:
     def add_poison(self, data, poison):
         if isinstance(data,tuple): return tuple(self.add_poison(x,poison) for x in data)
         if isinstance(data,Pointer): return Pointer(data.object,data.offset,self.c.OR(data.poison,poison),data.origins)
-        return Scalar(data.value,self.c.OR(data.poison,poison),data.provenance,data.origins)
+        if data.raw_bytes: return self.raw_byte_value(tuple(self.add_poison(cell,poison) for cell in data.raw_bytes))
+        parts = tuple(self.add_poison(part,poison) for part in data.byte_parts)
+        return Scalar(data.value,self.c.OR(data.poison,poison),data.provenance,data.origins,parts)
 
     def freeze(self, data):
         if isinstance(data,tuple): return tuple(self.freeze(x) for x in data)
@@ -14939,8 +15049,17 @@ class Lowering:
             return Pointer(self.c.mux(data.poison,self.c.const(0,32),data.object),
                            self.c.mux(data.poison,self.c.const(0,64),data.offset),
                            origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
-        return Scalar(self.c.mux(data.poison,self.c.const(0,data.value.width),data.value),
-                      origins=self.guard_origins(data.origins,self.c.NOT(data.poison)) if data.origins else ())
+        if data.raw_bytes: return self.raw_byte_value(tuple(self.freeze(cell) for cell in data.raw_bytes))
+        c = self.c
+        parts = tuple(self.freeze(part) for part in data.byte_parts)
+        bits = (Value(tuple(part.value.bits[0] for part in parts)) if parts else
+                c.mux(data.poison,c.const(0,data.value.width),data.value))
+        tag = data.provenance
+        if tag is not None:
+            tag = PointerByte(tag.pointer,tag.lane,c.AND(tag.valid,c.NOT(data.poison)))
+        origins = (self.value_origins(parts) if parts else
+                   self.guard_origins(data.origins,c.NOT(data.poison)) if data.origins else ())
+        return Scalar(bits,provenance=tag,origins=origins,byte_parts=parts)
 
     def byval_copy(self, pointer, typ, active, caller_frame):
         size = self.abi_size(typ)
@@ -15432,7 +15551,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # SROA may remove intervening allocations that determine inalloca stack order.
     # Keep preallocated argument setup and cleanup explicit for lowered bundles.
     # Older pass pipelines cannot honor the noipa analysis boundary.
-    optimization_skipped = ({'reason':'noipa'} if lowering.noipa else
+    # The byte carriers provide type identity but have a different LLVM storage size.
+    optimization_skipped = ({'reason':'byte-types'} if lowering.byte_types else {'reason':'noipa'} if lowering.noipa else
                             {'reason':'custom-library-definitions','functions':custom_library_definitions}
                             if custom_library_definitions else {'reason':'overaligned-vector-gep'}
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
@@ -15519,6 +15639,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                     'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
         else:
+            if byte_width(typ): raise LLVMError('byte type entry results are unsupported')
             entry_width(typ)
             start = len(results)
             for offset in range(0,value.value.width,64): results.append(Value(value.value.bits[offset:offset+64]))

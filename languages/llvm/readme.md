@@ -1931,6 +1931,18 @@ pointer casts observe those bits without granting allocation authority. A
 resulting integer literal in that case.
 [LLVM 23 data layout](https://releases.llvm.org/23.1.0/docs/LangRef.html#data-layout)
 
+LLVM 23 byte types (`bN`) support ordinary raw loads, stores, and SSA transport for
+byte-aligned widths from 8 through 256 bits. Scalar, vector, and aggregate
+memory copies preserve pointer payloads, per-bit poison, byte order, and
+allocation padding. `freeze` refines poison bits to zero and keeps defined
+bits. `byte-memory.ll` and its LLVM 23.1.7 bitcode copy a function pointer in
+two `b32` pieces and exercise signed and wide scalar byte literals. These
+modules bypass optional LLVM passes because the reader uses distinct integer
+carriers to preserve byte type identity. Byte casts, atomic byte accesses,
+byte entry values, and compact byte aggregate literals in native bitcode
+require further support.
+[LLVM byte types](https://blog.llvm.org/posts/2025-08-29-gsoc-byte-type/)
+
 `nuw` checks unsigned preservation at truncation, scaling, and
 every addition. `nusw` checks signed truncation, scaling, and accumulation of
 the byte offsets. It also checks each addition of a signed offset to the current
