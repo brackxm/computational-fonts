@@ -8,6 +8,7 @@ import random
 import struct
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
 from build_examples import demo_options
@@ -190,9 +191,9 @@ def test_half_saturation_tracks_pointer_origins_only_for_valid_results(tmp_path)
     (saturating_ir(129, 64), 'unsupported integer type'),
     (saturating_ir(129, 16), 'unsupported integer type'),
     (saturating_ir(8, 16, attributes='strictfp'), 'strictfp saturating float-to-integer casts'),
-    ('''declare i8 @llvm.fptoui.sat.i8.bf16(bfloat)
+    ('''declare i8 @llvm.fptoui.sat.i8.f128(fp128)
         define i8 @compute() {
-            %r = call i8 @llvm.fptoui.sat.i8.bf16(bfloat poison)
+            %r = call i8 @llvm.fptoui.sat.i8.f128(fp128 poison)
             ret i8 %r
         }''', 'unsupported intrinsic'),
 ])
@@ -207,7 +208,8 @@ def test_clang_saturating_cast_bitcode(tmp_path):
     options = demo_options(source.with_suffix('.ll').name)
     with font(tmp_path, source, function='floating_saturate', **options) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x7ff0000000000000, 1) == 0x7fffffff
         assert machine.invoke(0xfff0000000000000, 1) == 0x80000000
         assert machine.invoke(0x7ff0000000000000, 0) == 0xffffffff

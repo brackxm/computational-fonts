@@ -230,7 +230,7 @@ def test_integer_float_roundtrip_retains_virtual_pointer_origin(tmp_path):
 @pytest.mark.parametrize('source,message', [
     ('define i32 @compute(i32 %x) strictfp { %f = uitofp i32 %x to float\n'
      '%r = bitcast float %f to i32\nret i32 %r }', 'strictfp integer/float conversions'),
-    ('define i32 @compute() { %r = fptosi bfloat poison to i32\nret i32 %r }', 'binary16'),
+    ('define i32 @compute() { %r = fptosi fp128 poison to i32\nret i32 %r }', 'unsupported type fp128'),
     ('define i32 @compute() { %f = sitofp i129 0 to float\n'
      '%r = bitcast float %f to i32\nret i32 %r }', 'unsupported integer type'),
 ])
