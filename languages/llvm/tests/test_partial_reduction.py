@@ -4,6 +4,7 @@
 import ctypes
 from contextlib import nullcontext
 import itertools
+import json
 import random
 import shutil
 import subprocess
@@ -194,4 +195,11 @@ def test_partial_bitcode_reproduces_bundled_fonts(name,path,function,args,expect
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
         assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        expected_manifest = json.loads((HERE/'fonts'/(name+'.json')).read_text())
+        expected_manifest['llvm_version'] = list(llvm.llvm_version_info)
+        if llvm.llvm_version_info>=(22,) and 'partial_reduction_intrinsics' in expected_manifest:
+            expected_manifest['partial_reduction_intrinsics'] = [
+                intrinsic.replace('llvm.experimental.','llvm.',1)
+                for intrinsic in expected_manifest['partial_reduction_intrinsics']
+            ]
+        assert machine.manifest==expected_manifest

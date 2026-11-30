@@ -714,7 +714,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.experimental\.get\.vector\.length\.i[1-9][0-9]*',name): return 'vector_length'
     if re.fullmatch(rf'llvm\.(?:experimental\.)?vector\.partial\.reduce\.add\.({INTEGER_VECTOR_OVERLOAD})(?:\.\1)?\.{INTEGER_VECTOR_OVERLOAD}',name):
         return 'partial_reduction'
-    if re.fullmatch(rf'llvm\.vector\.partial\.reduce\.fadd\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_OVERLOAD}',name):
+    if re.fullmatch(r'llvm\.vector\.partial\.reduce\.fadd\.'
+                    rf'{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}',name):
         return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
@@ -722,12 +723,12 @@ def intrinsic_kind(name):
     if VECTOR_ATOMIC_RMW.fullmatch(name): return 'atomic_vector_rmw'
     if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
         return 'histogram'
-    matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64))'
+    matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_ELEMENT_WITH_BFLOAT})'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
-        return 'float_matrix' if name.split('.')[3].endswith(('f16','f32','f64')) else 'matrix'
+        return 'float_matrix' if re.search(FLOAT_ELEMENT_WITH_BFLOAT+r'$',name.split('.')[3]) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.'+VECTOR_SHAPE,name): return 'vector_search'
     if re.fullmatch(rf'llvm\.experimental\.vector\.match\.{INTEGER_VECTOR_OVERLOAD}\.v[1-9][0-9]*i[1-9][0-9]*',name):
@@ -9430,8 +9431,8 @@ class Lowering:
         typ = inst.type if load else operands[0].type
         lanes = self.vector_elements(typ)
         element = lanes[0]
-        if str(element) in FLOAT_BIT_WIDTHS:
-            self.floating_type(element,'matrix memory',allow_half=True)
+        if str(element) in FLOAT_STORAGE_WIDTHS:
+            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True)
         else:
             integer_width(element)
         self.validate_memory_type(typ)
@@ -9526,8 +9527,8 @@ class Lowering:
         if len({str(lanes[0]) for lanes in elements})!=1:
             raise LLVMError('matrix operands and result require matching element types')
         element = elements[0][0]
-        if str(element) in FLOAT_BIT_WIDTHS:
-            self.floating_type(inst.type,'floating matrix operations',allow_half=True)
+        if str(element) in FLOAT_STORAGE_WIDTHS:
+            self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
@@ -9535,7 +9536,7 @@ class Lowering:
                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                     raise LLVMError('strictfp floating matrix multiplication is unsupported')
                 self.check_floating_arithmetic(inst,function,'floating matrix multiplication',
-                                               allow_half=True,x86_runtime=True)
+                                               allow_half=True,x86_runtime=True,allow_bfloat=True)
         else:
             integer_width(element)
         dimensions = operands[len(data):-1]
@@ -9550,7 +9551,7 @@ class Lowering:
         if [len(lanes) for lanes in elements]!=expected:
             raise LLVMError('matrix dimensions do not match operand/result lane counts')
 
-    def matrix(self, name, args, active, *, modes=None):
+    def matrix(self, name, args, active, *, modes=None, fraction_width=None):
         # Literal dimensions can still acquire poison from call-site ranges.
         if name.startswith('llvm.matrix.transpose.'):
             values,rows,columns = args
@@ -9575,10 +9576,11 @@ class Lowering:
                         value = self.binary(None,value,product,active,opcode='add')
                 else:
                     # Start at the first product to preserve its zero sign.
-                    value = self.floating_multiply(a[row],b[column*inner],modes)
+                    value = self.floating_multiply(a[row],b[column*inner],modes,fraction_width=fraction_width)
                     for k in range(1,inner):
-                        product = self.floating_multiply(a[k*rows+row],b[column*inner+k],modes)
-                        value = self.floating_add(value,product,modes,subtract=False)
+                        product = self.floating_multiply(a[k*rows+row],b[column*inner+k],modes,
+                                                         fraction_width=fraction_width)
+                        value = self.floating_add(value,product,modes,subtract=False,fraction_width=fraction_width)
                 result.append(value)
         return self.add_poison(tuple(result),poison)
 
@@ -9598,9 +9600,10 @@ class Lowering:
         if '.fadd.' in definition.name:
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError('strictfp floating partial reduction is unsupported')
-            self.check_floating_arithmetic(inst,function,'floating partial reduction',allow_half=True,x86_runtime=True)
+            self.check_floating_arithmetic(inst,function,'floating partial reduction',
+                                           allow_half=True,x86_runtime=True,allow_bfloat=True)
 
-    def partial_reduction(self, args, active, modes):
+    def partial_reduction(self, args, active, modes, *, fraction_width=None):
         accumulator,values = args
         self.lowered += len(values)
         if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
@@ -9610,7 +9613,7 @@ class Lowering:
                 if modes is None:
                     value = self.binary(None,value,addend,active,opcode='add')
                 else:
-                    value = self.floating_add(value,addend,modes,subtract=False)
+                    value = self.floating_add(value,addend,modes,subtract=False,fraction_width=fraction_width)
             result.append(value)
         return tuple(result)
 
@@ -15063,7 +15066,8 @@ class Lowering:
                 if kind=='type_test':
                     result = self.type_test(args[0],self.type_checks[inst])
                 elif kind=='partial_reduction':
-                    result = self.partial_reduction(args,active,self.float_arithmetic_modes.get(inst))
+                    result = self.partial_reduction(args,active,self.float_arithmetic_modes.get(inst),
+                                                    fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='type_checked_load':
                     result = self.type_checked_load(*args,self.type_checks[inst],active,
                                                     relative=name.endswith('.relative'))
@@ -15137,7 +15141,8 @@ class Lowering:
                                                   fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='float_matrix':
                     modes = self.float_arithmetic_modes[inst] if definition.name.startswith('llvm.matrix.multiply.') else None
-                    result = self.matrix(definition.name,args,active,modes=modes)
+                    result = self.matrix(definition.name,args,active,modes=modes,
+                                         fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='constrained_arithmetic':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)

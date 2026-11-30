@@ -294,12 +294,12 @@ tests and further backend work.
 | Intrinsics | `llvm.smin/smax/umin/umax`, `ctpop`, `ctlz`, `cttz`, `abs`, `fshl`, `fshr`, `clmul`, and `bitreverse`. `bswap` supports positive multiples of 16 bits through i128. |
 | Three-way comparisons | Scalar, fixed-vector, and scalable-vector `llvm.scmp` and `llvm.ucmp` with independently chosen result widths i2–i128, exact -1/0/1 results, and per-lane poison |
 | Integer vector intrinsics | Fixed and scalable forms of the supported elementwise bit/min/max, overflow and saturation intrinsics and `llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax}`. |
-| Partial reductions | Fixed and scalable `llvm.vector.partial.reduce.add` for i1–i128 and `llvm.vector.partial.reduce.fadd` for binary16/binary32/binary64. The older experimental integer spelling also works. |
+| Partial reductions | Fixed and scalable `llvm.vector.partial.reduce.add` for i1–i128 and `llvm.vector.partial.reduce.fadd` for bfloat, binary16, binary32, and binary64. The older experimental integer spelling also works. |
 | Vector structure | Fixed and scalable `llvm.vector.reverse`, `splice`, `splice.left`, `splice.right`, `insert`, `extract`, and interleave/deinterleave factors 2–8 for integer, default-space pointer, bfloat, binary16, binary32, and binary64 lanes. Integer `llvm.stepvector` and `llvm.get.active.lane.mask`. |
 | Loop dependence masks | Fixed and scalable `llvm.loop.dependence.raw.mask` and `llvm.loop.dependence.war.mask` with integer addresses or virtual pointers, constant byte strides, and address wrapping checks. |
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed and scalable integer `llvm.experimental.cttz.elts` and `llvm.vp.cttz.elts`, masked integer `llvm.experimental.vector.match` with a fixed lookup vector, and `llvm.experimental.vector.extract.last.active` for integer, pointer, bfloat, binary16, binary32, and binary64 lanes. |
-| Matrices | Fixed integer and binary16/binary32/binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
+| Matrices | Fixed integer, bfloat, binary16, binary32, and binary64 transpose, multiply, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
 | Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, integral rounding, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and `llvm.ssa.copy` for supported scalars, vectors, and aggregates |
@@ -376,7 +376,7 @@ python languages/llvm/run.py languages/llvm/fonts/histogram_pointer_bytes.ttf 42
 # 19
 ~~~
 
-Matrices use i1–i128 or binary16/binary32/binary64 elements in fixed vectors.
+Matrices use i1–i128, bfloat, binary16, binary32, or binary64 elements in fixed vectors.
 `llvm.matrix.transpose` permutes an R×C input into C×R order;
 `llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
 All three vectors must fit the 16-lane limit. Dimensions must be positive
@@ -1733,11 +1733,13 @@ nine source lanes, work at every supported element width from i1 through i128.
 The external ABI remains scalar lane registers, with low/high registers for
 elements wider than 64 bits.
 
-`llvm.vector.partial.reduce.fadd` uses the same groups for binary16,
+`llvm.vector.partial.reduce.fadd` uses the same groups for bfloat, binary16,
 binary32, and binary64 and rounds each addition in the destination format.
 LLVM leaves the grouping and order unspecified. The compiler chooses
 interleaved groups and ascending source lane order. Static denormal modes
-apply to each addition. [LLVM partial reduction intrinsics](https://releases.llvm.org/22.1.0/docs/LangRef.html#vector-partial-reduction-intrinsics)
+apply to each addition. `bfloat-matrices.ll` and its bitcode exercise native-precision
+matrix multiplication, padded column storage, transposition, and partial sums.
+[LLVM partial reduction intrinsics](https://releases.llvm.org/23.1.0/docs/LangRef.html#vector-partial-reduction-intrinsics)
 
 Poison and virtual pointer authority stay local to each output's accumulator
 and contributing source lanes. An unrelated poisoned lane does not taint a
