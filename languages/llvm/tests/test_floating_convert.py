@@ -165,17 +165,17 @@ def test_conversion_rejects_unsupported_modes(op, attributes, flags, message):
 
 def test_conversion_rejects_other_formats():
     source = '''define i32 @compute() {
-        %value = fpext float poison to fp128
-        %r = fptoui fp128 %value to i32
+        %value = fpext float poison to x86_fp80
+        %r = fptoui x86_fp80 %value to i32
         ret i32 %r
     }'''
-    with pytest.raises(LLVMError, match='unsupported type fp128 for floating conversions'):
+    with pytest.raises(LLVMError, match='unsupported type x86_fp80 for floating conversions'):
         compile_ir(source)
 
 
 @pytest.mark.parametrize('expression', [
-    'fpext nnan float undef to fp128',
-    'fptrunc nsz fp128 undef to float',
+    'fpext nnan float undef to x86_fp80',
+    'fptrunc nsz x86_fp80 undef to float',
 ])
 def test_precision_cast_flags_require_supported_float_formats(expression):
     source = f'''define i1 @compute() {{

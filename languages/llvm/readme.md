@@ -243,13 +243,13 @@ tests and further backend work.
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
-| Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
+| Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, and binary128 where the cast changes bit width |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | LLVM `bfloat` values | Scalar and vector comparisons, classification, sign operations, and precision casts with `float` and `double`. Constrained and vector-predicated forms cover comparisons and precision casts. |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
-| Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
+| Floating-point contracts | Scalar and fixed-vector bfloat, binary16, binary32, binary64, and binary128 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on supported formats for `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
 | Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
@@ -717,16 +717,16 @@ stores its leading double before its trailing double on both byte orders.
 Sign changes flip both components while keeping their magnitudes. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
 
 `fcmp` implements all sixteen predicates for scalar and vector binary16,
-bfloat, binary32, and binary64 values.
+bfloat, binary32, binary64, and binary128 values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
 unordered, and each vector lane has its own result and poison. The constant
-predicates `true` and `false` return their corresponding bits and also honor any
-attached binary32 or binary64 `nnan` and `ninf` contracts.
+predicates `true` and `false` return their corresponding bits and also honor
+attached `nnan` and `ninf` contracts.
 Comparisons respect the function's static input denormal mode. IEEE mode retains
 subnormals, while `preserve-sign` and `positive-zero` compare them as zero.
 The `half-sign-class-compare.ll` demo exercises the three sign operations,
 comparison and classification through a typed binary16 entry.
-See the [LLVM comparison specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fcmp-instruction).
+See the [LLVM comparison specification](https://releases.llvm.org/23.1.0/docs/LangRef.html#fcmp-instruction).
 
 Text IR and bitcode support LLVM 23's function attribute
 `denormal_fpenv(output|input, float: output|input)` alongside the legacy
@@ -921,14 +921,17 @@ format. Numeric results retain the input's virtual pointer origin. Canonical
 NaNs and zeros produced by flushing carry no pointer origin.
 See the [LLVM conversion specification](https://releases.llvm.org/20.1.0/docs/LangRef.html#fptrunc-to-instruction).
 
-`llvm.fptrunc.round` narrows binary64 to binary32 or narrows either wider
-format directly to binary16, with literal rounding metadata. It supports
+`llvm.fptrunc.round` directly narrows binary32, binary64, or binary128 to a
+supported narrower format, with literal rounding metadata. It supports
 nearest-even, nearest with ties away from zero,
 toward zero, toward positive infinity, and toward negative infinity.
 In IEEE denormal mode the rounding direction determines whether overflow
 yields infinity or the largest finite value, and whether underflow yields a
 subnormal or signed zero. The `directed-fptrunc.ll` demo returns the same input
-rounded in all five modes as binary32 bit patterns. [LLVM explicit narrowing rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-fptrunc-round-intrinsic)
+rounded in all five modes as binary32 bit patterns. The `fp128-numeric.ll`
+example and its LLVM 23.1.7 bitcode exercise binary128 comparisons, class tests,
+and plain, constrained, and vector-predicated casts.
+[LLVM explicit narrowing rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-fptrunc-round-intrinsic)
 
 `llvm.convert.to.fp16` rounds a scalar binary32 or binary64 value directly
 to an i16 binary16 payload using nearest-even. `llvm.convert.from.fp16`
@@ -1260,8 +1263,8 @@ aggregate result. The compiler tracks which packed comparison bits remain
 observable through integer masks, unflagged arithmetic and casts,
 constant-distance shifts and funnel shifts, byte swaps, and bit reversal.
 Poison and comparison exception effects are preserved.
-Constrained
-`fpext` widens binary32 to binary64 or widens binary16 to either format.
+Constrained `fpext` widens bfloat and binary16 to binary32, binary64, or
+binary128, binary32 to binary64 or binary128, and binary64 to binary128.
 These operations accept `strictfp` with all three exception behaviors.
 Their static denormal modes and per-lane poison follow the supported
 arithmetic, comparison, and conversion rules.
@@ -1473,7 +1476,7 @@ multiply reductions, floating extrema reductions, and `llvm.canonicalize`.
 The `bfloat-extrema.ll` example and its bitcode exercise signed-zero ordering,
 NaN handling, and reductions with inactive lanes. [LLVM reduction semantics](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-vector-reduce-fadd-intrinsic)
 
-`nofpclass` checks raw binary16, bfloat, binary32, and binary64 classes before denormal
+`nofpclass` checks raw binary16, bfloat, binary32, binary64, and binary128 classes before denormal
 flushing on function arguments and results, including typed entries. The
 call-site and selected callee masks both apply on internal direct and
 finite-target indirect calls. Violating a mask produces poison in the affected
