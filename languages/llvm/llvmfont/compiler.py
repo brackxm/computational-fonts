@@ -673,8 +673,8 @@ def intrinsic_kind(name):
         return 'constrained_fpext'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'constrained_fptrunc'
-    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_WITH_X87_ELEMENT}',name) or
-            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name)):
+    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_PAYLOAD_ELEMENT}',name) or
+            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_PAYLOAD_ELEMENT}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
     if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_PAYLOAD_OVERLOAD,name) or
             re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_PAYLOAD_OVERLOAD,name)):
@@ -710,7 +710,7 @@ def intrinsic_kind(name):
         return 'constrained_round'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.{FLOAT_WITH_X87_ELEMENT}',name):
         return 'constrained_integer_round'
-    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_WITH_X87}',name):
+    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_PAYLOAD_OVERLOAD}',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+
                     FLOAT_PAYLOAD_OVERLOAD,name):
@@ -4415,7 +4415,7 @@ class Lowering:
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
-                        self.check_x86_integer_input_mode(inst,operands[0].type,function)
+                        self.check_integer_float_input_mode(inst,operands[0].type,function)
                 if inst.opcode=='icmp':
                     compared = operands[0].type
                     pointer = compared.is_pointer or (compared.is_vector and self.vector_elements(compared)[0].is_pointer)
@@ -4707,7 +4707,7 @@ class Lowering:
                                     expected_result = f'{{ {floating}, {exponent_type} }}'
                             if kind in ('float_saturating','float_integer_round'):
                                 target = definition.name.rsplit('.',2)[1]
-                                if target.partition('i')[0]!=re.sub(r'(?:bf16|f\d+)$','',overload):
+                                if target.partition('i')[0]!=re.sub(r'(?:bf16|ppcf128|f\d+)$','',overload):
                                     raise LLVMError('float-to-integer intrinsics require matching lane counts')
                                 expected_result = overloaded_type(target)
                             typ = definition.global_value_type
@@ -4757,9 +4757,11 @@ class Lowering:
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,
-                                                   allow_quad=True,allow_x87=True)
+                                                   allow_quad=True,allow_x87=True,allow_double_double=kind=='float_saturating')
                                 target = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
+                                if kind=='float_saturating' and self.is_double_double(operands[0].type):
+                                    self.check_integer_float_input_mode(inst,operands[0].type,function)
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
@@ -6289,10 +6291,14 @@ class Lowering:
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
         integer_width(self.vector_elements(integer)[0] if integer.is_vector else integer)
         self.floating_type(floating,'integer/float conversions',allow_half=allow_half,allow_bfloat=True,
-                           allow_quad=True,allow_x87=True)
+                           allow_quad=True,allow_x87=True,allow_double_double=True)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
-    def check_x86_integer_input_mode(self, inst, source, function):
+    def check_integer_float_input_mode(self, inst, source, function):
+        if self.is_double_double(source):
+            self.float_conversion_modes[inst] = self.floating_denormal_modes(
+                function,source,'integer/float conversions',allow_double_double=True)
+            return
         # With ignored exceptions, only pointer origins can distinguish
         # converting a subnormal from converting the zero produced by DAZ.
         if self.virtual_pointers and self.x86_mxcsr:
@@ -6307,6 +6313,8 @@ class Lowering:
         if target_width==X87_STORAGE_WIDTH: target_width = X87_IMPLICIT_WIDTH
         precision = (self.bfloat_fraction_width(target) or FLOAT_FRACTION_WIDTHS[target_width])+1
         max_magnitude_bits = 1<<(target_width-precision-1)
+        if self.is_double_double(target):
+            precision,max_magnitude_bits = 106,1024
         constant_kinds = ('constant_int','constant_vector','constant_data_vector',
                           'constant_aggregate_zero','poison_value')
         constants = {}
@@ -6557,11 +6565,12 @@ class Lowering:
         exact = (integer_to_float and (dynamic_rounding or observes_exceptions) and
                  self.exact_integer_to_float_cast(
                      operands[0],inst.type,op=='sitofp',instruction_map,function,parameters[0]))
-        if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
+        double_double = self.is_double_double(operands[0].type)
+        if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers or double_double):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,
-                allow_quad=True,allow_x87=True)
+                allow_dynamic_input=not double_double,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,
+                allow_quad=True,allow_x87=True,allow_double_double=True)
             if input_mode=='dynamic':
                 excluded = (nofpclass_mask(syntax_text(parameters[0])) |
                             self.float_value_class_mask(operands[0],function,instruction_map))
@@ -7956,6 +7965,7 @@ class Lowering:
     def floating_round_increment(self, significand, rounding, away):
         c = self.c
         sticky,guard,odd = significand.bits[:3]
+        if rounding=='toodd': return c.AND(c.NOT(odd),c.OR(sticky,guard))
         if rounding=='tonearest': return c.AND(guard,c.OR(sticky,odd))
         if rounding=='tonearestaway': return guard
         if rounding=='towardzero': return 0
@@ -9192,13 +9202,17 @@ class Lowering:
         lanes = data if vector else (data,)
         if op in ('sitofp','uitofp'):
             fraction_width = self.bfloat_fraction_width(lane_type)
+            double_double = self.is_double_double(lane_type)
             result = tuple(self.integer_to_float(lane,width,signed=op=='sitofp',nneg=nneg,rounding=rounding,
-                                                 exceptions=exceptions,fraction_width=fraction_width) for lane in lanes)
+                                                 exceptions=exceptions,fraction_width=fraction_width,
+                                                 double_double=double_double) for lane in lanes)
         else:
             fraction_width = self.bfloat_fraction_width(source_type)
+            double_double = self.is_double_double(source_type)
             mode = 'positive-zero' if input_mode=='dynamic' else input_mode
             result = tuple(self.float_to_integer(lane,width,signed=op=='fptosi',exceptions=exceptions,
-                                                 input_mode=mode,fraction_width=fraction_width) for lane in lanes)
+                                                 input_mode=mode,fraction_width=fraction_width,
+                                                 double_double=double_double) for lane in lanes)
             if input_mode=='dynamic':
                 c = self.c
                 if self.loongarch_fp_events is not None:
@@ -9226,8 +9240,37 @@ class Lowering:
                                             'when pointer origins may depend on subnormal inputs')
         return result if vector else result[0]
 
+    def integer_to_double_double(self, data, *, signed, nneg, rounding, exceptions):
+        c = self.c
+        high = self.integer_to_float(data,64,signed=signed,nneg=nneg)
+        low_bits = c.const(0,64)
+        precision = data.value.width-int(signed)
+        if precision>53:
+            # Include a sign bit and a carry bit for a leading value that
+            # rounds to the next power of two, such as unsigned i128 max.
+            width = data.value.width+2
+            integral_high = self.float_to_integer(high,width,signed=True)
+            original = self.resize(data.value,width,signed)
+            error = c.add(original,integral_high.value,True)
+            residual = Scalar(error,high.poison,origins=data.origins)
+            sign = data.value.bits[-1] if signed else 0
+            low = self.integer_to_float(residual,64,signed=True,nneg=False,rounding=rounding,
+                                        exceptions=exceptions,total_sign=sign)
+            if precision>106:
+                # FastTwoSum renormalizes a rounded low component at a
+                # midpoint between consecutive high components.
+                ieee = ('ieee','ieee')
+                total = self.floating_add(high,low,ieee,subtract=False)
+                delta = self.floating_add(total,high,ieee,subtract=True)
+                low = self.floating_add(low,delta,ieee,subtract=True)
+                high = total
+            low_bits = low.value
+        return Scalar(self.pack_double_double(high.value,low_bits),high.poison,origins=data.origins)
+
     def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0,
-                         fraction_width=None):
+                         fraction_width=None, double_double=False, total_sign=None):
+        if double_double:
+            return self.integer_to_double_double(data,signed=signed,nneg=nneg,rounding=rounding,exceptions=exceptions)
         c = self.c
         x87_result = width==X87_STORAGE_WIDTH
         if x87_result: width = X87_IMPLICIT_WIDTH
@@ -9269,6 +9312,14 @@ class Lowering:
             significand = Value((sticky,guard)+normalized.bits[discarded:])
             away = self.floating_round_away(rounding,sign)
             increment = self.floating_round_increment(significand,rounding,away)
+            if total_sign is not None:
+                # The residual may point in the opposite direction from
+                # the represented sum. Adjust ties-away and toward-zero.
+                inward = c.XOR(sign,total_sign)
+                tie = c.AND(guard,c.NOT(sticky))
+                suppress = c.AND(c.AND(inward,tie),self.rounding_is(rounding,'tonearestaway'))
+                extra = c.AND(c.AND(inward,c.OR(sticky,guard)),self.rounding_is(rounding,'towardzero'))
+                increment = c.OR(c.AND(increment,c.NOT(suppress)),extra)
         else:
             fraction = (0,)*(-discarded)+normalized.bits[:-1]
             increment = 0
@@ -9292,9 +9343,30 @@ class Lowering:
         result = Value(packed.bits+(sign,))
         return Scalar(self.pack_x87(result) if x87_result else result,poison,origins=data.origins)
 
-    def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
-                         exceptions=0, input_mode='ieee', discarded_fraction=None, fraction_width=None):
+    def double_double_sum_for_integer(self, data, width, input_mode):
         c = self.c
+        data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        high,low = self.double_double_parts(data.value)
+        magnitude = Value(high.bits[:-1])
+        nonfinite = c.NOT(c.lt(magnitude,c.const(0x7ff0000000000000,63)))
+        ignore_low = c.OR(nonfinite,c.NOT(c.nonzero(magnitude)))
+        low = c.mux(ignore_low,c.const(0,64),low)
+        # Keep every integer bit that could fit the destination. Rounding
+        # to odd retains a fractional bit when a discarded tail still matters.
+        fraction = max(66,width+1)
+        wide = fraction+16
+        ieee = ('ieee','ieee')
+        operands = [self.floating_convert(Scalar(part,data.poison,origins=data.origins),ieee,
+                                          result_width=wide,result_fraction=fraction) for part in (high,low)]
+        return self.floating_add(*operands,ieee,subtract=False,rounding='toodd',fraction_width=fraction),fraction
+
+    def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
+                         exceptions=0, input_mode='ieee', discarded_fraction=None, fraction_width=None,
+                         double_double=False):
+        c = self.c
+        if double_double:
+            data,fraction_width = self.double_double_sum_for_integer(data,width,input_mode)
+            input_mode = 'ieee'
         if data.value.width==X87_STORAGE_WIDTH:
             implicit,_ = self.unpack_x87(data.value)
             data = Scalar(implicit,data.poison,origins=data.origins)
@@ -9575,7 +9647,7 @@ class Lowering:
                          for i,value in enumerate(result))
         return self.with_origins(result,self.value_origins(tuple(args)))
 
-    def intrinsic_value(self, name, args, active):
+    def intrinsic_value(self, name, args, active, *, input_mode='ieee'):
         c = self.c
         kind = intrinsic_kind(name)
         if kind=='load_relative':
@@ -9586,7 +9658,8 @@ class Lowering:
             signed = name.startswith('llvm.fptosi.')
             fraction_width = BFLOAT_FRACTION_WIDTH if name.endswith('bf16') else None
             def convert(lane):
-                return self.float_to_integer(lane,width,signed=signed,saturating=True,fraction_width=fraction_width)
+                return self.float_to_integer(lane,width,signed=signed,saturating=True,fraction_width=fraction_width,
+                                             input_mode=input_mode,double_double=name.endswith('ppcf128'))
             data = args[0]
             return tuple(map(convert,data)) if isinstance(data,tuple) else convert(data)
         if kind=='float_bits':
@@ -10229,7 +10302,7 @@ class Lowering:
                 self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,allow_quad=True,
                                    allow_x87=True)
                 integer_width(self.vector_elements(inst.type)[0])
-                self.check_x86_integer_input_mode(inst,operands[0].type,function)
+                self.check_integer_float_input_mode(inst,operands[0].type,function)
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
@@ -10241,7 +10314,7 @@ class Lowering:
             elif op in INT_FLOAT_CASTS:
                 self.check_integer_float_cast(op,operands[0].type,inst.type,function,allow_half=True)
                 if op in ('fptosi','fptoui'):
-                    self.check_x86_integer_input_mode(inst,operands[0].type,function)
+                    self.check_integer_float_input_mode(inst,operands[0].type,function)
             else:
                 quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
@@ -10320,10 +10393,10 @@ class Lowering:
                                               result_double_double=shape.endswith('ppcf128'))
             elif op in ('sitofp','uitofp'):
                 value = self.integer_to_float(values[0],width,signed=op=='sitofp',nneg=False,
-                                              fraction_width=result_fraction)
+                                              fraction_width=result_fraction,double_double=shape.endswith('ppcf128'))
             elif op in ('fptosi','fptoui'):
                 value = self.float_to_integer(values[0],width,signed=op=='fptosi',input_mode=modes[1],
-                                              fraction_width=source_fraction)
+                                              fraction_width=source_fraction,double_double=double_double)
             elif op in VP_FLOAT_ROUND:
                 value = self.floating_round(VP_FLOAT_ROUND[op],values[0],modes[1],fraction_width=source_fraction)
             elif op in VP_FLOAT_INTEGER_ROUND:
@@ -15647,6 +15720,8 @@ class Lowering:
                                                      rounding=rounding,exceptions=exceptions,
                                                      input_mode=input_mode,active=self.live(active),
                                                      demanded=self.float_cast_demanded_lanes.get(inst))
+                elif kind=='float_saturating' and inst in self.float_conversion_modes:
+                    result = self.intrinsic_value(name,args,active,input_mode=self.float_conversion_modes[inst][1])
                 elif kind=='vp_float':
                     modes = self.float_conversion_modes.get(inst,self.float_arithmetic_modes.get(inst,('ieee','ieee')))
                     result = self.vector_predication(definition.name,args,active,modes=modes,
@@ -15779,7 +15854,8 @@ class Lowering:
                 nneg = modifiers.startswith('nneg ')
             input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
             result = self.integer_float_cast(op,args[0],operands[0].type,inst.type,nneg=nneg,input_mode=input_mode)
-            return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type))
+            return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type),
+                                             double_double=self.is_double_double(inst.type))
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:
