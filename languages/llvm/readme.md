@@ -240,7 +240,7 @@ tests and further backend work.
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128` to signed integers |
 | Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128. Ordinary operations round to nearest with ties to even. |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
-| Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
+| Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128` `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128` `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64, `x86_fp80`, and binary128 accept a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128` where the cast changes the storage width |
@@ -955,11 +955,11 @@ See the [LLVM scaling rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#
 encodes the exponent in the requested integer width, including truncation to
 a narrow result as LLVM's constant folder does. For a finite
 nonzero value `x`, the absolute fraction lies in [0.5, 1). When the exponent
-fits the result type, scaling the fraction by that power of two recovers
-`x` in IEEE mode. Vector results are a pair of vectors with corresponding
-lanes. Input subnormal handling follows the function's static input denormal
-mode. Signed zeros and
-infinities keep their bits. NaNs keep their sign and payload and become quiet.
+fits the result type and the fraction is exact, scaling the fraction by that
+power of two recovers `x` in IEEE mode. Vector results are a pair of vectors
+with corresponding lanes. Input subnormal handling follows the function's
+static input denormal mode. Signed zeros and infinities keep their bits. NaNs
+keep their sign and payload and become quiet.
 The font returns exponent zero for zero, infinity, and NaN. Poison affects both
 fields of the corresponding lane. Virtual pointer origins follow the fraction.
 The `half-frexp.ll` demo exposes both binary16 decomposition fields. The
@@ -968,6 +968,15 @@ scaling, and constrained underflow. The `fp128-exponents.ll` example and its
 LLVM 23.1.7 bitcode decompose and reconstruct binary128 vectors. The
 `x87-scaling.ll` example exercises both operations at x87 precision.
 [LLVM decomposition rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-frexp-intrinsic)
+
+`ppc-double-exponents.ll` exercises PowerPC double-double `frexp` and `ldexp`.
+Decomposition uses both components to choose the exponent. It can round away
+a residual that becomes too small to represent in the fraction. Scaling
+normally rounds each binary64 component separately, following LLVM's APFloat.
+Both operations quiet signaling NaNs while retaining their sign and payload.
+Directed constrained scaling rounds the combined value at the bottom of the
+binary64 range and uses the signed double-double limit on finite overflow.
+[LLVM APFloat implementation](https://llvm.org/doxygen/APFloat_8cpp_source.html)
 
 `llvm.canonicalize` quiets signaling NaNs while keeping their sign and payload.
 It preserves quiet NaNs, signed zeros, and infinities. Canonical finite values
@@ -1429,15 +1438,15 @@ the rounding mode metadata. [LLVM constrained fused multiply-add](https://releas
 Constrained `sqrt` accepts all five static rounding modes for binary16,
 binary32, and binary64. The `constrained-half-square-root.ll` demo returns all
 five binary16 results. Constrained `ldexp` accepts the same modes for bfloat,
-binary16, binary32, binary64, `x86_fp80`, and binary128.
+binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128`.
 In IEEE denormal mode, directed scaling can return a finite value at overflow
 or retain the smallest subnormal at underflow. The `constrained-directed-math.ll`
 demo compares the neighboring square roots of two and shows how scaling
 toward zero or toward positive infinity changes the result. [LLVM constrained math](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
 Constrained `minnum`, `maxnum`, `minimum`, `maximum`, and `ldexp` support
-scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128.
-The constrained extrema also support `ppc_fp128`.
+scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, binary128,
+and `ppc_fp128`.
 The `x86_fp80` forms use the x87 exception register on x86 targets.
 `ldexp` takes matching signed i1–i128 exponents and accepts all five static
 rounding modes. On x86, `round.dynamic` reads the x87 rounding mode for

@@ -687,8 +687,8 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_WITH_X87}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_WITH_X87,name):
         return 'constrained_powi'
-    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
-    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
+    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_PAYLOAD_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
+    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_PAYLOAD_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_WITH_X87,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_PAYLOAD_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_PAYLOAD_OVERLOAD,name)
@@ -699,7 +699,7 @@ def intrinsic_kind(name):
             return 'constrained_arithmetic'
         if operation in VP_FLOAT_MINMAX:
             return 'constrained_minmax'
-    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_PAYLOAD_ELEMENT}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_PAYLOAD_OVERLOAD,name):
         return 'float_round'
@@ -4745,7 +4745,7 @@ class Lowering:
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
                                     allow_bfloat=True,allow_quad=True,allow_x87=True,
-                                    allow_double_double=kind in ('float_minmax','float_reduce','float_canonicalize'))
+                                    allow_double_double=kind!='float_fma')
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4781,7 +4781,7 @@ class Lowering:
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True,allow_bfloat=True,
-                                    allow_quad=True,allow_x87=True)[1]
+                                    allow_quad=True,allow_x87=True,allow_double_double=True)[1]
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -5534,7 +5534,7 @@ class Lowering:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
                                              x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=True,
-                                             allow_double_double=not scaling)
+                                             allow_double_double=True)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
@@ -8726,14 +8726,21 @@ class Lowering:
         return remainder,remainder_exponent
 
     def floating_ldexp(self, data, scale, modes, *, quiet_nan=False, rounding='tonearest', exceptions=0,
-                       fraction_width=None):
+                       fraction_width=None, double_double=False):
         if isinstance(data,tuple):
             return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan,rounding=rounding,
-                                             exceptions=exceptions,fraction_width=fraction_width)
+                                             exceptions=exceptions,fraction_width=fraction_width,
+                                             double_double=double_double)
                          for lane,exponent in zip(data,scale))
+        if double_double:
+            return self.double_double_ldexp(data,scale,modes,rounding,exceptions)
         if data.value.width==X87_STORAGE_WIDTH:
             return self.x87_arithmetic((data,),lambda value: self.floating_ldexp(
                 value,scale,modes,quiet_nan=quiet_nan,rounding=rounding,exceptions=exceptions))
+        return self.floating_ldexp_scalar(data,scale,modes,quiet_nan,rounding,exceptions,fraction_width)[0]
+
+    def floating_ldexp_scalar(self, data, scale, modes, quiet_nan, rounding, exceptions,
+                              fraction_width=None, *, residual=None):
         c = self.c
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
@@ -8767,22 +8774,74 @@ class Lowering:
         result_magnitude = c.mux(overflow,overflow_magnitude,rounded)
         poison = c.OR(data.poison,scale.poison)
         origins = self.merge_origins(data.origins,scale.origins)
-        result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
 
         # Zeros, infinities and NaN payloads pass through. The constrained form
         # also quiets signaling NaNs. Neither path suppresses operand poison.
         special = c.OR(c.NOT(significand.bits[-1]),
                        c.eq(Value(magnitude.bits[fraction_width:]),c.const(infinite_exponent,exponent_width)))
+        discarded = c.OR(*shifted.bits[:2]) if exceptions!=0 or residual is not None else 0
+        tiny,rounds_pair = subnormal,0
+        if residual is not None:
+            nearest = c.OR(self.rounding_is(rounding,'tonearest'),self.rounding_is(rounding,'tonearestaway'))
+            # At and below the smallest normal binade the leading component's ulp
+            # is one binary64 subnormal unit. No nonzero residual fits there.
+            above_smallest = c.lt(one,exponent,signed=True)
+            rounds_pair = c.NOT(c.OR(nearest,c.OR(special,above_smallest)))
+            tail_magnitude = Value(residual.bits[:-1])
+            has_residual = c.AND(c.nonzero(tail_magnitude),c.lt(tail_magnitude,infinity))
+            # A normalized residual can cross a lattice point only when the
+            # scaled leading component lies exactly on one.
+            crosses = c.AND(c.AND(rounds_pair,has_residual),c.NOT(discarded))
+            inward = c.XOR(sign,residual.bits[-1])
+            adjust = c.AND(crosses,c.XOR(inward,away))
+            smallest_normal = c.const(1<<fraction_width,width-1)
+            below_normal = c.AND(c.AND(crosses,inward),c.eq(rounded,smallest_normal))
+            tiny = c.OR(subnormal,below_normal)
+            discarded = c.OR(discarded,c.AND(rounds_pair,has_residual))
+            result_magnitude = c.add_subtract(result_magnitude,self.resize(Value((adjust,)),width-1),inward)
+        result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
         if exceptions!=0:
             nan = self.floating_is_nan(magnitude,fraction_width)
             invalid = self.floating_is_snan(magnitude,nan,fraction_width)
             # Scaling by a power of two is exact with an unbounded exponent.
-            self.raise_fp_rounded_status(exceptions,poison,finite=c.NOT(special),tiny=subnormal,
-                                         discarded=c.OR(*shifted.bits[:2]),overflow=overflow,invalid=invalid)
+            self.raise_fp_rounded_status(exceptions,poison,finite=c.NOT(special),tiny=tiny,
+                                         discarded=discarded,overflow=overflow,invalid=invalid)
         original = Scalar(data.value,poison,origins=data.origins)
         if quiet_nan:
             original = self.quiet_float_nan(original,fraction_width)
-        return self.flush_float_subnormal(self.mux(special,original,result),output_mode,fraction_width=fraction_width)
+        result = self.flush_float_subnormal(self.mux(special,original,result),output_mode,fraction_width=fraction_width)
+        return result,overflow,special,rounds_pair
+
+    def double_double_ldexp(self, data, scale, modes, rounding, exceptions):
+        c = self.c
+        output_mode,input_mode = modes
+        data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        high,low = self.double_double_parts(data.value)
+        high = Scalar(high,data.poison,origins=data.origins)
+        low = Scalar(low,data.poison,origins=data.origins)
+        ieee = ('ieee','ieee')
+        # APFloat scales the components separately. At the low end of the
+        # leading component's range, directed rounding uses a single binary64
+        # result so that rounding the residual cannot leave overlapping words.
+        directed = rounding not in ('tonearest','tonearestaway')
+        leading,overflow,special,rounds_pair = self.floating_ldexp_scalar(
+            high,scale,ieee,True,rounding,exceptions,residual=low.value if directed else None)
+        infinity = c.const(0x7ff0000000000000,63)
+        leading_magnitude = Value(leading.value.bits[:-1])
+        if exceptions!=0:
+            exceptions = c.AND(exceptions,c.NOT(c.OR(c.OR(special,overflow),rounds_pair)))
+        trailing = self.floating_ldexp(low,scale,ieee,quiet_nan=True,rounding=rounding,exceptions=exceptions)
+        # An infinite leading component fully determines the result.
+        infinite = c.eq(leading_magnitude,infinity)
+        low_bits = c.mux(c.OR(infinite,rounds_pair),c.const(0,64),trailing.value)
+        if directed:
+            # Inward rounding on overflow selects the double-double limit.
+            # The binary64 leading component is already its maximum finite value.
+            finite_overflow = c.AND(overflow,c.NOT(c.OR(special,infinite)))
+            max_residual = Value(c.const(0x7c8ffffffffffffe,63).bits+(leading.value.bits[-1],))
+            low_bits = c.mux(finite_overflow,max_residual,low_bits)
+        result = Scalar(self.pack_double_double(leading.value,low_bits),leading.poison,origins=leading.origins)
+        return self.flush_float_subnormal(result,output_mode,double_double=True)
 
     def quiet_float_nan(self, data, fraction_width=None):
         """Set the quiet bit of a NaN without changing its sign or payload."""
@@ -8850,11 +8909,46 @@ class Lowering:
         return self.flush_float_subnormal(self.quiet_float_nan(data,fraction_width),output_mode,
                                           fraction_width=fraction_width)
 
-    def floating_frexp(self, data, input_mode, exponent_result_width, *, fraction_width=None):
+    def double_double_frexp(self, data, input_mode, exponent_result_width):
+        c = self.c
+        data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        high_bits,low_bits = self.double_double_parts(data.value)
+        high = Scalar(high_bits,data.poison,origins=data.origins)
+        low = Scalar(low_bits,data.poison,origins=data.origins)
+        # Use the full exponent even when the caller requests a narrow one.
+        high_fraction,exponent = self.floating_frexp(high,'ieee',12)
+        high_mag = Value(high_bits.bits[:-1])
+        infinity = c.const(0x7ff0000000000000,63)
+        special = c.OR(c.NOT(c.nonzero(high_mag)),c.NOT(c.lt(high_mag,infinity)))
+        low_mag = Value(low_bits.bits[:-1])
+        power_of_two = c.NOT(c.nonzero(Value(high_fraction.value.bits[:52])))
+        subtractive = c.AND(c.nonzero(low_mag),c.XOR(high_bits.bits[-1],low_bits.bits[-1]))
+        lower_binade = c.AND(c.AND(power_of_two,subtractive),c.NOT(special))
+
+        # A tail pointing toward zero can move the whole value just below
+        # a power of two. In that case scale to a leading component of 1.0.
+        scale = c.add(c.const(0,12),exponent.value,True)
+        scale = c.add_if(scale,c.const(1,12),lower_binade)
+        tail = self.floating_ldexp(low,Scalar(scale),('ieee','ieee'))
+        tail_survived = c.nonzero(Value(tail.value.bits[:-1]))
+        # If scaling lost that tail, keep a fraction of 0.5 so the rounded
+        # result still satisfies the required range for frexp.
+        lower_binade = c.AND(lower_binade,tail_survived)
+        head = c.mux(lower_binade,c.const(0x3ff0000000000000,63),Value(high_fraction.value.bits[:-1]))
+        high_result = Value(head.bits+(high_fraction.value.bits[-1],))
+        low_result = c.mux(special,low_bits,tail.value)
+        exponent_value = c.add_if(exponent.value,c.const(-1,12),lower_binade)
+        fraction = Scalar(self.pack_double_double(high_result,low_result),data.poison,origins=data.origins)
+        return fraction,Scalar(self.resize(exponent_value,exponent_result_width,True),data.poison)
+
+    def floating_frexp(self, data, input_mode, exponent_result_width, *, fraction_width=None, double_double=False):
         if isinstance(data,tuple):
-            fractions,exponents = zip(*(self.floating_frexp(lane,input_mode,exponent_result_width,
-                                                            fraction_width=fraction_width) for lane in data))
+            fractions,exponents = zip(*(self.floating_frexp(
+                lane,input_mode,exponent_result_width,fraction_width=fraction_width,double_double=double_double)
+                for lane in data))
             return fractions,exponents
+        if double_double:
+            return self.double_double_frexp(data,input_mode,exponent_result_width)
         if data.value.width==X87_STORAGE_WIDTH:
             implicit,_ = self.unpack_x87(data.value)
             fraction,exponent = self.floating_frexp(Scalar(implicit,data.poison,origins=data.origins),
@@ -15807,12 +15901,14 @@ class Lowering:
                         rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                         result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
                                                      quiet_nan=kind=='constrained_ldexp',rounding=rounding,
-                                                     exceptions=exceptions,fraction_width=self.bfloat_fraction_width(inst.type))
+                                                     exceptions=exceptions,fraction_width=self.bfloat_fraction_width(inst.type),
+                                                     double_double=self.is_double_double(inst.type))
                 elif kind=='float_frexp':
                     exponent_type = list(inst.type.elements)[1]
                     element = self.vector_elements(exponent_type)[0] if exponent_type.is_vector else exponent_type
                     result = self.floating_frexp(args[0],self.float_frexp_modes[inst],integer_width(element),
-                                                 fraction_width=self.bfloat_fraction_width(operands[0].type))
+                                                 fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                                 double_double=self.is_double_double(operands[0].type))
                 elif kind=='float_canonicalize':
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst],
                                                         fraction_width=self.bfloat_fraction_width(inst.type),
