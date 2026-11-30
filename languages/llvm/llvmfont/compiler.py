@@ -429,8 +429,9 @@ VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
-VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64|128))'
-VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64','fp128':'f128'}
+VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64|80|128))'
+VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64',
+                            'x86_fp80':'f80','fp128':'f128'}
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 DIRECTIONAL_SPLICE_COMPAT = 'llvm.fontcircuit.vector.splice.'
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
@@ -1761,6 +1762,7 @@ def normalize_vector_atomic_rmw_text(source):
         count = count.lstrip('0')
         if opening!='<' or times!='x' or not count.isdecimal(): continue
         if re.fullmatch(r'i[0-9]+',lane): lane = 'i'+lane[1:].lstrip('0')
+        if lane=='x86_fp80': continue  # Atomic operands require a power-of-two byte size.
         if lane not in VECTOR_OVERLOAD_SUFFIXES and not re.fullmatch(r'i[1-9][0-9]*',lane): continue
         closing = comma+5
         if lane=='ptr' and words[closing:closing+4]==['addrspace','(','0',')']: closing += 4
@@ -10235,7 +10237,8 @@ class Lowering:
     def check_vp_structure(self, inst, definition, operands, parameters):
         lanes = self.vector_elements(inst.type)
         if str(lanes[0]) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True,allow_quad=True)
+            self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True,allow_quad=True,
+                               allow_x87=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')
@@ -10442,8 +10445,8 @@ class Lowering:
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
-        if not strided and op in ('load','load.ff','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64/binary128, or pointer lanes without scalar allocation padding')
+        if not strided and op in ('load','load.ff','store'):
+            self.check_packed_memory_element(element,width,'contiguous VP memory')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -10589,8 +10592,8 @@ class Lowering:
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
-        if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64/binary128, or pointer lanes without scalar allocation padding')
+        if op not in ('gather','scatter'):
+            self.check_packed_memory_element(element,width,'masked memory')
         prefix,parameters,_ = call_parts(inst)
         call_attributes = syntax_text(' '.join((prefix,*parameters)))
         if re.search(r'\b(?:noundef|dereferenceable(?:_or_null)?)\b',call_attributes):
@@ -10606,6 +10609,15 @@ class Lowering:
                 self.masked_alignment_operands[inst] = pointer_index+1,int(align[1]) if align else 1
                 return
             check_masked_alignment(operands[pointer_index+1],indexed=op in ('gather','scatter'))
+
+    def check_packed_memory_element(self, element, width, operation):
+        # For x87, contiguous and compacting operations use the packed vector
+        # layout. A lane occupies ten bytes even if scalar GEPs step by sixteen.
+        if str(element)=='x86_fp80':
+            return
+        if width<8 or width&(width-1) or self.abi_size(element)!=width//8:
+            raise LLVMError(f'{operation} requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64/binary128, '
+                            'or pointer lanes without scalar allocation padding')
 
     def masked_memory(self, name, args, active, *, element=None):
         c = self.c
