@@ -690,7 +690,7 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_WITH_X87,name): return 'float_sqrt'
-    if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_WITH_X87,name): return 'float_canonicalize'
+    if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_PAYLOAD_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_PAYLOAD_OVERLOAD,name)
     if constrained:
         operation = constrained[1]
@@ -701,14 +701,14 @@ def intrinsic_kind(name):
             return 'constrained_minmax'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
-    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_WITH_X87,name):
+    if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_PAYLOAD_OVERLOAD,name):
         return 'float_round'
-    if re.fullmatch(rf'llvm\.ll?(?:round|rint)\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_WITH_X87_ELEMENT}',name):
+    if re.fullmatch(rf'llvm\.ll?(?:round|rint)\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_PAYLOAD_ELEMENT}',name):
         return 'float_integer_round'
     if re.fullmatch(r'llvm\.experimental\.constrained\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+
-                    FLOAT_WITH_X87,name):
+                    FLOAT_PAYLOAD_OVERLOAD,name):
         return 'constrained_round'
-    if re.fullmatch(rf'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.{FLOAT_WITH_X87_ELEMENT}',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.{FLOAT_PAYLOAD_ELEMENT}',name):
         return 'constrained_integer_round'
     if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_PAYLOAD_OVERLOAD}',name):
         return 'float_saturating'
@@ -766,14 +766,14 @@ def intrinsic_kind(name):
     if vp_float:
         op,element = vp_float.groups()
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_MINMAX or reduction_op in FLOAT_EXTREMA_REDUCTIONS or
-                element!='ppcf128' and (op in VP_FLOAT_ROUND or op in CONSTRAINED_ARITHMETIC or
-                                        reduction_op in ('fadd','fmul'))):
+        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_MINMAX or op in VP_FLOAT_ROUND or
+                reduction_op in FLOAT_EXTREMA_REDUCTIONS or
+                element!='ppcf128' and (op in CONSTRAINED_ARITHMETIC or reduction_op in ('fadd','fmul'))):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_PAYLOAD_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
-    if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name):
+    if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_PAYLOAD_ELEMENT}',name):
         return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
     if vp and (vp[1] in VP_BINARY or vp[1] in VP_SCALAR or vp[1] in ('select','merge','icmp') or
@@ -4745,7 +4745,7 @@ class Lowering:
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
                                     allow_bfloat=True,allow_quad=True,allow_x87=True,
-                                    allow_double_double=kind in ('float_minmax','float_reduce'))
+                                    allow_double_double=kind in ('float_minmax','float_reduce','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4757,7 +4757,7 @@ class Lowering:
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,
-                                                   allow_quad=True,allow_x87=True,allow_double_double=kind=='float_saturating')
+                                                   allow_quad=True,allow_x87=True,allow_double_double=True)
                                 target = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                                 if kind=='float_saturating' and self.is_double_double(operands[0].type):
@@ -4765,11 +4765,15 @@ class Lowering:
                             if kind=='float_round':
                                 input_mode = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                                    allow_quad=True,allow_x87=True)[1]
+                                    allow_quad=True,allow_x87=True,allow_double_double=True)[1]
                                 self.float_rounding[inst] = definition.name.split('.')[1],input_mode,(0,0,0,0),None
                             if kind=='float_integer_round':
                                 policy = 'round' if definition.name.split('.')[1] in ('lround','llround') else 'roundeven'
-                                self.float_rounding[inst] = policy,'ieee',(0,0,0,0),None
+                                input_mode = 'ieee'
+                                if self.is_double_double(operands[0].type):
+                                    input_mode = self.floating_denormal_modes(
+                                        function,operands[0].type,operation,allow_double_double=True)[1]
+                                self.float_rounding[inst] = policy,input_mode,(0,0,0,0),None
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
@@ -6133,6 +6137,7 @@ class Lowering:
         operation, overload = parts[3],parts[-1]
         source = overloaded_type(overload)
         integer_result = kind=='constrained_integer_round'
+        double_double = self.is_double_double(operands[0].type)
         result = parts[-2] if integer_result else source
         has_rounding_mode = operation in ('rint','nearbyint','lrint','llrint')
         expected = (source,)+('metadata',)*(2 if has_rounding_mode else 1)
@@ -6167,14 +6172,14 @@ class Lowering:
         if mode_independent:
             # An out-of-range integer result still raises invalid, regardless of either mode.
             self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,allow_quad=True,
-                               allow_x87=True)
+                               allow_x87=True,allow_double_double=True)
             policy,input_mode = ('trunc' if integer_result else 'exact'),'ieee'
-        elif (not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
+        elif (double_double or not integer_result or self.virtual_pointers or policy in ('floor','ceil','dynamic') or
               (observable_exceptions and has_rounding_mode)):
             input_mode = self.floating_denormal_modes(function,operands[0].type,operation,
-                                                     allow_strictfp=True,allow_half=True,allow_dynamic_input=True,
+                                                     allow_strictfp=True,allow_half=True,allow_dynamic_input=not double_double,
                                                      x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,
-                                                     allow_quad=True,allow_x87=True)[1]
+                                                     allow_quad=True,allow_x87=True,allow_double_double=True)[1]
             if input_mode=='dynamic':
                 excluded = self.float_value_class_mask(operands[0],function,instruction_map)
                 excluded |= nofpclass_mask(syntax_text(parameters[0]))
@@ -7975,6 +7980,17 @@ class Lowering:
         nearest = c.AND(guard,c.OR(even,self.rounding_is(rounding,'tonearestaway')))
         return c.OR(nearest,directed)
 
+    def round_double_double_residual(self, significand, rounding, sign, total_sign, increment):
+        c = self.c
+        sticky,guard = significand.bits[:2]
+        # A residual pointing inward reverses toward-zero and ties-away
+        # rounding relative to the value represented by the pair.
+        inward = c.XOR(sign,total_sign)
+        tie = c.AND(guard,c.NOT(sticky))
+        suppress = c.AND(c.AND(inward,tie),self.rounding_is(rounding,'tonearestaway'))
+        extra = c.AND(c.AND(inward,c.OR(sticky,guard)),self.rounding_is(rounding,'towardzero'))
+        return c.OR(c.AND(increment,c.NOT(suppress)),extra)
+
     def round_float_significand(self, significand, exponent, exponent_width, subnormal, *, rounding='tonearest', away=0):
         c = self.c
         increment = self.floating_round_increment(significand,rounding,away)
@@ -8777,9 +8793,51 @@ class Lowering:
         quieted = Value(bits[:quiet_bit]+(self.c.OR(bits[quiet_bit],nan),)+bits[quiet_bit+1:])
         return Scalar(quieted,data.poison,origins=data.origins)
 
-    def floating_canonicalize(self, data, modes, *, fraction_width=None):
+    def renormalize_double_pair(self, high, low):
+        """FastTwoSum for finite operands with |high| >= |low|."""
+        ieee = ('ieee','ieee')
+        total = self.floating_add(high,low,ieee,subtract=False)
+        delta = self.floating_add(total,high,ieee,subtract=True)
+        residual = self.floating_add(low,delta,ieee,subtract=True)
+        magnitude = Value(residual.value.bits[:-1])
+        sign = self.c.AND(residual.value.bits[-1],self.c.nonzero(magnitude))
+        return total,Scalar(Value(magnitude.bits+(sign,)),residual.poison,origins=residual.origins)
+
+    def special_double_pair(self, high, low):
+        c = self.c
+        high_mag,low_mag = (Value(part.value.bits[:-1]) for part in (high,low))
+        infinity = c.const(0x7ff0000000000000,63)
+        # The high component determines NaN, infinity and signed zero. A
+        # finite nonzero pair with a special low component uses that component.
+        special_high = c.OR(c.NOT(c.nonzero(high_mag)),c.NOT(c.lt(high_mag,infinity)))
+        special_low = c.NOT(c.lt(low_mag,infinity))
+        return self.mux(special_high,high,low),c.OR(special_high,special_low)
+
+    def canonicalize_double_double(self, data, modes):
+        c = self.c
+        output_mode,input_mode = modes
+        data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        high_bits,low_bits = self.double_double_parts(data.value)
+        high_mag,low_mag = (Value(bits.bits[:-1]) for bits in (high_bits,low_bits))
+        infinity = c.const(0x7ff0000000000000,63)
+        high = Scalar(high_bits,data.poison,origins=data.origins)
+        low = Scalar(low_bits,data.poison,origins=data.origins)
+        swap = c.lt(high_mag,low_mag)
+        total,residual = self.renormalize_double_pair(self.mux(swap,low,high),self.mux(swap,high,low))
+
+        special,has_special = self.special_double_pair(high,low)
+        leading = self.mux(has_special,self.quiet_float_nan(special),total)
+        finite = c.lt(Value(leading.value.bits[:-1]),infinity)
+        trailing = c.mux(c.AND(c.NOT(has_special),finite),residual.value,c.const(0,64))
+        result = Scalar(self.pack_double_double(leading.value,trailing),data.poison,origins=data.origins)
+        return self.flush_float_subnormal(result,output_mode,double_double=True)
+
+    def floating_canonicalize(self, data, modes, *, fraction_width=None, double_double=False):
         if isinstance(data,tuple):
-            return tuple(self.floating_canonicalize(lane,modes,fraction_width=fraction_width) for lane in data)
+            return tuple(self.floating_canonicalize(lane,modes,fraction_width=fraction_width,
+                                                    double_double=double_double) for lane in data)
+        if double_double:
+            return self.canonicalize_double_double(data,modes)
         if data.value.width==X87_STORAGE_WIDTH:
             implicit,unsupported = self.unpack_x87(data.value)
             numeric = self.floating_canonicalize(Scalar(implicit,data.poison,origins=data.origins),modes)
@@ -8879,14 +8937,51 @@ class Lowering:
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         return self.mux(invalid,Scalar(c.const(preferred_nan,width),data.poison),result)
 
+    def double_double_round(self, operation, data, input_mode, exceptions, signal_inexact):
+        c = self.c
+        data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        high_bits,low_bits = self.double_double_parts(data.value)
+        high = Scalar(high_bits,data.poison,origins=data.origins)
+        low = Scalar(low_bits,data.poison,origins=data.origins)
+        special,has_special = self.special_double_pair(high,low)
+
+        # For a fractional leading part, a normalized tail can only
+        # change the rounding of a halfway case.
+        rounded_small = self.floating_round(operation,high,'ieee',tie_breaker=low_bits)
+        integral = c.eq(high_bits,rounded_small.value)
+
+        # Otherwise the high part is already integral. Round the tail on
+        # its own, using the sign of the sum for truncation and ties away.
+        # A normalized pair with a half-integer tail has an even high part.
+        rounded_low = self.floating_round(operation,low,'ieee',total_sign=high_bits.bits[-1])
+        rounded_high,tail = self.renormalize_double_pair(high,rounded_low)
+        leading = self.mux(integral,rounded_high,rounded_small)
+        leading = self.mux(has_special,self.quiet_float_nan(special),leading)
+        zero = c.NOT(c.nonzero(Value(leading.value.bits[:-1])))
+        sign = c.MUX(zero,high_bits.bits[-1],leading.value.bits[-1])
+        lead_bits = Value(leading.value.bits[:-1]+(sign,))
+        trailing = c.mux(c.AND(integral,c.NOT(has_special)),tail.value,c.const(0,64))
+        if exceptions!=0:
+            magnitude = Value(special.value.bits[:-1])
+            invalid = c.AND(has_special,self.floating_is_snan(magnitude,self.floating_is_nan(magnitude)))
+            inexact = 0
+            if signal_inexact:
+                changed = c.OR(c.NOT(integral),c.NOT(c.eq(rounded_low.value,low_bits)))
+                inexact = c.AND(c.NOT(has_special),changed)
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=invalid,inexact=inexact)
+        return Scalar(self.pack_double_double(lead_bits,trailing),data.poison,origins=data.origins)
+
     def floating_round(self, operation, data, input_mode, *, exceptions=0, signal_inexact=False,
-                       fraction_width=None):
+                       fraction_width=None, double_double=False, total_sign=None, tie_breaker=None):
         if operation=='dynamic':
             rounding = self.current_float_rounding(operation)
             operation = INTEGRAL_ROUNDING_POLICIES.get(rounding,rounding)
         if isinstance(data,tuple):
             return tuple(self.floating_round(operation,lane,input_mode,exceptions=exceptions,
-                                             signal_inexact=signal_inexact,fraction_width=fraction_width) for lane in data)
+                                             signal_inexact=signal_inexact,fraction_width=fraction_width,
+                                             double_double=double_double) for lane in data)
+        if double_double:
+            return self.double_double_round(operation,data,input_mode,exceptions,signal_inexact)
         if data.value.width==X87_STORAGE_WIDTH:
             return self.x87_arithmetic((data,),lambda value: self.floating_round(
                 operation,value,input_mode,exceptions=exceptions,signal_inexact=signal_inexact))
@@ -8920,6 +9015,33 @@ class Lowering:
             direction = sign if operation=='floor' else c.NOT(sign)
             increment = c.AND(direction,c.nonzero(c.bitwise('and',fraction,low_mask)))
             small_one = c.AND(direction,c.nonzero(magnitude))
+        elif total_sign is not None or (tie_breaker is not None and operation!='trunc'):
+            rounding = 'dynamic' if operation=='dynamic' else INTEGRAL_ROUNDING_MODES.get(operation,'tonearest')
+            halfway = Value(unit.bits[1:])
+            guard = c.nonzero(c.bitwise('and',fraction,halfway))
+            sticky_mask = Value(low_mask.bits[1:]+(0,))
+            sticky = c.nonzero(c.bitwise('and',fraction,sticky_mask))
+            odd = c.nonzero(c.bitwise('and',Value(fraction.bits+(1,)),unit))
+            small_guard = c.eq(exponent,c.const(bias-1,exponent.width))
+            small_sticky = c.MUX(small_guard,c.nonzero(fraction),c.nonzero(magnitude))
+            away = self.floating_round_away(rounding,sign)
+
+            def round_component(guard_bit,sticky_bit,odd_bit):
+                if tie_breaker is not None:
+                    tie = c.AND(guard_bit,c.NOT(sticky_bit))
+                    nonzero_tail = c.nonzero(Value(tie_breaker.bits[:-1]))
+                    moved = c.AND(tie,nonzero_tail)
+                    inward = c.XOR(sign,tie_breaker.bits[-1])
+                    guard_bit = c.AND(guard_bit,c.NOT(c.AND(moved,inward)))
+                    sticky_bit = c.OR(sticky_bit,moved)
+                retained = Value((sticky_bit,guard_bit,odd_bit))
+                rounded = self.floating_round_increment(retained,rounding,away)
+                if total_sign is not None:
+                    return self.round_double_double_residual(retained,rounding,sign,total_sign,rounded)
+                return rounded
+
+            increment = round_component(guard,sticky,odd)
+            small_one = round_component(small_guard,small_sticky,0)
         elif operation!='trunc':
             halfway = Value(unit.bits[1:])
             guard = c.nonzero(c.bitwise('and',fraction,halfway))
@@ -9259,11 +9381,7 @@ class Lowering:
             if precision>106:
                 # FastTwoSum renormalizes a rounded low component at a
                 # midpoint between consecutive high components.
-                ieee = ('ieee','ieee')
-                total = self.floating_add(high,low,ieee,subtract=False)
-                delta = self.floating_add(total,high,ieee,subtract=True)
-                low = self.floating_add(low,delta,ieee,subtract=True)
-                high = total
+                high,low = self.renormalize_double_pair(high,low)
             low_bits = low.value
         return Scalar(self.pack_double_double(high.value,low_bits),high.poison,origins=data.origins)
 
@@ -9313,13 +9431,7 @@ class Lowering:
             away = self.floating_round_away(rounding,sign)
             increment = self.floating_round_increment(significand,rounding,away)
             if total_sign is not None:
-                # The residual may point in the opposite direction from
-                # the represented sum. Adjust ties-away and toward-zero.
-                inward = c.XOR(sign,total_sign)
-                tie = c.AND(guard,c.NOT(sticky))
-                suppress = c.AND(c.AND(inward,tie),self.rounding_is(rounding,'tonearestaway'))
-                extra = c.AND(c.AND(inward,c.OR(sticky,guard)),self.rounding_is(rounding,'towardzero'))
-                increment = c.OR(c.AND(increment,c.NOT(suppress)),extra)
+                increment = self.round_double_double_residual(significand,rounding,sign,total_sign,increment)
         else:
             fraction = (0,)*(-discarded)+normalized.bits[:-1]
             increment = 0
@@ -9481,24 +9593,31 @@ class Lowering:
         return self.mux(invalid,Scalar(c.const(0,width),data.poison),result)
 
     def floating_round_to_integer(self, policy, data, width, input_mode, *, exceptions=0, signal_inexact=False,
-                                  fraction_width=None):
+                                  fraction_width=None, double_double=False):
         def lane(value):
             # For an invalid conversion LLVM permits an arbitrary integer.
             # An actual poison operand still propagates.
-            if value.value.width==16 and fraction_width!=BFLOAT_FRACTION_WIDTH:
+            fraction,mode = fraction_width,input_mode
+            if double_double:
+                # Round-to-odd keeps both halves' combined value on the correct
+                # side of integer and half-integer boundaries throughout the
+                # range of any valid result.
+                value,fraction = self.double_double_sum_for_integer(value,width,input_mode)
+                mode = 'ieee'
+            if value.value.width==16 and fraction!=BFLOAT_FRACTION_WIDTH:
                 return self.half_round_to_integer(policy,value,width,input_mode,exceptions=exceptions,
                                                   signal_inexact=signal_inexact)
             if value.value.width==X87_STORAGE_WIDTH:
                 implicit,_ = self.unpack_x87(value.value,signal_unsupported=True)
                 value = Scalar(implicit,value.poison,origins=value.origins)
-            rounded = self.floating_round(policy,value,input_mode,fraction_width=fraction_width)
+            rounded = self.floating_round(policy,value,mode,fraction_width=fraction)
             discarded = 0
             if exceptions!=0 and signal_inexact:
-                original = self.flush_float_subnormal(value,input_mode,fraction_width=fraction_width)
+                original = self.flush_float_subnormal(value,mode,fraction_width=fraction)
                 discarded = self.c.NOT(self.c.eq(rounded.value,original.value))
             return self.float_to_integer(rounded,width,signed=True,invalid_to_zero=True,
                                          exceptions=exceptions,discarded_fraction=discarded,
-                                         fraction_width=fraction_width)
+                                         fraction_width=fraction)
 
         return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)
 
@@ -10300,13 +10419,13 @@ class Lowering:
             if op in VP_FLOAT_INTEGER_ROUND:
                 self.floating_environment(function,operation)
                 self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,allow_quad=True,
-                                   allow_x87=True)
+                                   allow_x87=True,allow_double_double=True)
                 integer_width(self.vector_elements(inst.type)[0])
                 self.check_integer_float_input_mode(inst,operands[0].type,function)
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                    allow_quad=True,allow_x87=True,allow_double_double=op=='fcmp')
+                    allow_quad=True,allow_x87=True,allow_double_double=op!='sqrt')
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True,allow_bfloat=True,
@@ -10398,10 +10517,11 @@ class Lowering:
                 value = self.float_to_integer(values[0],width,signed=op=='fptosi',input_mode=modes[1],
                                               fraction_width=source_fraction,double_double=double_double)
             elif op in VP_FLOAT_ROUND:
-                value = self.floating_round(VP_FLOAT_ROUND[op],values[0],modes[1],fraction_width=source_fraction)
+                value = self.floating_round(VP_FLOAT_ROUND[op],values[0],modes[1],fraction_width=source_fraction,
+                                            double_double=double_double)
             elif op in VP_FLOAT_INTEGER_ROUND:
                 value = self.floating_round_to_integer('roundeven',values[0],width,modes[1],
-                                                       fraction_width=source_fraction)
+                                                       fraction_width=source_fraction,double_double=double_double)
             elif op=='fcmp':
                 a,b,predicate = values
                 value = self.floating_compare(predicate,a,b,modes[1],fraction_width=source_fraction,
@@ -15636,7 +15756,8 @@ class Lowering:
                         policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
                         result = self.floating_round(policy,args[0],input_mode,exceptions=exceptions,
                                                       signal_inexact=name.startswith('llvm.experimental.constrained.rint.'),
-                                                      fraction_width=self.bfloat_fraction_width(operands[0].type))
+                                                      fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                                      double_double=self.is_double_double(operands[0].type))
                 elif kind in ('float_fptrunc_round','float_half_conversion','constrained_fpext','constrained_fptrunc'):
                     rounding = self.current_float_rounding(self.fptrunc_round_modes.get(inst,'tonearest'),active)
                     result = self.floating_precision_cast(inst,operands[0].type,args[0],rounding=rounding,
@@ -15650,7 +15771,8 @@ class Lowering:
                         policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
                         result = self.floating_round_to_integer(policy,args[0],integer_width(element),input_mode,
                                                                  exceptions=exceptions,signal_inexact=signal_inexact,
-                                                                 fraction_width=self.bfloat_fraction_width(operands[0].type))
+                                                                 fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                                                 double_double=self.is_double_double(operands[0].type))
                 elif kind=='float_sqrt':
                     result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],
                                                 fraction_width=self.bfloat_fraction_width(inst.type))
@@ -15693,7 +15815,8 @@ class Lowering:
                                                  fraction_width=self.bfloat_fraction_width(operands[0].type))
                 elif kind=='float_canonicalize':
                     result = self.floating_canonicalize(args[0],self.float_arithmetic_modes[inst],
-                                                        fraction_width=self.bfloat_fraction_width(inst.type))
+                                                        fraction_width=self.bfloat_fraction_width(inst.type),
+                                                        double_double=self.is_double_double(inst.type))
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst],
                                                   fraction_width=self.bfloat_fraction_width(inst.type),
