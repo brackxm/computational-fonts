@@ -14,11 +14,12 @@ from test_bits_hints import bitcode
 from test_constrained_directed_arithmetic import reference as arithmetic
 from test_floating_integer import FLOATS, float_bits
 from test_floating_minmax import reference as extrema
-from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
+from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from llvmfont.compiler import parse
 
 
-EXTREMA = {'fmin': 'minnum', 'fmax': 'maxnum', 'fminimum': 'minimum', 'fmaximum': 'maximum'}
+EXTREMA = {'fmin': 'minnum', 'fmax': 'maxnum', 'fminimum': 'minimum', 'fmaximum': 'maximum',
+           'fminimumnum': 'minimumnum', 'fmaximumnum': 'maximumnum'}
 OPERATIONS = ('xchg', 'fadd', 'fsub', 'fmin', 'fmax')
 
 
@@ -67,7 +68,7 @@ def interesting_words(width):
             float_bits(1.5, width), float_bits(-7.0, width), inf - 1)
 
 
-@pytest.mark.parametrize('operation', (*OPERATIONS, 'fminimum', 'fmaximum'))
+@pytest.mark.parametrize('operation', (*OPERATIONS, 'fminimum', 'fmaximum', 'fminimumnum', 'fmaximumnum'))
 @pytest.mark.parametrize('width', [16, 32, 64])
 def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation, width):
     source = atomic_ir(operation, width)
@@ -80,7 +81,7 @@ def test_floating_atomic_rmw_returns_raw_old_value_and_updates_memory(operation,
 
 @pytest.mark.parametrize('operation,width,lanes', [
     ('fadd', 16, 8), ('fsub', 32, 2), ('fmin', 64, 2), ('fmax', 16, 16),
-    ('fminimum', 16, 4), ('fmaximum', 64, 2),
+    ('fminimum', 16, 4), ('fmaximum', 64, 2), ('fminimumnum', 32, 2), ('fmaximumnum', 64, 2),
 ])
 def test_fixed_vector_atomic_rmw_updates_every_lane(operation, width, lanes):
     program = compile_ir(atomic_bitcode(atomic_ir(operation, width, lanes=lanes)), optimize=True)
@@ -118,6 +119,49 @@ def test_ordinary_and_ieee_atomic_extrema_are_distinct(as_bitcode):
     '''
     program = compile_ir(atomic_bitcode(source) if as_bitcode else source, function='compute')
     assert evaluate(program, (0x3C00,)) == ((0x3C00, 0x7E00), set())
+
+
+@pytest.mark.parametrize('format_', ['ll','bc','wrapped'])
+def test_llvm23_atomic_number_extrema_fixture_preserves_old_bits_and_strict_flags(format_,tmp_path):
+    extension = 'bc' if format_=='wrapped' else format_
+    source = (HERE/'examples'/f'atomic-number-extrema.{extension}').read_bytes()
+    if format_=='wrapped':
+        source = struct.pack('<5I',0x0b17c0de,0,20,len(source),0)+source
+    maximum = compile_ir(source,function='maximum',optimize=True)
+    assert evaluate(maximum,(0x7c01,0x3c00)) == ((0x7c01,0x3c00),set())
+    assert evaluate(maximum,(0x8000,0)) == ((0x8000,0),set())
+    with font(tmp_path,source,function='elementwise_minimum',optimize=True) as machine:
+        assert machine.invoke(0x7c01,0,0x3c00,0x8000) == (0x7c01,0,0x3c00,0x8000,1)
+        assert machine.invoke(0x7e11,0xfc01,0x3c00,0x7e01) == (0x7e11,0xfc01,0x3c00,0x7e00,1)
+        assert machine.invoke(0x7e11,0x8000,0x3c00,0) == (0x7e11,0x8000,0x3c00,0x8000,0)
+
+
+@pytest.mark.parametrize('source,match', [
+    (atomic_ir('elementwise fmax',16),'a fixed vector'),
+    (atomic_ir('elementwise fmax',16,lanes=2).replace(' acq_rel',' seq_cst'),
+     'cannot use seq_cst|cannot be sequentially consistent'),
+    (atomic_ir('elementwise fmax',16,lanes=2,alignment=1),'natural alignment'),
+])
+def test_elementwise_float_atomic_checks_original_instruction_constraints(source,match):
+    with pytest.raises(LLVMError,match=match):
+        compile_ir(source)
+
+
+def test_elementwise_strict_float_atomic_tracks_loongarch_cause_per_lane():
+    source = '''
+    target triple = "loongarch64-unknown-linux-gnu"
+    @pair = global <2 x half> <half 0xH7c01,half 1.0>,align 4
+    declare i32 @llvm.loongarch.movfcsr2gr(i32 immarg)
+    define i32 @compute() strictfp {
+      %old = atomicrmw ELEMENTWISE fmaximumnum ptr @pair,<2 x half> <half 1.0,half 2.0> monotonic,align 4
+      %status = call i32 @llvm.loongarch.movfcsr2gr(i32 2)
+      ret i32 %status
+    }
+    '''
+    whole = compile_ir(source.replace('ELEMENTWISE ',''))
+    lanes = compile_ir(atomic_bitcode(source.replace('ELEMENTWISE','elementwise')))
+    assert evaluate(whole,()) == ((0x10100000,),set())
+    assert evaluate(lanes,()) == ((0x00100000,),set())
 
 
 def test_atomic_subtraction_preserves_raw_old_value_with_output_denormal_flushing():

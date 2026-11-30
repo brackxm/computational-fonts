@@ -187,6 +187,8 @@ def test_dynamic_x86_vector_dot_products_and_partial_sums_apply_modes_at_each_st
     ('fsub','0.0',((1,2),(0,0),(0,50),(0,0))),
     ('fmin','1.0',((1,2),(0,0),(1,2),(0,0))),
     ('fmax','-1.0',((1,2),(0,0),(1,2),(0,0))),
+    ('fminimumnum','1.0',((1,2),(0,0),(1,2),(0,0))),
+    ('fmaximumnum','-1.0',((1,2),(0,0),(1,2),(0,0))),
 ])
 def test_dynamic_x86_strict_atomic_rmw_preserves_old_value_and_reports_flags(op,operand,results):
     source = GNU_X86 + MXCSR + f'''
@@ -204,7 +206,8 @@ def test_dynamic_x86_strict_atomic_rmw_preserves_old_value_and_reports_flags(op,
       %r = insertvalue {{i32,i32,i32}} %r1,i32 %status,2
       ret {{i32,i32,i32}} %r
     }}'''
-    program = compile_ir(bitcode(source),optimize=True,pointer_model='virtual')
+    imported = source if op.endswith('num') else bitcode(source)
+    program = compile_ir(imported,optimize=True,pointer_model='virtual')
     for mode,(updated,flags) in zip(MODES,results):
         assert evaluate(program,(mode,)) == ((1,updated,mode|flags),set())
 

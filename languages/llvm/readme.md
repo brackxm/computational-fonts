@@ -2036,6 +2036,23 @@ In `strictfp` functions, signaling NaNs raise invalid and quiet NaNs leave
 the existing flags intact.
 [LLVM 22 floating atomic extrema](https://releases.llvm.org/22.1.0/docs/LangRef.html#atomicrmw-instruction)
 
+LLVM 23's `fminimumnum` and `fmaximumnum` choose the number when exactly
+one operand is NaN, including a signaling NaN. The original memory value
+is returned unchanged. In `strictfp` functions a signaling NaN still raises
+invalid. The numeric extrema also preserve the ordering of signed zeros.
+LLVM 20 and 22 import both operations from text and bitcode.
+
+The floating arithmetic and extrema RMWs accept `elementwise` on fixed
+vectors. The total width must be a power of two. The stated alignment must
+cover one lane, and the ordering must be `monotonic`, `acquire`, `release`,
+or `acq_rel`. In the closed execution model the lanes run in ascending
+index order. Sticky exception flags accumulate across the lanes, and an
+observed LoongArch cause register reflects the last lane. The
+`atomic-number-extrema.ll` example exercises a vector at a lane-aligned
+address and comes with LLVM 23.1.7 bitcode.
+[LLVM 23 atomic RMW](https://releases.llvm.org/23.1.0/docs/LangRef.html#atomicrmw-instruction)
+[LLVM 23 elementwise atomics](https://releases.llvm.org/23.1.0/docs/LangRef.html#elementwise-atomic-operations)
+
 Masked vector memory performs one guarded access per enabled lane. Disabled
 lanes do not read or write memory, including outside an allocation, through a
 null/poison base, or to a readonly object. Masked loads use passthrough values

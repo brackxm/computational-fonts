@@ -29,8 +29,10 @@ _PTRTOINT, _PTRTOADDR = 9,13
 _INT_TO_FLOAT_CASTS = {5:'uitofp',6:'sitofp'}
 # Fast-math bitcode uses bits 1–7. UIToFP shifts them up one bit for nneg.
 CAST_FAST_MATH_FLAGS = ('nnan','ninf','nsz','arcp','contract','afn','reassoc')
-# LLVM 22's IEEE extrema and the older opcodes used to carry them through LLVM 20.
-_ATOMIC_EXTREMA = {19:(13,'fmaximum'),20:(14,'fminimum')}
+# Exact extrema and the older opcodes used to carry them through earlier readers.
+_ATOMIC_EXTREMA = {19:(13,'fmaximum'),20:(14,'fminimum'),
+                   21:(13,'fmaximumnum'),22:(14,'fminimumnum')}
+_ATOMIC_ELEMENTWISE = 1<<5
 
 
 def temporary_intrinsic_name(name, occupied):
@@ -467,20 +469,26 @@ def preserve_newer_instructions(data, *, older_reader):
             if older_reader and isinstance(function,Block) and function.code==_CONSTANTS:
                 check_address_constants(function,module_info)
             if not isinstance(function,Block) or function.code!=_FUNCTION_BLOCK: continue
-            records = function.stream.entries(function.width,module_info,function.code,
-                                              tracked=(_ATOMICRMW,_INSTRUCTION_CAST) if older_reader else ())
+            tracked = (_ATOMICRMW,_INSTRUCTION_CAST) if older_reader else (_ATOMICRMW,)
+            records = function.stream.entries(function.width,module_info,function.code,tracked=tracked)
             for record in records:
                 if older_reader and isinstance(record,Block) and record.code==_CONSTANTS:
                     check_address_constants(record,module_info)
                 if not isinstance(record,Record) or not version: continue
                 values = record.values
-                if older_reader and record.code in (_ATOMICRMW,_ATOMICRMW_OLD):
+                if record.code in (_ATOMICRMW,_ATOMICRMW_OLD):
                     group = 'atomicrmw'
                     counts[group] += 1
                     if record.code==_ATOMICRMW_OLD: continue
                     slot = skip_relative_value(values,skip_relative_value(values,0))
                     if len(values)-slot not in (4,5): raise BitcodeError('invalid atomicrmw record')
-                    replacement = _ATOMIC_EXTREMA.get(values[slot])
+                    encoded = values[slot]
+                    elementwise = bool(encoded & _ATOMIC_ELEMENTWISE)
+                    opcode = encoded & ~_ATOMIC_ELEMENTWISE
+                    exact = None
+                    if older_reader or opcode>=21:
+                        opcode,exact = _ATOMIC_EXTREMA.get(opcode,(opcode,None))
+                    replacement = (opcode,(exact,elementwise)) if exact or elementwise else None
                 elif record.code==_INSTRUCTION_CAST:
                     slot = skip_relative_value(values,0)+1
                     if len(values)-slot not in (1,2): raise BitcodeError('invalid cast record')

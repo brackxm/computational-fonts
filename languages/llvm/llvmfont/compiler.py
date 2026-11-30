@@ -987,9 +987,12 @@ LP64_RUNTIME_LIBRARIES = frozenset((*CXX_HEAP,*CXX_PLACEMENT,*GNU_STRING_LIBRARY
 SYMBOL_LINKAGES = {'external','internal','private','linkonce','weak','linkonce_odr','weak_odr'}
 # LLVM's C API names the non-ODR weak and linkonce variants with an _any suffix.
 DEFINED_LINKAGES = (SYMBOL_LINKAGES-{'weak','linkonce'}) | {'weak_any','linkonce_any','common'}
-ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
-ATOMIC_EXTREMA_COMPAT = {'fminimum':'fmin','fmaximum':'fmax'}
+ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum',
+                        'fminimumnum':'minimumnum','fmaximumnum':'maximumnum'}
+ATOMIC_NUMBER_EXTREMA_COMPAT = {'fminimumnum':'fmin','fmaximumnum':'fmax'}
+ATOMIC_EXTREMA_COMPAT = {'fminimum':'fmin','fmaximum':'fmax',**ATOMIC_NUMBER_EXTREMA_COMPAT}
 ATOMIC_EXTREMA_METADATA = '!fontcircuit.atomic.extrema'
+ATOMIC_ELEMENTWISE_METADATA = '!fontcircuit.atomic.elementwise'
 CAST_FLAGS_METADATA = '!fontcircuit.fp.cast.flags'
 PTRTOADDR_METADATA = '!fontcircuit.ptrtoaddr'
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
@@ -1444,8 +1447,8 @@ def verify_vector_atomic_module(module):
 
 
 def preserve_newer_instructions_text(source, *, older_reader):
-    operations_to_scan = INT_TO_FLOAT_CASTS
-    if older_reader: operations_to_scan |= {'ptrtoint','ptrtoaddr','atomicrmw'}
+    operations_to_scan = INT_TO_FLOAT_CASTS | {'atomicrmw'}
+    if older_reader: operations_to_scan |= {'ptrtoint','ptrtoaddr'}
     if not any(name in source for name in operations_to_scan):
         return source,{}
     quoted = r'"(?:[^"\\]|\\.)*"'
@@ -1454,6 +1457,7 @@ def preserve_newer_instructions_text(source, *, older_reader):
     tokens = (match for match in re.finditer(token_pattern,source) if not match[0].startswith(';'))
     counts = dict.fromkeys(('atomicrmw','ptrtoint',*sorted(INT_TO_FLOAT_CASTS)),0)
     operations = {key:{} for key in counts}
+    atomic_compat = ATOMIC_EXTREMA_COMPAT if older_reader else ATOMIC_NUMBER_EXTREMA_COMPAT
     chunks = []
     start = 0
     for keyword in tokens:
@@ -1474,10 +1478,21 @@ def preserve_newer_instructions_text(source, *, older_reader):
             continue
         if keyword[0]=='atomicrmw':
             if operand[0]=='volatile': operand = next(tokens,None)
+            elementwise = operand if operand is not None and operand[0]=='elementwise' else None
+            if elementwise is not None: operand = next(tokens,None)
             if operand is None or operand[0] not in ATOMIC_RMW: continue
             group,operation = 'atomicrmw',operand[0]
-            replacement = ATOMIC_EXTREMA_COMPAT.get(operation)
-            field = operand
+            replacement = atomic_compat.get(operation)
+            counts[group] += 1
+            if elementwise is not None:
+                chunks.append(source[start:elementwise.start()])
+                start = elementwise.end()
+            if replacement:
+                chunks.extend((source[start:operand.start()],replacement))
+                start = operand.end()
+            if elementwise is not None or replacement:
+                operations[group][counts[group]] = (operation if replacement else None,elementwise is not None)
+            continue
         else:
             if operand[0]=='(' and keyword[0]=='ptrtoaddr':
                 raise LLVMError('ptrtoaddr constant expressions require the LLVM 22 reader')
@@ -1499,8 +1514,6 @@ def attach_instruction_compatibility(text, rewrites):
     local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
     pattern = rf'(?m)^[ \t]+(?:{local} = )?(?P<group>atomicrmw|ptrtoint|sitofp|uitofp)(?: (?:volatile )?(?P<operation>[a-z_]+))?\b[^\n]*$'
     counts = Counter()
-    tags = {'atomicrmw':ATOMIC_EXTREMA_METADATA,'ptrtoint':PTRTOADDR_METADATA,
-            **dict.fromkeys(INT_TO_FLOAT_CASTS,CAST_FLAGS_METADATA)}
 
     def attach(match):
         group = match['group']
@@ -1508,12 +1521,20 @@ def attach_instruction_compatibility(text, rewrites):
         counts[group] += 1
         operation = rewrites[group][1].get(counts[group])
         if operation is None: return match[0]
-        if group=='atomicrmw' and match['operation']!=ATOMIC_EXTREMA_COMPAT[operation]:
-            raise LLVMError('could not associate an atomic extrema opcode with its instruction')
-        tag = tags[group]
-        if tag+' ' in mask_strings(match[0]):
-            raise LLVMError(f'conflicting {tag} metadata')
-        return match[0]+f', {tag} !{{!"{operation}"}}'
+        if group=='atomicrmw':
+            exact,elementwise = operation
+            if exact and match['operation']!=ATOMIC_EXTREMA_COMPAT[exact]:
+                raise LLVMError('could not associate an atomic extrema opcode with its instruction')
+            tags = []
+            if exact: tags.append((ATOMIC_EXTREMA_METADATA,f'!"{exact}"'))
+            if elementwise: tags.append((ATOMIC_ELEMENTWISE_METADATA,''))
+        else:
+            tag = PTRTOADDR_METADATA if group=='ptrtoint' else CAST_FLAGS_METADATA
+            tags = [(tag,f'!"{operation}"')]
+        syntax = mask_strings(match[0])
+        for tag,_ in tags:
+            if tag+' ' in syntax: raise LLVMError(f'conflicting {tag} metadata')
+        return match[0]+''.join(f', {tag} !{{{value}}}' for tag,value in tags)
 
     text = re.sub(pattern,attach,text)
     if any(counts[group]!=count for group,(count,_) in rewrites.items()):
@@ -1813,6 +1834,7 @@ class Lowering:
         self.cxx_placement_used = False
         self.atomic_memory_used = False
         self.atomic_rmw_operations = {}
+        self.elementwise_atomic_rmws = set()
         self.address_only_casts = set()
         self.native_address_cast_used = bool(re.search(r'(?<![-a-zA-Z$._0-9@%!])ptrtoaddr ',syntax))
         self.atomic_memory_intrinsics = set()
@@ -3803,6 +3825,8 @@ class Lowering:
                     flags = set(encoded[1].split())
                     if not flags or flags-INT_TO_FLOAT_FLAGS:
                         raise LLVMError('invalid integer-to-float compatibility flags')
+                if ATOMIC_ELEMENTWISE_METADATA in tags and inst.opcode!='atomicrmw':
+                    raise LLVMError('elementwise atomic metadata requires atomicrmw')
                 if flags:
                     integer_to_float_call = kind=='constrained_cast' and callee_name.split('.')[3] in INT_TO_FLOAT_CASTS
                     cast_instruction = inst.opcode in INT_TO_FLOAT_CASTS
@@ -4573,8 +4597,18 @@ class Lowering:
         self.atomic_memory_used = True
         if inst.opcode=='fence': return
         operation = None
+        elementwise = False
         if inst.opcode=='atomicrmw':
-            operation = re.match(r'atomicrmw (?:volatile )?(\w+)',text)[1]
+            modifiers = re.match(r'atomicrmw (?:volatile )?(elementwise )?(\w+)',text)
+            elementwise,operation = bool(modifiers[1]),modifiers[2]
+            if ATOMIC_ELEMENTWISE_METADATA in metadata_tags(inst):
+                if elementwise or self.metadata_values(inst,ATOMIC_ELEMENTWISE_METADATA):
+                    raise LLVMError('invalid elementwise atomic metadata')
+                elementwise = True
+            if elementwise:
+                if re.search(r'\bseq_cst(?=,\s+align\b)',syntax_text(text)):
+                    raise LLVMError('elementwise atomicrmw cannot use seq_cst ordering')
+                self.elementwise_atomic_rmws.add(inst)
             if inst in self.metadata_texts and ATOMIC_EXTREMA_METADATA in metadata_tags(inst):
                 fields = self.metadata_values(inst,ATOMIC_EXTREMA_METADATA)
                 exact = next((name for name in ATOMIC_EXTREMA_COMPAT if fields==[f'!"{name}"']),None)
@@ -4584,7 +4618,11 @@ class Lowering:
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
             self.atomic_rmw_operations[inst] = operation
         typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
+        if elementwise and typ.type_kind.name!='vector':
+            raise LLVMError('elementwise atomicrmw requires a fixed vector')
         if typ.is_vector:
+            if typ.type_kind.name!='vector':
+                raise LLVMError('atomic vectors must have a fixed lane count')
             if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
                 raise LLVMError('atomic vectors require a load, store, or floating read-modify-write operation')
             lanes = self.vector_elements(typ)
@@ -4592,8 +4630,10 @@ class Lowering:
             width = len(lanes)*lane_width
         else:
             width = self.pointer_width if str(typ)=='ptr' else bit_width(typ)
+        access_width = lane_width if elementwise else width
         alignment = re.search(r'\balign (\d+)',syntax_text(text))
-        if width<8 or (width&(width-1)) or alignment is None or int(alignment[1])<width//8:
+        if (width<8 or width&(width-1) or access_width<8 or access_width&(access_width-1) or
+                alignment is None or int(alignment[1])<access_width//8):
             raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
         if inst.opcode in ('load','store'): self.validate_memory_type(typ)
         if operation in ATOMIC_FLOAT_RMW:
@@ -4639,17 +4679,10 @@ class Lowering:
         operation = self.atomic_rmw_operations[inst]
         new = args[1]
         if operation in ATOMIC_FLOAT_RMW:
-            modes = self.float_arithmetic_modes[inst]
-            strict = inst in self.float_exception_ops
-            exceptions = self.live(active) if strict else 0
-            self.begin_loongarch_fp_operation(exceptions)
-            if operation in ATOMIC_FLOAT_EXTREMA:
-                new = self.floating_minmax(ATOMIC_FLOAT_EXTREMA[operation],(old,new),modes,
-                                           propagate_snan=strict,exceptions=exceptions)
+            if inst in self.elementwise_atomic_rmws:
+                new = tuple(self.atomic_floating_update(inst,operation,a,b,active) for a,b in zip(old,new))
             else:
-                rounding = self.current_float_rounding('dynamic',exceptions) if strict else 'tonearest'
-                new = self.floating_binary(operation,old,new,modes,rounding=rounding,exceptions=exceptions)
-            self.end_loongarch_fp_operation()
+                new = self.atomic_floating_update(inst,operation,old,new,active)
         elif operation!='xchg':
             a,b = old.value,new.value
             width = a.width
@@ -4670,6 +4703,20 @@ class Lowering:
             new = Scalar(value,origins=self.value_origins((old,args[1])))
         self.memory_access(pointer,typ,active,new,alignment)
         return old
+
+    def atomic_floating_update(self, inst, operation, old, operand, active):
+        modes = self.float_arithmetic_modes[inst]
+        strict = inst in self.float_exception_ops
+        exceptions = self.live(active) if strict else 0
+        self.begin_loongarch_fp_operation(exceptions)
+        if operation in ATOMIC_FLOAT_EXTREMA:
+            result = self.floating_minmax(ATOMIC_FLOAT_EXTREMA[operation],(old,operand),modes,
+                                          propagate_snan=strict,exceptions=exceptions)
+        else:
+            rounding = self.current_float_rounding('dynamic',exceptions) if strict else 'tonearest'
+            result = self.floating_binary(operation,old,operand,modes,rounding=rounding,exceptions=exceptions)
+        self.end_loongarch_fp_operation()
+        return result
 
     def allocation_stride(self, inst):
         if inst not in self.alloca_strides:
@@ -8291,7 +8338,7 @@ class Lowering:
                 result_nan = c.OR(a_nan,b_nan)
             else:
                 result_nan = c.AND(a_nan,b_nan)
-                if propagate_snan:
+                if propagate_snan and operation in ('minnum','maxnum'):
                     # Constrained minNum and maxNum follow IEEE-754-2008 for signaling NaNs.
                     signaling_nan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
                     result_nan = c.OR(result_nan,signaling_nan)
