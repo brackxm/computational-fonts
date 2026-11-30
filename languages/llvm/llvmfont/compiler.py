@@ -123,6 +123,7 @@ def integer_width(typ):
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
 BYTE_TYPES_METADATA = '!fontcircuit.byte.types'
+BYTE_CAST_METADATA = '!fontcircuit.byte.cast'
 BYTE_CARRIER = re.compile(r'i([1-9][0-9]{3})')
 INTEGER_RANGE_ATTRIBUTE = re.compile(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)')
 CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
@@ -1452,13 +1453,14 @@ def vector_atomics_for_verification(module, source):
 
     pointer_widths = {int(match[1] or 0):int(match[2]) for match in
                       re.finditer(r'(?:^|-)p(\d*):(\d+):',module.data_layout)}
+    byte_types = f'\n{BYTE_TYPES_METADATA} = !{{}}\n' in source
     for typ in set(accesses):
         element = next(iter(typ.elements))
         if element.is_pointer:
             address_space = re.search(r'addrspace\((\d+)\)',str(element))
             lane_width = pointer_widths.get(int(address_space[1]) if address_space else 0,pointer_widths.get(0,64))
         else:
-            lane_width = element.type_width
+            lane_width = (byte_width(element) if byte_types else 0) or element.type_width
         width = lane_width*typ.element_count
         if width<8 or width&(width-1):
             raise LLVMError('atomic vector accesses require a power-of-two value width of at least eight bits')
@@ -1572,10 +1574,51 @@ def normalize_byte_types_text(source):
     return ''.join((*chunks,source[start:])),True
 
 
-def byte_layout_text(source):
-    """Use the storage-equivalent integer types when asking LLVM for sizes and alignments."""
+def normalize_byte_casts_text(source):
+    """Carry byte casts through the reader using a typed, single-operand instruction."""
+    if 'bitcast' not in source: return source
+    tokens = [token for token in _IR_COMPAT_TOKEN.finditer(source) if not token[0].startswith(';')]
+
+    def type_end(start):
+        if start>=len(tokens): raise LLVMError('missing byte cast type')
+        word = tokens[start][0]
+        if word=='<':
+            for i in range(start+1,len(tokens)):
+                if tokens[i][0]=='>': return i+1
+            raise LLVMError('unterminated byte cast vector type')
+        if word=='ptr' and start+1<len(tokens) and tokens[start+1][0]=='addrspace':
+            if start+4>=len(tokens) or tokens[start+4][0]!=')': raise LLVMError('invalid byte cast address space')
+            return start+5
+        return start+1
+
+    chunks,start = [],0
+    for i,opcode in enumerate(tokens):
+        if opcode[0]!='bitcast' or i<2 or tokens[i-1][0]!='=' or not tokens[i-2][0].startswith('%'): continue
+        first = i+1
+        end = type_end(first)
+        depth = 0
+        for separator in range(end,len(tokens)):
+            word = tokens[separator][0]
+            if depth==0 and word=='to': break
+            if word in ('(', '[', '<', '{'): depth += 1
+            elif word in (')', ']', '>', '}'): depth -= 1
+            if depth<0: raise LLVMError('missing byte cast destination')
+        else:
+            raise LLVMError('missing byte cast destination')
+        last = type_end(separator+1)
+        types = (*tokens[first:end],*tokens[separator+1:last])
+        if not any(byte_width(token[0]) for token in types): continue
+        marker = f', {BYTE_CAST_METADATA} !{{}}'
+        chunks.extend((source[start:opcode.start()],'va_arg',source[opcode.end():tokens[separator].start()],
+                       ',',source[tokens[separator].end():tokens[last-1].end()],marker))
+        start = tokens[last-1].end()
+    return ''.join((*chunks,source[start:])) if chunks else source
+
+
+def rewrite_byte_carriers(source, *, prefix='i'):
+    """Spell carrier types as storage-equivalent integers or source byte types."""
     pattern = r';[^\n]*|"(?:[^"\\]|\\.)*"|(?<![-a-zA-Z0-9$._%@!])i[0-9]{4}(?![-a-zA-Z0-9$._]|:)'
-    return re.sub(pattern,lambda match:f'i{byte_width(match[0])}' if byte_width(match[0]) else match[0],source)
+    return re.sub(pattern,lambda match:f'{prefix}{byte_width(match[0])}' if byte_width(match[0]) else match[0],source)
 
 
 def byte_type_alignments(source, canonical):
@@ -1583,7 +1626,7 @@ def byte_type_alignments(source, canonical):
     # types. Read the original alignment using the storage-equivalent types.
     local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
     pattern = rf'(?m)^[ \t]+(?:{local} = )?(?:alloca|load|store)\b[^\n]*$'
-    with llvm.create_context() as context, llvm.parse_assembly(byte_layout_text(source),context=context) as layout:
+    with llvm.create_context() as context, llvm.parse_assembly(rewrite_byte_carriers(source),context=context) as layout:
         alignments = iter(re.findall(r'\balign (\d+)\b',mask_strings(item[0]))[-1]
                           for item in re.finditer(pattern,str(layout)))
         def align(match):
@@ -1860,6 +1903,7 @@ def parse(source):
                 text,rewrites = preserve_newer_instructions_text(text,older_reader=not newer_intrinsics)
             text = normalize_vector_intrinsic_text(text)
             text,byte_types = normalize_byte_types_text(text)
+            if byte_types: text = normalize_byte_casts_text(text)
             if llvm.llvm_version_info<(23,):
                 # Old APFloat readers can abort before reporting a parse
                 # error on a long decimal significand.
@@ -1907,10 +1951,15 @@ def parse(source):
         try:
             module.verify()
         except RuntimeError as error:
-            needs_assume_compat = 'the second argument should be a constant integral value' in str(error)
-            if newer_intrinsics and not needs_assume_compat: raise
+            message = str(error)
+            needs_assume_compat = 'the second argument should be a constant integral value' in message
+            byte_atomic = 'atomic memory access' in message
+            if newer_intrinsics and not (needs_assume_compat or byte_atomic): raise
             original = str(module)
             compatible = original if newer_intrinsics else vector_atomics_for_verification(module,original)
+            if byte_atomic and f'\n{BYTE_TYPES_METADATA} = !{{}}\n' in original:
+                # Check the real storage width while retaining the carrier IR for lowering.
+                compatible = rewrite_byte_carriers(compatible)
             if needs_assume_compat:
                 rewritten = assume_sizes_for_verification(compatible)
                 if rewritten!=compatible: module._llvmfont_runtime_assumes = True
@@ -1961,7 +2010,8 @@ class Lowering:
         attribute_groups = {}
         module_text = str(module)
         self.byte_types = f'\n{BYTE_TYPES_METADATA} = !{{}}\n' in module_text
-        if not self.byte_types and byte_layout_text(module_text)!=module_text:
+        self.byte_casts = set()
+        if not self.byte_types and rewrite_byte_carriers(module_text)!=module_text:
             raise LLVMError('unsupported integer type reserved for byte values')
         relative_vtables = any(name.startswith('_ZTV') and (not value.is_declaration or name in EH_STANDARD_VTABLES) and
                                RELATIVE_VTABLE_TYPE.fullmatch(str(value.global_value_type))
@@ -3665,7 +3715,7 @@ class Lowering:
         key = text,byte_layout
         if key in self.source_types: return self.source_types[key]
         definitions = '\n'.join(str(t) for t in self.module.struct_types if t.name)
-        if byte_layout: definitions = byte_layout_text(definitions)
+        if byte_layout: definitions = rewrite_byte_carriers(definitions)
         try:
             module = llvm.parse_assembly(definitions + '\n@__llvmfont_type = external global ' + text,context=llvm.create_context())
             self.type_modules.append(module)
@@ -4091,7 +4141,10 @@ class Lowering:
                     continue
                 is_call = inst.opcode in ('call','invoke')
                 operands = call_operands(inst) if is_call else list(inst.operands)
-                if (self.byte_types and inst.opcode not in ('load','store','phi','select','freeze','ret','call','invoke',
+                tags = metadata_tags(inst)
+                if BYTE_CAST_METADATA in tags:
+                    self.check_byte_cast(inst,operands)
+                elif (self.byte_types and inst.opcode not in ('load','store','phi','select','freeze','ret','call','invoke',
                                                             'extractelement','insertelement','shufflevector',
                                                             'extractvalue','insertvalue') and
                         any(is_byte_value_type(value.type) for value in (inst,*operands))):
@@ -4162,7 +4215,6 @@ class Lowering:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
                 if re.search(r'\baddrspace\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
-                tags = metadata_tags(inst)
                 spelling = FAST_MATH_FLAGS.match(rhs_text(inst))
                 flags = set(spelling[1].split()) if spelling else set()
                 if CAST_FLAGS_METADATA in tags:
@@ -4259,7 +4311,7 @@ class Lowering:
                         else: integer_width(lane)
                 if inst.opcode in ('load','store') and not atomic:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
-                if inst.opcode=='va_arg':
+                if inst.opcode=='va_arg' and inst not in self.byte_casts:
                     self.check_variadic_integer_types((inst.type,))
                     if self.has_scalable_size(inst.type):
                         raise LLVMError('scalable vector va_arg carriers are unsupported')
@@ -12231,8 +12283,7 @@ class Lowering:
         entry_width = bit_width if float_entry else integer_width
         def scalar(typ, name):
             nonlocal input_bits
-            if byte_width(typ): raise LLVMError('byte type entry parameters are unsupported')
-            width = entry_width(typ)
+            width = byte_width(typ) or entry_width(typ)
             input_bits += width
             if input_bits>MAX_ENTRY_INPUT_BITS:
                 raise ResourceLimit('entry arguments exceed OpenType glyph-count capacity')
@@ -12269,7 +12320,7 @@ class Lowering:
                     start = len(types)
                     args.append(fields(fields,parameter.type,name))
                     adapter.setdefault('vector_parameters',[]).append({
-                        'parameter':i,'name':name,'type':str(parameter.type),
+                        'parameter':i,'name':name,'type':rewrite_byte_carriers(str(parameter.type),prefix='b'),
                         'arguments':list(range(start,len(types))),'order':'lane-first'})
                 else: args.append(scalar(parameter.type,name))
                 continue
@@ -12278,14 +12329,13 @@ class Lowering:
             def validate_entry_fields(t):
                 if t.is_struct or t.is_array or t.is_vector:
                     for element in self.aggregate_elements(t): validate_entry_fields(element)
-                else:
-                    if byte_width(t): raise LLVMError('byte type entry ABI fields are unsupported')
-                    entry_width(t)
+                elif not byte_width(t): entry_width(t)
             validate_entry_fields(typ)
             pointer = self.allocate_bytes(self.abi_size(typ))
             self.frames[0].append(self.c.known(pointer.object))
             args.append(pointer)
-            description = {'parameter':i,'name':name,'type':attribute[1],'bytes':self.abi_size(typ)}
+            description = {'parameter':i,'name':name,'type':rewrite_byte_carriers(attribute[1],prefix='b'),
+                           'bytes':self.abi_size(typ)}
             if attribute[0]=='sret':
                 result_buffer = pointer,typ
                 adapter['sret'] = description
@@ -12565,7 +12615,7 @@ class Lowering:
         else:
             text = str(typ)
             if not (typ.is_vector or typ.is_array or typ.is_struct or byte_width(typ)): return typ
-        return self.typed_source(byte_layout_text(text),byte_layout=True)
+        return self.typed_source(rewrite_byte_carriers(text),byte_layout=True)
 
     def abi_alignment(self, typ):
         return self.layout.get_abi_alignment(self.layout_type(typ))
@@ -12814,6 +12864,9 @@ class Lowering:
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         return Scalar(bits,self.any_poison(cells),raw_bytes=cells)
 
+    def any_pointer_byte(self, cells):
+        return self.c.nonzero(Value(tuple(cell.provenance.valid for cell in cells if cell.provenance is not None)))
+
     def endian_order(self, sequence):
         """Reverse the order between memory and least-significant-first values on big endian."""
         return sequence[::-1] if self.big_endian else sequence
@@ -12855,7 +12908,7 @@ class Lowering:
             if self.virtual_pointers:
                 address = self.pointer_address(data)
                 origins = self.value_origins(data)
-                keep_pointer = self.relative_runtime_vtables and self.exception_message_runtime_used
+                keep_pointer = self.byte_types or self.relative_runtime_vtables and self.exception_message_runtime_used
                 return [Scalar(Value(address.bits[i*8:(i+1)*8]),data.poison,
                                PointerByte(data,c.const(i,3)) if keep_pointer else None,origins)
                         for i in self.endian_order(range(size))]
@@ -12926,15 +12979,7 @@ class Lowering:
             if cell.provenance is not None: any_tag = c.OR(any_tag,cell.provenance.valid)
         if typ.is_pointer:
             self.pointer_memory_used = True
-            empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
-            tags = [cell.provenance or empty for cell in cells]
-            pointer = tags[0].pointer
-            complete = 1
-            for i,tag in enumerate(tags):
-                complete = c.AND(complete,tag.valid)
-                complete = c.AND(complete,c.eq(tag.lane,c.const(i,3)))
-                complete = c.AND(complete,c.eq(tag.pointer.object,pointer.object))
-                complete = c.AND(complete,c.eq(tag.pointer.offset,pointer.offset))
+            pointer,complete = self.match_pointer_bytes(cells)
             # Untagged bytes can represent null. Partial tagged writes still
             # need complete provenance even when the payload matches null.
             null = c.AND(c.NOT(any_tag),c.eq(bits,c.const(self.null_pointer_bits,self.pointer_width)))
@@ -12944,6 +12989,37 @@ class Lowering:
                            c.mux(complete,pointer.offset,c.const(0,64)),poison)
         if any_tag!=0: self.flag('trap.pointer_as_integer',c.AND(any_tag,c.NOT(poison)),active)
         return Scalar(Value(bits.bits[:bit_width(typ)]),poison)
+
+    def same_pointer_origins(self, left, right):
+        left,right = self.pointer_origins(left),self.pointer_origins(right)
+        if left==right: return 1
+        self.lowered += 2*len(left)*len(right)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        c = self.c
+        same = 1
+        for origins,other in ((left,right),(right,left)):
+            for origin in origins:
+                found = 0
+                for candidate in other:
+                    matching = c.AND(candidate.valid,c.eq(origin.object,candidate.object))
+                    found = c.OR(found,matching)
+                same = c.AND(same,c.OR(c.NOT(origin.valid),found))
+        return same
+
+    def match_pointer_bytes(self, cells, *, match_origins=False):
+        c = self.c
+        empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
+        tags = [cell.provenance or empty for cell in cells]
+        pointer = tags[0].pointer
+        complete = 1
+        for i,tag in enumerate(tags):
+            complete = c.AND(complete,tag.valid)
+            complete = c.AND(complete,c.eq(tag.lane,c.const(i,3)))
+            complete = c.AND(complete,c.eq(tag.pointer.object,pointer.object))
+            complete = c.AND(complete,c.eq(tag.pointer.offset,pointer.offset))
+            if match_origins and complete!=0 and tag.pointer.origins!=pointer.origins:
+                complete = c.AND(complete,self.same_pointer_origins(pointer,tag.pointer))
+        return pointer,complete
 
     def gep(self, inst, args):
         return self.gep_values(rhs_text(inst),args,inst.type)
@@ -14610,6 +14686,8 @@ class Lowering:
                 return pointer
             return self.dynamic_allocate(inst,self.operand(operands[0],env),active)
         if op=='va_arg':
+            if inst in self.byte_casts:
+                return self.byte_cast(self.operand(operands[0],env),operands[0].type,inst.type,active)
             abi = self.va_list_abi_for_cc(self.function_signature(inst.function)[2])
             return self.va_arg(self.operand(operands[0],env),inst.type,active,abi,inst.function)
         if op in ('call','invoke'):
@@ -15035,6 +15113,55 @@ class Lowering:
             out.append(Scalar(Value(bits[offset:offset+width]),poison,origins=self.merge_origins(*origins)))
             offset += width
         return tuple(self.endian_order(out)) if typ.is_vector else out[0]
+
+    def check_byte_cast(self, inst, operands):
+        if (not self.byte_types or inst.opcode!='va_arg' or len(operands)!=1 or
+                self.metadata_values(inst,BYTE_CAST_METADATA)):
+            raise LLVMError('invalid byte cast metadata')
+        source,target = operands[0].type,inst.type
+        if not (is_byte_value_type(source) or is_byte_value_type(target)):
+            raise LLVMError('a byte cast requires a byte source or destination')
+
+        def shape(typ):
+            lanes = self.vector_elements(typ) if typ.is_vector else (typ,)
+            element = lanes[0]
+            if element.is_pointer and str(element)!='ptr':
+                raise LLVMError('byte casts require default-space pointers')
+            width = self.pointer_width if element.is_pointer else bit_width(element)
+            return len(lanes)*width,typ.type_kind.name=='scalable_vector'
+
+        if shape(source)!=shape(target): raise LLVMError('byte casts require matching bit sizes and scalability')
+        self.byte_casts.add(inst)
+
+    def byte_cast(self, value, source, target, active):
+        cells = self.pack(value,source)
+        if is_byte_value_type(target): return self.unpack(cells,target,active)
+        lanes = self.vector_elements(target) if target.is_vector else (target,)
+        if lanes[0].is_pointer:
+            result = tuple(self.pointer_from_byte_cast(cells[i*self.pointer_size:(i+1)*self.pointer_size],lane,active)
+                           for i,lane in enumerate(lanes))
+            return result if target.is_vector else result[0]
+        # Conversion to a number strips pointer provenance in every lane.
+        result = self.unpack(cells,target,active)
+        if target.is_vector: return tuple(Scalar(lane.value,lane.poison) for lane in result)
+        return Scalar(result.value,result.poison)
+
+    def pointer_from_byte_cast(self, cells, element, active):
+        c = self.c
+        cells = self.endian_order(cells)
+        pointer,complete = self.match_pointer_bytes(cells,match_origins=self.virtual_pointers)
+        poison = self.any_poison(tuple(cells))
+        original = Pointer(pointer.object,pointer.offset,poison,pointer.origins)
+        if complete==1: return original
+        bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
+        if self.virtual_pointers:
+            untagged = self.pointer_cast(Scalar(bits,poison),element)
+        else:
+            tag = self.any_pointer_byte(cells)
+            self.flag('trap.pointer_representation',c.AND(c.NOT(poison),c.AND(tag,c.NOT(complete))),active)
+            offset = c.add(self.resize(bits,64),c.const(self.null_pointer_bits,64),True)
+            untagged = Pointer(c.const(0,32),offset,poison)
+        return self.mux(complete,original,untagged)
 
     def add_poison(self, data, poison):
         if isinstance(data,tuple): return tuple(self.add_poison(x,poison) for x in data)
@@ -15636,11 +15763,18 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
             for i,(x,t) in enumerate(zip(value,lowering.aggregate_elements(typ))): flatten(x,t,path+(i,))
             if typ.is_vector:
                 adapter.setdefault('vector_results',[]).append({
-                    'type':str(typ),'path':list(path),'results':list(range(start,len(results))),'order':'lane-first'})
+                    'type':rewrite_byte_carriers(str(typ),prefix='b'),'path':list(path),
+                    'results':list(range(start,len(results))),'order':'lane-first'})
         elif isinstance(value,Pointer): raise LLVMError('pointer results are unsupported')
         else:
-            if byte_width(typ): raise LLVMError('byte type entry results are unsupported')
-            entry_width(typ)
+            if byte_width(typ):
+                if value.raw_bytes and not lowering.virtual_pointers:
+                    c = lowering.c
+                    tag = lowering.any_pointer_byte(value.raw_bytes)
+                    if tag!=0:
+                        lowering.flag('trap.pointer_as_integer',c.AND(tag,c.NOT(value.poison)),lowering.live(1))
+            else:
+                entry_width(typ)
             start = len(results)
             for offset in range(0,value.value.width,64): results.append(Value(value.value.bits[offset:offset+64]))
             if str(typ) in FLOAT_BIT_WIDTHS:

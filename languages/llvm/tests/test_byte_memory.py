@@ -100,3 +100,139 @@ def test_carrier_does_not_conflate_integer_and_byte_operand_types():
     }'''
     with pytest.raises(LLVMError,match='type'):
         compile_ir(source)
+
+
+@pytest.mark.parametrize('endian,expected',[('e',(0x34,0x12)),('E',(0x12,0x34))])
+@pytest.mark.parametrize('roundtrip',[False,True])
+def test_numeric_byte_reshaping_preserves_bits_and_lane_order(endian,expected,roundtrip,tmp_path):
+    source = f'''
+    target datalayout = "{endian}-p:64:64"
+    define <2 x i8> @compute(i16 %x) {{
+      %raw = bitcast i16 %x to b16
+      %parts = bitcast b16 %raw to <2 x b8>
+      %result = bitcast <2 x b8> %parts to <2 x i8>
+      ret <2 x i8> %result
+    }}'''
+    if roundtrip:
+        with parse(source) as module:
+            source = module.as_bitcode()
+    with font(tmp_path,source,optimize=True) as machine:
+        assert machine.invoke(0x1234)==expected
+
+
+@pytest.mark.parametrize('model',['opaque','virtual'])
+def test_byte_bitcast_reconstructs_a_pointer_from_ordered_parts(model,tmp_path):
+    source = '''
+    target datalayout = "E-p:64:64"
+    define i8 @compute(i8 %x) {
+      %storage = alloca i8
+      store i8 %x, ptr %storage
+      %parts = bitcast ptr %storage to <2 x b32>
+      %raw = bitcast <2 x b32> %parts to b64
+      %roundtrip = bitcast b64 %raw to ptr
+      %result = load i8, ptr %roundtrip
+      ret i8 %result
+    }'''
+    with font(tmp_path,source,pointer_model=model) as machine:
+        assert machine.invoke(159)==159
+
+
+def test_numeric_and_incomplete_casts_do_not_confer_allocation_authority(tmp_path):
+    source = '''
+    target datalayout = "e-p:64:64"
+    define i8 @compute(i2 %mode, i8 %x) {
+      %storage = alloca i8
+      store i8 %x, ptr %storage
+      %raw = bitcast ptr %storage to b64
+      %parts = bitcast b64 %raw to <8 x b8>
+      %edited = insertelement <8 x b8> %parts, b8 0, i32 0
+      %incomplete = bitcast <8 x b8> %edited to ptr
+      %number = bitcast b64 %raw to i64
+      %numeric = inttoptr i64 %number to ptr
+      %complete = bitcast b64 %raw to ptr
+      %first = icmp eq i2 %mode, 0
+      %second = icmp eq i2 %mode, 1
+      %alternate = select i1 %second, ptr %incomplete, ptr %numeric
+      %result = select i1 %first, ptr %complete, ptr %alternate
+      %data = load i8, ptr %result
+      ret i8 %data
+    }'''
+    with font(tmp_path,source,pointer_model='virtual') as machine:
+        assert machine.invoke(0,76)==76
+        for mode in (1,2):
+            with pytest.raises(WasmTrap,match='invalid_memory'):
+                machine.invoke(mode,76)
+
+
+def test_cast_poison_is_checked_per_destination_lane(tmp_path):
+    source = '''
+    define i1 @compute(i1 %input, i32 %lane) {
+      %bits = insertelement <8 x i1> poison, i1 %input, i32 5
+      %raw = bitcast <8 x i1> %bits to b8
+      %parts = bitcast b8 %raw to <8 x i1>
+      %result = extractelement <8 x i1> %parts, i32 %lane
+      ret i1 %result
+    }'''
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(1,5)==1
+        with pytest.raises(WasmTrap,match='poison_result'):
+            machine.invoke(1,6)
+
+
+def test_mismatched_byte_cast_widths_are_rejected():
+    source = 'define i8 @f(i16 %x) { %raw = bitcast i16 %x to b16\n %r = bitcast b16 %raw to i8\n ret i8 %r }'
+    with pytest.raises(LLVMError,match='matching bit sizes'):
+        compile_ir(source)
+
+
+@pytest.mark.parametrize('form',['text','bitcode','wrapped'])
+def test_entry_byte_words_use_the_original_bit_width(form,tmp_path):
+    words = (0x123456789abcdef0,0xfedcba9876543210,225)
+    with font(tmp_path,imported_example(form),function='wide_bytes') as machine:
+        assert machine.invoke(*words)==words
+
+
+def test_opaque_pointer_fragments_cannot_escape_through_a_byte_result(tmp_path):
+    source = '''
+    target datalayout = "e-p:64:64"
+    define b64 @compute() {
+      %slot = alloca i8
+      %raw = bitcast ptr %slot to b64
+      ret b64 %raw
+    }'''
+    with font(tmp_path,source) as machine:
+        with pytest.raises(WasmTrap,match='pointer_as_integer'):
+            machine.invoke()
+
+
+@pytest.mark.parametrize('form',['text','bitcode'])
+def test_atomic_byte_vectors_use_total_storage_width(form,tmp_path):
+    with font(tmp_path,imported_example(form),function='copy_atomic_vector',optimize=True) as machine:
+        assert machine.invoke(0x12345678)==0x12345678
+
+
+def test_identical_addresses_with_different_origins_cannot_be_joined_into_an_owned_pointer(tmp_path):
+    source = '''
+    target datalayout = "e-p:64:64"
+    define i8 @compute(i1 %mixed, i8 %input) {
+      %a = alloca i8
+      %b = alloca i8
+      store i8 %input, ptr %a
+      %a_address = ptrtoint ptr %a to i64
+      %b_address = ptrtoint ptr %b to i64
+      %zero = sub i64 %b_address, %b_address
+      %bits = add i64 %a_address, %zero
+      %derived = inttoptr i64 %bits to ptr
+      %original = bitcast ptr %a to <8 x b8>
+      %both = bitcast ptr %derived to <8 x b8>
+      %part = extractelement <8 x b8> %original, i32 0
+      %joined = insertelement <8 x b8> %both, b8 %part, i32 0
+      %selected = select i1 %mixed, <8 x b8> %joined, <8 x b8> %both
+      %pointer = bitcast <8 x b8> %selected to ptr
+      %result = load i8, ptr %pointer
+      ret i8 %result
+    }'''
+    with font(tmp_path,source,pointer_model='virtual') as machine:
+        assert machine.invoke(0,57)==57
+        with pytest.raises(WasmTrap,match='invalid_memory'):
+            machine.invoke(1,57)
