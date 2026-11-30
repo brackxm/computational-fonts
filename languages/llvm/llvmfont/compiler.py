@@ -451,7 +451,7 @@ FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|musttail|notail)\s+)?\w+\s+((?:(?:fast
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
-FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','fdiv','sqrt'}
+FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','fdiv','frem','sqrt'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
@@ -5390,14 +5390,17 @@ class Lowering:
 
     def check_floating_remainder(self, inst, operands, instruction_map, *, allow_half=False):
         divisor = operands[1]
-        if self.floating_type(divisor.type,'floating remainder',allow_half=allow_half,allow_bfloat=True)!='double':
+        element = self.floating_type(divisor.type,'floating remainder',allow_half=allow_half,
+                                     allow_bfloat=True,allow_quad=True)
+        if element not in ('double','fp128'):
             return
         if all(self.is_binary32_extension(instruction_map.get(operand)) for operand in operands[:2]):
             self.remainders_from_binary32.add(inst)
             return
         if divisor.value_kind.name not in ('constant_fp','constant_vector','constant_data_vector',
                                            'constant_aggregate_zero','poison_value','undef_value'):
-            raise LLVMError('binary64 remainder requires literal divisors or two binary32 extensions')
+            width = FLOAT_STORAGE_WIDTHS[element]
+            raise LLVMError(f'binary{width} remainder requires literal divisors or two binary32 extensions')
 
     def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
         parts = definition.name.split('.')
@@ -8272,8 +8275,8 @@ class Lowering:
                            fraction_width=None):
         if widened_binary32:
             # The exact remainder of two binary32 values also fits binary32.
-            # Binary32 subnormals are normal in the actual binary64 operation,
-            # so the internal conversions and remainder preserve them in IEEE mode.
+            # Binary32 subnormals are normal in the wider format, so the
+            # internal conversions and remainder preserve them in IEEE mode.
             if exceptions!=0:
                 lanes = zip(left,right) if isinstance(left,tuple) else ((left,right),)
                 for a,b in lanes:
@@ -8281,7 +8284,8 @@ class Lowering:
             ieee = ('ieee','ieee')
             operands = [self.floating_convert(value,ieee,result_width=32) for value in (left,right)]
             remainder = self.floating_remainder(*operands,ieee)
-            return self.floating_convert(remainder,ieee,result_width=64)
+            width = (left[0] if isinstance(left,tuple) else left).value.width
+            return self.floating_convert(remainder,ieee,result_width=width)
         if isinstance(left,tuple):
             return tuple(self.floating_remainder(a,b,modes,exceptions=exceptions,fraction_width=fraction_width)
                          for a,b in zip(left,right))
@@ -8292,9 +8296,9 @@ class Lowering:
         if exceptions!=0:
             self.raise_fp_remainder_status(exceptions,left,right,fraction_width=fraction_width)
         width = left.value.width
-        if width==64:
-            return self.floating_remainder_f64(left,right,output_mode)
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
+        if width in (64,128):
+            return self.floating_remainder_literal(left,right,output_mode,fraction_width)
         exponent_width = width-fraction_width-1
         infinite_exponent = (1<<exponent_width)-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
@@ -8338,35 +8342,39 @@ class Lowering:
         encoded_exponent = c.mux(normal,self.resize(exponent,exponent_width),c.const(0,exponent_width))
         return Value(significand.bits[:-1]+encoded_exponent.bits+(sign,))
 
-    def floating_remainder_f64(self, left, right, output_mode):
+    def floating_remainder_literal(self, left, right, output_mode, fraction_width):
         c = self.c
+        width = left.value.width
+        exponent_width = width-fraction_width-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
         divisor = c.known(b_mag)
         poison = c.OR(left.poison,right.poison)
-        nan = Scalar(c.const(0x7ff8000000000000,64),poison)
-        infinity = 0x7ff0000000000000
+        infinity = ((1<<exponent_width)-1)<<fraction_width
+        nan = Scalar(c.const(infinity|(1<<(fraction_width-1)),width),poison)
         if divisor==0 or divisor>infinity:
             return nan
 
         result = Scalar(left.value,poison,origins=left.origins)
         if divisor!=infinity:
-            a_significand,a_exponent = self.floating_significand(a_mag,52)
-            encoded_exponent = divisor>>52
-            divisor_significand = (divisor & ((1<<52)-1)) | (int(encoded_exponent!=0)<<52)
+            a_significand,a_exponent = self.floating_significand(a_mag,fraction_width)
+            encoded_exponent = divisor>>fraction_width
+            hidden_bit = 1<<fraction_width
+            divisor_significand = (divisor & (hidden_bit-1)) | (hidden_bit if encoded_exponent else 0)
             trailing_zeros = (divisor_significand & -divisor_significand).bit_length()-1
             odd_divisor = divisor_significand>>trailing_zeros
             unit = (encoded_exponent or 1)+trailing_zeros
             if odd_divisor==1:
                 # Only dividend bits strictly below the divisor's unit remain.
-                effective_exponent = self.resize(a_exponent,12)
-                retained = Value(tuple(c.AND(bit,c.lt(effective_exponent,c.const(max(0,unit-i),12)))
+                unit_width = exponent_width+1
+                effective_exponent = self.resize(a_exponent,unit_width)
+                retained = Value(tuple(c.AND(bit,c.lt(effective_exponent,c.const(max(0,unit-i),unit_width)))
                                        for i,bit in enumerate(a_significand.bits)))
             else:
                 retained,a_exponent = self.reduce_literal_float_divisor(a_significand,a_exponent,odd_divisor,unit)
             packed = self.pack_floating_remainder(retained,a_exponent,left.value.bits[-1])
             remainder = Scalar(packed,poison,origins=self.merge_origins(left.origins,right.origins))
             result = self.mux(c.lt(a_mag,b_mag),result,remainder)
-        result = self.mux(c.lt(a_mag,c.const(infinity,63)),result,nan)
+        result = self.mux(c.lt(a_mag,c.const(infinity,width-1)),result,nan)
         return self.flush_float_subnormal(result,output_mode)
 
     def reduce_literal_float_divisor(self, significand, exponent, odd_divisor, unit):
@@ -8374,10 +8382,11 @@ class Lowering:
         # The divisor is odd_divisor * 2**unit in the same biased units as
         # the dividend significand. When the dividend unit is smaller, its
         # low bits are already below the divisor and bypass the reduction.
-        exponent_wide = self.resize(exponent,12)
-        divisor_unit = c.const(unit,12)
+        unit_width = exponent.width+1
+        exponent_wide = self.resize(exponent,unit_width)
+        divisor_unit = c.const(unit,unit_width)
         smaller_unit = c.lt(exponent_wide,divisor_unit)
-        zero = c.const(0,12)
+        zero = c.const(0,unit_width)
         shift = c.mux(smaller_unit,c.add(divisor_unit,exponent_wide,True),zero)
         modulus_width = odd_divisor.bit_length()
         # A dividend smaller than the divisor bypasses this result. In all

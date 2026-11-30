@@ -135,36 +135,38 @@ def test_binary64_remainder_propagates_poison_in_a_selected_vector_lane(tmp_path
             machine.invoke(1)
 
 
-def widened_ir(variant, attributes='', flags=''):
-    single,wide = ('<1 x float>','<1 x double>') if variant=='vp' else ('float','double')
+def widened_ir(variant, attributes='', flags='', *, width=64):
+    element = {64:'double',128:'fp128'}[width]
+    single,wide = ('<1 x float>',f'<1 x {element}>') if variant=='vp' else ('float',element)
+    overload = f'f{width}'
     prefix = 'llvm.experimental.constrained'
     declarations, controls = '', ''
     if variant=='constrained':
-        declarations = f'''declare double @{prefix}.fpext.f64.f32(float, metadata)
-        declare double @{prefix}.frem.f64(double, double, metadata, metadata)'''
+        declarations = f'''declare {element} @{prefix}.fpext.{overload}.f32(float, metadata)
+        declare {element} @{prefix}.frem.{overload}({element}, {element}, metadata, metadata)'''
         attributes = f'strictfp {attributes}'
-        convert = lambda x: f'call double @{prefix}.fpext.f64.f32(float %{x}, metadata !"fpexcept.ignore") strictfp'
-        operation = (f'call double @{prefix}.frem.f64(double %ax, double %bx, '
+        convert = lambda x: f'call {element} @{prefix}.fpext.{overload}.f32(float %{x}, metadata !"fpexcept.ignore") strictfp'
+        operation = (f'call {element} @{prefix}.frem.{overload}({element} %ax, {element} %bx, '
                      'metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp')
     else:
         convert = lambda x: f'fpext {single} %{x} to {wide}'
         if variant=='vp':
             controls = ', i1 %enabled, i32 %evl'
-            declarations = f'declare {wide} @llvm.vp.frem.v1f64({wide}, {wide}, <1 x i1>, i32)'
-            operation = f'call {wide} @llvm.vp.frem.v1f64({wide} %ax, {wide} %bx, <1 x i1> %mask, i32 %evl)'
+            declarations = f'declare {wide} @llvm.vp.frem.v1{overload}({wide}, {wide}, <1 x i1>, i32)'
+            operation = f'call {wide} @llvm.vp.frem.v1{overload}({wide} %ax, {wide} %bx, <1 x i1> %mask, i32 %evl)'
         else:
             operation = f'frem {flags}{wide} %ax, %bx'
     mask = '%mask = bitcast i1 %enabled to <1 x i1>' if variant=='vp' else ''
     return f'''{declarations}
-    define i64 @compute(i32 %x, i32 %y{controls}) {attributes} {{
+    define i{width} @compute(i32 %x, i32 %y{controls}) {attributes} {{
         %a = bitcast i32 %x to {single}
         %b = bitcast i32 %y to {single}
         %ax = {convert('a')}
         %bx = {convert('b')}
         {mask}
         %out = {operation}
-        %bits = bitcast {wide} %out to i64
-        ret i64 %bits
+        %bits = bitcast {wide} %out to i{width}
+        ret i{width} %bits
     }}'''
 
 
