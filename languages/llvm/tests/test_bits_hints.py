@@ -209,11 +209,7 @@ ret i8 %r}}'''
     with pytest.raises(LLVMError): compile_ir(source)
 
 
-def test_unsupported_assume_bundles_and_runtime_floating_point_remain_rejected():
-    source = '''declare void @llvm.assume(i1)
-define i8 @f(){call void @llvm.assume(i1 true) ["separate_storage"(ptr null,ptr null)]
-ret i8 7}'''
-    with pytest.raises(LLVMError,match='operand bundle'): compile_ir(source)
+def test_runtime_floating_point_requires_float_entry():
     with pytest.raises(LLVMError,match='unsupported integer type'):
         compile_ir('define double @f(double %x){ret double %x}')
 

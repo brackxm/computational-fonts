@@ -228,15 +228,11 @@ no: ret i8 7}}'''
 
 
 @pytest.mark.parametrize('bundle',[
-    '"align"(ptr null,i64 3)',
-    '"align"(ptr null,i64 0)',
-    '"align"(ptr null,i64 8589934592)',
-    '"align"(ptr null,i64 %x)',
-    '"align"(ptr null,i64 4,i64 %x)',
-    '"dereferenceable"(ptr null,i64 %x)',
-    '"dereferenceable"(ptr null,i64 0)',
-    '"separate_storage"(ptr null,ptr null)',
-    '"cold"()',
+    '"align"(ptr null)',
+    '"align"(ptr null,i64 4,ptr null)',
+    '"dereferenceable"(ptr null,ptr null)',
+    '"separate_storage"(ptr null,i64 %x)',
+    '"cold"(ptr null)',
     '"\\FF"()',
 ])
 @pytest.mark.parametrize('optimize',[False,True])
@@ -245,6 +241,91 @@ def test_unsupported_assume_contracts_rejected_before_optimization(bundle,optimi
 define i8 @f(i64 %x){{call void @llvm.assume(i1 true) [{bundle}]
 ret i8 7}}'''
     with pytest.raises(LLVMError): compile_ir(source,optimize=optimize)
+
+
+@pytest.mark.parametrize('binary',[False,True])
+@pytest.mark.parametrize('model',['opaque','virtual'])
+def test_separate_storage_compares_allocations_even_when_offsets_differ(binary,model,tmp_path):
+    source = '''declare void @llvm.assume(i1)
+define i8 @f(i1 %execute, i1 %same, i1 %null) {
+  %a = alloca [8 x i8]
+  %b = alloca [8 x i8]
+  %base = select i1 %same, ptr %a, ptr %b
+  %offset = getelementptr i8, ptr %base, i64 5
+  %other = select i1 %null, ptr null, ptr %offset
+  br i1 %execute, label %check, label %skip
+check:
+  call void @llvm.assume(i1 true) ["cold"(), "separate_storage"(ptr %a, ptr %other),
+                                  "ignore"(ptr poison, i129 poison)]
+  ret i8 9
+skip:
+  ret i8 7
+}'''
+    with font(tmp_path,bitcode(source) if binary else source,pointer_model=model,optimize=True) as machine:
+        assert machine.manifest['optimization_skipped']=={'reason':'assume-bundle-contracts'}
+        assert machine.invoke(0,1,0)==7
+        assert machine.invoke(1,0,0)==9
+        assert machine.invoke(1,1,1)==9
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(1,1,0)
+
+
+@pytest.mark.parametrize('binary',[False,True])
+def test_runtime_assume_alignment_and_offset(binary):
+    source = '''declare void @llvm.assume(i1)
+define i1 @f(i64 %raw, i8 %align, i8 %offset) {
+  %p = inttoptr i64 %raw to ptr
+  call void @llvm.assume(i1 true) ["align"(ptr %p, i8 %align, i8 %offset)]
+  ret i1 true
+}'''
+    program = compile_ir(bitcode(source) if binary else source,pointer_model='virtual',optimize=True)
+    for args in [(17,16,1),(17,0,17),(17,3,17),(5,1,0),(255,3,255)]:
+        assert evaluate(program,args)==((1,),set())
+    for args in [(17,16,0),(17,0,0),(17,3,0),(17,8,2),((1<<64)-1,3,255)]:
+        assert 'trap.undefined_behavior' in evaluate(program,args)[1]
+
+
+@pytest.mark.parametrize('binary',[False,True])
+@pytest.mark.parametrize('tag',['dereferenceable','dereferenceable_or_null'])
+def test_runtime_assume_size_and_null(binary,tag,tmp_path):
+    source = f'''declare void @llvm.assume(i1)
+define i8 @f(i1 %take, i1 %null, i64 %size) {{
+  %data = alloca [8 x i8]
+  %offset = getelementptr i8, ptr %data, i64 2
+  %pointer = select i1 %null, ptr null, ptr %offset
+  br i1 %take, label %check, label %skip
+check:
+  tail call void @llvm.assume(i1 true) ["{tag}"(ptr %pointer, i64 %size), "ignore"(i1 poison)]
+  ret i8 7
+skip:
+  ret i8 5
+}}'''
+    with font(tmp_path,bitcode(source) if binary else source,optimize=True) as machine:
+        assert machine.invoke(0,1,7)==5
+        assert machine.invoke(1,0,6)==7
+        assert machine.invoke(1,1,0)==7
+        with pytest.raises(WasmTrap,match='undefined_behavior'):
+            machine.invoke(1,0,7)
+        if tag=='dereferenceable_or_null':
+            assert machine.invoke(1,1,7)==7
+        else:
+            with pytest.raises(WasmTrap,match='undefined_behavior'):
+                machine.invoke(1,1,7)
+
+
+def test_runtime_size_verification_checks_dominance():
+    source = '''declare void @llvm.assume(i1)
+define void @f(i1 %choose, i64 %x) {
+  br i1 %choose, label %calc, label %end
+calc:
+  %size = add i64 %x, 1
+  br label %end
+end:
+  call void @llvm.assume(i1 true) ["dereferenceable"(ptr null, i64 %size)]
+  ret void
+}'''
+    with pytest.raises(LLVMError,match='does not dominate'):
+        compile_ir(source)
 
 
 def test_bundles_on_other_calls_and_zero_deref_metadata_rejected():

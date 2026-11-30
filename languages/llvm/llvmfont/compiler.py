@@ -1400,8 +1400,8 @@ def normalize_vector_intrinsic_text(source):
     return rename_global_tokens(source,refs,normalized) if normalized else source
 
 
-def verify_vector_atomic_module(module):
-    """Use LLVM 20 to verify the typed memory accesses and the rest of the module."""
+def vector_atomics_for_verification(module, source):
+    """Prepare a copy of the module for LLVM 20's verifier."""
     accesses = []
     for function in module.functions:
         for block in function.blocks:
@@ -1414,7 +1414,7 @@ def verify_vector_atomic_module(module):
                     continue
                 if typ.type_kind.name=='vector' and is_atomic(inst):
                     accesses.append(typ)
-    if not accesses: return False
+    if not accesses: return source
 
     pointer_widths = {int(match[1] or 0):int(match[2]) for match in
                       re.finditer(r'(?:^|-)p(\d*):(\d+):',module.data_layout)}
@@ -1441,14 +1441,35 @@ def verify_vector_atomic_module(module):
     # The copy retains its operands, volatile modifier, alignment and metadata.
     local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
     pattern = rf'(?m)^([ \t]+(?:{local} = )?)(load|store) atomic ((?:volatile )?<\d+ x [^\n]+)$'
-    source,count = re.subn(pattern,verify_access,str(module))
+    source,count = re.subn(pattern,verify_access,source)
     if count!=len(accesses):
         raise LLVMError('could not prepare fixed-vector atomic accesses for verification')
-    with llvm.create_context() as context, llvm.parse_assembly(source,context=context) as verified:
-        verified.verify()
     # Lower the original instructions. LLVM 20's passes cannot verify them.
     module._llvmfont_vector_atomics = True
-    return True
+    return source
+
+
+def assume_sizes_for_verification(source):
+    """Give older LLVM readers constant sizes in a verification-only copy."""
+    pattern = (r'(?m)^([ \t]+(?:tail |notail |musttail )?call [^@"\n]+@llvm\.assume'
+               r'\(i1 [^\n()]*?true\)(?: #\d+)? \[ )(.*)( \](?:, ![^\n]+)?$)')
+
+    def replace(match):
+        bundles = split_top(match[2])
+        changed = False
+        for i,bundle in enumerate(bundles):
+            deref = re.fullmatch(r'("dereferenceable(?:_or_null)?")\((.*)\)',bundle)
+            if deref is None: continue
+            args = split_top(deref[2])
+            if len(args)!=2: continue
+            size = re.fullmatch(r'(i([1-9][0-9]?)) (.+)',args[1])
+            if size is None or int(size[2])>64 or re.fullmatch(r'(?:-?\d+|true|false)',size[3]): continue
+            # Keep the original SSA use so the older verifier still checks dominance.
+            bundles[i] = f'{deref[1]}({args[0]}, {size[1]} 0), "ignore"({args[1]})'
+            changed = True
+        return match[1]+', '.join(bundles)+match[3] if changed else match[0]
+
+    return re.sub(pattern,replace,source)
 
 
 _IR_COMPAT_TOKEN = re.compile(
@@ -1751,8 +1772,18 @@ def parse(source):
         if llvm.llvm_version_info<(21,): normalize_typed_memset_patterns(module)
         try:
             module.verify()
-        except RuntimeError:
-            if newer_intrinsics or not verify_vector_atomic_module(module): raise
+        except RuntimeError as error:
+            needs_assume_compat = 'the second argument should be a constant integral value' in str(error)
+            if newer_intrinsics and not needs_assume_compat: raise
+            original = str(module)
+            compatible = original if newer_intrinsics else vector_atomics_for_verification(module,original)
+            if needs_assume_compat:
+                rewritten = assume_sizes_for_verification(compatible)
+                if rewritten!=compatible: module._llvmfont_runtime_assumes = True
+                compatible = rewritten
+            if compatible==original: raise
+            with llvm.create_context() as check_context, llvm.parse_assembly(compatible,context=check_context) as verified:
+                verified.verify()
         if 'ptrtoint' in rewrites:
             for function in module.functions:
                 for block in function.blocks:
@@ -3034,35 +3065,32 @@ class Lowering:
         return data
 
     def assumption_bundles(self, inst):
-        """Validate the supported, bounded parameter-like assume contracts."""
+        """Validate the assume contracts whose operands are needed at runtime."""
         if inst in self.assumptions: return self.assumptions[inst]
         _,parameters,bundles = call_parts(inst)
-        operands = list(inst.operands)[len(parameters):-1]
+        operands = call_operands(inst)[len(parameters):-1]
         contracts,position = [],0
         for spelling,arguments in bundles:
             try: tag = self.llvm_bytes(spelling).decode('ascii')
             except UnicodeError: raise LLVMError('unsupported llvm.assume operand bundle encoding') from None
             values = operands[position:position+len(arguments)]
             position += len(arguments)
+            if tag=='ignore' or tag=='cold' and not values: continue
             if tag=='noundef' and len(values)==1:
-                contracts.append((tag,values[0],None,None))
+                contracts.append((tag,values))
                 continue
-            count = {'nonnull':(1,), 'align':(2,3), 'dereferenceable':(2,), 'dereferenceable_or_null':(2,)}
+            count = {'nonnull':(1,), 'align':(2,3), 'dereferenceable':(2,), 'dereferenceable_or_null':(2,),
+                     'separate_storage':(2,)}
             if tag not in count or len(values) not in count[tag] or str(values[0].type)!='ptr':
                 raise LLVMError(f'unsupported llvm.assume operand bundle: {spelling}')
-            numbers = []
-            for value in values[1:]:
-                if value.value_kind.name!='constant_int':
-                    raise LLVMError('llvm.assume bundle sizes, alignments and offsets must be constant integers')
-                integer_width(value.type)
-                numbers.append(value.get_constant_value())
-            if tag=='align' and (not 1<=numbers[0]<=1<<32 or numbers[0]&(numbers[0]-1)):
-                raise LLVMError('llvm.assume alignment must be a power of two up to 2^32')
-            if tag.startswith('dereferenceable') and not numbers[0]:
-                raise LLVMError('llvm.assume dereferenceability requires a positive byte count')
-            if tag.startswith('dereferenceable') and numbers[0] >= 1<<64:
-                raise LLVMError('llvm.assume dereferenceability byte count must fit in 64 bits')
-            contracts.append((tag,values[0],numbers[0] if numbers else None,numbers[1] if len(numbers)>1 else None))
+            if tag=='separate_storage':
+                if str(values[1].type)!='ptr': raise LLVMError('separate_storage requires default-space pointers')
+            else:
+                for value in values[1:]: integer_width(value.type)
+                if (tag.startswith('dereferenceable') and values[1].value_kind.name=='constant_int' and
+                        values[1].get_constant_value()>=1<<64):
+                    raise LLVMError('llvm.assume dereferenceability byte count must fit in 64 bits')
+            contracts.append((tag,values))
         self.assumptions[inst] = contracts
         return contracts
 
@@ -3099,18 +3127,52 @@ class Lowering:
             self.register_preallocated_slot(operands[0],index,attribute)
             self.preallocated_arguments[inst] = index
 
+    def assume_alignment(self, pointer, align, offset=None):
+        c = self.c
+        alignment = c.known(align.value)
+        if alignment==1: return 1
+        address = self.resize(self.pointer_address(pointer),self.pointer_width)
+        if offset is not None:
+            address = c.add(address,self.resize(offset.value,self.pointer_width),True)
+        if alignment is not None:
+            if alignment and not alignment & (alignment-1):
+                address = Value(address.bits[:alignment.bit_length()-1])
+            return c.NOT(c.nonzero(address))
+        mask = c.add(align.value,c.const(1,align.value.width),True)
+        power_of_two = c.AND(c.nonzero(align.value),c.NOT(c.nonzero(c.bitwise('and',align.value,mask))))
+        low = c.bitwise('and',address,self.resize(mask,self.pointer_width))
+        return c.OR(c.NOT(c.nonzero(address)),c.AND(power_of_two,c.NOT(c.nonzero(low))))
+
+    def assume_disjoint_storage(self, left, right):
+        c = self.c
+        sources,targets = self.pointer_origins(left),self.pointer_origins(right)
+        self.lowered += len(sources)*len(targets)
+        if self.lowered>self.limits.max_lowered_instructions: raise ResourceLimit('max_lowered_instructions exceeded')
+        disjoint = 1
+        for source in sources:
+            for target in targets:
+                alias = c.AND(c.AND(source.valid,target.valid),c.eq(source.object,target.object))
+                disjoint = c.AND(disjoint,c.NOT(alias))
+        return disjoint
+
     def apply_assumptions(self, inst, env, active):
-        for tag,operand,number,offset in self.assumption_bundles(inst):
-            value = self.operand(operand,env)
-            if tag=='noundef': checked = value
-            elif tag=='align':
-                if offset is not None:
-                    value = Pointer(value.object,self.c.add(value.offset,self.c.const(offset,64),True),value.poison)
-                checked = self.call_argument(value,'align '+str(number),active)
-            else:
-                attribute = tag if tag=='nonnull' else f'{tag}({number})'
-                checked = self.call_argument(value,attribute,active)
-            self.flag('trap.undefined_behavior',self.any_poison(checked),active)
+        c = self.c
+        for tag,operands in self.assumption_bundles(inst):
+            values = tuple(self.operand(operand,env) for operand in operands)
+            pointer = values[0]
+            valid = 1
+            if tag=='align': valid = self.assume_alignment(*values)
+            elif tag=='nonnull': valid = c.NOT(self.pointer_is_null(pointer))
+            elif tag=='separate_storage': valid = self.assume_disjoint_storage(*values)
+            elif tag.startswith('dereferenceable'):
+                size = values[1].value
+                nonempty = c.nonzero(size)
+                if nonempty!=0:
+                    fits = c.NOT(c.nonzero(Value(size.bits[64:])))
+                    span = self.valid_span(pointer,self.resize(size,64))
+                    valid = c.OR(c.NOT(nonempty),c.AND(fits,span))
+                    if tag=='dereferenceable_or_null': valid = c.OR(valid,self.pointer_is_null(pointer))
+            self.flag('trap.undefined_behavior',c.OR(self.any_poison(values),c.NOT(valid)),active)
 
     def global_definition(self, value):
         text = re.sub(r'^@(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)\s*=\s*','',str(value))
@@ -3890,7 +3952,11 @@ class Lowering:
                     raise LLVMError('Itanium resume requires a landingpad payload { ptr, i32 }')
                 callee_name = self.direct_call_name(operands[-1]) if is_call else ''
                 kind = intrinsic_kind(operands[-1].name) if callee_name else None
-                for index,operand in enumerate(operands):
+                checked_operands = operands
+                if kind=='assume':
+                    contracts = self.assumption_bundles(inst)
+                    checked_operands = [operands[0],*(value for _,values in contracts for value in values),operands[-1]]
+                for index,operand in enumerate(checked_operands):
                     operand_kind = operand.value_kind.name
                     if str(operand.type)=='token':
                         if kind=='preallocated' and index==0 and operand in self.preallocated_setups: continue
@@ -3932,7 +3998,7 @@ class Lowering:
                                 not 0<=operand.get_constant_value()<=1):
                             raise LLVMError('expect probability must be a constant double between zero and one')
                         continue  # Compile-time branch hint, never a floating-point runtime value.
-                    if operand_kind=='function' and not (is_call and callee_name and index==len(operands)-1):
+                    if operand_kind=='function' and not (is_call and callee_name and index==len(checked_operands)-1):
                         self.function_pointer(self.symbol_key(operand))
                     if (operand_kind in {'global_variable','global_alias','global_ifunc','block_address','constant_expr','constant_fp',
                                          'constant_array','constant_data_array','constant_struct',
@@ -4087,7 +4153,6 @@ class Lowering:
                     parts = call_parts(inst)
                     prefix,parameters,bundles = parts
                     direct = bool(callee_name)
-                    if bundles and callee_name=='llvm.assume': self.assumption_bundles(inst)
                     call_attributes = syntax_text(prefix+' '+' '.join(parameters))
                     signature = self.call_signature(inst,parts)
                     convention = signature[2]
@@ -15291,6 +15356,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # Pointer casts carrying ptrtoaddr through older readers have distinct provenance.
     # An inferred layout can change the index width required by a native ptrtoaddr.
     # A normalized layout hides the target's nonzero null representation from passes.
+    # Treat assume bundle promises as runtime checks before LLVM can use them as proofs.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM can remove a masked operation whose call-site contract we trap on.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
@@ -15312,7 +15378,9 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                                    for inst,scale in lowering.vscale_calls.items()) else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
                             if lowering.pointer_samesign_used else {'reason':'nonzero-null-pointer'}
-                            if lowering.null_pointer_bits else {'reason':'narrow-pointer-indices'}
+                            if lowering.null_pointer_bits else {'reason':'assume-bundle-contracts'}
+                            if any(lowering.assumptions.values()) or getattr(module,'_llvmfont_runtime_assumes',False)
+                            else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)
                             else {'reason':'ptrtoaddr-provenance'} if lowering.address_only_casts
                             else {'reason':'ptrtoaddr-inferred-layout'}

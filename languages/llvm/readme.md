@@ -1815,13 +1815,18 @@ floating formats, other fast-math flags and floating entry values without
 `--float-entry` remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Operand bundles are supported for `llvm.assume` and for the `"preallocated"`
-call protocol below. Other bundle tags, including `separate_storage` and
-`cold`, are rejected. Assume bundle sizes, alignments
-and offsets must be constants of supported integer types. Alignments must be
-powers of two up to 2^32; zero/non-power-of-two alignments are rejected, including
-LLVM's special null-pointer cases. Dereferenceability metadata and bundles
-require positive byte counts that fit in 64 bits. Bundle operands may use wider
-integer types when their values fit; larger sizes are explicitly rejected.
+call protocol below. `llvm.assume` accepts `align`, `dereferenceable`,
+`dereferenceable_or_null`, `nonnull`, `noundef`, and `separate_storage`.
+`cold` and `ignore` have no runtime effect. Alignment, offset, and size
+operands can be runtime integers. Zero and non-power-of-two alignments require
+an all-zero address after applying the offset. A zero dereferenceable byte
+count accepts a well-defined pointer without checking storage or nullness.
+Dereferenceability metadata still requires a positive byte count. Sizes must
+fit in 64 bits. Older readers also accept wider constants whose values fit.
+`separate_storage` compares allocation provenance, including pointers derived
+through different offsets into the same allocation. The optional LLVM passes
+are skipped when bundle contracts need runtime checks.
+[LLVM assume operand bundles](https://releases.llvm.org/23.1.0/docs/LangRef.html#assume-operand-bundles)
 
 Validation covers all blocks of the selected entry and its direct callees
 before optimization, including runtime-unreachable blocks. Uncalled functions
