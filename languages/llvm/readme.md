@@ -246,6 +246,7 @@ tests and further backend work.
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
+| LLVM `bfloat` values | Scalar and vector comparisons, classification, sign operations, and precision casts with `float` and `double`. Constrained and vector-predicated forms cover comparisons and precision casts. |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
 | Floating-point contracts | Scalar and fixed-vector binary16/binary32/binary64 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
@@ -716,7 +717,7 @@ stores its leading double before its trailing double on both byte orders.
 Sign changes flip both components while keeping their magnitudes. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
 
 `fcmp` implements all sixteen predicates for scalar and vector binary16,
-binary32, and binary64 values.
+bfloat, binary32, and binary64 values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
 unordered, and each vector lane has its own result and poison. The constant
 predicates `true` and `false` return their corresponding bits and also honor any
@@ -1439,7 +1440,16 @@ binary16 payload conversions. `half-ir.c` uses Clang `_Float16` to narrow a
 double, store and select half values, and widen the selected value. The bundled
 `clang-half-ir.ll` is Clang `-O0` output. Its bitcode is serialized by LLVM 20.
 
-`nofpclass` checks raw binary16, binary32, and binary64 classes before denormal
+`bfloat` supports comparisons, `llvm.is.fpclass`, and precision casts with
+`float` and `double`. Widening to `float` can produce subnormals and uses
+the destination's output denormal mode. Narrowing to `bfloat` rounds directly
+from the source precision. `llvm.fptrunc.round` and constrained narrowing
+support the five static rounding modes. Constrained comparisons and casts
+support the compiler's floating-point exception model. The
+`bfloat-numeric.ll` example and LLVM 23.1.7 bitcode test ordinary, constrained,
+and vector-predicated operations. [LLVM conversion instructions](https://releases.llvm.org/23.1.0/docs/LangRef.html#fptrunc-to-instruction)
+
+`nofpclass` checks raw binary16, bfloat, binary32, and binary64 classes before denormal
 flushing on function arguments and results, including typed entries. The
 call-site and selected callee masks both apply on internal direct and
 finite-target indirect calls. Violating a mask produces poison in the affected
@@ -4557,7 +4567,7 @@ types depend on the operation.
 | Floating-point remainder | Binary16/binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Binary16/binary32/binary64 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Binary16/binary32/binary64 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
-| Floating-point casts | `fpext` and `fptrunc` between binary16, binary32, and binary64, plus `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and i1–i128 |
+| Floating-point casts | `fpext` and `fptrunc` between binary16, binary32, and binary64 or between bfloat and either wider format. `sitofp`, `uitofp`, `fptosi`, and `fptoui` between binary16, binary32, or binary64 and i1–i128. |
 | Floating-point integral rounding | Binary16/binary32/binary64 `ceil`, `floor`, `rint`, `nearbyint`, `round`, `roundeven`, and `roundtozero`, plus `lrint` and `llrint` to signed i1–i128 |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Floating-point reductions | Binary16/binary32/binary64 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
