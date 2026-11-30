@@ -166,7 +166,7 @@ def test_extended_float_sign_operations_preserve_payload(typ,width,suffix,payloa
     assert evaluate(program,(*negative,*words(0)))==((*positive,*positive,*positive),set())
 
 
-@pytest.mark.parametrize('typ',['x86_fp80','fp128','ppc_fp128'])
+@pytest.mark.parametrize('typ',['x86_fp80','ppc_fp128'])
 def test_extended_float_arithmetic_rejects_formats_without_numeric_lowering(typ):
     source = f'define {typ} @compute({typ} %x) {{ %r = fadd {typ} %x, %x\n ret {typ} %r }}'
     with pytest.raises(LLVMError,match=f'unsupported type {typ}'):

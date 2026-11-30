@@ -440,7 +440,8 @@ LOOP_DEPENDENCE_MASK = re.compile(rf'llvm\.(?:fontcircuit\.)?loop\.dependence\.(
 MEMSET_PATTERN = 'llvm.experimental.memset.pattern.'
 MEMSET_PATTERN_COMPAT = 'llvm.fontcircuit.experimental.memset.pattern.'
 VP_FCMP_PREDICATES = frozenset('oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une'.split())
-FLOAT_BINARY = frozenset(('fadd','fsub','fmul','fdiv'))
+FLOAT_ADD_SUB = frozenset(('fadd','fsub'))
+FLOAT_BINARY = FLOAT_ADD_SUB | {'fmul','fdiv'}
 FLOAT_MATH_OPS = FLOAT_BINARY | {'fneg','frem'}
 FLOAT_CLASS_MASKS = {'snan':1,'qnan':2,'ninf':4,'nnorm':8,'nsub':16,'nzero':32,'pzero':64,
                      'psub':128,'pnorm':256,'pinf':512,'nan':3,'inf':516,'norm':264,'sub':144,'zero':96,'all':1023}
@@ -680,7 +681,8 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_IEEE_OVERLOAD,name)
-    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and not name.endswith('f128'):
+    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
+            constrained[1] in FLOAT_ADD_SUB or not name.endswith('f128')):
         return 'constrained_arithmetic'
     if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
@@ -701,8 +703,7 @@ def intrinsic_kind(name):
                     FLOAT_IEEE_OVERLOAD,name):
         return 'float_minmax'
     reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name)
-    if reduction and (reduction[1] in FLOAT_EXTREMA_REDUCTIONS or
-                      not name.endswith('f128') and reduction[1] in FLOAT_REDUCTIONS):
+    if reduction and reduction[1] in FLOAT_REDUCTIONS and (reduction[1]!='fmul' or not name.endswith('f128')):
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
@@ -720,7 +721,7 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.(?:experimental\.)?vector\.partial\.reduce\.add\.({INTEGER_VECTOR_OVERLOAD})(?:\.\1)?\.{INTEGER_VECTOR_OVERLOAD}',name):
         return 'partial_reduction'
     if re.fullmatch(r'llvm\.vector\.partial\.reduce\.fadd\.'
-                    rf'{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}',name):
+                    rf'{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name):
         return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
@@ -749,10 +750,10 @@ def intrinsic_kind(name):
     if vp_float:
         op,element = vp_float.groups()
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or
-                reduction_op in FLOAT_EXTREMA_REDUCTIONS or element!='f128' and (
-                op in VP_FLOAT_BINARY or op in FLOAT_FUSED or op=='sqrt' or
-                reduction_op in FLOAT_REDUCTIONS)):
+        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or
+                op in VP_FLOAT_MINMAX or op in FLOAT_ADD_SUB or
+                (reduction_op in FLOAT_REDUCTIONS and (reduction_op!='fmul' or element!='f128')) or
+                element!='f128' and (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or op=='sqrt')):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -1059,7 +1060,7 @@ ATOMIC_EXTREMA_METADATA = '!fontcircuit.atomic.extrema'
 ATOMIC_ELEMENTWISE_METADATA = '!fontcircuit.atomic.elementwise'
 CAST_FLAGS_METADATA = '!fontcircuit.fp.cast.flags'
 PTRTOADDR_METADATA = '!fontcircuit.ptrtoaddr'
-ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
+ATOMIC_FLOAT_RMW = FLOAT_ADD_SUB | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
 VECTOR_ATOMIC_RMW = re.compile(
@@ -4388,7 +4389,8 @@ class Lowering:
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation,allow_half=True,
-                                                   x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True)
+                                                   x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True,
+                                                   allow_quad=inst.opcode in FLOAT_ADD_SUB)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
@@ -5208,7 +5210,7 @@ class Lowering:
         if operation in ATOMIC_FLOAT_RMW:
             self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,
                                            allow_half=True,x86_runtime=True,
-                                           allow_bfloat=True,allow_quad=operation in ATOMIC_FLOAT_EXTREMA)
+                                           allow_bfloat=True,allow_quad=True)
             attributes = self.function_attributes.get(function,'')
             if re.search(r'\bstrictfp\b',mask_strings(attributes)):
                 if self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
@@ -5461,7 +5463,7 @@ class Lowering:
         else:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
-                x86_runtime=operation!='frem',allow_bfloat=True)
+                x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FLOAT_ADD_SUB)
             if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
@@ -9624,7 +9626,7 @@ class Lowering:
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError('strictfp floating partial reduction is unsupported')
             self.check_floating_arithmetic(inst,function,'floating partial reduction',
-                                           allow_half=True,x86_runtime=True,allow_bfloat=True)
+                                           allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
 
     def partial_reduction(self, args, active, modes, *, fraction_width=None):
         accumulator,values = args
@@ -9818,10 +9820,10 @@ class Lowering:
                 if op in ('fptosi','fptoui'):
                     self.check_x86_integer_input_mode(inst,operands[0].type,function)
             else:
+                quad = op in FLOAT_ADD_SUB or op in VP_FLOAT_MINMAX or (reduction and op[7:]!='fmul')
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
-                                               allow_quad=op in VP_FLOAT_MINMAX or
-                                               reduction and op[7:] in FLOAT_EXTREMA_REDUCTIONS)
+                                               allow_quad=quad)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True,allow_quad=True)
