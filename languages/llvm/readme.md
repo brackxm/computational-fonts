@@ -250,8 +250,8 @@ tests and further backend work.
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
 | Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
 | Floating-point contracts | Scalar and fixed-vector bfloat, binary16, binary32, binary64, and binary128 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on supported formats for `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
-| Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between i1–i128 and binary16, binary32, or binary64 |
-| Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from binary16, binary32, or binary64 to i1–i128 |
+| Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between supported integer widths and bfloat, binary16, binary32, binary64, or binary128 |
+| Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from bfloat, binary16, binary32, binary64, or binary128 to supported integer widths |
 | Arithmetic | `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem` |
 | Bits | `and`, `or` (including `disjoint`), `xor`, `shl`, `lshr`, `ashr` |
 | Comparison | All ten integer `icmp` predicates, pointer equality and virtual-pointer ordering, `samesign` for integer and pointer comparisons, and all sixteen `fcmp` predicates for scalar or vector binary16, binary32, and binary64 values |
@@ -930,7 +930,10 @@ yields infinity or the largest finite value, and whether underflow yields a
 subnormal or signed zero. The `directed-fptrunc.ll` demo returns the same input
 rounded in all five modes as binary32 bit patterns. The `fp128-numeric.ll`
 example and its LLVM 23.1.7 bitcode exercise binary128 comparisons, class tests,
-and plain, constrained, and vector-predicated casts.
+and plain, constrained, and vector-predicated casts. Binary128 integer casts
+round directly at its 113-bit precision. Ordinary casts to integers truncate
+toward zero and produce poison for unrepresentable results. Saturating casts
+clamp to the integer bounds and return zero for NaNs.
 [LLVM explicit narrowing rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-fptrunc-round-intrinsic)
 
 `llvm.convert.to.fp16` rounds a scalar binary32 or binary64 value directly

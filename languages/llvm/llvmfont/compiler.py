@@ -661,8 +661,8 @@ def intrinsic_kind(name):
         return 'constrained_fpext'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'constrained_fptrunc'
-    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_ELEMENT_WITH_BFLOAT}',name) or
-            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_WITH_BFLOAT}\.\1i[1-9][0-9]*',name)):
+    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_IEEE_ELEMENT_OVERLOAD}',name) or
+            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
     if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_SIGN_OVERLOAD,name) or
             re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_IEEE_OVERLOAD,name)):
@@ -695,7 +695,7 @@ def intrinsic_kind(name):
         return 'constrained_round'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.{FLOAT_ELEMENT_WITH_BFLOAT}',name):
         return 'constrained_integer_round'
-    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_OVERLOAD_WITH_BFLOAT}',name):
+    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_IEEE_OVERLOAD}',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+
                     FLOAT_OVERLOAD_WITH_BFLOAT,name):
@@ -751,17 +751,9 @@ def intrinsic_kind(name):
                 op in VP_FLOAT_BINARY or op in FLOAT_FUSED or op in VP_FLOAT_ROUND or op=='sqrt' or
                 op.startswith('reduce.') and op[7:] in FLOAT_REDUCTIONS)):
             return 'vp_float'
-    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
+    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
-    bfloat,wider,integer = (rf'{VECTOR_OVERLOAD}bf16',rf'{VECTOR_OVERLOAD}f(?:32|64)',
-                            INTEGER_VECTOR_OVERLOAD)
-    if re.fullmatch(rf'llvm\.vp\.(?:fpext\.{wider}\.{bfloat}|fptrunc\.{bfloat}\.{wider}|'
-                    rf'[su]itofp\.{bfloat}\.{integer}|fpto[su]i\.{integer}\.{bfloat})',name):
-        return 'vp_float'
-    quad,narrower = rf'{VECTOR_OVERLOAD}f128',rf'{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}'
-    if re.fullmatch(rf'llvm\.vp\.(?:fpext\.{quad}\.{narrower}|fptrunc\.{narrower}\.{quad})',name):
-        return 'vp_float'
     if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_ELEMENT_WITH_BFLOAT}',name):
         return 'vp_float'
     vp = re.fullmatch(r'llvm\.vp\.(.+)\.(?:nx)?v[1-9][0-9]*(?:i[1-9][0-9]*|p0)',name)
@@ -4737,7 +4729,8 @@ class Lowering:
                                 mode_table[inst] = modes
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
-                                self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True)
+                                self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,
+                                                   allow_quad=kind=='float_saturating')
                                 target = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
@@ -6242,7 +6235,7 @@ class Lowering:
     def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False, allow_half=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
         integer_width(self.vector_elements(integer)[0] if integer.is_vector else integer)
-        self.floating_type(floating,'integer/float conversions',allow_half=allow_half,allow_bfloat=True)
+        self.floating_type(floating,'integer/float conversions',allow_half=allow_half,allow_bfloat=True,allow_quad=True)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
     def check_x86_integer_input_mode(self, inst, source, function):
@@ -6250,7 +6243,7 @@ class Lowering:
         # converting a subnormal from converting the zero produced by DAZ.
         if self.virtual_pointers and self.x86_mxcsr:
             modes = self.floating_denormal_modes(function,source,'integer/float conversions',allow_half=True,
-                                                 allow_dynamic_input=True,x86_runtime=True,allow_bfloat=True)
+                                                 allow_dynamic_input=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
             if modes[1]=='x86-daz': self.float_conversion_modes[inst] = modes
 
     def exact_integer_to_float_cast(self, operand, target, signed, instruction_map, function, parameter):
@@ -6511,7 +6504,7 @@ class Lowering:
         if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True)
+                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,allow_quad=True)
             if input_mode=='dynamic':
                 excluded = (nofpclass_mask(syntax_text(parameters[0])) |
                             self.float_value_class_mask(operands[0],function,instruction_map))
