@@ -52,6 +52,116 @@ def test_signed_and_wide_scalar_byte_literals(form):
     assert evaluate(program,())==(((1<<32),65536-61),set())
 
 
+@pytest.mark.parametrize('form',['text','bitcode','wrapped','roundtrip'])
+def test_packed_byte_lanes_and_scalar_padding(form,tmp_path):
+    source = imported_example(form,'byte-packed-memory')
+    with font(tmp_path,source,function='compute') as machine:
+        assert machine.invoke(0xbd,1)==0xbd
+        assert machine.invoke(0xbd,0)==0xbe
+    with font(tmp_path,source,function='freeze_padding') as machine:
+        assert machine.invoke(0x1ab)==0x1ab
+        assert machine.invoke(0x3ab)==0xab
+    words = ((1<<64)-61,(1<<64)-1,(1<<64)-1,(1<<63)-1)
+    assert evaluate(compile_ir(source,function='odd_literals'),())==((1,*words),set())
+
+
+def test_big_endian_packed_byte_lanes_and_scalar_padding(tmp_path):
+    source = imported_example('text','byte-packed-memory').replace('"e-p:', '"E-p:')
+    with font(tmp_path,source,function='compute') as machine:
+        assert machine.invoke(0x7d,1)==0x7d
+        assert machine.invoke(0x7d,0)==0xbd
+    with font(tmp_path,source,function='freeze_padding') as machine:
+        assert machine.invoke(0x1ab)==0x1ab
+        assert machine.invoke(0x3ab)==0xab
+
+
+def test_partial_byte_store_marks_padding_poison_only_if_all_payload_bits_are_poison(tmp_path):
+    source = '''
+    define i1 @compute(i1 %value, i1 %clear) {
+      %bits = insertelement <2 x b1> poison, b1 1, i32 0
+      %raw = select i1 %value, <2 x b1> %bits, <2 x b1> poison
+      %slot = alloca i8
+      store <2 x b1> %raw, ptr %slot
+      %read = load <8 x i1>, ptr %slot
+      %defined = extractelement <8 x i1> %read, i32 0
+      %padding = extractelement <8 x i1> %read, i32 7
+      %result = select i1 %clear, i1 %defined, i1 %padding
+      ret i1 %result
+    }'''
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(1,1)==1
+        assert machine.invoke(1,0)==0
+        with pytest.raises(WasmTrap,match='poison_result'):
+            machine.invoke(0,0)
+
+
+@pytest.mark.parametrize('endian',['e','E'])
+def test_odd_width_byte_bitcast_keeps_lane_order_and_payload(endian,tmp_path):
+    source = f'''
+    target datalayout = "{endian}-p:64:64"
+    define <3 x i3> @compute(i9 %input, i3 %value) {{
+      %raw = bitcast i9 %input to b9
+      %lanes = bitcast b9 %raw to <3 x b3>
+      %byte = bitcast i3 %value to b3
+      %edited = insertelement <3 x b3> %lanes, b3 %byte, i32 0
+      %result = bitcast <3 x b3> %edited to <3 x i3>
+      ret <3 x i3> %result
+    }}'''
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(0b111010001,3)==((3,2,7) if endian=='e' else (3,2,1))
+
+
+@pytest.mark.parametrize('model',['opaque','virtual'])
+@pytest.mark.parametrize('endian',['e','E'])
+@pytest.mark.parametrize('memory',[False,True])
+def test_subbyte_pointer_parts_require_their_original_bit_positions(model,endian,memory,tmp_path):
+    # Swap the nibbles in a zero byte. The numerical address still matches.
+    low = 0 if endian=='e' else 14
+    indices = list(range(16))
+    indices[low],indices[low+1] = indices[low+1],indices[low]
+    mask = ', '.join(f'i32 {index}' for index in indices)
+    split = ('store ptr %storage, ptr %source\n      %parts = load <16 x b4>, ptr %source' if memory else
+             '%parts = bitcast ptr %storage to <16 x b4>')
+    join = ('store <16 x b4> %selected, ptr %dest\n      %pointer = load ptr, ptr %dest' if memory else
+            '%raw = bitcast <16 x b4> %selected to b64\n      %pointer = bitcast b64 %raw to ptr')
+    source = f'''
+    target datalayout = "{endian}-p:64:64"
+    define i8 @compute(i1 %swap, i8 %input) {{
+      %storage = alloca i8, align 16
+      %source = alloca ptr
+      %dest = alloca ptr
+      store i8 %input, ptr %storage
+      {split}
+      %swapped = shufflevector <16 x b4> %parts, <16 x b4> poison, <16 x i32> <{mask}>
+      %selected = select i1 %swap, <16 x b4> %swapped, <16 x b4> %parts
+      {join}
+      %result = load i8, ptr %pointer
+      ret i8 %result
+    }}'''
+    with font(tmp_path,source,pointer_model=model) as machine:
+        assert machine.invoke(0,161)==161
+        with pytest.raises(WasmTrap,match='invalid_memory'):
+            machine.invoke(1,161)
+
+
+def test_typed_pointer_load_keeps_integer_origins_in_byte_modules(tmp_path):
+    source = '''
+    define i8 @compute(i8 %input) {
+      %storage = alloca i8
+      %dest = alloca ptr
+      %byte_slot = alloca b9
+      store i8 %input, ptr %storage
+      %address = ptrtoint ptr %storage to i64
+      %bits = bitcast i64 %address to <16 x i4>
+      store <16 x i4> %bits, ptr %dest
+      %pointer = load ptr, ptr %dest
+      %result = load i8, ptr %pointer
+      ret i8 %result
+    }'''
+    with font(tmp_path,source,pointer_model='virtual') as machine:
+        assert machine.invoke(161)==161
+
+
 @pytest.mark.parametrize('endian',['e','E'])
 def test_aggregate_storage_uses_original_stride_and_only_stored_bytes(endian,tmp_path):
     source = f'''

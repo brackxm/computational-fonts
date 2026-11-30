@@ -16,6 +16,7 @@ _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
 _DATA_LAYOUT = 3
 _INTEGER_TYPE, _BYTE_TYPE = 7,27
 BYTE_TYPE_BASE = 1024
+MAX_BYTE_WIDTH = 256
 _TYPE_TABLE_HEADERS, _SEQUENTIAL_TYPES = (1,19),(11,12)
 _SET_CONSTANT_TYPE, _DATA_CONSTANTS = 1,(8,9,22)
 _BYTE_CONSTANT_CODES = {35:4,36:5}  # BYTE/WIDEBYTE to INTEGER/WIDE_INTEGER.
@@ -552,11 +553,11 @@ def preserve_byte_types_bitcode(data):
                     raise BitcodeError('unsupported bitcode type record containing byte values')
                 code,values = record.code,record.values
                 if code==_BYTE_TYPE:
-                    if len(values)!=1 or not 8<=values[0]<=256 or values[0]%8:
-                        raise BitcodeError('byte types require a byte-aligned width from 8 to 256 bits')
+                    if len(values)!=1 or not 1<=values[0]<=MAX_BYTE_WIDTH:
+                        raise BitcodeError(f'byte types require a width from 1 to {MAX_BYTE_WIDTH} bits')
                     code,values = _INTEGER_TYPE,[BYTE_TYPE_BASE+values[0]]
                 elif (code==_INTEGER_TYPE and len(values)==1 and
-                      BYTE_TYPE_BASE<values[0]<=BYTE_TYPE_BASE+256 and values[0]%8==0):
+                      BYTE_TYPE_BASE<values[0]<=BYTE_TYPE_BASE+MAX_BYTE_WIDTH):
                     raise BitcodeError('integer type collides with a byte type carrier')
                 records.append((code,values))
             replacements[block.stream.start] = record_block(block.width,records)

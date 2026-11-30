@@ -1932,13 +1932,16 @@ resulting integer literal in that case.
 [LLVM 23 data layout](https://releases.llvm.org/23.1.0/docs/LangRef.html#data-layout)
 
 LLVM 23 byte types (`bN`) support raw loads, stores, and SSA transport for
-byte-aligned widths from 8 through 256 bits. Scalar, vector, and aggregate
-memory copies preserve pointer payloads, per-bit poison, byte order, and
-allocation padding. `freeze` refines poison bits to zero and keeps defined
-bits. Atomic loads and stores use the existing atomic alignment and ordering
-rules. `byte-memory.ll` and its LLVM 23.1.7 bitcode copy a function pointer in
-two `b32` pieces and exercise signed and wide scalar byte literals. Entry byte
-values use the existing integer registers at their original bit widths.
+widths from 1 through 256 bits. Scalar, vector, and aggregate memory copies
+preserve pointer payloads, per-bit poison, byte order, and allocation padding.
+Sub-byte vector lanes pack together in memory, and invalid padding bits on a
+load poison only payload bits in the same byte. `freeze` refines poison bits
+to zero and keeps defined bits. Atomic loads and stores use the existing atomic
+alignment and ordering rules. `byte-memory.ll` and its LLVM 23.1.7 bitcode copy
+a function pointer in two `b32` pieces and exercise signed and wide scalar byte
+literals. `byte-packed-memory.ll` and its bitcode show packed `b2` lanes and a
+`b9` scalar. Entry byte values use the existing integer registers at their
+original bit widths.
 
 Byte `bitcast` instructions in text IR can reshape lanes and preserve ordered
 pointer parts. A cast to a number discards pointer provenance. A cast from

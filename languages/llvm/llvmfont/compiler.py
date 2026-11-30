@@ -24,7 +24,8 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 from . import inline_asm
 from .bitcode import (
     BYTE_TYPE_BASE, BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_MODES, DIRECTIONAL_SPLICE,
-    LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, MODERN_ATTRIBUTE_KINDS, NativeByteBitcodeRequired, function_attribute_markers,
+    LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, MAX_BYTE_WIDTH, MODERN_ATTRIBUTE_KINDS, NativeByteBitcodeRequired,
+    function_attribute_markers,
     normalize_null_pointer_layout, preserve_byte_types_bitcode, preserve_intrinsic_names,
     preserve_modern_function_attributes_bitcode,
     preserve_newer_instructions, preserve_null_pointer_layout_bitcode, temporary_intrinsic_name,
@@ -74,7 +75,7 @@ class Scalar:
     provenance: PointerByte | None = None
     origins: tuple[PointerOrigin,...] = ()
     byte_parts: tuple[Scalar,...] = ()  # Per-bit state for bytes shared by packed lanes.
-    raw_bytes: tuple[Scalar,...] = ()  # Raw memory in least-significant-byte order.
+    raw_bytes: tuple[Scalar,...] = ()  # Low bytes first, with a partial final byte for odd widths.
 
 
 @dataclass(frozen=True)
@@ -94,10 +95,11 @@ class PointerOrigin:
 
 @dataclass(frozen=True)
 class PointerByte:
-    """Opaque pointer payload carried by one byte of a typed pointer store."""
+    """Pointer payload stored as a byte or a bit at its original position."""
     pointer: Pointer
     lane: Value
     valid: int = 1
+    bit: Value | None = None
 
 
 def split_top(text):
@@ -141,7 +143,7 @@ def bit_width(typ):
 def byte_width(typ):
     carrier = BYTE_CARRIER.fullmatch(str(typ))
     width = int(carrier[1])-BYTE_TYPE_BASE if carrier else 0
-    return width if 8<=width<=256 and width%8==0 else 0
+    return width if 1<=width<=MAX_BYTE_WIDTH else 0
 
 
 def is_byte_value_type(typ):
@@ -1569,8 +1571,8 @@ def normalize_byte_types_text(source):
         if not match: continue
         digits = match[1].lstrip('0')
         width = int(digits) if 0<len(digits)<=3 else 0
-        if not 8<=width<=256 or width%8:
-            raise LLVMError('byte types require a byte-aligned width from 8 to 256 bits')
+        if not 1<=width<=MAX_BYTE_WIDTH:
+            raise LLVMError(f'byte types require a width from 1 to {MAX_BYTE_WIDTH} bits')
         chunks.extend((source[start:token.start()],f'i{BYTE_TYPE_BASE+width}'))
         start = token.end()
         if (width==8 and i>=3 and i+3<len(tokens) and tokens[i-3][0]=='[' and tokens[i-1][0]=='x' and
@@ -2598,15 +2600,18 @@ class Lowering:
         if yes.provenance is not None or no.provenance is not None:
             empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
             a,b = yes.provenance or empty,no.provenance or empty
-            if self.virtual_pointers:
+            if self.virtual_pointers and yes.value.width==8:
                 # A byte with the null encoding can also come from an untyped store.
                 null_byte = self.null_pointer_bits & 255
                 if yes.provenance is None and c.known(yes.value)==null_byte:
                     a = PointerByte(empty.pointer,b.lane,1)
                 if no.provenance is None and c.known(no.value)==null_byte:
                     b = PointerByte(empty.pointer,a.lane,1)
+            bit = b.bit if a.bit is None else a.bit
+            if a.bit is not None and b.bit is not None:
+                bit = c.mux(condition,a.bit,b.bit)
             provenance = PointerByte(self.mux(condition,a.pointer,b.pointer),
-                                     c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid))
+                                     c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid),bit)
         origins = (self.merge_origins(self.guard_origins(yes.origins,condition),
                                       self.guard_origins(no.origins,c.NOT(condition))) if self.virtual_pointers else ())
         parts = ()
@@ -12924,10 +12929,14 @@ class Lowering:
             origins.append(self.guard_origins(self.pointer_origins(pointer),hit))
         return Pointer(identity,offset,poison,self.merge_origins(*origins))
 
-    @staticmethod
-    def byte_parts(cell):
-        return cell.byte_parts or tuple(Scalar(Value((bit,)),cell.poison,origins=cell.origins)
-                                        for bit in cell.value.bits)
+    def byte_parts(self, cell):
+        if cell.byte_parts: return cell.byte_parts
+        tag = cell.provenance if self.byte_types else None
+        if tag is not None and cell.value.width>1:
+            return tuple(Scalar(Value((bit,)),cell.poison,
+                                PointerByte(tag.pointer,tag.lane,tag.valid,self.c.const(i,3)),cell.origins)
+                         for i,bit in enumerate(cell.value.bits))
+        return tuple(Scalar(Value((bit,)),cell.poison,tag,cell.origins) for bit in cell.value.bits)
 
     def raw_cells(self, data):
         if data.raw_bytes: return data.raw_bytes
@@ -12939,22 +12948,52 @@ class Lowering:
         return Scalar(bits,self.any_poison(cells),raw_bytes=cells)
 
     def any_pointer_byte(self, cells):
-        return self.c.nonzero(Value(tuple(cell.provenance.valid for cell in cells if cell.provenance is not None)))
+        tags = (part.provenance for cell in cells for part in (cell.byte_parts or (cell,)))
+        return self.c.nonzero(Value(tuple(tag.valid for tag in tags if tag is not None)))
 
     def endian_order(self, sequence):
         """Reverse the order between memory and least-significant-first values on big endian."""
         return sequence[::-1] if self.big_endian else sequence
 
+    def bit_cell(self, parts):
+        byte = Value(tuple(part.value.bits[0] for part in parts))
+        return Scalar(byte,self.any_poison(parts),origins=self.value_origins(parts),byte_parts=parts)
+
     def pack_bit_fields(self, lanes, size):
         bits = [Scalar(Value((bit,)),lane.poison,origins=lane.origins)
                 for lane in self.endian_order(lanes) for bit in lane.value.bits]
         bits.extend([Scalar(Value((0,)))]*(size*8-len(bits)))
-        packed = []
-        for start in range(0,len(bits),8):
-            parts = tuple(bits[start:start+8])
-            byte = Value(tuple(part.value.bits[0] for part in parts))
-            packed.append(Scalar(byte,self.any_poison(parts),origins=self.value_origins(parts),byte_parts=parts))
-        return self.endian_order(packed)
+        return self.endian_order([self.bit_cell(tuple(bits[start:start+8])) for start in range(0,len(bits),8)])
+
+    def pack_raw_bits(self, lanes, size):
+        bits = [part for lane in self.endian_order(lanes) for cell in self.raw_cells(lane)
+                for part in self.byte_parts(cell)]
+        partial = len(bits)%8
+        if partial:
+            # Padding shares poison only if the entire payload in this byte is poison.
+            poison = 1
+            for bit in bits[-partial:]:
+                poison = self.c.AND(poison,bit.poison)
+            bits.extend([Scalar(Value((0,)),poison)]*(8-partial))
+        bits.extend([Scalar(Value((0,)))]*(size*8-len(bits)))
+        return self.endian_order([self.bit_cell(tuple(bits[start:start+8])) for start in range(0,len(bits),8)])
+
+    def unpack_raw_bits(self, cells, width, count):
+        bits = [part for cell in self.endian_order(cells) for part in self.byte_parts(cell)]
+        end = width*count
+        partial = end%8
+        if partial:
+            # Bad padding poisons payload bits in its own byte only.
+            padding = bits[end:end+8-partial]
+            nonzero = self.c.nonzero(Value(tuple(part.value.bits[0] for part in padding)))
+            poison = self.c.OR(nonzero,self.any_poison(tuple(padding)))
+            bits[end-partial:end] = [self.add_poison(part,poison) for part in bits[end-partial:end]]
+        lanes = []
+        for start in range(0,end,width):
+            lane = bits[start:start+width]
+            lanes.append(self.raw_byte_value(tuple(self.bit_cell(tuple(lane[i:i+8]))
+                                                   for i in range(0,width,8))))
+        return tuple(self.endian_order(lanes))
 
     def unpack_bit_fields(self, cells, width, count, active):
         c = self.c
@@ -12966,8 +13005,9 @@ class Lowering:
             parts = bits[start:end]
             poison = self.any_poison(parts)
             if not self.virtual_pointers:
-                tagged = c.nonzero(Value(tuple(cell.provenance.valid for cell in cells[start//8:(end+7)//8]
-                                                if cell.provenance is not None)))
+                tagged = (self.any_pointer_byte(parts) if self.byte_types else
+                          c.nonzero(Value(tuple(cell.provenance.valid for cell in cells[start//8:(end+7)//8]
+                                                if cell.provenance is not None))))
                 if tagged!=0: self.flag('trap.pointer_as_integer',c.AND(tagged,c.NOT(poison)),active)
             unpacked.append(Scalar(Value(tuple(part.value.bits[0] for part in parts)),poison,
                                    origins=self.value_origins(parts)))
@@ -12976,7 +13016,10 @@ class Lowering:
     def pack(self, data, typ):
         c = self.c
         size = self.store_size(typ)
-        if byte_width(typ): return list(self.endian_order(self.raw_cells(data)))
+        width = byte_width(typ)
+        if width:
+            if width%8: return self.pack_raw_bits((data,),size)
+            return list(self.endian_order(self.raw_cells(data)))
         if typ.is_pointer:
             self.pointer_memory_used = True
             if self.virtual_pointers:
@@ -12994,6 +13037,7 @@ class Lowering:
                            PointerByte(data,c.const(i,3))) for i in self.endian_order(range(size))]
         if typ.is_vector:
             element = self.vector_elements(typ)[0]
+            if byte_width(element)%8: return self.pack_raw_bits(data,size)
             if not element.is_pointer and bit_width(element)%8:
                 return self.pack_bit_fields(data,size)
             return [cell for lane in data for cell in self.pack(lane,element)]
@@ -13012,13 +13056,18 @@ class Lowering:
 
     def unpack(self, cells, typ, active=1):
         c = self.c
-        if byte_width(typ): return self.raw_byte_value(tuple(self.endian_order(cells)))
+        width = byte_width(typ)
+        if width:
+            if width%8: return self.unpack_raw_bits(cells,width,1)[0]
+            return self.raw_byte_value(tuple(self.endian_order(cells)))
         if typ.is_vector:
             self.validate_memory_type(typ)
             lanes = self.vector_elements(typ)
             element = lanes[0]
-            if not element.is_pointer and bit_width(element)%8:
-                return self.unpack_bit_fields(cells,bit_width(element),len(lanes),active)
+            width = self.pointer_width if element.is_pointer else bit_width(element)
+            if width%8:
+                if byte_width(element): return self.unpack_raw_bits(cells,width,len(lanes))
+                return self.unpack_bit_fields(cells,width,len(lanes),active)
             stride = self.store_size(element)
             return tuple(self.unpack(cells[i*stride:(i+1)*stride],element,active) for i in range(len(lanes)))
         if typ.is_struct or typ.is_array:
@@ -13028,8 +13077,11 @@ class Lowering:
                 offset = self.element_offset(typ,i) if typ.is_struct else self.abi_size(t)*i
                 out.append(self.unpack(cells[offset:offset+self.store_size(t)],t,active))
             return tuple(out)
-        if not typ.is_pointer and any(cell.byte_parts for cell in cells):
-            return self.unpack_bit_fields(cells,bit_width(typ),1,active)[0]
+        if any(cell.byte_parts for cell in cells):
+            if not typ.is_pointer: return self.unpack_bit_fields(cells,bit_width(typ),1,active)[0]
+            if self.byte_types:
+                self.pointer_memory_used = True
+                return self.pointer_from_byte_parts(cells,typ,active,typed_load=True)
         cells = self.endian_order(cells)
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         poison = self.any_poison(tuple(cells))
@@ -13083,12 +13135,19 @@ class Lowering:
     def match_pointer_bytes(self, cells, *, match_origins=False):
         c = self.c
         empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
-        tags = [cell.provenance or empty for cell in cells]
-        pointer = tags[0].pointer
+        tags = []
+        for i,cell in enumerate(cells):
+            if self.byte_types and cell.byte_parts:
+                tags.extend((part.provenance or empty,i,j) for j,part in enumerate(cell.byte_parts))
+            else:
+                tags.append((cell.provenance or empty,i,None))
+        pointer = tags[0][0].pointer
         complete = 1
-        for i,tag in enumerate(tags):
+        for tag,i,bit in tags:
             complete = c.AND(complete,tag.valid)
             complete = c.AND(complete,c.eq(tag.lane,c.const(i,3)))
+            if bit is not None:
+                complete = c.AND(complete,0 if tag.bit is None else c.eq(tag.bit,c.const(bit,3)))
             complete = c.AND(complete,c.eq(tag.pointer.object,pointer.object))
             complete = c.AND(complete,c.eq(tag.pointer.offset,pointer.offset))
             if match_origins and complete!=0 and tag.pointer.origins!=pointer.origins:
@@ -15212,7 +15271,7 @@ class Lowering:
         if is_byte_value_type(target): return self.unpack(cells,target,active)
         lanes = self.vector_elements(target) if target.is_vector else (target,)
         if lanes[0].is_pointer:
-            result = tuple(self.pointer_from_byte_cast(cells[i*self.pointer_size:(i+1)*self.pointer_size],lane,active)
+            result = tuple(self.pointer_from_byte_parts(cells[i*self.pointer_size:(i+1)*self.pointer_size],lane,active)
                            for i,lane in enumerate(lanes))
             return result if target.is_vector else result[0]
         # Conversion to a number strips pointer provenance in every lane.
@@ -15220,7 +15279,7 @@ class Lowering:
         if target.is_vector: return tuple(Scalar(lane.value,lane.poison) for lane in result)
         return Scalar(result.value,result.poison)
 
-    def pointer_from_byte_cast(self, cells, element, active):
+    def pointer_from_byte_parts(self, cells, element, active, *, typed_load=False):
         c = self.c
         cells = self.endian_order(cells)
         pointer,complete = self.match_pointer_bytes(cells,match_origins=self.virtual_pointers)
@@ -15229,10 +15288,16 @@ class Lowering:
         if complete==1: return original
         bits = Value(tuple(bit for cell in cells for bit in cell.value.bits))
         if self.virtual_pointers:
-            untagged = self.pointer_cast(Scalar(bits,poison),element)
+            origins = ()
+            if typed_load:
+                no_tags = c.NOT(self.any_pointer_byte(cells))
+                origins = self.guard_origins(self.value_origins(tuple(cells)),no_tags)
+            untagged = self.pointer_cast(Scalar(bits,poison,origins=origins),element)
         else:
             tag = self.any_pointer_byte(cells)
-            self.flag('trap.pointer_representation',c.AND(c.NOT(poison),c.AND(tag,c.NOT(complete))),active)
+            invalid = (c.OR(tag,c.NOT(c.eq(bits,c.const(self.null_pointer_bits,self.pointer_width))))
+                       if typed_load else tag)
+            self.flag('trap.pointer_representation',c.AND(c.NOT(poison),c.AND(invalid,c.NOT(complete))),active)
             offset = c.add(self.resize(bits,64),c.const(self.null_pointer_bits,64),True)
             untagged = Pointer(c.const(0,32),offset,poison)
         return self.mux(complete,original,untagged)
@@ -15257,7 +15322,7 @@ class Lowering:
                 c.mux(data.poison,c.const(0,data.value.width),data.value))
         tag = data.provenance
         if tag is not None:
-            tag = PointerByte(tag.pointer,tag.lane,c.AND(tag.valid,c.NOT(data.poison)))
+            tag = PointerByte(tag.pointer,tag.lane,c.AND(tag.valid,c.NOT(data.poison)),tag.bit)
         origins = (self.value_origins(parts) if parts else
                    self.guard_origins(data.origins,c.NOT(data.poison)) if data.origins else ())
         return Scalar(bits,provenance=tag,origins=origins,byte_parts=parts)
