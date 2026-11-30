@@ -136,7 +136,7 @@ def test_binary64_remainder_propagates_poison_in_a_selected_vector_lane(tmp_path
 
 
 def widened_ir(variant, attributes='', flags='', *, width=64):
-    element = {64:'double',128:'fp128'}[width]
+    element = {64:'double',80:'x86_fp80',128:'fp128'}[width]
     single,wide = ('<1 x float>',f'<1 x {element}>') if variant=='vp' else ('float',element)
     overload = f'f{width}'
     prefix = 'llvm.experimental.constrained'

@@ -242,7 +242,7 @@ tests and further backend work.
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.canonicalize` with static input and output denormal modes |
-| Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 and binary128 accept a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
+| Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64, `x86_fp80`, and binary128 accept a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 where the cast changes precision |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
@@ -851,17 +851,17 @@ See the [LLVM remainder rules](https://releases.llvm.org/20.1.0/docs/LangRef.htm
 The fully dynamic binary32 Clang example fits the default limits with 14,273 live
 gates, 42,951 glyphs, and a 3,442,224-byte font.
 
-Binary64 and binary128 remainder support literal divisors subject to the usual
+Binary64, `x86_fp80`, and binary128 remainder support literal divisors subject to the usual
 circuit and font limits. For a power-of-two divisor the compiler masks the significand bits
 that contribute to an exact multiple of the divisor. For another finite
 divisor it factors out its power of two and reduces modulo the remaining
 odd integer. `floating-remainder-power-of-two.ll` uses negative one-half,
 and `floating-remainder-three.ll` uses negative three.
 
-Both wide formats also accept runtime divisors when both operands come
+These formats also accept runtime divisors when both operands come
 directly from binary32 `fpext`. Such a remainder is exactly
 representable in binary32, so the compiler computes it in that format and
-widens the result. The `fp128-remainder.ll` example exercises both profiles.
+widens the result. The `fp128-remainder.ll` and `x87-remainder.ll` examples exercise both profiles.
 Constrained and vector-predicated remainder use the same operand profiles.
 
 `llvm.sqrt` computes scalar and vector square roots in bfloat, binary16,
@@ -4650,7 +4650,7 @@ types depend on the operation.
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
 | Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
-| Floating-point remainder | Binary16/binary32 `frem`. Binary64 and binary128 `frem` accept a literal divisor or two operands directly widened from binary32. |
+| Floating-point remainder | Binary16/binary32 `frem`. Binary64, `x86_fp80`, and binary128 `frem` accept a literal divisor or two operands directly widened from binary32. |
 | Floating-point min/max | Bfloat, binary16, binary32, binary64, and binary128 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Bfloat, binary16, binary32, binary64, and binary128 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` among bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 where the cast changes precision. `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and integers. |

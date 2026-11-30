@@ -454,7 +454,6 @@ ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','fdiv','frem','sqrt'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
-X87_ARITHMETIC = CONSTRAINED_ARITHMETIC-{'frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
                                      'constrained_integer_round','constrained_minmax','constrained_ldexp',
@@ -693,11 +692,9 @@ def intrinsic_kind(name):
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_WITH_X87,name)
     if constrained:
         operation = constrained[1]
-        if name.endswith('f80'):
-            if operation in X87_ARITHMETIC: return 'constrained_arithmetic'
-        elif operation in CONSTRAINED_ARITHMETIC and (operation in FP128_ARITHMETIC or not name.endswith('f128')):
+        if operation in CONSTRAINED_ARITHMETIC and (operation in FP128_ARITHMETIC or not name.endswith('f128')):
             return 'constrained_arithmetic'
-        elif operation in VP_FLOAT_MINMAX:
+        if operation in VP_FLOAT_MINMAX and not name.endswith('f80'):
             return 'constrained_minmax'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
@@ -762,7 +759,7 @@ def intrinsic_kind(name):
     vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}({FLOAT_WITH_X87_ELEMENT})',name)
     if vp_float:
         op,element = vp_float.groups()
-        if op in VP_FLOAT_PAYLOAD_OPS or element=='f80' and op in X87_ARITHMETIC: return 'vp_float'
+        if op in VP_FLOAT_PAYLOAD_OPS or element=='f80' and op in CONSTRAINED_ARITHMETIC: return 'vp_float'
         reduction_op = op[7:] if op.startswith('reduce.') else None
         if element!='f80' and (op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or op in FP128_ARITHMETIC or
                               reduction_op in FLOAT_REDUCTIONS or element!='f128' and op in VP_FLOAT_BINARY):
@@ -4402,8 +4399,7 @@ class Lowering:
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation,allow_half=True,
                                                    x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True,
-                                                   allow_quad=inst.opcode in FP128_ARITHMETIC,
-                                                   allow_x87=inst.opcode in FLOAT_BINARY)
+                                                   allow_quad=inst.opcode in FP128_ARITHMETIC,allow_x87=True)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
@@ -5406,16 +5402,20 @@ class Lowering:
     def check_floating_remainder(self, inst, operands, instruction_map, *, allow_half=False):
         divisor = operands[1]
         element = self.floating_type(divisor.type,'floating remainder',allow_half=allow_half,
-                                     allow_bfloat=True,allow_quad=True)
-        if element not in ('double','fp128'):
+                                     allow_bfloat=True,allow_quad=True,allow_x87=True)
+        if element not in ('double','fp128','x86_fp80'):
             return
         if all(self.is_binary32_extension(instruction_map.get(operand)) for operand in operands[:2]):
             self.remainders_from_binary32.add(inst)
             return
-        if divisor.value_kind.name not in ('constant_fp','constant_vector','constant_data_vector',
-                                           'constant_aggregate_zero','poison_value','undef_value'):
-            width = FLOAT_STORAGE_WIDTHS[element]
-            raise LLVMError(f'binary{width} remainder requires literal divisors or two binary32 extensions')
+        kind = divisor.value_kind.name
+        if kind in ('constant_fp','constant_vector','constant_data_vector',
+                    'constant_aggregate_zero','poison_value','undef_value'):
+            return
+        if kind=='constant_expr' and divisor.type.is_vector and self.untyped(divisor.type,str(divisor)).startswith('splat ('):
+            return
+        fmt = element if element=='x86_fp80' else f'binary{FLOAT_STORAGE_WIDTHS[element]}'
+        raise LLVMError(f'{fmt} remainder requires literal divisors or two binary32 extensions')
 
     def check_powi(self, inst, definition, operands, parameters, function, constrained, instruction_map):
         parts = definition.name.split('.')
@@ -5484,7 +5484,7 @@ class Lowering:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
                 x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FP128_ARITHMETIC,
-                allow_x87=operation in X87_ARITHMETIC)
+                allow_x87=True)
             if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
@@ -8457,6 +8457,15 @@ class Lowering:
 
     def floating_remainder(self, left, right, modes, *, widened_binary32=False, exceptions=0,
                            fraction_width=None):
+        first_lane = left[0] if isinstance(left,tuple) else left
+        x87 = first_lane.value.width==X87_STORAGE_WIDTH
+        if isinstance(left,tuple) and (x87 or not widened_binary32):
+            return tuple(self.floating_remainder(a,b,modes,widened_binary32=widened_binary32,
+                                                  exceptions=exceptions,fraction_width=fraction_width)
+                         for a,b in zip(left,right))
+        if x87:
+            return self.x87_arithmetic((left,right),lambda a,b: self.floating_remainder(
+                a,b,modes,widened_binary32=widened_binary32,exceptions=exceptions))
         if widened_binary32:
             # The exact remainder of two binary32 values also fits binary32.
             # Binary32 subnormals are normal in the wider format, so the
@@ -8468,11 +8477,7 @@ class Lowering:
             ieee = ('ieee','ieee')
             operands = [self.floating_convert(value,ieee,result_width=32) for value in (left,right)]
             remainder = self.floating_remainder(*operands,ieee)
-            width = (left[0] if isinstance(left,tuple) else left).value.width
-            return self.floating_convert(remainder,ieee,result_width=width)
-        if isinstance(left,tuple):
-            return tuple(self.floating_remainder(a,b,modes,exceptions=exceptions,fraction_width=fraction_width)
-                         for a,b in zip(left,right))
+            return self.floating_convert(remainder,ieee,result_width=first_lane.value.width)
         c = self.c
         output_mode,input_mode = modes
         left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
@@ -8481,7 +8486,7 @@ class Lowering:
             self.raise_fp_remainder_status(exceptions,left,right,fraction_width=fraction_width)
         width = left.value.width
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
-        if width in (64,128):
+        if width in (64,X87_IMPLICIT_WIDTH,128):
             return self.floating_remainder_literal(left,right,output_mode,fraction_width)
         exponent_width = width-fraction_width-1
         infinite_exponent = (1<<exponent_width)-1
@@ -10051,7 +10056,7 @@ class Lowering:
                 quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
-                                               allow_quad=quad,allow_x87=op in X87_ARITHMETIC)
+                                               allow_quad=quad,allow_x87=op in CONSTRAINED_ARITHMETIC)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS)
