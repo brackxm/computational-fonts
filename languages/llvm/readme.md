@@ -233,15 +233,15 @@ tests and further backend work.
 | Input | LLVM-verified `.ll` and `.bc` using llvmlite; opaque pointers |
 | Integers | Every scalar width from `i1` through `i128`, plus `i256` values in fixed-arity IR |
 | Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
-| Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, and binary64 |
-| Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, and binary64 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
+| Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, binary64, and binary128 |
+| Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, and binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
-| Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, and binary64 |
-| Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, and binary64 to signed integers |
+| Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, and binary128 |
+| Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, and binary128 to signed integers |
 | Floating arithmetic | Scalar and vector bfloat, binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
-| Floating canonicalization | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
+| Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, and binary128 where the cast changes bit width |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
@@ -908,8 +908,10 @@ their bits in IEEE mode, and static input and output denormal modes can
 flush subnormal values to zero. Poison and virtual pointer origins follow
 the corresponding lane. A zero created by flushing carries no pointer origin.
 The `half-canonicalize.ll` demo compares IEEE behavior with separate binary16
-input and output flush modes.
-See the [LLVM canonicalization rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-canonicalize-intrinsic).
+input and output flush modes. The `fp128-round-extrema.ll` example and its LLVM
+23.1.7 bitcode exercise binary128 rounding, canonicalization, ordinary and
+predicated extrema reductions, and atomic maximum.
+[LLVM canonicalization rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-canonicalize-intrinsic)
 
 `fpext` converts binary32 to binary64 exactly for finite values, including
 subnormals in IEEE mode. `fptrunc` rounds binary64 to binary32 once using
