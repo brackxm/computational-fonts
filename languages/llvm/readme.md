@@ -239,7 +239,7 @@ tests and further backend work.
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, and binary64 to signed integers |
 | Floating arithmetic | Scalar and vector bfloat, binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
-| Floating integer powers | Scalar and vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
+| Floating integer powers | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
@@ -1347,7 +1347,7 @@ Constrained `ldexp` quiets signaling NaNs while
 preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
 
 `llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or vector
-binary16, binary32, and binary64 values to a shared signed scalar exponent.
+bfloat, binary16, binary32, and binary64 values to a shared signed scalar exponent.
 The ordinary form overloads the exponent type from i1 through i128. The
 constrained form uses i32 and supports all five static rounding modes and
 `round.dynamic`. Both forms accept literals and runtime exponent expressions.
@@ -1362,7 +1362,7 @@ reciprocal used for the selected exponent. Exponent one multiplies by one
 and raises invalid for a signaling NaN, which is quieted. LLVM permits
 other sequences of rounding operations. `floating-powi.ll` cubes a binary32
 input and `floating-powi-runtime.ll` takes a runtime exponent.
-[LLVM integer powers](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
+[LLVM integer powers](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-experimental-constrained-powi-intrinsic)
 [Compiler-rt integer powers](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/powidf2.c)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and

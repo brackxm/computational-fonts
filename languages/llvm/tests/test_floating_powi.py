@@ -16,11 +16,13 @@ from test_vectors import native_vector
 
 
 def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_attributes='',
-            base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore', extension=None):
-    element = FLOATS[width][0]
-    floating, integer, overload = element, f'i{width}', f'f{width}'
+            base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore', extension=None,
+            bfloat=False):
+    element = 'bfloat' if bfloat else FLOATS[width][0]
+    suffix = 'bf16' if bfloat else f'f{width}'
+    floating, integer, overload = element, f'i{width}', suffix
     if lanes:
-        floating, integer, overload = f'<{lanes} x {element}>', f'<{lanes} x i{width}>', f'v{lanes}f{width}'
+        floating, integer, overload = f'<{lanes} x {element}>', f'<{lanes} x i{width}>', f'v{lanes}{suffix}'
     name = f'llvm.powi.{overload}.i32'
     metadata, controls = '', ''
     if constrained:
@@ -234,6 +236,41 @@ def powi_status_ir(exponent, *, behavior='strict', **options):
         %pair = insertvalue {i16,i32} %bits_pair,i32 %flags,1
         ret {i16,i32} %pair''')
     return 'target triple = "x86_64-unknown-linux-gnu"\ndeclare i32 @fetestexcept(i32)\n' + source
+
+
+@pytest.mark.parametrize('constrained',[False,True])
+def test_bfloat_vector_powi_shares_runtime_exponent(constrained,tmp_path):
+    source = powi_ir(16, '%exponent', constrained=constrained, lanes=2, extension=('sext', 2), bfloat=True)
+    with font(tmp_path,bitcode(source) if constrained else source,optimize=True) as machine:
+        assert machine.invoke(0xff81,0x8000,0)==(0x3f80,0x3f80)
+        assert machine.invoke(0xff81,0x8000,1)==(0x7fc0,0x8000)
+        assert machine.invoke(0xc000,0x8000,2)==(0x3e80,0x7f80)
+        assert machine.invoke(0xc000,0x8000,3)==(0xbf00,0xff80)
+
+
+@pytest.mark.parametrize('rounding,positive,negative', [
+    ('tonearest',0x3eab,0xbeab), ('tonearestaway',0x3eab,0xbeab),
+    ('towardzero',0x3eaa,0xbeaa), ('upward',0x3eab,0xbeaa), ('downward',0x3eaa,0xbeab),
+])
+def test_constrained_bfloat_power_uses_static_rounding(rounding,positive,negative):
+    program = compile_ir(powi_status_ir(-1,rounding='round.'+rounding,bfloat=True))
+    assert evaluate(program,(0x4040,))==((positive,32),set())
+    assert evaluate(program,(0xc040,))==((negative,32),set())
+    assert evaluate(program,(0x8000,))==((0xff80,4),set())
+
+
+def test_bfloat_runtime_power_collects_only_executed_exceptions():
+    source = powi_status_ir('%exponent',extension=('sext',3),bfloat=True)
+    program = compile_ir(bitcode(source),optimize=True)
+    for base,power,result,flags in (
+        (0x7f81,0,0x3f80,0),
+        (0x5f80,1,0x5f80,0),
+        (0x5f80,2,0x7f80,40),
+        (0x5f80,-2,0,40),
+        (1,-2,0x7f80,52),
+        (0x7f81,1,0x7fc0,1),
+    ):
+        assert evaluate(program,(base,power & 7))==((result,flags),set())
 
 
 @pytest.mark.parametrize('behavior', ['strict', 'maytrap', 'ignore'])
