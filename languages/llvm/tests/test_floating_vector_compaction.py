@@ -9,13 +9,13 @@ import pytest
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
 from test_llvm import ResourceLimit, WasmTrap, compile_ir, font
-from test_masked_memory import native_compress
+from test_masked_memory import encode, native_compress
 from test_vector_search import last_reference
 from test_vectors import native_vector
 
 
 def floating_lane_ir(operation, width, count=4, *, attributes='', bfloat=False):
-    scalar = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
+    scalar = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double', 128: 'fp128'}[width]
     suffix = 'bf16' if bfloat else f'f{width}'
     fp = f'<{count} x {scalar}>'
     bits, mask = f'<{count} x i{width}>', f'<{count} x i1>'
@@ -42,6 +42,19 @@ def test_bfloat_lane_selection_preserves_payloads(operation, tmp_path):
             selected = tuple(value for value, enabled in zip(data, mask) if enabled)
             expected = selected + fallback[len(selected):] if compact else (selected or fallback)[-1]
             assert machine.invoke(*data, *mask, *fallback) == expected
+
+
+@pytest.mark.parametrize('operation', ['compress', 'extract.last.active'])
+def test_fp128_lane_selection_preserves_both_words(operation,tmp_path):
+    source = floating_lane_ir(operation,128,attributes='"denormal-fp-math"="positive-zero"')
+    data = (0x7fff<<112|1,1<<127,0x3fff<<112|17,1)
+    compact = operation=='compress'
+    fallback = (0,1,2,3) if compact else (0x7fff<<112|19,)
+    with font(tmp_path,bitcode(source),optimize=True) as machine:
+        for mask in product((0,1),repeat=4):
+            selected = tuple(value for value,enabled in zip(data,mask) if enabled)
+            expected = selected+fallback[len(selected):] if compact else (selected or fallback)[-1:]
+            assert machine.invoke(*encode(data,128),*mask,*encode(fallback,128))==tuple(encode(expected,128))
 
 
 @pytest.mark.parametrize('operation', ['compress', 'extract.last.active'])

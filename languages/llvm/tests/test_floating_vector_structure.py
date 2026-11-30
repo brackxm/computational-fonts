@@ -10,6 +10,7 @@ from llvmlite import binding as llvm
 from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
+from test_masked_memory import encode
 from test_vector_structure import directional_bitcode, structure_ir
 from test_vectors import native_vector
 
@@ -18,7 +19,7 @@ OPERATIONS = ('reverse', 'splice', 'interleave2', 'deinterleave2', 'insert', 'ex
 
 
 def floating_structure_ir(op, width, count, index, *, poison_lane=None, freeze=False, bfloat=False):
-    element = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
+    element = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double', 128: 'fp128'}[width]
     suffix = 'bf16' if bfloat else f'f{width}'
     integer = f'i{width}'
     source, inputs, result = structure_ir(op, integer, count, index)
@@ -82,15 +83,20 @@ def permute(op, a, b, index):
 
 
 @pytest.mark.parametrize('op', (*OPERATIONS, 'splice.left', 'splice.right'))
-def test_bfloat_vector_structure_preserves_lane_bits(op, tmp_path):
+@pytest.mark.parametrize('width',[16,128])
+def test_bfloat_and_fp128_vector_structure_preserve_lane_bits(op,width,tmp_path):
     directional = op.startswith('splice.')
     count = 3 if directional else 2
     index = 1 if directional else 2 if op in ('insert', 'extract') else -1
-    source, inputs = floating_structure_ir(op, 16, count, index, bfloat=True)
-    bits = (0xff81, 0x8000, 1, 0x7fc5, 0x8080, 0x7f80)[:sum(inputs)]
+    source, inputs = floating_structure_ir(op, width, count, index, bfloat=width==16)
+    fraction = 7 if width==16 else 112
+    exponent = (1<<(width-fraction-1))-1
+    inf,sign = exponent<<fraction,1<<(width-1)
+    bits = (sign|inf|1, sign, 1, inf|(1<<(fraction-1))|5, sign|(1<<fraction), inf)[:sum(inputs)]
     data = directional_bitcode(source) if directional else bitcode(source)
     with font(tmp_path, data, function='compute', optimize=True) as machine:
-        assert machine.invoke(*bits) == permute(op, bits[:inputs[0]], bits[inputs[0]:], index)
+        expected = permute(op, bits[:inputs[0]], bits[inputs[0]:], index)
+        assert machine.invoke(*encode(bits,width)) == tuple(encode(expected,width))
 
 
 @pytest.mark.parametrize('op', OPERATIONS)

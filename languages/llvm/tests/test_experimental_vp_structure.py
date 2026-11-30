@@ -19,6 +19,7 @@ TYPES = (
     ('bf16', 16, (0x7f81, 0x8000, 1), (0x7fc2, 0x7f80, 0xff81)),
     ('f32', 32, (0x7f800001, 0x80000000, 1), (0x7fc00123, 0x7f800000, 0xff800001)),
     ('f64', 64, (0x7ff0000000000001, 1 << 63, 1), (0x7ff8000000000123, 0x7ff0000000000000, 0xfff0000000000001)),
+    ('f128', 128, (0x7fff << 112 | 1, 1 << 127, 1), (0x7fff << 112 | 19, 2, 1 << 126)),
     ('i128', 128, (1 << 127, (1 << 128) - 1, 1), (2, (1 << 80) - 1, 1 << 70)),
 )
 
@@ -27,7 +28,7 @@ def vp_ir(op, suffix, width, *, offset, native):
     """Use ordinary native LLVM instructions to avoid VP legalization limitations."""
     raw = f'i{width}'
     integer = f'<3 x {raw}>'
-    element = {'f16': 'half', 'bf16': 'bfloat', 'f32': 'float', 'f64': 'double'}.get(suffix, raw)
+    element = {'f16': 'half', 'bf16': 'bfloat', 'f32': 'float', 'f64': 'double', 'f128': 'fp128'}.get(suffix, raw)
     vector = f'<3 x {element}>'
     first = element if op == 'splat' else vector
     first_raw = raw if op == 'splat' else integer

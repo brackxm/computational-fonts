@@ -8,6 +8,7 @@ import pytest
 from test_llvm import LLVMError, WasmTrap, compile_ir, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
+from test_masked_memory import encode
 from test_vectors import native_vector
 
 
@@ -50,7 +51,7 @@ def test_masked_pointer_alignment_attributes(family, alignment_source, binary, t
 
 
 def memory_intrinsics(family, width, alignment, *, bfloat=False, legacy=True):
-    lane = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
+    lane = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double', 128: 'fp128'}[width]
     vector = f'<2 x {lane}>'
     mask = '<2 x i1>'
     indexed = family == 'indexed'
@@ -112,6 +113,20 @@ def test_bfloat_masked_memory_preserves_payloads(family, legacy, binary, tmp_pat
     with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
         assert machine.invoke(0x7f81, 0x8001, 0x8000, 0xffc5, 0, 1) == expected
         assert machine.invoke(0x7f81, 0x8001, 0x8000, 0xffc5, 0, 0) == (0x8000, 0xffc5, 0, 0)
+
+
+@pytest.mark.parametrize('family,legacy,binary', [
+    ('contiguous',True,True),('contiguous',False,False),
+    ('indexed',True,True),('indexed',False,True),('packed',True,True),
+])
+def test_fp128_masked_memory_preserves_payloads(family,legacy,binary,tmp_path):
+    source = roundtrip_ir(family,128,legacy=legacy)
+    nan,subnormal,minus_zero,other = 0x7fff<<112|1,1<<127|1,1<<127,0x7fff<<112|5
+    expected = (minus_zero,subnormal,0,subnormal) if family=='contiguous' else (minus_zero,nan,nan,0)
+    data = encode((nan,subnormal,minus_zero,other),128)
+    with font(tmp_path,bitcode(source) if binary else source,optimize=True) as machine:
+        assert machine.invoke(*data,0,1)==tuple(encode(expected,128))
+        assert machine.invoke(*data,0,0)==tuple(encode((minus_zero,other,0,0),128))
 
 
 @pytest.mark.parametrize('family', FAMILIES)

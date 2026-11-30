@@ -49,47 +49,53 @@ def memory_source(op,width=8,*,alignment='align 1',decl=''):
 
 
 @pytest.mark.parametrize('family',['contiguous','indexed','strided'])
-def test_bfloat_vp_memory_preserves_bits_and_respects_evl(family,tmp_path):
+@pytest.mark.parametrize('element,suffix,width',[('bfloat','bf16',16),('fp128','f128',128)])
+def test_vp_float_memory_preserves_bits_and_respects_evl(family,element,suffix,width,tmp_path):
+    lane_bytes = width//8
     if family=='indexed':
-        load = 'llvm.vp.gather.v2bf16.v2p0'
-        store = 'llvm.vp.scatter.v2bf16.v2p0'
+        load = f'llvm.vp.gather.v2{suffix}.v2p0'
+        store = f'llvm.vp.scatter.v2{suffix}.v2p0'
         parameter = '<2 x ptr>'
-        addresses = '''
-          %second = getelementptr i16, ptr %bank, i64 1
+        addresses = f'''
+          %second = getelementptr i{width}, ptr %bank, i64 1
           %first_pointer = insertelement <2 x ptr> poison, ptr %second, i32 0
           %address = insertelement <2 x ptr> %first_pointer, ptr %bank, i32 1'''
         pointer = '<2 x ptr> %address'
     elif family=='strided':
-        load = 'llvm.experimental.vp.strided.load.v2bf16.p0.i64'
-        store = 'llvm.experimental.vp.strided.store.v2bf16.p0.i64'
+        load = f'llvm.experimental.vp.strided.load.v2{suffix}.p0.i64'
+        store = f'llvm.experimental.vp.strided.store.v2{suffix}.p0.i64'
         parameter = 'ptr, i64'
-        addresses = '%second = getelementptr i16, ptr %bank, i64 1'
-        pointer = 'ptr align 2 %second, i64 -2'
+        addresses = f'%second = getelementptr i{width}, ptr %bank, i64 1'
+        pointer = f'ptr align {lane_bytes} %second, i64 -{lane_bytes}'
     else:
-        load = 'llvm.vp.load.v2bf16.p0'
-        store = 'llvm.vp.store.v2bf16.p0'
+        load = f'llvm.vp.load.v2{suffix}.p0'
+        store = f'llvm.vp.store.v2{suffix}.p0'
         parameter = 'ptr'
         addresses = ''
-        pointer = 'ptr align 2 %bank'
+        pointer = f'ptr align {lane_bytes} %bank'
+    sign = 1<<(width-1)
+    vector,raw = f'<2 x {element}>',f'<2 x i{width}>'
     source = f'''
-    declare <2 x bfloat> @{load}({parameter}, <2 x i1>, i32)
-    declare void @{store}(<2 x bfloat>, {parameter}, <2 x i1>, i32)
-    define <2 x i16> @compute(<2 x i16> %bits, <2 x i1> %mask, i32 %evl) {{
-      %bank = alloca <2 x i16>, align 4
-      store <2 x i16> <i16 32768, i16 32769>, ptr %bank, align 4
+    declare {vector} @{load}({parameter}, <2 x i1>, i32)
+    declare void @{store}({vector}, {parameter}, <2 x i1>, i32)
+    define {raw} @compute({raw} %bits, <2 x i1> %mask, i32 %evl) {{
+      %bank = alloca {raw}, align {lane_bytes}
+      store {raw} <i{width} {sign}, i{width} {sign|1}>, ptr %bank, align {lane_bytes}
       {addresses}
-      %data = bitcast <2 x i16> %bits to <2 x bfloat>
-      call void @{store}(<2 x bfloat> %data, {pointer}, <2 x i1> %mask, i32 %evl)
-      %loaded = call <2 x bfloat> @{load}({pointer}, <2 x i1> <i1 true, i1 true>, i32 2)
-      %result = bitcast <2 x bfloat> %loaded to <2 x i16>
-      ret <2 x i16> %result
+      %data = bitcast {raw} %bits to {vector}
+      call void @{store}({vector} %data, {pointer}, <2 x i1> %mask, i32 %evl)
+      %loaded = call {vector} @{load}({pointer}, <2 x i1> <i1 true, i1 true>, i32 2)
+      %result = bitcast {vector} %loaded to {raw}
+      ret {raw} %result
     }}'''
-    initial = (0x8000,0x8001) if family=='contiguous' else (0x8001,0x8000)
+    initial = (sign,sign|1) if family=='contiguous' else (sign|1,sign)
+    left,right = (0x7f81,0xffc5) if width==16 else (0x7fff<<112|1,0xffff<<112|1<<111|5)
+    payload = encode((left,right),width)
     with font(tmp_path,bitcode(source),optimize=True) as machine:
-        assert machine.invoke(0x7f81,0xffc5,1,1,2)==(0x7f81,0xffc5)
-        assert machine.invoke(0x7f81,0xffc5,1,1,1)==(0x7f81,initial[1])
-        assert machine.invoke(0x7f81,0xffc5,0,1,2)==(initial[0],0xffc5)
-        assert machine.invoke(0x7f81,0xffc5,1,1,0)==initial
+        assert machine.invoke(*payload,1,1,2)==tuple(payload)
+        assert machine.invoke(*payload,1,1,1)==tuple(encode((left,initial[1]),width))
+        assert machine.invoke(*payload,0,1,2)==tuple(encode((initial[0],right),width))
+        assert machine.invoke(*payload,1,1,0)==tuple(encode(initial,width))
 
 
 @pytest.mark.parametrize('op,width',[(op,w) for op in ('load','store') for w in (8,16,32,64,128)]+[(op,w) for op in ('gather','scatter') for w in (1,3,8,24,33,64,128)])

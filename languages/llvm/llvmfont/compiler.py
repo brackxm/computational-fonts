@@ -428,8 +428,8 @@ VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
-VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64))'
-VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64'}
+VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64|128))'
+VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64','fp128':'f128'}
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 DIRECTIONAL_SPLICE_COMPAT = 'llvm.fontcircuit.vector.splice.'
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
@@ -729,12 +729,12 @@ def intrinsic_kind(name):
     if VECTOR_ATOMIC_RMW.fullmatch(name): return 'atomic_vector_rmw'
     if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
         return 'histogram'
-    matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_ELEMENT_WITH_BFLOAT})'
+    matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_IEEE_ELEMENT_OVERLOAD})'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
-        return 'float_matrix' if re.search(FLOAT_ELEMENT_WITH_BFLOAT+r'$',name.split('.')[3]) else 'matrix'
+        return 'float_matrix' if re.search(FLOAT_IEEE_ELEMENT_OVERLOAD+r'$',name.split('.')[3]) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.'+VECTOR_SHAPE,name): return 'vector_search'
     if re.fullmatch(rf'llvm\.experimental\.vector\.match\.{INTEGER_VECTOR_OVERLOAD}\.v[1-9][0-9]*i[1-9][0-9]*',name):
@@ -1064,7 +1064,7 @@ ATOMIC_FLOAT_RMW = FLOAT_ADD_SUB | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
 VECTOR_ATOMIC_RMW = re.compile(
-    rf'llvm\.fontcircuit\.atomic\.rmw\.([a-z_]+)\.(v[1-9][0-9]*(?:i[1-9][0-9]*|p0|{FLOAT_ELEMENT_WITH_BFLOAT}))')
+    rf'llvm\.fontcircuit\.atomic\.rmw\.([a-z_]+)\.(v[1-9][0-9]*(?:i[1-9][0-9]*|p0|{FLOAT_IEEE_ELEMENT_OVERLOAD}))')
 ATOMIC_RMW_ORDERINGS = ('monotonic','acquire','release','acq_rel','seq_cst')
 
 
@@ -9458,7 +9458,7 @@ class Lowering:
         lanes = self.vector_elements(typ)
         element = lanes[0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True)
+            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True,allow_quad=True)
         else:
             integer_width(element)
         self.validate_memory_type(typ)
@@ -9554,7 +9554,8 @@ class Lowering:
             raise LLVMError('matrix operands and result require matching element types')
         element = elements[0][0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True)
+            self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True,
+                               allow_quad=not multiply)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
@@ -9975,7 +9976,7 @@ class Lowering:
     def check_vp_structure(self, inst, definition, operands, parameters):
         lanes = self.vector_elements(inst.type)
         if str(lanes[0]) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True)
+            self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True,allow_quad=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')
@@ -10183,7 +10184,7 @@ class Lowering:
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
         if not strided and op in ('load','load.ff','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64/binary128, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -10330,7 +10331,7 @@ class Lowering:
         width = self.pointer_width if element.is_pointer else bit_width(element)
         if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64/binary128, or pointer lanes without scalar allocation padding')
         prefix,parameters,_ = call_parts(inst)
         call_attributes = syntax_text(' '.join((prefix,*parameters)))
         if re.search(r'\b(?:noundef|dereferenceable(?:_or_null)?)\b',call_attributes):
