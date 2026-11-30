@@ -13,6 +13,7 @@ DIRECTIONAL_SPLICE = re.compile(r'llvm\.vector\.splice\.(left|right)(?:\.|$)')
 _LEGACY_INTRINSIC_PREFIXES = tuple(name.encode() for name in LIFETIME_NAMES) + (b'llvm.masked.',)
 _DIRECTIONAL_SPLICE_PREFIXES = (b'llvm.vector.splice.left',b'llvm.vector.splice.right')
 _BLOCKINFO, _MODULE, _TYPES, _STRTAB = 0,8,17,23
+_DATA_LAYOUT = 3
 _FUNCTION, _FUNCTION_TYPE = 8,21
 _PARAMATTR_GROUP, _ATTR_GROUP_ENTRY = 10,3
 _VALUE_SYMTAB, _VST_OFFSET, _VST_FNENTRY = 14,13,3
@@ -254,11 +255,13 @@ def replace_record_field(output, base, field, value):
             value >>= width-1
             if at+width<size: chunk |= continuation
             encoded |= chunk<<at
-        if value: raise BitcodeError('atomic extrema opcode does not fit its bitcode operand')
+        if value: raise BitcodeError('replacement does not fit its bitcode operand')
     elif kind==1 and value.bit_length()<=size:
         encoded = value
+    elif kind==4 and value in _CHAR6:
+        encoded = _CHAR6.index(value)
     else:
-        raise BitcodeError('unsupported atomic extrema opcode encoding')
+        raise BitcodeError('unsupported bitcode replacement operand encoding')
     begin,finish = base+start//8,base+(end+7)//8
     shift = start%8
     original = int.from_bytes(output[begin:finish],'little')
@@ -266,12 +269,47 @@ def replace_record_field(output, base, field, value):
     output[begin:finish] = ((original & ~mask) | (encoded<<shift)).to_bytes(finish-begin,'little')
 
 
-def module_records(stream):
+def module_records(stream, *, tracked=()):
     block_info = {}
     for module in stream.entries(2,block_info):
         if not isinstance(module,Block) or module.code!=_MODULE: continue
         module_info = {code:abbreviations.copy() for code,abbreviations in block_info.items()}
-        yield module.stream.entries(module.width,module_info,module.code),module_info
+        yield module.stream.entries(module.width,module_info,module.code,tracked=tracked),module_info
+
+
+def normalize_null_pointer_layout(layout):
+    """Keep the layout's encoded length by turning null flags into leading zeroes."""
+    null_ones = False
+
+    def replace(match):
+        nonlocal null_ones
+        flags,space = match.groups()
+        null_flags = [flag for flag in flags if flag in 'oz']
+        if len(null_flags)>1:
+            raise BitcodeError('only one null pointer representation flag may be specified')
+        if not space.strip('0'): null_ones = null_flags==['o']
+        return 'p'+flags.replace('o','').replace('z','')+'0'*len(null_flags)+space
+
+    compatible = re.sub(r'(?:^|(?<=-))p([ueoz]*)([0-9]*)(?=[:(])',replace,layout)
+    return compatible,null_ones
+
+
+def preserve_null_pointer_layout_bitcode(data):
+    base,stream = bitcode_stream(data)
+    output = None
+    null_ones = False
+    for records,_ in module_records(stream,tracked=(_DATA_LAYOUT,)):
+        for record in records:
+            if not isinstance(record,Record) or record.code!=_DATA_LAYOUT: continue
+            if any(value>255 for value in record.values):
+                raise BitcodeError('invalid bitcode data layout character')
+            layout = bytes(record.values).decode('latin1')
+            compatible,null_ones = normalize_null_pointer_layout(layout)
+            if compatible!=layout:
+                if output is None: output = bytearray(data)
+                for before,after,field in zip(layout,compatible,record.fields):
+                    if before!=after: replace_record_field(output,base,field,ord(after))
+    return data if output is None else bytes(output),null_ones
 
 
 def record_block(width, records):

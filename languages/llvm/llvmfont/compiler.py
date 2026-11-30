@@ -22,7 +22,8 @@ from . import inline_asm
 from .bitcode import (
     BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_FPENV_KIND, DENORMAL_MODES,
     DIRECTIONAL_SPLICE, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, denormal_fpenv_marker,
-    preserve_denormal_fpenv_bitcode, preserve_intrinsic_names, preserve_newer_instructions, temporary_intrinsic_name,
+    normalize_null_pointer_layout, preserve_denormal_fpenv_bitcode, preserve_intrinsic_names,
+    preserve_newer_instructions, preserve_null_pointer_layout_bitcode, temporary_intrinsic_name,
 )
 from .floating_literals import FloatingLiteralError, normalize_floating_literals
 
@@ -73,7 +74,7 @@ class Scalar:
 
 @dataclass(frozen=True)
 class Pointer:
-    object: Value  # finite allocation identity; zero is null
+    object: Value  # finite allocation identity; zero carries no allocation
     offset: Value  # signed, 64-bit byte offset
     poison: int = 0
     origins: tuple[PointerOrigin,...] = ()
@@ -1452,6 +1453,31 @@ def verify_vector_atomic_module(module):
 
 _IR_COMPAT_TOKEN = re.compile(
     r';[^\n]*|[@%$!](?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)|"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+|\S')
+NULL_POINTER_LAYOUT_METADATA = '!fontcircuit.pointer.null.ones'
+
+
+def preserve_null_pointer_layout_text(source):
+    if 'datalayout' not in source: return source,False
+    tokens = (token for token in _IR_COMPAT_TOKEN.finditer(source) if not token[0].startswith(';'))
+    chunks = []
+    start = 0
+    null_ones = False
+    for token in tokens:
+        if token[0]=='source_filename':
+            next(tokens,None)
+            next(tokens,None)
+            continue
+        if token[0]!='target': break
+        directive,equal,value = (next(tokens,None) for _ in range(3))
+        if directive is None or equal is None or equal[0]!='=' or value is None: break
+        if directive[0]!='datalayout' or not value[0].startswith('"'): continue
+        layout = Lowering.llvm_bytes(value[0][1:-1]).decode('latin1')
+        compatible,null_ones = normalize_null_pointer_layout(layout)
+        if compatible==layout: continue
+        compatible = re.sub(r'[^ -~]|["\\]',lambda match:f'\\{ord(match[0]):02X}',compatible)
+        chunks.extend((source[start:value.start()+1],compatible))
+        start = value.end()-1
+    return (''.join((*chunks,source[start:])) if chunks else source),null_ones
 
 
 def normalize_vector_atomic_rmw_text(source):
@@ -1666,6 +1692,7 @@ def parse(source):
         rewrites = {}
         is_bitcode = isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
         if is_bitcode:
+            source,null_ones = preserve_null_pointer_layout_bitcode(source)
             source,aliases,auxiliary = preserve_intrinsic_names(source,older_reader=not newer_intrinsics)
             if not modern_cast_flags:
                 source,rewrites = preserve_newer_instructions(source,older_reader=not newer_intrinsics)
@@ -1680,6 +1707,7 @@ def parse(source):
                 module = llvm.parse_bitcode(compatible,context=context)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
+            text,null_ones = preserve_null_pointer_layout_text(text)
             if llvm.llvm_version_info<(23,): text,denormal_marker = preserve_denormal_fpenv_text(text)
             text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
             if not modern_cast_flags:
@@ -1699,7 +1727,7 @@ def parse(source):
                 context.close()
                 context = llvm.create_context()
                 module = llvm.parse_assembly(compatible,context=context)
-        if denormal_marker is not None or rewrites or is_bitcode and not modern_cast_flags:
+        if null_ones or denormal_marker is not None or rewrites or is_bitcode and not modern_cast_flags:
             original = str(module)
             compatible = (restore_denormal_fpenv_text(module,denormal_marker,upgrade_legacy=is_bitcode)
                           if denormal_marker is not None else original)
@@ -1708,6 +1736,10 @@ def parse(source):
                 # The old binary reader materializes vector RMWs that its
                 # assembly reader and verifier do not accept.
                 compatible = normalize_vector_atomic_rmw_text(compatible)
+            if null_ones:
+                if re.search(rf'(?m)^{re.escape(NULL_POINTER_LAYOUT_METADATA)} = ',compatible):
+                    raise LLVMError('conflicting null pointer layout metadata')
+                compatible += f'\n{NULL_POINTER_LAYOUT_METADATA} = !{{}}\n'
             if compatible is not original: reparse(compatible)
         normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         if not newer_intrinsics:
@@ -2209,6 +2241,9 @@ class Lowering:
         if self.pointer_width not in (32,64):
             raise LLVMError('only 32-bit or 64-bit default pointers are supported')
         self.pointer_size = self.pointer_width//8
+        self.null_pointer_bits = 0
+        if f'\n{NULL_POINTER_LAYOUT_METADATA} = !{{}}\n' in module_text:
+            self.null_pointer_bits = (1<<self.pointer_width)-1
         self.compact_addresses = self.relative_addresses or self.pointer_width==32
         self.address_identity_bits = RELATIVE_IDENTITY_BITS
         if self.pointer_width==32:
@@ -2320,7 +2355,10 @@ class Lowering:
         return Value(bits+(0,)*(64-self.address_shift-len(bits)))
 
     def pointer_base(self, identity):
-        return Value((0,)*self.address_shift+self.address_bank(identity).bits)
+        base = Value((0,)*self.address_shift+self.address_bank(identity).bits)
+        if self.null_pointer_bits:
+            return self.c.mux(self.c.eq(identity,self.c.const(0,32)),self.c.const(self.null_pointer_bits,64),base)
+        return base
 
     def pointer_address(self, pointer):
         address = self.c.add(self.pointer_base(pointer.object),pointer.offset)
@@ -2348,7 +2386,8 @@ class Lowering:
         return self.c.AND(self.c.eq(a.object,b.object),self.c.eq(a.offset,b.offset))
 
     def pointer_is_null(self, pointer):
-        if self.virtual_pointers: return self.c.NOT(self.c.nonzero(self.pointer_address(pointer)))
+        if self.virtual_pointers:
+            return self.c.eq(self.pointer_address(pointer),self.c.const(self.null_pointer_bits,64))
         return self.c.AND(self.c.eq(pointer.object,self.c.const(0,32)),self.c.eq(pointer.offset,self.c.const(0,64)))
 
     def pointer_cast(self, data, typ, *, capture_provenance=True):
@@ -2379,7 +2418,8 @@ class Lowering:
         for origin in origins:
             take = c.AND(origin.valid,c.eq(bank,self.address_bank(origin.object)))
             identity = c.mux(take,origin.object,identity)
-        nonnull = c.nonzero(address)
+        nonnull = c.nonzero(c.bitwise('xor',address,c.const(self.null_pointer_bits,64))
+                            if self.null_pointer_bits else address)
         identity = c.mux(nonnull,identity,c.const(0,32))
         offset = c.add(address,self.pointer_base(identity),True)
         return Pointer(identity,offset,data.poison,self.guard_origins(origins,nonnull))
@@ -6851,7 +6891,8 @@ class Lowering:
             self.fp_status = c.mux(write,flags,self.fp_status)
 
     def fenv_sentinel_pointer(self, value):
-        return Pointer(self.c.const(0,32),self.c.const(value & ((1<<self.pointer_width)-1),64))
+        address = value & ((1<<self.pointer_width)-1)
+        return Pointer(self.c.const(0,32),self.c.const(address-self.null_pointer_bits,64))
 
     def loongarch_rounding_encoding(self, mode):
         # LoongArch swaps LLVM's nearest-even and toward-zero encodings.
@@ -9805,7 +9846,7 @@ class Lowering:
         width = int(name.split('.')[2][1:])
         unknown = c.const(0 if minimum else -1,width)
         if not dynamic:
-            if self.virtual_pointers and c.known(self.pointer_address(pointer))==0:
+            if self.virtual_pointers and c.known(self.pointer_address(pointer))==self.null_pointer_bits:
                 return Scalar(c.mux(pointer.poison,c.const(0,width),unknown if null_unknown else c.const(0,width)))
             facts = self.pointer_facts(pointer)
             sizes = []
@@ -12069,7 +12110,8 @@ class Lowering:
             align = re.search(r'\balign (\d+)\b',parameter)
             if align:
                 bits = int(align[1]).bit_length()-1
-                bad = c.OR(bad,c.nonzero(Value(data.offset.bits[:bits])))
+                address = self.pointer_address(data) if self.null_pointer_bits else data.offset
+                bad = c.OR(bad,c.nonzero(Value(address.bits[:bits])))
             data = self.add_poison(data,bad)
             deref = re.search(r'\b(dereferenceable(?:_or_null)?)\((\d+)\)',parameter)
             if deref:
@@ -12579,7 +12621,7 @@ class Lowering:
             # Pointer bytes are opaque payloads: provenance carries the actual
             # allocation and offset. Scalar reinterpretation is diagnosed.
             nonnull = c.OR(c.nonzero(data.object),c.nonzero(data.offset))
-            bits = (nonnull,)+(0,)*(self.pointer_width-1)
+            bits = c.mux(nonnull,c.const(1,self.pointer_width),c.const(self.null_pointer_bits,self.pointer_width)).bits
             return [Scalar(Value(bits[i*8:(i+1)*8]),data.poison,
                            PointerByte(data,c.const(i,3))) for i in self.endian_order(range(size))]
         if typ.is_vector:
@@ -12651,10 +12693,10 @@ class Lowering:
                 complete = c.AND(complete,c.eq(tag.lane,c.const(i,3)))
                 complete = c.AND(complete,c.eq(tag.pointer.object,pointer.object))
                 complete = c.AND(complete,c.eq(tag.pointer.offset,pointer.offset))
-            # Fully untagged zero bytes represent null. Mixed/partial pointer
-            # writes must not accidentally become null merely due to payload bits.
-            zero = c.AND(c.NOT(any_tag),c.NOT(c.nonzero(bits)))
-            invalid = c.AND(c.NOT(c.OR(complete,zero)),c.NOT(poison))
+            # Untagged bytes can represent null. Partial tagged writes still
+            # need complete provenance even when the payload matches null.
+            null = c.AND(c.NOT(any_tag),c.eq(bits,c.const(self.null_pointer_bits,self.pointer_width)))
+            invalid = c.AND(c.NOT(c.OR(complete,null)),c.NOT(poison))
             self.flag('trap.pointer_representation',invalid,active)
             return Pointer(c.mux(complete,pointer.object,c.const(0,32)),
                            c.mux(complete,pointer.offset,c.const(0,64)),poison)
@@ -15248,6 +15290,7 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
     # operand widths when pointer indices are narrower than pointers.
     # Pointer casts carrying ptrtoaddr through older readers have distinct provenance.
     # An inferred layout can change the index width required by a native ptrtoaddr.
+    # A normalized layout hides the target's nonzero null representation from passes.
     # Lower floating operations directly from the checked IR and its denormal settings.
     # LLVM can remove a masked operation whose call-site contract we trap on.
     # LLVM's optional pipeline does not run the LTO type-metadata passes.
@@ -15268,7 +15311,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if any(scale.bit_length()>integer_width(inst.type)
                                    for inst,scale in lowering.vscale_calls.items()) else {'reason':'gep-no-wrap'}
                             if lowering.standalone_gep_flags_used else {'reason':'pointer-samesign'}
-                            if lowering.pointer_samesign_used else {'reason':'narrow-pointer-indices'}
+                            if lowering.pointer_samesign_used else {'reason':'nonzero-null-pointer'}
+                            if lowering.null_pointer_bits else {'reason':'narrow-pointer-indices'}
                             if lowering.pointer_index_width<lowering.pointer_width and llvm.llvm_version_info<(22,)
                             else {'reason':'ptrtoaddr-provenance'} if lowering.address_only_casts
                             else {'reason':'ptrtoaddr-inferred-layout'}

@@ -1916,6 +1916,16 @@ passes when the index is narrower than the representation to avoid an LLVM 20
 InstCombine crash. The manifest records `narrow-pointer-indices`.
 [LLVM data layout](https://releases.llvm.org/22.1.0/docs/LangRef.html#data-layout)
 
+LLVM 23's `pz` and `po` data-layout flags select all-zero and all-ones null
+representations for default-space pointers. Typed nulls, including pointer
+fields in `zeroinitializer` aggregates, use the selected encoding. Virtual
+pointer casts observe those bits without granting allocation authority. A
+`po` layout skips the optional LLVM passes, with manifest reason
+`nonzero-null-pointer`. LLVM 23.1 can fold constant casts such as
+`ptrtoint (ptr null to i64)` to zero during assembly. Lowering sees the
+resulting integer literal in that case.
+[LLVM 23 data layout](https://releases.llvm.org/23.1.0/docs/LangRef.html#data-layout)
+
 `nuw` checks unsigned preservation at truncation, scaling, and
 every addition. `nusw` checks signed truncation, scaling, and accumulation of
 the byte offsets. It also checks each addition of a signed offset to the current
