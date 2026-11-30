@@ -163,26 +163,16 @@ def test_conversion_rejects_unsupported_modes(op, attributes, flags, message):
         compile_ir(convert_ir(op, attributes, flags=flags), optimize=True)
 
 
-def test_conversion_rejects_other_formats():
-    source = '''define i32 @compute() {
-        %value = fpext float poison to ppc_fp128
-        %r = fptoui ppc_fp128 %value to i32
-        ret i32 %r
-    }'''
-    with pytest.raises(LLVMError, match='unsupported type ppc_fp128 for floating conversions'):
-        compile_ir(source)
-
-
 @pytest.mark.parametrize('expression', [
-    'fpext nnan float undef to ppc_fp128',
-    'fptrunc nsz ppc_fp128 undef to float',
+    'fpext ppc_fp128 undef to fp128',
+    'fptrunc fp128 undef to ppc_fp128',
 ])
-def test_precision_cast_flags_require_supported_float_formats(expression):
+def test_precision_cast_rejects_equal_width_quad_and_double_double(expression):
     source = f'''define i1 @compute() {{
         %converted = {expression}
         ret i1 false
     }}'''
-    with pytest.raises(LLVMError, match='fast-math flags requires scalar or fixed-vector'):
+    with pytest.raises(LLVMError, match='invalid cast opcode'):
         compile_ir(source, optimize=True)
 
 

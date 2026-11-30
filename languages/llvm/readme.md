@@ -243,7 +243,7 @@ tests and further backend work.
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64, `x86_fp80`, and binary128 accept a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
-| Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 where the cast changes precision |
+| Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` among bfloat, binary16, binary32, binary64, `x86_fp80`, binary128, and `ppc_fp128` where the cast changes the storage width |
 | Binary16 storage conversion | Scalar `llvm.convert.to.fp16` and `llvm.convert.from.fp16` between i16 binary16 payloads and binary32 or binary64 |
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | LLVM `bfloat` values | Scalar and vector comparisons, classification, sign operations, and precision casts with `float` and `double`. Constrained and vector-predicated forms cover comparisons and precision casts. |
@@ -742,6 +742,14 @@ high component, a subnormal component or a low component that changes the
 nearest-even binary64 sum makes the pair subnormal. Constrained comparisons
 and fixed and scalable VP comparisons and classification use the same rules.
 [LLVM APFloat implementation](https://llvm.org/doxygen/APFloat_8cpp_source.html)
+
+`ppc-double-convert.ll` exercises precision casts between `ppc_fp128` and
+smaller floating-point types. Extensions from binary64 and narrower formats
+store the converted value in the high component. Extensions from `x86_fp80`
+also store an exact residual when the value fits the double-double range and
+the binary64 subnormal grid. Narrowing uses the high component, matching
+LLVM 23 constant folding. Constrained and VP casts use the same layout.
+[LLVM APFloat conversion implementation](https://llvm.org/doxygen/APFloat_8cpp_source.html)
 
 `x87-numeric.ll` and its LLVM 23 bitcode exercise `x86_fp80` comparison,
 classification, and canonicalization through integer bit carriers. A pseudo-denormal

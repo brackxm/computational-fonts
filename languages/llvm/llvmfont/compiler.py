@@ -470,9 +470,10 @@ FLOAT_WITH_X87 = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_WITH_X87_ELEMENT}'
 FLOAT_PAYLOAD_ELEMENT = rf'(?:{FLOAT_WITH_X87_ELEMENT}|ppcf128)'
 FLOAT_PAYLOAD_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_PAYLOAD_ELEMENT}'
 FLOAT_NARROW_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:(?:f16|bf16)\.\1f(?:32|64|80|128)|'
-                          r'f32\.\1f(?:64|80|128)|f64\.\1f(?:80|128)|f80\.\1f128)')
+                          r'f32\.\1f(?:64|80|128)|f64\.\1f(?:80|128)|f80\.\1f128|'
+                          rf'(?:{FLOAT_ELEMENT_WITH_BFLOAT}|f80)\.\1ppcf128)')
 FLOAT_WIDEN_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:f(?:32|64)\.\1(?:f16|bf16)|f64\.\1f32|'
-                         rf'f80\.\1{FLOAT_ELEMENT_WITH_BFLOAT}|f128\.\1(?:{FLOAT_ELEMENT_WITH_BFLOAT}|f80))')
+                         rf'f80\.\1{FLOAT_ELEMENT_WITH_BFLOAT}|(?:f128|ppcf128)\.\1(?:{FLOAT_ELEMENT_WITH_BFLOAT}|f80))')
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 VP_FLOAT_PAYLOAD_OPS = frozenset(('fneg','fabs','fcmp','is.fpclass','copysign','select','merge'))
@@ -769,7 +770,7 @@ def intrinsic_kind(name):
                 element!='ppcf128' and (op in VP_FLOAT_ROUND or op in CONSTRAINED_ARITHMETIC or
                                         reduction_op in ('fadd','fmul'))):
             return 'vp_float'
-    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_WITH_X87_ELEMENT}|i[1-9][0-9]*)'
+    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_PAYLOAD_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
     if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name):
@@ -5547,7 +5548,8 @@ class Lowering:
                                    half_payload=False, allow_bfloat=False, allow_quad=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
                                              allow_strictfp=allow_strictfp,allow_half=allow_half,half_payload=half_payload,
-                                             x86_runtime=True,allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=True)
+                                             x86_runtime=True,allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=True,
+                                             allow_double_double=True)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
@@ -9076,13 +9078,71 @@ class Lowering:
         return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny,
                                            fraction_width=result_fraction_width)
 
+    def x87_to_double_double(self, data, modes, exceptions):
+        c = self.c
+        output_mode,input_mode = modes
+        implicit,unsupported = self.unpack_x87(data.value)
+        source = self.flush_float_subnormal(Scalar(implicit,data.poison,origins=data.origins),input_mode)
+        sign = source.value.bits[-1]
+        magnitude = Value(source.value.bits[:-1])
+        significand,exponent = self.floating_significand(magnitude,X87_FRACTION_WIDTH)
+
+        # Every double-double value is a multiple of the binary64 minimum
+        # subnormal. Quantize once before splitting near that boundary.
+        quantum_exponent = -1074
+        boundary = (1<<(exponent.width-1))-1+quantum_exponent+X87_FRACTION_WIDTH
+        tiny = c.lt(exponent,c.const(boundary,exponent.width))
+        distance = c.add(c.const(boundary,exponent.width),exponent,True)
+        retained = self.shift_right_jam(Value((0,0)+significand.bits),distance)
+        increment = self.floating_round_increment(retained,'tonearest',0)
+        units = c.add(Value(retained.bits[2:]),self.resize(Value((increment,)),significand.width))
+        integer = self.integer_to_float(Scalar(units,source.poison,origins=source.origins),X87_IMPLICIT_WIDTH,
+                                        signed=False,nneg=False)
+        ieee = ('ieee','ieee')
+        quantum = Scalar(c.const(quantum_exponent,16))
+        rounded = self.floating_ldexp(integer,quantum,ieee)
+        rounded = Scalar(Value(rounded.value.bits[:-1]+(sign,)),rounded.poison,origins=rounded.origins)
+        source = self.mux(tiny,rounded,source)
+
+        high = self.floating_convert(source,ieee,result_width=64)
+        widened = self.floating_convert(high,ieee,result_width=X87_IMPLICIT_WIDTH)
+        residual = self.floating_add(source,widened,ieee,subtract=True)
+        low = self.floating_convert(residual,ieee,result_width=64)
+        finite_high = c.lt(Value(high.value.bits[:-1]),c.const(0x7ff0000000000000,63))
+        low_bits = c.mux(finite_high,low.value,c.const(0,64))
+        if exceptions!=0:
+            infinity = c.const(0x7fff<<X87_FRACTION_WIDTH,magnitude.width)
+            finite_input = c.lt(magnitude,infinity)
+            nan = self.floating_is_nan(magnitude)
+            invalid = c.OR(unsupported,self.floating_is_snan(magnitude,nan))
+            discarded = c.AND(tiny,c.OR(*retained.bits[:2]))
+            self.raise_fp_rounded_status(exceptions,source.poison,finite=finite_input,
+                                         discarded=discarded,overflow=c.NOT(finite_high),tiny=tiny,invalid=invalid)
+        result = Scalar(self.pack_double_double(high.value,low_bits),source.poison,origins=source.origins)
+        return self.finish_float_denormals(result,output_mode,exceptions,double_double=True)
+
     def floating_convert(self, data, modes, *, result_width, rounding='tonearest', exceptions=0,
-                         source_fraction=None, result_fraction=None):
+                         source_fraction=None, result_fraction=None, source_double_double=False,
+                         result_double_double=False):
         if isinstance(data,tuple):
             return tuple(self.floating_convert(lane,modes,result_width=result_width,rounding=rounding,
                                                exceptions=exceptions,source_fraction=source_fraction,
-                                               result_fraction=result_fraction) for lane in data)
+                                               result_fraction=result_fraction,source_double_double=source_double_double,
+                                               result_double_double=result_double_double) for lane in data)
         output_mode,input_mode = modes
+        if result_double_double:
+            if data.value.width==X87_STORAGE_WIDTH:
+                return self.x87_to_double_double(data,modes,exceptions)
+            high = self.floating_convert(data,('ieee',input_mode),result_width=64,
+                                         exceptions=exceptions,source_fraction=source_fraction)
+            result = Scalar(self.pack_double_double(high.value,self.c.const(0,64)),high.poison,origins=high.origins)
+            return self.finish_float_denormals(result,output_mode,exceptions,double_double=True)
+        if source_double_double:
+            data = self.flush_float_subnormal(data,input_mode,double_double=True)
+            # LLVM APFloat narrows through the leading binary64 component.
+            high,_ = self.double_double_parts(data.value)
+            data = Scalar(high,data.poison,origins=data.origins)
+            input_mode = 'ieee'
         x87_result = result_width==X87_STORAGE_WIDTH
         if x87_result: result_width = X87_IMPLICIT_WIDTH
         unsupported = 0
@@ -9097,6 +9157,8 @@ class Lowering:
             if ((source_fraction==BFLOAT_FRACTION_WIDTH and result_width==32) or
                     (data.value.width==X87_IMPLICIT_WIDTH and result_width==128)):
                 result = self.finish_float_denormals(result,output_mode,exceptions,fraction_width=result_fraction)
+        elif data.value.width==result_width and source_fraction==result_fraction:
+            result = self.finish_float_denormals(data,output_mode,exceptions,fraction_width=result_fraction)
         else:
             result = self.narrow_float(data,result_width,rounding=rounding,exceptions=exceptions,output_mode=output_mode,
                                        source_fraction=source_fraction,result_fraction=result_fraction)
@@ -9118,7 +9180,9 @@ class Lowering:
         return self.floating_convert(value,self.float_conversion_modes[inst],result_width=bit_width(element),
                                      rounding=rounding,exceptions=exceptions,
                                      source_fraction=self.bfloat_fraction_width(source),
-                                     result_fraction=self.bfloat_fraction_width(element))
+                                     result_fraction=self.bfloat_fraction_width(element),
+                                     source_double_double=self.is_double_double(source),
+                                     result_double_double=self.is_double_double(element))
 
     def integer_float_cast(self, op, data, source_type, typ, *, nneg=False, rounding='tonearest', exceptions=0,
                            input_mode='ieee', active=1, demanded=None):
@@ -10238,7 +10302,7 @@ class Lowering:
             return tuple(self.mux(on,self.pointer_cast(lane,typ),zero) if on!=0 else zero
                          for on,lane in zip(enabled,args[0]))
         if op in ('trunc','zext','sext') or op in VP_FLOAT_CONVERSIONS:
-            width = int(re.fullmatch(r'[0-9]+(?:[if]|bf)([0-9]+)',shape)[1])
+            width = 128 if shape.endswith('ppcf128') else int(re.fullmatch(r'[0-9]+(?:[if]|bf)([0-9]+)',shape)[1])
         else: width = 1 if op in ('icmp','fcmp','is.fpclass') else args[0][0].value.width
         result_fraction = BFLOAT_FRACTION_WIDTH if shape.endswith('bf16') else None
         result = []
@@ -10252,7 +10316,8 @@ class Lowering:
                 value = Scalar(self.resize(values[0].value,width,op=='sext'),values[0].poison,origins=values[0].origins)
             elif op in FLOAT_PRECISION_CASTS:
                 value = self.floating_convert(values[0],modes,result_width=width,source_fraction=source_fraction,
-                                              result_fraction=result_fraction)
+                                              result_fraction=result_fraction,source_double_double=double_double,
+                                              result_double_double=shape.endswith('ppcf128'))
             elif op in ('sitofp','uitofp'):
                 value = self.integer_to_float(values[0],width,signed=op=='sitofp',nneg=False,
                                               fraction_width=result_fraction)
@@ -15688,7 +15753,8 @@ class Lowering:
             args = [self.poison_float_classes(arg,mask,fraction_width,double_double=double_double) for arg in args]
         if op in FLOAT_PRECISION_CASTS:
             result = self.floating_precision_cast(inst,operands[0].type,args[0])
-            return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type))
+            return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type),
+                                             double_double=self.is_double_double(inst.type))
         if op in FLOAT_MATH_OPS:
             fraction_width = self.bfloat_fraction_width(inst.type)
             if op=='fneg':
