@@ -467,7 +467,8 @@ FLOAT_OVERLOAD_WITH_BFLOAT = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_ELEMENT_WITH_BFLOAT
 FLOAT_IEEE_ELEMENT_OVERLOAD = rf'(?:{FLOAT_ELEMENT_WITH_BFLOAT}|f128)'
 FLOAT_WITH_X87_ELEMENT = rf'(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|f80)'
 FLOAT_WITH_X87 = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_WITH_X87_ELEMENT}'
-FLOAT_SIGN_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?(?:{FLOAT_WITH_X87_ELEMENT}|ppcf128)'
+FLOAT_PAYLOAD_ELEMENT = rf'(?:{FLOAT_WITH_X87_ELEMENT}|ppcf128)'
+FLOAT_PAYLOAD_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_PAYLOAD_ELEMENT}'
 FLOAT_NARROW_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:(?:f16|bf16)\.\1f(?:32|64|80|128)|'
                           r'f32\.\1f(?:64|80|128)|f64\.\1f(?:80|128)|f80\.\1f128)')
 FLOAT_WIDEN_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:f(?:32|64)\.\1(?:f16|bf16)|f64\.\1f32|'
@@ -665,7 +666,7 @@ def intrinsic_kind(name):
     if name=='llvm.eh.typeid.for.p0': return 'eh_typeid'
     if name in TYPE_METADATA_INTRINSICS: return TYPE_METADATA_INTRINSICS[name]
     if re.fullmatch(r'llvm\.load\.relative\.i[1-9][0-9]*',name): return 'load_relative'
-    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.'+FLOAT_WITH_X87,name):
+    if re.fullmatch(r'llvm\.experimental\.constrained\.fcmps?\.'+FLOAT_PAYLOAD_OVERLOAD,name):
         return 'constrained_compare'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fpext\.'+FLOAT_WIDEN_OVERLOADS,name):
         return 'constrained_fpext'
@@ -674,8 +675,8 @@ def intrinsic_kind(name):
     if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_WITH_X87_ELEMENT}',name) or
             re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
-    if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_SIGN_OVERLOAD,name) or
-            re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_WITH_X87,name)):
+    if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_PAYLOAD_OVERLOAD,name) or
+            re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_PAYLOAD_OVERLOAD,name)):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'float_fptrunc_round'
@@ -756,12 +757,13 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.(?:fontcircuit\.)?vp\.load\.ff\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'vp_memory'
-    vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name)
+    vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}({FLOAT_PAYLOAD_ELEMENT})',name)
     if vp_float:
-        op = vp_float[1]
+        op,element = vp_float.groups()
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_BINARY or
-                op in FLOAT_FUSED or op=='sqrt' or reduction_op in FLOAT_REDUCTIONS):
+        if (op in VP_FLOAT_PAYLOAD_OPS or
+                element!='ppcf128' and (op in VP_FLOAT_ROUND or op in VP_FLOAT_BINARY or
+                                        op in FLOAT_FUSED or op=='sqrt' or reduction_op in FLOAT_REDUCTIONS)):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_WITH_X87_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4389,7 +4391,7 @@ class Lowering:
                 if inst.opcode=='fcmp':
                     self.fcmp_modes[inst] = self.floating_denormal_modes(
                         function,operands[0].type,'floating comparisons',allow_half=True,allow_bfloat=True,
-                        allow_quad=True,allow_x87=True,x86_runtime=True)[1]
+                        allow_quad=True,allow_x87=True,allow_double_double=True,x86_runtime=True)[1]
                 if inst.opcode=='fneg':
                     element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                     bit_width(element)
@@ -4687,7 +4689,7 @@ class Lowering:
                             expected = (floating,'i32') if classify else (floating,)*arity
                             expected_result = floating
                             if classify:
-                                expected_result = overloaded_type(re.sub(r'(?:bf16|f\d+)$','i1',overload))
+                                expected_result = overloaded_type(re.sub(r'(?:bf16|ppcf128|f\d+)$','i1',overload))
                             if kind=='float_reduce':
                                 expected_result = overloaded_type(re.sub(rf'^{VECTOR_OVERLOAD}','',overload))
                                 if definition.name.split('.')[3] in ('fadd','fmul'):
@@ -5324,10 +5326,11 @@ class Lowering:
             self.alloca_strides[inst] = self.abi_size(typ)
         return self.alloca_strides[inst]
 
-    def floating_type(self, typ, operation, *, allow_half=False, allow_bfloat=False, allow_quad=False, allow_x87=False):
+    def floating_type(self, typ, operation, *, allow_half=False, allow_bfloat=False, allow_quad=False, allow_x87=False,
+                      allow_double_double=False):
         element = str(self.vector_elements(typ)[0] if typ.is_vector else typ)
         extended = ((allow_bfloat and element=='bfloat') or (allow_quad and element=='fp128') or
-                    (allow_x87 and element=='x86_fp80'))
+                    (allow_x87 and element=='x86_fp80') or (allow_double_double and element=='ppc_fp128'))
         if not extended and (
                 element not in FLOAT_BIT_WIDTHS or (element=='half' and not allow_half)):
             formats = (('binary16, ' if allow_half else '')+('bfloat, ' if allow_bfloat else '')+
@@ -5344,7 +5347,8 @@ class Lowering:
 
     def floating_denormal_modes(self, function, typ, operation, *, result_type=None, allow_strictfp=False,
                                 allow_half=False, half_payload=False, allow_dynamic_input=False, x86_runtime=False,
-                                aarch64_half_input=False, allow_bfloat=False, allow_quad=False, allow_x87=False):
+                                aarch64_half_input=False, allow_bfloat=False, allow_quad=False, allow_x87=False,
+                                allow_double_double=False):
         attributes = self.floating_environment(function,operation,allow_strictfp=allow_strictfp)
         strings = dict(re.findall(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?',attributes))
         modern = None
@@ -5355,7 +5359,8 @@ class Lowering:
         def modes_for_type(typ):
             binary32 = (not (half_payload and str(typ)=='i16') and
                         self.floating_type(typ,operation,allow_half=allow_half,allow_bfloat=allow_bfloat,
-                                           allow_quad=allow_quad,allow_x87=allow_x87)=='float')
+                                           allow_quad=allow_quad,allow_x87=allow_x87,
+                                           allow_double_double=allow_double_double)=='float')
             if modern is not None: return modern[binary32]
             mode = strings.get(DENORMAL_ATTR_NAMES[0],'ieee')
             if binary32: mode = strings.get(DENORMAL_ATTR_NAMES[1],mode)
@@ -5559,7 +5564,7 @@ class Lowering:
                                          instruction_map, *, result_attributes, result_uses):
         compare = kind=='constrained_compare'
         _,target_suffix,source_suffix = definition.name.rsplit('.',2)
-        if compare: target_suffix = re.sub(r'(?:bf16|f\d+)$','i1',source_suffix)
+        if compare: target_suffix = re.sub(r'(?:bf16|ppcf128|f\d+)$','i1',source_suffix)
         source,target = overloaded_type(source_suffix),overloaded_type(target_suffix)
         expected = (source,source,'metadata','metadata') if compare else (source,'metadata')
         signature = definition.global_value_type
@@ -5585,8 +5590,9 @@ class Lowering:
             # also prove that flushing the actual operands preserves the result.
             mode = self.floating_denormal_modes(
                 function,operands[0].type,'constrained comparisons',allow_strictfp=True,allow_half=True,allow_bfloat=True,
-                allow_dynamic_input=source_suffix.endswith('f16') or predicate in ('ord','uno'),
-                x86_runtime=True,aarch64_half_input=True,allow_quad=True,allow_x87=True)[1]
+                allow_dynamic_input=(not source_suffix.endswith('ppcf128') and
+                                     (source_suffix.endswith('f16') or predicate in ('ord','uno'))),
+                x86_runtime=True,aarch64_half_input=True,allow_quad=True,allow_x87=True,allow_double_double=True)[1]
             if mode=='dynamic' and predicate not in ('ord','uno'):
                 mode = self.constrained_comparison_modes(inst,predicate,operands,parameters,function,instruction_map,
                                                          result_attributes,result_uses)
@@ -6576,6 +6582,18 @@ class Lowering:
         lane = next(iter(typ.elements)) if typ is not None and typ.is_vector else typ
         return BFLOAT_FRACTION_WIDTH if str(lane)=='bfloat' else None
 
+    @staticmethod
+    def is_double_double(typ):
+        lane = next(iter(typ.elements)) if typ is not None and typ.is_vector else typ
+        return str(lane)=='ppc_fp128'
+
+    def double_double_parts(self, value):
+        first,second = Value(value.bits[:64]),Value(value.bits[64:])
+        return (second,first) if self.big_endian else (first,second)
+
+    def pack_double_double(self, high, low):
+        return Value(low.bits+high.bits if self.big_endian else high.bits+low.bits)
+
     def floating_is_nan(self, magnitude, fraction_width=None):
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[magnitude.width+1]
         infinity = ((1<<(magnitude.width-fraction_width))-1)<<fraction_width
@@ -6652,8 +6670,20 @@ class Lowering:
         result = operation(*implicit)
         return Scalar(self.pack_x87(result.value),result.poison,origins=result.origins)
 
-    def floating_classes(self, value, fraction_width=None):
+    def floating_classes(self, value, fraction_width=None, *, double_double=False, needed=1023):
         c = self.c
+        if double_double:
+            high,low = self.double_double_parts(value)
+            classes = self.floating_classes(high)
+            if needed & (FLOAT_CLASS_MASKS['norm'] | FLOAT_CLASS_MASKS['sub']):
+                # APFloat classifies a normal high part as denormal when the
+                # low part is subnormal or changes the rounded binary64 sum.
+                total = self.floating_add(Scalar(high),Scalar(low),('ieee','ieee'),subtract=False)
+                denormal_tail = c.OR(self.floating_is_subnormal(low),c.NOT(c.eq(high,total.value)))
+                for normal,subnormal in ((3,4),(8,7)):
+                    classes[subnormal] = c.OR(classes[subnormal],c.AND(classes[normal],denormal_tail))
+                    classes[normal] = c.AND(classes[normal],c.NOT(denormal_tail))
+            return classes
         if value.width==X87_STORAGE_WIDTH:
             value,_ = self.unpack_x87(value)
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[value.width]
@@ -6674,18 +6704,20 @@ class Lowering:
         classes += [c.AND(c.NOT(sign),test) for test in (zero,subnormal,normal,infinity)]
         return classes
 
-    def floating_class(self, magnitude, mask, fraction_width=None):
+    def floating_class(self, magnitude, mask, fraction_width=None, *, double_double=False):
         c = self.c
         mask_bits = c.known(mask.value)
         result = 0
-        for i,test in enumerate(self.floating_classes(magnitude.value,fraction_width)):
+        classes = self.floating_classes(magnitude.value,fraction_width,double_double=double_double,needed=mask_bits)
+        for i,test in enumerate(classes):
             if mask_bits & (1<<i): result = c.OR(result,test)
         return Scalar(Value((result,)),c.OR(magnitude.poison,mask.poison))
 
     def check_float_class_type(self, typ, operation):
         element = self.vector_elements(typ)[0] if typ.is_vector else typ
-        if str(element) not in FLOAT_BIT_WIDTHS and str(element) not in ('bfloat','fp128','x86_fp80'):
-            raise LLVMError(f'{operation} requires scalar or fixed-vector binary16, bfloat, binary32, binary64, binary128, or x86_fp80')
+        if str(element) not in FLOAT_STORAGE_WIDTHS:
+            raise LLVMError(f'{operation} requires scalar or fixed-vector binary16, bfloat, binary32, binary64, '
+                            'binary128, x86_fp80, or ppc_fp128')
 
     def check_nofpclass_type(self, typ, attributes):
         if 'nofpclass' in attributes and nofpclass_mask(syntax_text(attributes)):
@@ -6815,7 +6847,8 @@ class Lowering:
             value = value[lane] if isinstance(value,tuple) else value
             if value.poison==1: return FLOAT_CLASS_MASKS['all']
             if self.c.known(value.value) is None: return 0
-            classes = self.floating_classes(value.value,self.bfloat_fraction_width(operand.type))
+            classes = self.floating_classes(value.value,self.bfloat_fraction_width(operand.type),
+                                            double_double=self.is_double_double(operand.type))
             return FLOAT_CLASS_MASKS['all'] ^ sum(1<<index for index,present in enumerate(classes) if present)
         if producer is None: return 0
         if producer.opcode in ('sitofp','uitofp'):
@@ -6837,11 +6870,13 @@ class Lowering:
                 mask |= FLOAT_CLASS_MASKS['sub']
         return mask
 
-    def poison_float_classes(self, data, mask, fraction_width=None):
+    def poison_float_classes(self, data, mask, fraction_width=None, *, double_double=False):
         if not mask: return data
-        if isinstance(data,tuple): return tuple(self.poison_float_classes(lane,mask,fraction_width) for lane in data)
+        if isinstance(data,tuple):
+            return tuple(self.poison_float_classes(lane,mask,fraction_width,double_double=double_double) for lane in data)
         class_mask = Scalar(self.c.const(mask,32))
-        return self.add_poison(data,self.floating_class(data,class_mask,fraction_width).value.bits[0])
+        classified = self.floating_class(data,class_mask,fraction_width,double_double=double_double)
+        return self.add_poison(data,classified.value.bits[0])
 
     def floating_order(self, a_sign, b_sign, a_mag, b_mag):
         """Choose the smaller operand, with negative zero before positive zero."""
@@ -6861,13 +6896,35 @@ class Lowering:
             direction = c.NOT(direction)
         return c.OR(equal,direction) if relation.endswith('e') else c.AND(c.NOT(equal),direction)
 
+    def double_double_comparison(self, a, b, relation):
+        """Compare the low parts when the two high parts are ordered and equal."""
+        c = self.c
+
+        def parts(left,right):
+            a_sign,b_sign = left.bits[-1],right.bits[-1]
+            a_mag,b_mag = Value(left.bits[:-1]),Value(right.bits[:-1])
+            a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+            return (a_sign,b_sign,a_mag,b_mag),c.OR(a_nan,b_nan),snan
+
+        a_high,a_low = self.double_double_parts(a)
+        b_high,b_low = self.double_double_parts(b)
+        high,high_nan,high_snan = parts(a_high,b_high)
+        low,low_nan,low_snan = parts(a_low,b_low)
+        equal_high = c.AND(c.NOT(high_nan),self.floating_numeric_compare('eq',*high))
+        numeric = 0
+        if relation:
+            numeric = c.MUX(equal_high,self.floating_numeric_compare(relation,*low),
+                            self.floating_numeric_compare(relation,*high))
+        return numeric,c.OR(high_nan,c.AND(equal_high,low_nan)),c.OR(high_snan,c.AND(equal_high,low_snan))
+
     def floating_compare(self, predicate, a, b, input_mode, *, class_mask=0, exceptions=0, signaling=False,
-                         active=1, fraction_width=None):
+                         active=1, fraction_width=None, double_double=False):
         if isinstance(a,tuple):
             modes = input_mode if isinstance(input_mode,tuple) else (input_mode,)*len(a)
             return tuple(self.floating_compare(predicate,left,right,mode,class_mask=class_mask,
                                                exceptions=exceptions,signaling=signaling,active=active,
-                                               fraction_width=fraction_width)
+                                               fraction_width=fraction_width,double_double=double_double)
                          for left,right,mode in zip(a,b,modes))
         c = self.c
         constant = predicate in ('true','false')
@@ -6875,12 +6932,22 @@ class Lowering:
         if class_mask:
             mask = Scalar(c.const(class_mask,32))
             for operand in (a,b):
-                classified = self.floating_class(operand,mask,fraction_width)
+                classified = self.floating_class(operand,mask,fraction_width,double_double=double_double)
                 forbidden = classified.value.bits[0]
                 # A constant predicate ignores the operand's poison and its arbitrary bits.
                 if constant: forbidden = c.AND(forbidden,c.NOT(classified.poison))
                 poison = c.OR(poison,forbidden)
         if constant: return Scalar(c.const(int(predicate=='true'),1),poison)
+
+        if double_double:
+            left,right = (self.flush_float_subnormal(value,input_mode,double_double=True) for value in (a,b))
+            relation = '' if predicate in ('ord','uno') else predicate[1:]
+            numeric,unordered,snan = self.double_double_comparison(left.value,right.value,relation)
+            if exceptions!=0:
+                self.raise_fp_arithmetic_status(exceptions,poison,invalid=unordered if signaling else snan)
+            if not relation: numeric = 1 if predicate=='ord' else 0
+            result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
+            return Scalar(Value((result,)),poison)
 
         unsupported = 0
         if a.value.width==X87_STORAGE_WIDTH:
@@ -6943,9 +7010,14 @@ class Lowering:
         result = c.OR(unordered,numeric) if predicate.startswith('u') else c.AND(c.NOT(unordered),numeric)
         return Scalar(Value((result,)),poison)
 
-    def flush_float_subnormal(self, data, mode, *, fraction_width=None):
+    def flush_float_subnormal(self, data, mode, *, fraction_width=None, double_double=False):
         if mode=='ieee': return data
         bits = data.value.bits
+        if double_double:
+            classes = self.floating_classes(data.value,double_double=True,needed=FLOAT_CLASS_MASKS['sub'])
+            high_sign = classes[4] if mode=='preserve-sign' else 0
+            zero = self.pack_double_double(Value((0,)*63+(high_sign,)),self.c.const(0,64))
+            return self.mux(self.c.OR(classes[4],classes[7]),Scalar(zero,data.poison),data)
         subnormal = self.floating_is_subnormal(data.value,fraction_width)
         if mode=='x86-daz':
             subnormal = self.c.AND(self.x86_mxcsr_daz,subnormal)
@@ -9439,7 +9511,7 @@ class Lowering:
                 return tuple(self.intrinsic_value(name,operands,active) for operands in lane_args)
             if classify:
                 fraction_width = BFLOAT_FRACTION_WIDTH if name.endswith('bf16') else None
-                return self.floating_class(magnitude,args[1],fraction_width)
+                return self.floating_class(magnitude,args[1],fraction_width,double_double=name.endswith('ppcf128'))
             double_double = name.endswith('ppcf128')
             if not name.startswith('llvm.copysign.'):
                 return self.floating_sign(magnitude,negate=False,double_double=double_double)
@@ -10024,7 +10096,7 @@ class Lowering:
 
     def check_vp_float(self, inst, definition, operands, function, parameters, instruction_map):
         op,*overloads = re.split(r'\.(?=(?:nx)?v[1-9])',definition.name[8:],maxsplit=2)
-        shape,element = re.fullmatch(rf'({VECTOR_OVERLOAD})([if]\d+|bf16)',overloads[-1]).groups()
+        shape,element = re.fullmatch(rf'({VECTOR_OVERLOAD})([if]\d+|bf16|ppcf128)',overloads[-1]).groups()
         scalar_type = overloaded_type(element)
         data_type = overloaded_type(overloads[-1])
         mask_type = overloaded_type(shape+'i1')
@@ -10073,7 +10145,7 @@ class Lowering:
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                    allow_quad=True,allow_x87=True)
+                    allow_quad=True,allow_x87=True,allow_double_double=op=='fcmp')
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True,allow_bfloat=True,
@@ -10089,7 +10161,8 @@ class Lowering:
                                                allow_quad=quad,allow_x87=True)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
-                               allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS)
+                               allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS,
+                               allow_double_double=op in VP_FLOAT_PAYLOAD_OPS)
             if op=='is.fpclass' and (operands[1].value_kind.name!='constant_int' or
                                      operands[1].get_constant_value()>1023):
                 raise LLVMError('vp.is.fpclass requires a constant i32 class mask between 0 and 1023')
@@ -10100,6 +10173,7 @@ class Lowering:
         op,*shapes = re.split(r'\.(?:nx)?v',name[8:],maxsplit=2)
         shape = shapes[0]
         source_fraction = BFLOAT_FRACTION_WIDTH if shapes[-1].endswith('bf16') else None
+        double_double = shapes[-1].endswith('ppcf128')
         count = len(args[-2])
         evl = args[-1]
         self.flag('trap.unsupported_poison_vp_control',evl.poison,active)
@@ -10166,13 +10240,14 @@ class Lowering:
                                                        fraction_width=source_fraction)
             elif op=='fcmp':
                 a,b,predicate = values
-                value = self.floating_compare(predicate,a,b,modes[1],fraction_width=source_fraction)
+                value = self.floating_compare(predicate,a,b,modes[1],fraction_width=source_fraction,
+                                              double_double=double_double)
             elif op=='is.fpclass':
-                value = self.floating_class(*values,source_fraction)
+                value = self.floating_class(*values,source_fraction,double_double=double_double)
             elif op in ('fneg','fabs'):
-                value = self.floating_sign(values[0],negate=op=='fneg')
+                value = self.floating_sign(values[0],negate=op=='fneg',double_double=double_double)
             elif op=='copysign':
-                value = self.floating_copy_sign(*values)
+                value = self.floating_copy_sign(*values,double_double=double_double)
             elif op in FLOAT_FUSED:
                 value = self.floating_fma(*values,modes,fraction_width=source_fraction)
             elif op=='sqrt':
@@ -12945,7 +13020,8 @@ class Lowering:
         if mask or 'nofpclass' in float_attributes:
             float_attributes = syntax_text(float_attributes)
             mask |= nofpclass_mask(float_attributes)
-            data = self.poison_float_classes(data,mask,self.bfloat_fraction_width(typ))
+            data = self.poison_float_classes(data,mask,self.bfloat_fraction_width(typ),
+                                             double_double=self.is_double_double(typ))
         if re.search(r'\bnoundef\b',parameter) or (mask and re.search(r'\bnoundef\b',float_attributes)):
             self.flag('trap.undefined_behavior',self.any_poison(data),active)
         return data
@@ -15464,6 +15540,7 @@ class Lowering:
                         result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
                                                        exceptions=exceptions,active=self.live(active),
                                                        fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                                       double_double=self.is_double_double(operands[0].type),
                                                        signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
@@ -15571,10 +15648,12 @@ class Lowering:
         if op=='fcmp':
             predicate = next(token for token in rhs_text(inst).split()[1:] if token not in FLOAT_MATH_FLAGS)
             return self.floating_compare(predicate,*args,self.fcmp_modes[inst],class_mask=mask,
-                                         fraction_width=self.bfloat_fraction_width(operands[0].type))
+                                         fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                         double_double=self.is_double_double(operands[0].type))
         if mask and op not in INT_TO_FLOAT_CASTS:
             fraction_width = self.bfloat_fraction_width(operands[0].type)
-            args = [self.poison_float_classes(arg,mask,fraction_width) for arg in args]
+            double_double = self.is_double_double(operands[0].type)
+            args = [self.poison_float_classes(arg,mask,fraction_width,double_double=double_double) for arg in args]
         if op in FLOAT_PRECISION_CASTS:
             result = self.floating_precision_cast(inst,operands[0].type,args[0])
             return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type))
@@ -15582,8 +15661,7 @@ class Lowering:
             fraction_width = self.bfloat_fraction_width(inst.type)
             if op=='fneg':
                 data = args[0]
-                element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
-                double_double = str(element)=='ppc_fp128'
+                double_double = self.is_double_double(inst.type)
                 def negate(lane):
                     return self.floating_sign(lane,negate=True,double_double=double_double)
                 result = tuple(map(negate,data)) if isinstance(data,tuple) else negate(data)
@@ -15593,7 +15671,7 @@ class Lowering:
                                                  fraction_width=fraction_width)
             else:
                 result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst],fraction_width=fraction_width)
-            return self.poison_float_classes(result,mask,fraction_width)
+            return self.poison_float_classes(result,mask,fraction_width,double_double=self.is_double_double(inst.type))
         if op in INT_FLOAT_CASTS:
             nneg = False
             if op=='uitofp':
