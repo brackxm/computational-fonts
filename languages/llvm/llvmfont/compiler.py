@@ -467,8 +467,10 @@ FLOAT_IEEE_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_IEEE_ELEMENT_OVERLOAD}'
 FLOAT_WITH_X87_ELEMENT = rf'(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|f80)'
 FLOAT_WITH_X87 = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_WITH_X87_ELEMENT}'
 FLOAT_SIGN_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?(?:{FLOAT_WITH_X87_ELEMENT}|ppcf128)'
-FLOAT_NARROW_OVERLOADS = rf'({VECTOR_OVERLOAD}|)(?:(?:f16|bf16)\.\1f(?:32|64|128)|f32\.\1f(?:64|128)|f64\.\1f128)'
-FLOAT_WIDEN_OVERLOADS = rf'({VECTOR_OVERLOAD}|)(?:f(?:32|64)\.\1(?:f16|bf16)|f64\.\1f32|f128\.\1{FLOAT_ELEMENT_WITH_BFLOAT})'
+FLOAT_NARROW_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:(?:f16|bf16)\.\1f(?:32|64|80|128)|'
+                          r'f32\.\1f(?:64|80|128)|f64\.\1f(?:80|128)|f80\.\1f128)')
+FLOAT_WIDEN_OVERLOADS = (rf'({VECTOR_OVERLOAD}|)(?:f(?:32|64)\.\1(?:f16|bf16)|f64\.\1f32|'
+                         rf'f80\.\1{FLOAT_ELEMENT_WITH_BFLOAT}|f128\.\1(?:{FLOAT_ELEMENT_WITH_BFLOAT}|f80))')
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
 VP_FLOAT_PAYLOAD_OPS = frozenset(('fneg','fabs','fcmp','is.fpclass','copysign','select','merge'))
@@ -668,8 +670,8 @@ def intrinsic_kind(name):
         return 'constrained_fpext'
     if re.fullmatch(r'llvm\.experimental\.constrained\.fptrunc\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'constrained_fptrunc'
-    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_IEEE_ELEMENT_OVERLOAD}',name) or
-            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name)):
+    if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_WITH_X87_ELEMENT}',name) or
+            re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
     if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_SIGN_OVERLOAD,name) or
             re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_WITH_X87,name)):
@@ -703,7 +705,7 @@ def intrinsic_kind(name):
         return 'constrained_round'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ll?(?:round|rint)\.i[1-9][0-9]*\.{FLOAT_IEEE_ELEMENT_OVERLOAD}',name):
         return 'constrained_integer_round'
-    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_IEEE_OVERLOAD}',name):
+    if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_WITH_X87}',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+
                     FLOAT_IEEE_OVERLOAD,name):
@@ -755,13 +757,12 @@ def intrinsic_kind(name):
     vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}({FLOAT_WITH_X87_ELEMENT})',name)
     if vp_float:
         op,element = vp_float.groups()
-        if element=='f80': return 'vp_float' if op in VP_FLOAT_PAYLOAD_OPS else None
+        if op in VP_FLOAT_PAYLOAD_OPS: return 'vp_float'
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or
-                op in FP128_ARITHMETIC or reduction_op in FLOAT_REDUCTIONS or
-                element!='f128' and op in VP_FLOAT_BINARY):
+        if element!='f80' and (op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or op in FP128_ARITHMETIC or
+                              reduction_op in FLOAT_REDUCTIONS or element!='f128' and op in VP_FLOAT_BINARY):
             return 'vp_float'
-    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
+    cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_WITH_X87_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
     if vp_cast and vp_cast[1] in VP_FLOAT_CASTS: return 'vp_float'
     if re.fullmatch(rf'llvm\.vp\.ll?rint\.{INTEGER_VECTOR_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name):
@@ -4741,7 +4742,7 @@ class Lowering:
                             if kind in ('float_saturating','float_integer_round'):
                                 self.floating_environment(function,operation)
                                 self.floating_type(operands[0].type,operation,allow_half=True,allow_bfloat=True,
-                                                   allow_quad=True)
+                                                   allow_quad=True,allow_x87=kind=='float_saturating')
                                 target = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
                                 integer_width(target)
                             if kind=='float_round':
@@ -5522,7 +5523,7 @@ class Lowering:
                                    half_payload=False, allow_bfloat=False, allow_quad=False):
         modes = self.floating_denormal_modes(function,source,'floating conversions',result_type=inst.type,
                                              allow_strictfp=allow_strictfp,allow_half=allow_half,half_payload=half_payload,
-                                             x86_runtime=True,allow_bfloat=allow_bfloat,allow_quad=allow_quad)
+                                             x86_runtime=True,allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=True)
         if modes[0]=='dynamic':
             raise LLVMError('dynamic output denormal mode is unsupported for floating conversions')
         self.float_conversion_modes[inst] = modes
@@ -6256,7 +6257,8 @@ class Lowering:
     def check_integer_float_cast(self, op, source, target, function, *, allow_strictfp=False, allow_half=False):
         integer, floating = (source,target) if op in ('sitofp','uitofp') else (target,source)
         integer_width(self.vector_elements(integer)[0] if integer.is_vector else integer)
-        self.floating_type(floating,'integer/float conversions',allow_half=allow_half,allow_bfloat=True,allow_quad=True)
+        self.floating_type(floating,'integer/float conversions',allow_half=allow_half,allow_bfloat=True,
+                           allow_quad=True,allow_x87=True)
         self.floating_environment(function,'integer/float conversions',allow_strictfp=allow_strictfp)
 
     def check_x86_integer_input_mode(self, inst, source, function):
@@ -6264,12 +6266,14 @@ class Lowering:
         # converting a subnormal from converting the zero produced by DAZ.
         if self.virtual_pointers and self.x86_mxcsr:
             modes = self.floating_denormal_modes(function,source,'integer/float conversions',allow_half=True,
-                                                 allow_dynamic_input=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
+                                                 allow_dynamic_input=True,x86_runtime=True,allow_bfloat=True,
+                                                 allow_quad=True,allow_x87=True)
             if modes[1]=='x86-daz': self.float_conversion_modes[inst] = modes
 
     def exact_integer_to_float_cast(self, operand, target, signed, instruction_map, function, parameter):
         """Prove that every defined source lane converts without rounding or overflow."""
         target_width = bit_width(self.vector_elements(target)[0] if target.is_vector else target)
+        if target_width==X87_STORAGE_WIDTH: target_width = X87_IMPLICIT_WIDTH
         precision = (self.bfloat_fraction_width(target) or FLOAT_FRACTION_WIDTHS[target_width])+1
         max_magnitude_bits = 1<<(target_width-precision-1)
         constant_kinds = ('constant_int','constant_vector','constant_data_vector',
@@ -6525,7 +6529,8 @@ class Lowering:
         if op in ('fptosi','fptoui') and (observes_exceptions or self.virtual_pointers):
             output_mode,input_mode = self.floating_denormal_modes(
                 function,operands[0].type,f'constrained {op}',allow_strictfp=True,allow_half=True,
-                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,allow_quad=True)
+                allow_dynamic_input=True,x86_runtime=True,aarch64_half_input=True,allow_bfloat=True,
+                allow_quad=True,allow_x87=True)
             if input_mode=='dynamic':
                 excluded = (nofpclass_mask(syntax_text(parameters[0])) |
                             self.float_value_class_mask(operands[0],function,instruction_map))
@@ -6566,6 +6571,8 @@ class Lowering:
 
     def floating_is_subnormal(self, value, fraction_width=None):
         c = self.c
+        # An x87 subnormal has a zero exponent and a zero explicit integer bit.
+        if value.width==X87_STORAGE_WIDTH: fraction_width = X87_FRACTION_WIDTH
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[value.width]
         exponent = Value(value.bits[fraction_width:-1])
         fraction = Value(value.bits[:fraction_width])
@@ -8900,12 +8907,19 @@ class Lowering:
                                                exceptions=exceptions,source_fraction=source_fraction,
                                                result_fraction=result_fraction) for lane in data)
         output_mode,input_mode = modes
+        x87_result = result_width==X87_STORAGE_WIDTH
+        if x87_result: result_width = X87_IMPLICIT_WIDTH
+        unsupported = 0
+        if data.value.width==X87_STORAGE_WIDTH:
+            implicit,unsupported = self.unpack_x87(data.value)
+            data = Scalar(implicit,data.poison,origins=data.origins)
         data = self.flush_float_subnormal(data,input_mode,fraction_width=source_fraction)
         if data.value.width<result_width:
             bits = self.widen_float(data.value,result_width,source_fraction=source_fraction,
                                     result_fraction=result_fraction)
             result = Scalar(bits,data.poison,origins=data.origins)
-            if source_fraction==BFLOAT_FRACTION_WIDTH and result_width==32:
+            if ((source_fraction==BFLOAT_FRACTION_WIDTH and result_width==32) or
+                    (data.value.width==X87_IMPLICIT_WIDTH and result_width==128)):
                 result = self.finish_float_denormals(result,output_mode,exceptions,fraction_width=result_fraction)
         else:
             result = self.narrow_float(data,result_width,rounding=rounding,exceptions=exceptions,output_mode=output_mode,
@@ -8917,8 +8931,11 @@ class Lowering:
         if exceptions!=0:
             snan = self.floating_is_snan(Value(data.value.bits[:-1]),nan,source_fraction)
             if result_width in (32,64): self.raise_x86_denormal_status(exceptions,(data,))
-            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=snan)
-        return self.mux(nan,Scalar(self.c.const(preferred_nan,result_width),data.poison),result)
+            self.raise_fp_arithmetic_status(exceptions,data.poison,invalid=self.c.OR(snan,unsupported))
+        result = self.mux(nan,Scalar(self.c.const(preferred_nan,result_width),data.poison),result)
+        if x87_result:
+            result = Scalar(self.pack_x87(result.value),result.poison,origins=result.origins)
+        return result
 
     def floating_precision_cast(self, inst, source, value, *, rounding='tonearest', exceptions=0):
         element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
@@ -8972,6 +8989,8 @@ class Lowering:
     def integer_to_float(self, data, width, *, signed, nneg, rounding='tonearest', exceptions=0,
                          fraction_width=None):
         c = self.c
+        x87_result = width==X87_STORAGE_WIDTH
+        if x87_result: width = X87_IMPLICIT_WIDTH
         source = data.value
         sign = source.bits[-1] if signed else 0
         fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
@@ -9030,11 +9049,15 @@ class Lowering:
             discarded_bits = c.OR(guard,sticky) if discarded>0 else 0
             self.raise_fp_arithmetic_status(exceptions,poison,overflow=overflowed,
                                             inexact=c.OR(discarded_bits,overflowed))
-        return Scalar(Value(packed.bits+(sign,)),poison,origins=data.origins)
+        result = Value(packed.bits+(sign,))
+        return Scalar(self.pack_x87(result) if x87_result else result,poison,origins=data.origins)
 
     def float_to_integer(self, data, width, *, signed, saturating=False, invalid_to_zero=False,
                          exceptions=0, input_mode='ieee', discarded_fraction=None, fraction_width=None):
         c = self.c
+        if data.value.width==X87_STORAGE_WIDTH:
+            implicit,_ = self.unpack_x87(data.value)
+            data = Scalar(implicit,data.poison,origins=data.origins)
         if input_mode in ('x86-daz','aarch64-fz16'):
             data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
             input_mode = 'ieee'
