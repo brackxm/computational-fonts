@@ -20,6 +20,8 @@ _VALUE_SYMTAB, _VST_OFFSET, _VST_FNENTRY = 14,13,3
 DENORMAL_FPENV_KIND = 106
 DENORMAL_ATTR_NAMES = ('denormal-fp-math','denormal-fp-math-f32')
 DENORMAL_MODES = ('ieee','preserve-sign','positive-zero','dynamic')
+MODERN_ENUM_ATTRS = {107:'nooutline',109:'noipa'}
+MODERN_ATTRIBUTE_KINDS = (DENORMAL_FPENV_KIND,*MODERN_ENUM_ATTRS)
 _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
 # Optional partition string offsets in module v2 records.
 _PARTITION_FIELDS = {_GLOBALVAR:16,_FUNCTION:19,_ALIAS:11,_IFUNC:8}
@@ -343,10 +345,13 @@ def record_block(width, records):
     return pack('<I',len(data)//4)+data
 
 
-def denormal_fpenv_marker(occupied):
-    marker = 'llvmfont.denormal-fpenv'
-    while marker in occupied: marker += '.'
-    return marker
+def function_attribute_markers(occupied):
+    markers = {}
+    for name in ('denormal_fpenv',*MODERN_ENUM_ATTRS.values()):
+        marker = 'llvmfont.compat.'+name
+        while marker in occupied: marker += '.'
+        markers[name] = marker
+    return markers
 
 
 def decode_attribute_group(values):
@@ -388,21 +393,29 @@ def decode_attribute_group(values):
         yield name,values[begin:pos]
 
 
-def preserve_denormal_attribute_group(values, attributes, marker):
-    packed = next((entry[2] for _,entry in reversed(attributes) if entry[:2]==[1,DENORMAL_FPENV_KIND]),None)
-    if packed is None: return values
-    if values[1]!=0xffffffff: raise BitcodeError('denormal_fpenv requires a function attribute position')
-    if packed>255: raise BitcodeError('invalid denormal_fpenv bitcode value')
+def preserve_modern_attribute_group(values, attributes, markers):
     result = values[:2]
+    converted = {}
     for _,entry in attributes:
-        if entry[:2]!=[1,DENORMAL_FPENV_KIND]: result.extend(entry)
-    mode = ','.join(DENORMAL_MODES[(packed>>shift) & 3] for shift in (0,2,4,6))
-    result.extend((4,*marker.encode('ascii'),0,*mode.encode('ascii'),0))
-    return result
+        if entry[:2]==[1,DENORMAL_FPENV_KIND]:
+            packed = entry[2]
+            if packed>255: raise BitcodeError('invalid denormal_fpenv bitcode value')
+            name = 'denormal_fpenv'
+            value = ','.join(DENORMAL_MODES[(packed>>shift) & 3] for shift in (0,2,4,6))
+        elif entry[0]==0 and entry[1] in MODERN_ENUM_ATTRS:
+            name,value = MODERN_ENUM_ATTRS[entry[1]],'1'
+        else:
+            result.extend(entry)
+            continue
+        if values[1]!=0xffffffff: raise BitcodeError(f'{name} requires a function attribute position')
+        converted[name] = value
+    for name,value in converted.items():
+        result.extend((4,*markers[name].encode('ascii'),0,*value.encode('ascii'),0))
+    return result if converted else values
 
 
-def preserve_denormal_fpenv_bitcode(data):
-    """Downlevel LLVM 23's denormal attribute while keeping lazy-reader offsets valid."""
+def preserve_modern_function_attributes_bitcode(data):
+    """Downlevel LLVM 23 function attributes while keeping lazy-reader offsets valid."""
     base,stream = bitcode_stream(data)
     occupied = set()
     groups = {}
@@ -417,7 +430,7 @@ def preserve_denormal_fpenv_bitcode(data):
                 occupied.update(name.decode('latin1') for name,_ in attributes if name is not None)
                 records.append((record,attributes))
             groups[block.stream.start] = records
-    marker = denormal_fpenv_marker(occupied)
+    markers = function_attribute_markers(occupied)
     _,stream = bitcode_stream(data)
     payload = bytearray(stream.data)
     patches = []
@@ -441,12 +454,12 @@ def preserve_denormal_fpenv_bitcode(data):
             records = []
             changed = False
             for record,attributes in groups[entry.stream.start]:
-                values = preserve_denormal_attribute_group(record.values,attributes,marker)
+                values = preserve_modern_attribute_group(record.values,attributes,markers)
                 changed |= values is not record.values
                 records.append((record.code,values))
             if not changed: continue
             if offset_blocks_started:
-                raise BitcodeError('denormal_fpenv attribute groups must precede bitcode function bodies')
+                raise BitcodeError('attribute groups must precede bitcode function bodies')
             start,end = entry.stream.start//8-4,entry.stream.end//8
             replacement = record_block(entry.width,records)
             shift += (len(replacement)-(end-start))//4
@@ -472,11 +485,11 @@ def preserve_denormal_fpenv_bitcode(data):
         words += sum((len(chunk)-(end-start))//4 for start,end,chunk in module_patches)
         length = module.stream.start//8-4
         patches.extend(((length,length+4,pack('<I',words)),*module_patches))
-    if not patches: return data,None
+    if not patches: return data,{}
     for start,end,chunk in reversed(patches):
         payload[start:end] = chunk
-    if not base: return bytes(payload),marker
-    return data[:12]+pack('<I',len(payload))+data[16:base]+payload+data[base+stream.end//8:],marker
+    if not base: return bytes(payload),markers
+    return data[:12]+pack('<I',len(payload))+data[16:base]+payload+data[base+stream.end//8:],markers
 
 
 def check_address_constants(block, block_info):

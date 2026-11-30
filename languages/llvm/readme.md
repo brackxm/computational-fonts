@@ -3517,6 +3517,18 @@ missing operations in the decoder.
 LLVM parses/verifies, the frontend validates the call graph, optional LLVM
 passes normalize IR, and bounded SSA lowering produces shared Boolean circuits.
 
+Text IR and bitcode accept LLVM 23's `noipa` and `nooutline` attributes,
+including attribute groups and call sites. A module carrying `noipa` bypasses
+the optional passes so older readers respect the interprocedural analysis
+boundary. The pipeline performs no outlining. LLVM 20 and 22 retain the flags
+as string attributes when serializing a parsed module. The
+`function-attributes-23.ll` example and its LLVM 23.1.7 bitcode also exercise
+`denormal_fpenv` and `!callgraph` on functions and `!callee_type` on an
+indirect call. LLVM 22 receives equivalent call-site tuples with a leading
+zero. The function-level `!callgraph` tuples retain their LLVM 23 form.
+[LLVM 23 function attributes](https://releases.llvm.org/23.1.0/docs/LangRef.html#function-attributes),
+[LLVM 23 call-graph metadata](https://releases.llvm.org/23.1.0/docs/LangRef.html#callgraph-metadata)
+
 Control is a finite predicated state machine expanded at compile time. Each
 tick reads an SSA snapshot and incoming-edge predicates. Phi nodes read that
 snapshot in parallel. Enabled blocks compute dataflow, guarded writes update

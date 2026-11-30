@@ -11,7 +11,7 @@ from llvmlite import binding as llvm
 
 from test_llvm import LLVMError, compile_ir, evaluate
 from test_x86_dynamic_conversions import MODES, conversion_ir
-from llvmfont.compiler import preserve_denormal_fpenv_text, restore_denormal_fpenv_text
+from llvmfont.compiler import preserve_modern_function_attributes_text, restore_modern_function_attributes_text
 
 
 TYPED = '''
@@ -108,9 +108,9 @@ def test_bitcode_upgrades_legacy_float_override_when_both_attribute_forms_exist(
     # for text and bitcode. LLVM 23 upgrades legacy strings during bitcode import.
     source = TYPED.replace('ATTRIBUTES',
         'denormal_fpenv(positivezero) "denormal-fp-math-f32"="preserve-sign"')
-    text,marker = preserve_denormal_fpenv_text(source)
+    text,markers = preserve_modern_function_attributes_text(source)
     with llvm.parse_assembly(text) as module:
-        converted = restore_denormal_fpenv_text(module,marker,upgrade_legacy=True)
+        converted = restore_modern_function_attributes_text(module,markers,upgrade_legacy=True)
     assert evaluate(compile_ir(converted),(0x8001,1,0x80000001)) == ((0x8001,0,0x80000000),set())
 
 
