@@ -18,7 +18,7 @@ from test_vectors import native_vector
 def powi_ir(width, exponent, *, constrained=False, lanes=0, attributes='', call_attributes='',
             base='%base', rounding='round.tonearest', exceptions='fpexcept.ignore', extension=None,
             bfloat=False, exponent_width=32):
-    element = 'bfloat' if bfloat else 'fp128' if width==128 else FLOATS[width][0]
+    element = 'bfloat' if bfloat else 'x86_fp80' if width==80 else 'fp128' if width==128 else FLOATS[width][0]
     suffix = 'bf16' if bfloat else f'f{width}'
     floating, integer, overload = element, f'i{width}', suffix
     if lanes:

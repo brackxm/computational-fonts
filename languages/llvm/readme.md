@@ -239,7 +239,7 @@ tests and further backend work.
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 to signed integers |
 | Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128. Ordinary operations round to nearest with ties to even. |
-| Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
+| Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64, `x86_fp80`, and binary128 accept a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
@@ -1397,7 +1397,7 @@ Constrained `ldexp` quiets signaling NaNs while
 preserving their sign and payload. [LLVM constrained scaling and extrema](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-experimental-constrained-ldexp-intrinsic)
 
 `llvm.powi` and `llvm.experimental.constrained.powi` raise scalar or vector
-bfloat, binary16, binary32, binary64, and binary128 values to a shared signed scalar exponent.
+bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 values to a shared signed scalar exponent.
 The ordinary form overloads the exponent type from i1 through i128. The
 constrained form uses i32 and supports all five static rounding modes and
 `round.dynamic`. Both forms accept literals and runtime exponent expressions.
@@ -1422,6 +1422,13 @@ rounding mode, a literal signed power-of-two base can use the full runtime
 exponent width. That path tracks overflow or underflow in the positive power
 before applying the final reciprocal and collecting its exception flags.
 [Compiler-rt binary128 integer powers](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/powitf2.c)
+
+`x87-powi.ll` exercises a square, a conditional reciprocal, and a
+power-of-two base with a full i32 exponent within the default circuit budget.
+Its `x86_fp80` constrained operations use the x87 rounding and exception
+registers on x86. Nonzero exponents require the extended precision setting.
+The nearest-mode shortcut for literal power-of-two bases also supports
+`x86_fp80`. [LLVM integer-power intrinsic](https://llvm.org/docs/LangRef.html#llvm-powi-intrinsic)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
 `nearbyint` return scalar or vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128
