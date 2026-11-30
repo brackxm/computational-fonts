@@ -2,16 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """LLVM 23 byte loads and stores preserve raw memory through SSA."""
 
+import re
+import shutil
 from struct import pack
+import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from llvmfont.compiler import parse
 
 
-def imported_example(form):
-    example = HERE/'examples'/'byte-memory.ll'
+def imported_example(form,name='byte-memory'):
+    example = HERE/'examples'/f'{name}.ll'
     if form=='text': return example.read_text()
     data = example.with_suffix('.bc').read_bytes()
     if form=='wrapped': return pack('<IIIII',0x0b17c0de,0,24,len(data),0)+b'\0'*4+data
@@ -19,6 +23,18 @@ def imported_example(form):
         with parse(data) as module:
             return module.as_bitcode()
     return data
+
+
+@pytest.fixture
+def native_byte_reader():
+    if llvm.llvm_version_info>=(23,): return
+    for name in ('llvm-dis-23','llvm-dis'):
+        path = shutil.which(name)
+        if path is None: continue
+        result = subprocess.run([path,'--version'],capture_output=True,text=True,timeout=5)
+        version = re.search(r'\bLLVM version (\d+)',result.stdout)
+        if result.returncode==0 and version is not None and int(version[1])>=23: return
+    pytest.skip('LLVM 23-compatible llvm-dis is unavailable')
 
 
 @pytest.mark.parametrize('form',['text','bitcode','wrapped','roundtrip'])
@@ -236,3 +252,44 @@ def test_identical_addresses_with_different_origins_cannot_be_joined_into_an_own
         assert machine.invoke(0,57)==57
         with pytest.raises(WasmTrap,match='invalid_memory'):
             machine.invoke(1,57)
+
+
+def test_byte_strings_also_work_in_text_ir(tmp_path):
+    with font(tmp_path,imported_example('text','byte-packed-literals')) as machine:
+        assert machine.invoke(0)==(208,7,511)
+        assert machine.invoke(1)==(208,99,511)
+    source = '''
+    target datalayout = "e-p:64:64"
+    @value = constant [2 x b8] c"é"
+    define i16 @compute() { %word = load i16, ptr @value, align 1
+      ret i16 %word }
+    '''
+    assert evaluate(compile_ir(source),())==((0xa9c3,),set())
+
+
+@pytest.mark.parametrize('form',['bitcode','wrapped'])
+def test_native_compact_byte_literals(form,native_byte_reader,tmp_path):
+    with font(tmp_path,imported_example(form,'byte-packed-literals'),optimize=True) as machine:
+        assert machine.invoke(0)==(208,7,511)
+        assert machine.invoke(1)==(208,99,511)
+
+
+@pytest.mark.parametrize('form',['bitcode','wrapped'])
+@pytest.mark.parametrize('model',['opaque','virtual'])
+def test_native_byte_cast_instructions(form,model,native_byte_reader,tmp_path):
+    with font(tmp_path,imported_example(form,'byte-bitcasts'),pointer_model=model,optimize=True) as machine:
+        assert machine.invoke(208,0xd710)==(208,0xd710)
+
+
+def test_symbolic_pointer_byte_literal_uses_direct_import(monkeypatch,tmp_path):
+    monkeypatch.setenv('PATH',str(tmp_path))
+    with font(tmp_path,imported_example('bitcode'),function='compute') as machine:
+        assert machine.invoke(30)==42
+
+
+@pytest.mark.skipif(llvm.llvm_version_info>=(23,),reason='newer bindings can read the native module')
+@pytest.mark.parametrize('name',['byte-packed-literals','byte-bitcasts'])
+def test_native_byte_bitcode_reports_missing_reader(name,monkeypatch,tmp_path):
+    monkeypatch.setenv('PATH',str(tmp_path))
+    with pytest.raises(LLVMError,match='requires LLVM 23-compatible llvm-dis on PATH'):
+        compile_ir(imported_example('bitcode',name))

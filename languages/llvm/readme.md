@@ -1943,11 +1943,16 @@ values use the existing integer registers at their original bit widths.
 Byte `bitcast` instructions in text IR can reshape lanes and preserve ordered
 pointer parts. A cast to a number discards pointer provenance. A cast from
 incomplete pointer parts supplies no allocation authority. Numeric views of
-tagged pointer bytes use the virtual pointer model. The normalized casts
-round-trip through bitcode. Importing byte bitcasts and compact byte aggregate
-literals directly from native LLVM bitcode requires further support. Byte
-modules bypass optional LLVM passes because the reader uses distinct integer
-carriers to preserve byte type identity.
+tagged pointer bytes use the virtual pointer model. Scalar symbolic pointer
+constants can be cast to bytes in text IR and through the direct bitcode reader.
+
+Native bitcode with byte cast instructions or compact byte literals uses an
+LLVM 23-compatible disassembler when running with LLVM 20 or 22 bindings.
+Install `llvm-dis-23` or a compatible `llvm-dis` on `PATH` for those inputs.
+The importer validates the disassembled IR through the usual text path.
+`byte-bitcasts.ll` and `byte-packed-literals.ll` include LLVM 23.1.7 bitcode
+examples. Byte modules bypass optional passes because the reader uses distinct
+integer carriers to preserve byte type identity.
 [LLVM 23 byte bitcasts](https://releases.llvm.org/23.1.0/docs/LangRef.html#bitcast-instruction)
 
 `nuw` checks unsigned preservation at truncation, scaling, and

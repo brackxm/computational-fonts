@@ -2,7 +2,7 @@
 source_filename = "byte-memory.ll"
 target datalayout = "E-p:64:64"
 
-@source = constant ptr @increment
+@source = constant b64 bitcast (ptr @increment to b64)
 @large = constant b128 79228162514264337593543950336
 
 define i8 @increment(i8 %input) {

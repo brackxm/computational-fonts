@@ -11,8 +11,11 @@ from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import time
 from collections import Counter
+from tempfile import TemporaryFile
 from typing import NamedTuple
 
 from llvmlite import binding as llvm
@@ -21,7 +24,7 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 from . import inline_asm
 from .bitcode import (
     BYTE_TYPE_BASE, BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_MODES, DIRECTIONAL_SPLICE,
-    LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, MODERN_ATTRIBUTE_KINDS, function_attribute_markers,
+    LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, MODERN_ATTRIBUTE_KINDS, NativeByteBitcodeRequired, function_attribute_markers,
     normalize_null_pointer_layout, preserve_byte_types_bitcode, preserve_intrinsic_names,
     preserve_modern_function_attributes_bitcode,
     preserve_newer_instructions, preserve_null_pointer_layout_bitcode, temporary_intrinsic_name,
@@ -1558,7 +1561,8 @@ def normalize_byte_types_text(source):
     chunks = []
     start = 0
     reserved = False
-    for token in _IR_COMPAT_TOKEN.finditer(source):
+    tokens = [token for token in _IR_COMPAT_TOKEN.finditer(source) if not token[0].startswith(';')]
+    for i,token in enumerate(tokens):
         if source.startswith(':',token.end()): continue
         if byte_width(token[0]): reserved = True
         match = re.fullmatch(r'b([0-9]+)',token[0])
@@ -1569,6 +1573,16 @@ def normalize_byte_types_text(source):
             raise LLVMError('byte types require a byte-aligned width from 8 to 256 bits')
         chunks.extend((source[start:token.start()],f'i{BYTE_TYPE_BASE+width}'))
         start = token.end()
+        if (width==8 and i>=3 and i+3<len(tokens) and tokens[i-3][0]=='[' and tokens[i-1][0]=='x' and
+                tokens[i+1][0]==']' and tokens[i+2][0]=='c' and tokens[i+3][0].startswith('"')):
+            literal = tokens[i+3]
+            # LLVM lexes the UTF-8 source bytes before interpreting hex escapes.
+            data = Lowering.llvm_bytes(literal[0][1:-1].encode('utf-8').decode('latin1'))
+            if (tokens[i-2][0].lstrip('0') or '0')!=str(len(data)):
+                raise LLVMError('byte string length does not match its array type')
+            values = ', '.join(f'i{BYTE_TYPE_BASE+8} {value}' for value in data)
+            chunks.extend((source[start:tokens[i+2].start()],f'[{values}]' if values else 'zeroinitializer'))
+            start = literal.end()
     if not chunks: return source,False
     if reserved: raise LLVMError('integer type collides with a byte type carrier')
     return ''.join((*chunks,source[start:])),True
@@ -1591,8 +1605,17 @@ def normalize_byte_casts_text(source):
             return start+5
         return start+1
 
-    chunks,start = [],0
+    edits = []
     for i,opcode in enumerate(tokens):
+        if opcode[0] not in ('bitcast','ptrtoint'): continue
+        if i+6<len(tokens):
+            opening,source_type,operand,to,target,closing = (item[0] for item in tokens[i+1:i+7])
+            if (opening=='(' and source_type=='ptr' and operand.startswith('@') and to=='to' and
+                    byte_width(target) and closing==')'):
+                if opcode[0]!='bitcast': raise LLVMError('constant byte casts require bitcast')
+                # A symbolic pointer stays a constant expression through the older reader.
+                edits.append((opcode.start(),opcode.end(),'ptrtoint'))
+                continue
         if opcode[0]!='bitcast' or i<2 or tokens[i-1][0]!='=' or not tokens[i-2][0].startswith('%'): continue
         first = i+1
         end = type_end(first)
@@ -1608,11 +1631,16 @@ def normalize_byte_casts_text(source):
         last = type_end(separator+1)
         types = (*tokens[first:end],*tokens[separator+1:last])
         if not any(byte_width(token[0]) for token in types): continue
-        marker = f', {BYTE_CAST_METADATA} !{{}}'
-        chunks.extend((source[start:opcode.start()],'va_arg',source[opcode.end():tokens[separator].start()],
-                       ',',source[tokens[separator].end():tokens[last-1].end()],marker))
-        start = tokens[last-1].end()
-    return ''.join((*chunks,source[start:])) if chunks else source
+        after = tokens[last-1].end()
+        edits.extend(((opcode.start(),opcode.end(),'va_arg'),
+                      (tokens[separator].start(),tokens[separator].end(),','),
+                      (after,after,f', {BYTE_CAST_METADATA} !{{}}')))
+    if not edits: return source
+    chunks,start = [],0
+    for begin,end,replacement in sorted(edits):
+        chunks.extend((source[start:begin],replacement))
+        start = end
+    return ''.join((*chunks,source[start:]))
 
 
 def rewrite_byte_carriers(source, *, prefix='i'):
@@ -1850,6 +1878,31 @@ def verify_compat_address_width(inst, layout):
         raise LLVMError('ptrtoaddr requires the pointer index width')
 
 
+def read_native_byte_bitcode(source, reason):
+    """Read newer byte records as text before applying the usual IR validation."""
+    if llvm.llvm_version_info>=(23,):
+        with llvm.create_context() as context, llvm.parse_bitcode(source,context=context) as module:
+            return str(module)
+    candidates = tuple(dict.fromkeys(path for name in ('llvm-dis-23','llvm-dis')
+                                     if (path := shutil.which(name))))
+    if not candidates:
+        raise LLVMError(f'{reason} requires LLVM 23-compatible llvm-dis on PATH')
+    failures = []
+    for path in candidates:
+        try:
+            with TemporaryFile() as output:
+                process = subprocess.run([path,'-o','-','-'],input=source,stdout=output,
+                                         stderr=subprocess.PIPE,timeout=20)
+                if process.returncode==0:
+                    output.seek(0)
+                    return output.read(MAX_SOURCE_BYTES+1).decode('utf-8')
+                failures.append(process.stderr[:2048].decode('utf-8','replace').strip())
+        except (OSError,subprocess.TimeoutExpired) as error:
+            failures.append(str(error))
+    detail = next((item for item in reversed(failures) if item),'reader returned an error')
+    raise LLVMError(f'could not disassemble {reason} with LLVM 23-compatible llvm-dis: {detail}')
+
+
 def parse(source):
     if isinstance(source, Path):
         with source.open('rb') as stream: source = stream.read(MAX_SOURCE_BYTES+1)
@@ -1857,6 +1910,7 @@ def parse(source):
         raise LLVMError('source exceeds 1 MiB')
     context = llvm.create_context()  # Keep named types stable across builds.
     module = None
+    original_source = source
 
     def reparse(text):
         nonlocal context,module
@@ -1866,6 +1920,14 @@ def parse(source):
         # A fresh context preserves the original names of identified types.
         context = llvm.create_context()
         module = llvm.parse_assembly(text,context=context)
+
+    def parse_compatible_bitcode(data, byte_types):
+        try:
+            return llvm.parse_bitcode(data,context=context)
+        except RuntimeError as error:
+            if byte_types and 'Invalid cast' in str(error):
+                raise NativeByteBitcodeRequired('native byte cast') from None
+            raise
 
     try:
         aliases = {}
@@ -1883,7 +1945,7 @@ def parse(source):
             if not modern_cast_flags:
                 source,rewrites = preserve_newer_instructions(source,older_reader=not newer_intrinsics)
             try:
-                module = llvm.parse_bitcode(source,context=context)
+                module = parse_compatible_bitcode(source,byte_types)
             except RuntimeError as error:
                 if modern_cast_flags or not any(f'Unknown attribute kind ({kind})' in str(error)
                                                 for kind in MODERN_ATTRIBUTE_KINDS):
@@ -1892,7 +1954,7 @@ def parse(source):
                 if not attribute_markers: raise
                 context.close()
                 context = llvm.create_context()
-                module = llvm.parse_bitcode(compatible,context=context)
+                module = parse_compatible_bitcode(compatible,byte_types)
         else:
             text = source.decode('utf-8') if isinstance(source,bytes) else source
             text,null_ones = preserve_null_pointer_layout_text(text)
@@ -1974,6 +2036,13 @@ def parse(source):
                         if inst.opcode=='ptrtoint' and PTRTOADDR_METADATA in metadata_tags(inst):
                             verify_compat_address_width(inst,module.data_layout)
         return module
+    except NativeByteBitcodeRequired as error:
+        if module is not None: module.close()
+        context.close()
+        try:
+            return parse(read_native_byte_bitcode(original_source,str(error)))
+        except (RuntimeError,UnicodeError) as failure:
+            raise LLVMError(f'LLVM byte bitcode import failed: {failure}') from None
     except (RuntimeError, UnicodeError, LLVMError, BitcodeError, FloatingLiteralError) as error:
         if module is not None: module.close()
         context.close()
@@ -2755,6 +2824,11 @@ class Lowering:
             return self.bitcast(self.constant(source,bitcast[2],alias_path),typ)
         cast = re.fullmatch(r'(ptrtoint|ptrtoaddr|inttoptr|trunc)\s*\((.*) to ([^()]*)\)',text,re.S)
         if cast:
+            if self.byte_types and cast[1]=='ptrtoint' and byte_width(typ):
+                if byte_width(typ)!=self.pointer_width or not cast[2].startswith('ptr @'):
+                    raise LLVMError('constant byte casts require a symbolic default-space pointer of matching width')
+                value = self.typed_constant(cast[2],alias_path)
+                return self.byte_cast(value,self.typed_source('ptr'),typ,1)
             if cast[1]!='trunc' and not self.virtual_pointers:
                 if self.c_fenv_abi and cast[1]=='inttoptr' and str(typ)=='ptr':
                     literal = re.fullmatch(r'i([1-9][0-9]*) (-?\d+)',cast[2].strip())

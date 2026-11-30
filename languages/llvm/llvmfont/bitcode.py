@@ -34,6 +34,7 @@ _CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
 _FUNCTION_BLOCK, _ATOMICRMW_OLD, _ATOMICRMW = 12,38,59
 _CONSTANTS, _CONSTANT_CAST, _INSTRUCTION_CAST = 11,11,3
 _PTRTOINT, _PTRTOADDR = 9,13
+_BITCAST = 11
 _INT_TO_FLOAT_CASTS = {5:'uitofp',6:'sitofp'}
 # Fast-math bitcode uses bits 1–7. UIToFP shifts them up one bit for nneg.
 CAST_FAST_MATH_FLAGS = ('nnan','ninf','nsz','arcp','contract','afn','reassoc')
@@ -56,6 +57,10 @@ def temporary_intrinsic_name(name, occupied):
 
 class BitcodeError(ValueError):
     pass
+
+
+class NativeByteBitcodeRequired(BitcodeError):
+    """A byte record needs an LLVM reader that understands the original types."""
 
 
 @dataclass
@@ -528,7 +533,8 @@ def preserve_byte_types_bitcode(data):
     replacements = {}
     output = None
     for entries,block_info in module_records(stream):
-        blocks = [entry for entry in entries if isinstance(entry,Block)]
+        module_entries = list(entries)
+        blocks = [entry for entry in module_entries if isinstance(entry,Block)]
         for block in blocks:
             if block.code!=_TYPES: continue
             types = list(block.stream.entries(block.width,block_info,block.code))
@@ -537,6 +543,9 @@ def preserve_byte_types_bitcode(data):
             if not byte_types: continue
             packed = {i for i,record in enumerate(entries) if record.code in _SEQUENTIAL_TYPES and
                       len(record.values)>=2 and record.values[1] in byte_types}
+            pointers = {i for i,record in enumerate(entries) if record.code in (8,25)}
+            symbols = sum(isinstance(entry,Record) and entry.code in (_GLOBALVAR,_FUNCTION,_ALIAS,_IFUNC)
+                          for entry in module_entries)
             records = []
             for record in types:
                 if not isinstance(record,Record) or record.blob is not None:
@@ -554,18 +563,20 @@ def preserve_byte_types_bitcode(data):
             if output is None: output = bytearray(data)
             for child in blocks:
                 if child.code==_CONSTANTS:
-                    preserve_byte_constants(child,block_info,output,base,byte_types,packed)
+                    preserve_byte_constants(child,block_info,output,base,byte_types,packed,pointers,symbols)
                 elif child.code==_FUNCTION_BLOCK:
                     for entry in child.stream.entries(child.width,block_info,child.code):
                         if isinstance(entry,Block) and entry.code==_CONSTANTS:
-                            preserve_byte_constants(entry,block_info,output,base,byte_types,packed)
+                            preserve_byte_constants(entry,block_info,output,base,byte_types,packed,pointers,symbols)
     if not replacements: return data,False
     return replace_module_prefix_blocks(output,replacements),True
 
 
-def preserve_byte_constants(block, block_info, output, base, byte_types, packed):
+def preserve_byte_constants(block, block_info, output, base, byte_types, packed, pointers, symbols):
     current_type = None
-    records = block.stream.entries(block.width,block_info,block.code,track_codes=_BYTE_CONSTANT_CODES)
+    raw_types = byte_types|packed
+    records = block.stream.entries(block.width,block_info,block.code,
+                                   tracked=(_CONSTANT_CAST,),track_codes=_BYTE_CONSTANT_CODES)
     for record in records:
         if not isinstance(record,Record): continue
         if record.code==_SET_CONSTANT_TYPE and len(record.values)==1:
@@ -574,7 +585,16 @@ def preserve_byte_constants(block, block_info, output, base, byte_types, packed)
             if current_type not in byte_types: raise BitcodeError('byte constant has an invalid type')
             replace_record_field(output,base,record.code_field,_BYTE_CONSTANT_CODES[record.code])
         elif current_type in packed and record.code in _DATA_CONSTANTS:
-            raise BitcodeError('packed byte aggregate literals are unsupported in bitcode')
+            raise NativeByteBitcodeRequired('compact byte aggregate literal')
+        elif record.code==_CONSTANT_CAST and len(record.values)==3:
+            opcode,source,value = record.values
+            if opcode==_BITCAST and (current_type in raw_types or source in raw_types):
+                if current_type in byte_types and source in pointers and value<symbols:
+                    # Keep the symbol reference and result type. Lowering recovers
+                    # the original byte cast from this otherwise invalid combination.
+                    replace_record_field(output,base,record.fields[0],_PTRTOINT)
+                else:
+                    raise NativeByteBitcodeRequired('native byte constant cast')
 
 
 def check_address_constants(block, block_info):
