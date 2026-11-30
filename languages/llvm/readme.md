@@ -376,7 +376,8 @@ python languages/llvm/run.py languages/llvm/fonts/histogram_pointer_bytes.ttf 42
 # 19
 ~~~
 
-Matrices use i1–i128, bfloat, binary16, binary32, or binary64 elements in fixed vectors.
+Matrices use i1–i128, bfloat, binary16, binary32, binary64, `x86_fp80`, or
+binary128 elements in fixed vectors.
 `llvm.matrix.transpose` permutes an R×C input into C×R order;
 `llvm.matrix.multiply` multiplies R×K by K×C and returns R×C elements.
 All three vectors must fit the 16-lane limit. Dimensions must be positive
@@ -397,14 +398,15 @@ factors that contribute to each output. Reinterpreting pointer bytes still
 requires virtual-pointer mode.
 
 `llvm.matrix.column.major.load` and `llvm.matrix.column.major.store` support
-i1–i128 or binary16, binary32, and binary64 with either constant volatile flag
+i1–i128, bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 with either constant volatile flag
 in the default pointer address space. Floating memory preserves the
 stored payload bits. These intrinsics read/write packed vectors of R rows, with
 each column starting `stride` scalar allocation units from the preceding column. This
-distinction matters for padded integer types. An i24 scalar occupies four
+distinction matters for padded scalar types. An i24 scalar occupies four
 allocation bytes and contributes three stored bytes to its column. Eight i3
 rows occupy three packed bytes, and column strides count one byte per scalar
-allocation unit. Stores preserve the gaps between columns. Alignment defaults
+allocation unit. The `x87-matrix.ll` example uses a 16-byte scalar allocation
+stride and ten stored bytes per row. Stores preserve the gaps between columns. Alignment defaults
 to the scalar element's ABI alignment. An explicit pointer `align` promise
 applies to the base, with weaker derived alignment for subsequent columns.
 

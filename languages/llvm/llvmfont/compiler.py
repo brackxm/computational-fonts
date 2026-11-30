@@ -738,12 +738,12 @@ def intrinsic_kind(name):
     if VECTOR_ATOMIC_RMW.fullmatch(name): return 'atomic_vector_rmw'
     if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
         return 'histogram'
-    matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_IEEE_ELEMENT_OVERLOAD})'
+    matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_WITH_X87_ELEMENT})'
     if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
     if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
-        return 'float_matrix' if re.search(FLOAT_IEEE_ELEMENT_OVERLOAD+r'$',name.split('.')[3]) else 'matrix'
+        return 'float_matrix' if re.search(FLOAT_WITH_X87_ELEMENT+r'$',name.split('.')[3]) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.'+VECTOR_SHAPE,name): return 'vector_search'
     if re.fullmatch(rf'llvm\.experimental\.vector\.match\.{INTEGER_VECTOR_OVERLOAD}\.v[1-9][0-9]*i[1-9][0-9]*',name):
@@ -9709,7 +9709,7 @@ class Lowering:
         lanes = self.vector_elements(typ)
         element = lanes[0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True,allow_quad=True)
+            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True,allow_quad=True,allow_x87=True)
         else:
             integer_width(element)
         self.validate_memory_type(typ)
@@ -9806,7 +9806,7 @@ class Lowering:
         element = elements[0][0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
             self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True,
-                               allow_quad=True)
+                               allow_quad=True,allow_x87=True)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
@@ -9814,7 +9814,8 @@ class Lowering:
                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                     raise LLVMError('strictfp floating matrix multiplication is unsupported')
                 self.check_floating_arithmetic(inst,function,'floating matrix multiplication',
-                                               allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
+                                               allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True,
+                                               allow_x87=True)
         else:
             integer_width(element)
         dimensions = operands[len(data):-1]
@@ -9854,11 +9855,11 @@ class Lowering:
                         value = self.binary(None,value,product,active,opcode='add')
                 else:
                     # Start at the first product to preserve its zero sign.
-                    value = self.floating_multiply(a[row],b[column*inner],modes,fraction_width=fraction_width)
+                    value = self.floating_binary('fmul',a[row],b[column*inner],modes,fraction_width=fraction_width)
                     for k in range(1,inner):
-                        product = self.floating_multiply(a[k*rows+row],b[column*inner+k],modes,
-                                                         fraction_width=fraction_width)
-                        value = self.floating_add(value,product,modes,subtract=False,fraction_width=fraction_width)
+                        product = self.floating_binary('fmul',a[k*rows+row],b[column*inner+k],modes,
+                                                       fraction_width=fraction_width)
+                        value = self.floating_binary('fadd',value,product,modes,fraction_width=fraction_width)
                 result.append(value)
         return self.add_poison(tuple(result),poison)
 
