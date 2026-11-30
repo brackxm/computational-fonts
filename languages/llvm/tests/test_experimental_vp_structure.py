@@ -16,6 +16,7 @@ OPERATIONS = ('splat', 'reverse', 'splice')
 TYPES = (
     ('i7', 7, (1, 127, 65), (10, 20, 30)),
     ('f16', 16, (0x7c01, 0x8000, 1), (0x7e42, 0x7c00, 0xfc01)),
+    ('bf16', 16, (0x7f81, 0x8000, 1), (0x7fc2, 0x7f80, 0xff81)),
     ('f32', 32, (0x7f800001, 0x80000000, 1), (0x7fc00123, 0x7f800000, 0xff800001)),
     ('f64', 64, (0x7ff0000000000001, 1 << 63, 1), (0x7ff8000000000123, 0x7ff0000000000000, 0xfff0000000000001)),
     ('i128', 128, (1 << 127, (1 << 128) - 1, 1), (2, (1 << 80) - 1, 1 << 70)),
@@ -26,7 +27,7 @@ def vp_ir(op, suffix, width, *, offset, native):
     """Use ordinary native LLVM instructions to avoid VP legalization limitations."""
     raw = f'i{width}'
     integer = f'<3 x {raw}>'
-    element = {'f16': 'half', 'f32': 'float', 'f64': 'double'}.get(suffix, raw)
+    element = {'f16': 'half', 'bf16': 'bfloat', 'f32': 'float', 'f64': 'double'}.get(suffix, raw)
     vector = f'<3 x {element}>'
     first = element if op == 'splat' else vector
     first_raw = raw if op == 'splat' else integer
@@ -48,7 +49,7 @@ def vp_ir(op, suffix, width, *, offset, native):
     parameters.append('i32 %evl')
     name = f'@llvm.experimental.vp.{op}.v3{suffix}'
     lines = [] if native else [f'declare {vector} {name}({", ".join(formals)})']
-    attributes = ' "denormal-fp-math"="positive-zero,dynamic"' if suffix == 'f16' else ''
+    attributes = ' "denormal-fp-math"="positive-zero,dynamic"' if suffix in ('f16', 'bf16') else ''
     lines.append(f'define {integer} @compute({", ".join(parameters)}){attributes} {{')
     if not native:
         lines.append(f'%a = bitcast {first_raw} %input to {first}')
@@ -87,7 +88,7 @@ def vp_ir(op, suffix, width, *, offset, native):
 @pytest.mark.parametrize('suffix,width,a,b', TYPES, ids=[item[0] for item in TYPES])
 def test_vp_structure_matches_native(op, offset, suffix, width, a, b, tmp_path):
     source = vp_ir(op, suffix, width, offset=offset, native=False)
-    binary = width >= 64
+    binary = suffix == 'bf16' or width >= 64
     reference = vp_ir(op, suffix, width, offset=offset, native=True)
     with native_vector(tmp_path, reference, optimize=True) as native, font(
         tmp_path, bitcode(source) if binary else source, optimize=binary

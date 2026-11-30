@@ -66,25 +66,30 @@ def test_fault_first_uses_base_alignment_and_stops_before_later_poison_mask(tmp_
         assert machine.invoke(3,1,1,1,1,4)==(4,5,0,0,2)
 
 
-def test_fault_first_preserves_raw_binary16_payload(tmp_path):
-    source = '''@data = constant [2 x half] [half 0xH8000, half 0xH7C01], align 2
-declare { <vscale x 2 x half>, i32 } @llvm.vp.load.ff.nxv2f16.p0(ptr, <vscale x 2 x i1>, i32)
-define { <vscale x 2 x i16>, i32 } @compute(i1 %skip_first) vscale_range(2) {
+@pytest.mark.parametrize('element,suffix,negative_zero,nan', [
+    ('half', 'f16', '0xH8000', '0xH7C01'),
+    ('bfloat', 'bf16', '0xR8000', '0xR7F81'),
+])
+def test_fault_first_preserves_raw_16_bit_float_payload(tmp_path,element,suffix,negative_zero,nan):
+    source = f'''@data = constant [2 x {element}] [{element} {negative_zero}, {element} {nan}], align 2
+declare {{ <vscale x 2 x {element}>, i32 }} @llvm.vp.load.ff.nxv2{suffix}.p0(ptr, <vscale x 2 x i1>, i32)
+define {{ <vscale x 2 x i16>, i32 }} @compute(i1 %skip_first) vscale_range(2) {{
   %offset = zext i1 %skip_first to i64
-  %p = getelementptr half, ptr @data, i64 %offset
-  %r = call { <vscale x 2 x half>, i32 } @llvm.vp.load.ff.nxv2f16.p0(
+  %p = getelementptr {element}, ptr @data, i64 %offset
+  %r = call {{ <vscale x 2 x {element}>, i32 }} @llvm.vp.load.ff.nxv2{suffix}.p0(
       ptr align 2 %p, <vscale x 2 x i1> splat (i1 true), i32 4)
-  %data = extractvalue { <vscale x 2 x half>, i32 } %r, 0
-  %length = extractvalue { <vscale x 2 x half>, i32 } %r, 1
-  %bits = bitcast <vscale x 2 x half> %data to <vscale x 2 x i16>
+  %data = extractvalue {{ <vscale x 2 x {element}>, i32 }} %r, 0
+  %length = extractvalue {{ <vscale x 2 x {element}>, i32 }} %r, 1
+  %bits = bitcast <vscale x 2 x {element}> %data to <vscale x 2 x i16>
   %defined = freeze <vscale x 2 x i16> %bits
-  %first = insertvalue { <vscale x 2 x i16>, i32 } poison, <vscale x 2 x i16> %defined, 0
-  %result = insertvalue { <vscale x 2 x i16>, i32 } %first, i32 %length, 1
-  ret { <vscale x 2 x i16>, i32 } %result
-}'''
+  %first = insertvalue {{ <vscale x 2 x i16>, i32 }} poison, <vscale x 2 x i16> %defined, 0
+  %result = insertvalue {{ <vscale x 2 x i16>, i32 }} %first, i32 %length, 1
+  ret {{ <vscale x 2 x i16>, i32 }} %result
+}}'''
+    payload = int(nan[3:],16)
     with font(tmp_path,bitcode(source),optimize=True) as machine:
-        assert machine.invoke(0)==(0x8000,0x7c01,0,0,2)
-        assert machine.invoke(1)==(0x7c01,0,0,0,1)
+        assert machine.invoke(0)==(0x8000,payload,0,0,2)
+        assert machine.invoke(1)==(payload,0,0,0,1)
 
 
 def test_fault_first_preserves_opaque_function_pointers(tmp_path):

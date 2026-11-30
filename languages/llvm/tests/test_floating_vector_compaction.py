@@ -14,11 +14,12 @@ from test_vector_search import last_reference
 from test_vectors import native_vector
 
 
-def floating_lane_ir(operation, width, count=4, *, attributes=''):
-    scalar = {16: 'half', 32: 'float', 64: 'double'}[width]
+def floating_lane_ir(operation, width, count=4, *, attributes='', bfloat=False):
+    scalar = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
+    suffix = 'bf16' if bfloat else f'f{width}'
     fp = f'<{count} x {scalar}>'
     bits, mask = f'<{count} x i{width}>', f'<{count} x i1>'
-    name = f'llvm.experimental.vector.{operation}.v{count}f{width}'
+    name = f'llvm.experimental.vector.{operation}.v{count}{suffix}'
     passthrough, passthrough_bits = (fp, bits) if operation == 'compress' else (scalar, f'i{width}')
     return f'''declare {passthrough} @{name}({fp}, {mask}, {passthrough})
 define {passthrough_bits} @compute({bits} %data, {mask} %mask, {passthrough_bits} %pass) {attributes} {{
@@ -28,6 +29,19 @@ define {passthrough_bits} @compute({bits} %data, {mask} %mask, {passthrough_bits
   %result = bitcast {passthrough} %selected to {passthrough_bits}
   ret {passthrough_bits} %result
 }}'''
+
+
+@pytest.mark.parametrize('operation', ['compress', 'extract.last.active'])
+def test_bfloat_lane_selection_preserves_payloads(operation, tmp_path):
+    source = floating_lane_ir(operation, 16, bfloat=True, attributes='"denormal-fp-math"="positive-zero"')
+    compact = operation == 'compress'
+    data = (0x7f81, 0xffc5, 0x8001, 0x8000)
+    fallback = (0x8080, 0x7f80, 0x0001, 0x0000) if compact else (0x8080,)
+    with font(tmp_path, bitcode(source), optimize=True) as machine:
+        for mask in product((0, 1), repeat=4):
+            selected = tuple(value for value, enabled in zip(data, mask) if enabled)
+            expected = selected + fallback[len(selected):] if compact else (selected or fallback)[-1]
+            assert machine.invoke(*data, *mask, *fallback) == expected
 
 
 @pytest.mark.parametrize('operation', ['compress', 'extract.last.active'])

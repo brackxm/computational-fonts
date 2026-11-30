@@ -49,27 +49,30 @@ def test_masked_pointer_alignment_attributes(family, alignment_source, binary, t
                 machine.invoke(1)
 
 
-def memory_intrinsics(family, width, alignment):
-    lane = {16: 'half', 32: 'float', 64: 'double'}[width]
+def memory_intrinsics(family, width, alignment, *, bfloat=False, legacy=True):
+    lane = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
     vector = f'<2 x {lane}>'
     mask = '<2 x i1>'
     indexed = family == 'indexed'
     packed = family == 'packed'
     load, store = ('gather', 'scatter') if indexed else ('expandload', 'compressstore') if packed else ('load', 'store')
     suffix = '.v2p0' if indexed else '' if packed else '.p0'
-    load, store = (f'@llvm.masked.{op}.v2f{width}{suffix}' for op in (load, store))
+    overload = 'bf16' if bfloat else f'f{width}'
+    load, store = (f'@llvm.masked.{op}.v2{overload}{suffix}' for op in (load, store))
     pointer = '<2 x ptr>' if indexed else 'ptr'
-    align_type = '' if packed else ', i32'
+    immediate_alignment = legacy and not packed
+    align_type = ', i32' if immediate_alignment else ''
     declarations = (
         f'declare {vector} {load}({pointer}{align_type}, {mask}, {vector})\n'
         f'declare void {store}({vector}, {pointer}{align_type}, {mask})'
     )
-    align_arg = '' if packed else f', i32 {alignment}'
+    align_arg = f', i32 {alignment}' if immediate_alignment else ''
     return vector, load, store, declarations, pointer, align_arg
 
 
-def roundtrip_ir(family, width):
-    vector, load, store, declaration, pointer, alignment = memory_intrinsics(family, width, 1)
+def roundtrip_ir(family, width, *, bfloat=False, legacy=True):
+    vector, load, store, declaration, pointer, alignment = memory_intrinsics(
+        family, width, 1, bfloat=bfloat, legacy=legacy)
     bits = f'<2 x i{width}>'
     result = f'{{{bits}, {bits}}}'
     pointers = ''
@@ -97,6 +100,18 @@ define {result} @compute({bits} %input, {bits} %fallback, <2 x i1> %mask) {{
   %output = insertvalue {result} %first, {bits} %stored_bits, 1
   ret {result} %output
 }}'''
+
+
+@pytest.mark.parametrize('family,legacy,binary', [
+    ('contiguous', True, True), ('contiguous', False, False),
+    ('indexed', True, True), ('indexed', False, True), ('packed', True, True),
+])
+def test_bfloat_masked_memory_preserves_payloads(family, legacy, binary, tmp_path):
+    source = roundtrip_ir(family, 16, bfloat=True, legacy=legacy)
+    expected = (0x8000, 0x8001, 0, 0x8001) if family == 'contiguous' else (0x8000, 0x7f81, 0x7f81, 0)
+    with font(tmp_path, bitcode(source) if binary else source, optimize=True) as machine:
+        assert machine.invoke(0x7f81, 0x8001, 0x8000, 0xffc5, 0, 1) == expected
+        assert machine.invoke(0x7f81, 0x8001, 0x8000, 0xffc5, 0, 0) == (0x8000, 0xffc5, 0, 0)
 
 
 @pytest.mark.parametrize('family', FAMILIES)

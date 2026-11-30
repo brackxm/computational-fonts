@@ -10,21 +10,22 @@ from llvmlite import binding as llvm
 from test_llvm import LLVMError, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
-from test_vector_structure import structure_ir
+from test_vector_structure import directional_bitcode, structure_ir
 from test_vectors import native_vector
 
 
 OPERATIONS = ('reverse', 'splice', 'interleave2', 'deinterleave2', 'insert', 'extract')
 
 
-def floating_structure_ir(op, width, count, index, *, poison_lane=None, freeze=False):
-    element = {16: 'half', 32: 'float', 64: 'double'}[width]
+def floating_structure_ir(op, width, count, index, *, poison_lane=None, freeze=False, bfloat=False):
+    element = 'bfloat' if bfloat else {16: 'half', 32: 'float', 64: 'double'}[width]
+    suffix = 'bf16' if bfloat else f'f{width}'
     integer = f'i{width}'
     source, inputs, result = structure_ir(op, integer, count, index)
     source = source.replace('@compute(', '@permute(')
     floating_result = result
     for lanes in (count, 2 * count):
-        source = source.replace(f'v{lanes}{integer}', f'v{lanes}f{width}')
+        source = source.replace(f'v{lanes}{integer}', f'v{lanes}{suffix}')
         source = source.replace(f'<{lanes} x {integer}>', f'<{lanes} x {element}>')
         floating_result = floating_result.replace(f'<{lanes} x {integer}>', f'<{lanes} x {element}>')
 
@@ -68,6 +69,9 @@ def permute(op, a, b, index):
     if op == 'splice':
         start = index % len(a)
         return (a + b)[start:start + len(a)]
+    if op in ('splice.left', 'splice.right'):
+        start = index if op == 'splice.left' else len(a) - index
+        return (a + b)[start:start + len(a)]
     if op == 'interleave2':
         return tuple(lane for pair in zip(a, b) for lane in pair)
     if op == 'deinterleave2':
@@ -75,6 +79,18 @@ def permute(op, a, b, index):
     if op == 'insert':
         return a[:index] + b + a[index + len(b):]
     return a[index:index + len(a) // 2]
+
+
+@pytest.mark.parametrize('op', (*OPERATIONS, 'splice.left', 'splice.right'))
+def test_bfloat_vector_structure_preserves_lane_bits(op, tmp_path):
+    directional = op.startswith('splice.')
+    count = 3 if directional else 2
+    index = 1 if directional else 2 if op in ('insert', 'extract') else -1
+    source, inputs = floating_structure_ir(op, 16, count, index, bfloat=True)
+    bits = (0xff81, 0x8000, 1, 0x7fc5, 0x8080, 0x7f80)[:sum(inputs)]
+    data = directional_bitcode(source) if directional else bitcode(source)
+    with font(tmp_path, data, function='compute', optimize=True) as machine:
+        assert machine.invoke(*bits) == permute(op, bits[:inputs[0]], bits[inputs[0]:], index)
 
 
 @pytest.mark.parametrize('op', OPERATIONS)

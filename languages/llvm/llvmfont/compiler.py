@@ -428,7 +428,8 @@ VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
-VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|f(?:16|32|64))'
+VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64))'
+VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64'}
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 DIRECTIONAL_SPLICE_COMPAT = 'llvm.fontcircuit.vector.splice.'
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
@@ -1222,7 +1223,7 @@ def directional_splice_overload(name, signature):
             parameters[:2]!=(result,result) or str(parameters[2])!='i32'):
         raise LLVMError(message)
     element = str(next(iter(result.elements)))
-    suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+    suffix = VECTOR_OVERLOAD_SUFFIXES.get(element,element)
     scalable = 'nx' if result.type_kind.name=='scalable_vector' else ''
     overload = f'{scalable}v{result.element_count}{suffix}'
     if not re.fullmatch(VECTOR_SHAPE,overload): raise LLVMError(message)
@@ -1343,7 +1344,7 @@ def masked_compat_name(op, signature):
     shape = f'{"nx" if scalable else ""}v{lanes}'
     prefix = f'<{"vscale x " if scalable else ""}{lanes} x '
     element = str(next(iter(data.elements)))
-    code = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+    code = VECTOR_OVERLOAD_SUFFIXES.get(element,element)
     indexed = op in ('gather','scatter')
     pointer = prefix+'ptr>' if indexed else 'ptr'
     mask = prefix+'i1>'
@@ -9940,8 +9941,8 @@ class Lowering:
 
     def check_vp_structure(self, inst, definition, operands, parameters):
         lanes = self.vector_elements(inst.type)
-        if str(lanes[0]) in FLOAT_BIT_WIDTHS:
-            self.floating_type(inst.type,'VP vector structure',allow_half=True)
+        if str(lanes[0]) in FLOAT_STORAGE_WIDTHS:
+            self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')
@@ -10060,7 +10061,7 @@ class Lowering:
             wide = interleave_wide_type(name,inst.type,parameters)
             elements = self.vector_elements(wide)
             element = str(elements[0])
-            suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(element,element)
+            suffix = VECTOR_OVERLOAD_SUFFIXES.get(element,element)
             signature = self.functions[name].global_value_type
             scalable = 'nx' if wide.type_kind.name=='scalable_vector' else ''
             if (name.rsplit('.',1)[1]!=f'{scalable}v{wide.element_count}{suffix}' or signature.is_function_vararg or
@@ -10147,9 +10148,9 @@ class Lowering:
             typ = next(iter(typ.elements))
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
-        if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
+        if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
         if not strided and op in ('load','load.ff','store') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('contiguous VP memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         _,parameters,_ = call_parts(inst)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
@@ -10294,9 +10295,9 @@ class Lowering:
         typ = inst.type if op in ('load','expandload','gather') else operands[0].type
         element = self.vector_elements(typ)[0]
         width = self.pointer_width if element.is_pointer else bit_width(element)
-        if str(element) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
+        if str(element) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
         if op not in ('gather','scatter') and (width<8 or width&(width-1) or self.abi_size(element)!=width//8):
-            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
+            raise LLVMError('masked memory requires i8/i16/i32/i64/i128, bfloat, binary16/binary32/binary64, or pointer lanes without scalar allocation padding')
         prefix,parameters,_ = call_parts(inst)
         call_attributes = syntax_text(' '.join((prefix,*parameters)))
         if re.search(r'\b(?:noundef|dereferenceable(?:_or_null)?)\b',call_attributes):
