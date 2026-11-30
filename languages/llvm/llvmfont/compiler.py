@@ -24,6 +24,7 @@ from .bitcode import (
     MASKED_WITH_ALIGNMENT, denormal_fpenv_marker, preserve_denormal_fpenv_bitcode, preserve_intrinsic_names,
     preserve_newer_instructions, reject_newer_address_constants, temporary_intrinsic_name,
 )
+from .floating_literals import FloatingLiteralError, normalize_floating_literals
 
 
 class LLVMError(ValueError):
@@ -1569,7 +1570,20 @@ def parse(source):
             if llvm.llvm_version_info<(23,): text,denormal_marker = preserve_denormal_fpenv_text(text)
             text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
             if not newer_intrinsics: text,rewrites = preserve_newer_instructions_text(text)
-            module = llvm.parse_assembly(normalize_vector_intrinsic_text(text),context=context)
+            text = normalize_vector_intrinsic_text(text)
+            if llvm.llvm_version_info<(23,):
+                # Old APFloat readers can abort before reporting a parse
+                # error on a long decimal significand.
+                text = normalize_floating_literals(text,long_decimals_only=True)
+            try:
+                module = llvm.parse_assembly(text,context=context)
+            except RuntimeError:
+                if llvm.llvm_version_info>=(23,): raise
+                compatible = normalize_floating_literals(text)
+                if compatible is text: raise
+                context.close()
+                context = llvm.create_context()
+                module = llvm.parse_assembly(compatible,context=context)
         if denormal_marker is not None:
             reparse(restore_denormal_fpenv_text(module,denormal_marker,upgrade_legacy=is_bitcode))
         normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
@@ -1593,7 +1607,7 @@ def parse(source):
                         if inst.opcode=='ptrtoint' and PTRTOADDR_METADATA in metadata_tags(inst):
                             verify_compat_address_width(inst,module.data_layout)
         return module
-    except (RuntimeError, UnicodeError, LLVMError, BitcodeError) as error:
+    except (RuntimeError, UnicodeError, LLVMError, BitcodeError, FloatingLiteralError) as error:
         if module is not None: module.close()
         context.close()
         if isinstance(error, LLVMError): raise

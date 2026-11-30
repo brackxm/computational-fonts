@@ -693,6 +693,16 @@ Sign operations retain only the magnitude operand's authority; classification
 results and copysign's sign operand cannot donate authority. Opaque pointer
 storage still cannot be reinterpreted as numeric floating bits.
 
+The LLVM 20 and 22 readers accept LLVM 23 floating-point literals through
+the text importer. `f0x` spells an exact bit pattern, `0x1.0p-24` spells a
+hexadecimal number, and signed forms such as `+inf`, `-qnan`, and
+`-snan(0x21)` spell infinities and NaNs. Decimal and hexadecimal numbers
+round directly to the operand's format with ties to even. The importer
+preserves signed zeros and NaN payloads according to that format's LLVM
+semantics. `floating-literals.ll` and its LLVM 23.1.7 bitcode exercise
+literal operands, a global initializer, and a vector splat in the same
+program. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
+
 `fcmp` implements all sixteen predicates for scalar and vector binary16,
 binary32, and binary64 values.
 Both signs of zero compare equal. Quiet and signaling NaNs make a pair
