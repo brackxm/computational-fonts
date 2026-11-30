@@ -694,7 +694,7 @@ def intrinsic_kind(name):
         operation = constrained[1]
         if operation in CONSTRAINED_ARITHMETIC and (operation in FP128_ARITHMETIC or not name.endswith('f128')):
             return 'constrained_arithmetic'
-        if operation in VP_FLOAT_MINMAX and not name.endswith('f80'):
+        if operation in VP_FLOAT_MINMAX:
             return 'constrained_minmax'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
@@ -710,9 +710,9 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_WITH_X87}',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+
-                    FLOAT_IEEE_OVERLOAD,name):
+                    FLOAT_WITH_X87,name):
         return 'float_minmax'
-    reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name)
+    reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name)
     if reduction and reduction[1] in FLOAT_REDUCTIONS:
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
@@ -731,7 +731,7 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.(?:experimental\.)?vector\.partial\.reduce\.add\.({INTEGER_VECTOR_OVERLOAD})(?:\.\1)?\.{INTEGER_VECTOR_OVERLOAD}',name):
         return 'partial_reduction'
     if re.fullmatch(r'llvm\.vector\.partial\.reduce\.fadd\.'
-                    rf'{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name):
+                    rf'{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name):
         return 'partial_reduction'
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
@@ -756,14 +756,12 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.(?:load|store)\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.(?:fontcircuit\.)?vp\.load\.ff\.'+memory_payload+r'\.p0',name): return 'vp_memory'
     if re.fullmatch(r'llvm\.vp\.(?:gather|scatter)\.'+memory_payload+pointer_vector,name): return 'vp_memory'
-    vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}({FLOAT_WITH_X87_ELEMENT})',name)
+    vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name)
     if vp_float:
-        op,element = vp_float.groups()
-        if op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or element=='f80' and op in CONSTRAINED_ARITHMETIC:
-            return 'vp_float'
+        op = vp_float[1]
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if element!='f80' and (op in VP_FLOAT_MINMAX or op in FP128_ARITHMETIC or
-                              reduction_op in FLOAT_REDUCTIONS or element!='f128' and op in VP_FLOAT_BINARY):
+        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_BINARY or
+                op in FLOAT_FUSED or op=='sqrt' or reduction_op in FLOAT_REDUCTIONS):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_WITH_X87_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4733,8 +4731,7 @@ class Lowering:
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
-                                    allow_bfloat=True,allow_quad=True,
-                                    allow_x87=kind in ('float_fma','float_ldexp','float_canonicalize'))
+                                    allow_bfloat=True,allow_quad=True,allow_x87=True)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -5512,7 +5509,7 @@ class Lowering:
         if scaling:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
-                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=scaling)
+                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=True)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
@@ -9284,6 +9281,8 @@ class Lowering:
         output_mode,input_mode = modes
 
         def lane(left, right):
+            if left.value.width==X87_STORAGE_WIDTH:
+                return self.x87_arithmetic((left,right),lane)
             left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
             right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
             a,b = left.value,right.value
@@ -9326,10 +9325,7 @@ class Lowering:
         if operation in ('fadd','fmul'):
             result,lanes = args
             for lane in lanes:
-                if operation=='fadd':
-                    result = self.floating_add(result,lane,modes,subtract=False,fraction_width=fraction_width)
-                else:
-                    result = self.floating_multiply(result,lane,modes,fraction_width=fraction_width)
+                result = self.floating_binary(operation,result,lane,modes,fraction_width=fraction_width)
             return result
 
         lanes, = args
@@ -9878,7 +9874,8 @@ class Lowering:
             if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                 raise LLVMError('strictfp floating partial reduction is unsupported')
             self.check_floating_arithmetic(inst,function,'floating partial reduction',
-                                           allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
+                                           allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True,
+                                           allow_x87=True)
 
     def partial_reduction(self, args, active, modes, *, fraction_width=None):
         accumulator,values = args
@@ -9890,7 +9887,7 @@ class Lowering:
                 if modes is None:
                     value = self.binary(None,value,addend,active,opcode='add')
                 else:
-                    value = self.floating_add(value,addend,modes,subtract=False,fraction_width=fraction_width)
+                    value = self.floating_binary('fadd',value,addend,modes,fraction_width=fraction_width)
             result.append(value)
         return tuple(result)
 
@@ -10076,7 +10073,7 @@ class Lowering:
                 quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
-                                               allow_quad=quad,allow_x87=op in CONSTRAINED_ARITHMETIC)
+                                               allow_quad=quad,allow_x87=True)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS)
@@ -15362,9 +15359,10 @@ class Lowering:
                 elif kind=='fp_rounding_state':
                     result = self.floating_rounding_state(name,args,self.live(active),inst.function,register=fp_register)
                 elif kind in ('float_minmax','constrained_minmax'):
-                    result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
-                                                  propagate_snan=kind=='constrained_minmax',exceptions=exceptions,
-                                                  fraction_width=self.bfloat_fraction_width(inst.type))
+                    with self.x87_float_environment(inst.type,active):
+                        result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
+                                                      propagate_snan=kind=='constrained_minmax',exceptions=exceptions,
+                                                      fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind in ('float_round','constrained_round'):
                     with self.x87_float_environment(operands[0].type,active):
                         policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
