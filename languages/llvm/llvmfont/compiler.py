@@ -429,9 +429,9 @@ VECTOR_SPLICES = frozenset(('splice','splice.left','splice.right'))
 VECTOR_INTERLEAVE = re.compile(r'llvm\.vector\.(interleave|deinterleave)([2-8])(?:\.|$)')
 VECTOR_OVERLOAD = r'(?:nx)?v[1-9][0-9]*'
 INTEGER_VECTOR_OVERLOAD = VECTOR_OVERLOAD+r'i[1-9][0-9]*'
-VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64|80|128))'
+VECTOR_SHAPE = VECTOR_OVERLOAD+r'(?:i[1-9][0-9]*|p0|bf16|f(?:16|32|64|80|128)|ppcf128)'
 VECTOR_OVERLOAD_SUFFIXES = {'ptr':'p0','half':'f16','bfloat':'bf16','float':'f32','double':'f64',
-                            'x86_fp80':'f80','fp128':'f128'}
+                            'x86_fp80':'f80','fp128':'f128','ppc_fp128':'ppcf128'}
 VECTOR_WIRING = re.compile(r'llvm\.vector\.(reverse|splice(?:\.(?:left|right))?|(?:de)?interleave[2-8]|insert|extract)\.')
 DIRECTIONAL_SPLICE_COMPAT = 'llvm.fontcircuit.vector.splice.'
 MASKED_ALIGNMENT_COMPAT = 'llvm.fontcircuit.masked.'
@@ -744,11 +744,12 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
         return 'histogram'
     matrix_shape = rf'v[1-9][0-9]*(?:i[1-9][0-9]*|{FLOAT_WITH_X87_ELEMENT})'
-    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_shape+r'\.i[1-9][0-9]*',name):
+    matrix_storage_shape = rf'(?:{matrix_shape}|v[1-9][0-9]*ppcf128)'
+    if re.fullmatch(r'llvm\.matrix\.column\.major\.(?:load|store)\.'+matrix_storage_shape+r'\.i[1-9][0-9]*',name):
         return 'matrix_memory'
-    if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_shape+
+    if re.fullmatch(r'llvm\.matrix\.(?:transpose\.'+matrix_storage_shape+
                     r'|multiply\.'+matrix_shape+r'(?:\.'+matrix_shape+r'){2})',name):
-        return 'float_matrix' if re.search(FLOAT_WITH_X87_ELEMENT+r'$',name.split('.')[3]) else 'matrix'
+        return 'float_matrix' if re.search(FLOAT_PAYLOAD_ELEMENT+r'$',name.split('.')[3]) else 'matrix'
     if re.fullmatch(r'llvm\.experimental\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vector_search'
     if re.fullmatch(r'llvm\.experimental\.vector\.extract\.last\.active\.'+VECTOR_SHAPE,name): return 'vector_search'
     if re.fullmatch(rf'llvm\.experimental\.vector\.match\.{INTEGER_VECTOR_OVERLOAD}\.v[1-9][0-9]*i[1-9][0-9]*',name):
@@ -1767,8 +1768,9 @@ def normalize_vector_atomic_rmw_text(source):
         count = count.lstrip('0')
         if opening!='<' or times!='x' or not count.isdecimal(): continue
         if re.fullmatch(r'i[0-9]+',lane): lane = 'i'+lane[1:].lstrip('0')
-        if lane=='x86_fp80': continue  # Atomic operands require a power-of-two byte size.
-        if lane not in VECTOR_OVERLOAD_SUFFIXES and not re.fullmatch(r'i[1-9][0-9]*',lane): continue
+        suffix = VECTOR_OVERLOAD_SUFFIXES.get(lane,lane)
+        intrinsic = f'llvm.fontcircuit.atomic.rmw.{operation}.v{count}{suffix}'
+        if VECTOR_ATOMIC_RMW.fullmatch(intrinsic) is None: continue
         closing = comma+5
         if lane=='ptr' and words[closing:closing+4]==['addrspace','(','0',')']: closing += 4
         if closing>=len(words) or words[closing]!='>':
@@ -1794,8 +1796,7 @@ def normalize_vector_atomic_rmw_text(source):
                 raise LLVMError('invalid atomic alignment')
             align = int(number)
         vector = f'<{count} x {lane}>'
-        suffix = VECTOR_OVERLOAD_SUFFIXES.get(lane,lane)
-        name = f'@llvm.fontcircuit.atomic.rmw.{operation}.v{count}{suffix}'
+        name = '@'+intrinsic
         if name not in globals_:
             declarations[name] = f'declare {vector} {name}(ptr, {vector}, i32, i64, i1, i1)'
         pointer = source[tokens[at+1].start():tokens[comma].start()]
@@ -9810,7 +9811,8 @@ class Lowering:
         lanes = self.vector_elements(typ)
         element = lanes[0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
-            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True,allow_quad=True,allow_x87=True)
+            self.floating_type(element,'matrix memory',allow_half=True,allow_bfloat=True,allow_quad=True,
+                               allow_x87=True,allow_double_double=True)
         else:
             integer_width(element)
         self.validate_memory_type(typ)
@@ -9907,7 +9909,7 @@ class Lowering:
         element = elements[0][0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
             self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True,
-                               allow_quad=True,allow_x87=True)
+                               allow_quad=True,allow_x87=True,allow_double_double=not multiply)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
@@ -10341,7 +10343,7 @@ class Lowering:
         lanes = self.vector_elements(inst.type)
         if str(lanes[0]) in FLOAT_STORAGE_WIDTHS:
             self.floating_type(inst.type,'VP vector structure',allow_half=True,allow_bfloat=True,allow_quad=True,
-                               allow_x87=True)
+                               allow_x87=True,allow_double_double=True)
         attributes = ' '.join(parameters)+' '+self.function_header(definition)
         if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
             raise LLVMError('unsupported ABI attribute on VP vector structure intrinsic')
