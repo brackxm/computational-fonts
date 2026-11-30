@@ -22,6 +22,18 @@ def test_modern_literals_preserve_payloads_through_font_execution(tmp_path, exte
         assert machine.invoke(1) == (0x8000,0xfc21,0x3f8cccce,0xfff8000000012345,1,1)
 
 
+def test_modern_literals_are_available_in_vector_signature_validation():
+    program = compile_ir('''
+    declare <4 x half> @llvm.vector.interleave2.v4f16(<2 x half>,<2 x half>)
+    define <4 x i16> @compute() {
+      %values = call <4 x half> @llvm.vector.interleave2.v4f16(
+          <2 x half> <half f0x8000, half +snan(0x005)>, <2 x half> splat (half 0x1.0p+0))
+      %bits = bitcast <4 x half> %values to <4 x i16>
+      ret <4 x i16> %bits
+    }''')
+    assert evaluate(program,())==((0x8000,0x3c00,0x7c05,0x3c00),set())
+
+
 @pytest.mark.parametrize('typ,width,literal,expected', [
     ('half',16,'0x1.002p+0',0x3c00),
     ('half',16,'0x1.006p+0',0x3c02),

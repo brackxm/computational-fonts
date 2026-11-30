@@ -1953,6 +1953,12 @@ def parse(source):
         context = llvm.create_context()
         module = llvm.parse_assembly(text,context=context)
 
+    def prepare_assembly(text):
+        text = normalize_vector_intrinsic_text(text)
+        text,byte_types = normalize_byte_types_text(text)
+        if byte_types: text = normalize_byte_casts_text(text)
+        return text,byte_types
+
     def parse_compatible_bitcode(data, byte_types):
         try:
             return llvm.parse_bitcode(data,context=context)
@@ -1995,23 +2001,22 @@ def parse(source):
             if not modern_cast_flags:
                 text = normalize_vector_atomic_rmw_text(text)
                 text,rewrites = preserve_newer_instructions_text(text,older_reader=not newer_intrinsics)
-            text = normalize_vector_intrinsic_text(text)
-            text,byte_types = normalize_byte_types_text(text)
-            if byte_types: text = normalize_byte_casts_text(text)
             if llvm.llvm_version_info<(23,):
                 # Old APFloat readers can abort before reporting a parse
                 # error on a long decimal significand.
                 text = normalize_floating_literals(text,long_decimals_only=True)
             try:
-                module = llvm.parse_assembly(text,context=context)
+                assembly,byte_types = prepare_assembly(text)
+                module = llvm.parse_assembly(assembly,context=context)
             except RuntimeError:
                 if llvm.llvm_version_info>=(23,): raise
                 compatible = normalize_floating_literals(text)
                 if compatible is text: raise
                 context.close()
                 context = llvm.create_context()
-                module = llvm.parse_assembly(compatible,context=context)
-                text = compatible
+                assembly,byte_types = prepare_assembly(compatible)
+                module = llvm.parse_assembly(assembly,context=context)
+            text = assembly
         if byte_types or null_ones or attribute_markers or rewrites or is_bitcode and not modern_cast_flags:
             original = str(module)
             compatible = (restore_modern_function_attributes_text(module,attribute_markers,upgrade_legacy=is_bitcode)
