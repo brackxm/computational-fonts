@@ -236,8 +236,8 @@ tests and further backend work.
 | Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, binary64, and binary128 |
 | Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
 | Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
-| Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, and binary128 |
-| Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, and binary128 to signed integers |
+| Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 |
+| Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 to signed integers |
 | Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128. Ordinary operations round to nearest with ties to even. |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
@@ -793,6 +793,8 @@ Rounding applies the input denormal mode and propagates poison per lane.
 Numeric results retain their virtual pointer origin. A NaN or a zero produced
 by input flushing carries no origin. Binary16 uses the generic denormal mode.
 The `half-integral-rounding.ll` demo compares all seven binary16 results.
+The `x87-rounding.ll` example compares ties-to-even and ties-away policies
+for floating and signed integer results.
 See the [LLVM rounding specifications](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-floor-intrinsic).
 
 `llvm.lround` and `llvm.llround` round to the nearest signed integer with ties
@@ -1421,15 +1423,16 @@ before applying the final reciprocal and collecting its exception flags.
 [Compiler-rt binary128 integer powers](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/powitf2.c)
 
 Constrained `ceil`, `floor`, `trunc`, `round`, `roundeven`, `rint`, and
-`nearbyint` return scalar or vector bfloat, binary16, binary32, and binary64
+`nearbyint` return scalar or vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128
 values. With observable exceptions, they raise invalid on signaling NaNs,
 and `rint` also raises inexact on fractional finite inputs.
 Constrained `lround`, `llround`, `lrint`, and `llrint` round scalar inputs
 in the same formats to signed i1–i128 results and propagate poison operands.
 The compiler chooses zero for invalid conversions. For binary16 inputs,
 these intrinsics round directly in the integer circuit and extend a 17-bit
-signed result for destinations wider than i17. All four input formats
-support observable exceptions. A NaN, infinity, or out-of-range rounded
+signed result for destinations wider than i17. On x86 targets, constrained
+`x86_fp80` rounding uses the x87 rounding and exception registers.
+A NaN, infinity, or out-of-range rounded
 integer raises invalid. A valid fractional conversion raises inexact for
 `lrint` and `llrint`.
 `rint`, `nearbyint`, `lrint`, and `llrint` accept all five static rounding
@@ -4657,7 +4660,7 @@ types depend on the operation.
 | Floating-point min/max | Bfloat, binary16, binary32, binary64, and binary128 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Bfloat, binary16, binary32, binary64, and binary128 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` among bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 where the cast changes precision. `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and integers. |
-| Floating-point integral rounding | Bfloat, binary16, binary32, binary64, and binary128 `ceil`, `floor`, `rint`, `nearbyint`, `round`, `roundeven`, and `roundtozero`, plus `lrint` and `llrint` to supported signed integer widths |
+| Floating-point integral rounding | Bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `ceil`, `floor`, `rint`, `nearbyint`, `round`, `roundeven`, and `roundtozero`, plus `lrint` and `llrint` to supported signed integer widths |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
 | Floating-point reductions | Bfloat, binary16, binary32, binary64, and binary128 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
 | Selection | `select` and `merge` for integer, default-space pointer, bfloat, binary16, binary32, binary64, and binary128 vectors |
