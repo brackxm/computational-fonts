@@ -690,10 +690,11 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_WITH_X87,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_WITH_X87,name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_WITH_X87,name)
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_PAYLOAD_OVERLOAD,name)
     if constrained:
         operation = constrained[1]
-        if operation in CONSTRAINED_ARITHMETIC and (operation in FP128_ARITHMETIC or not name.endswith('f128')):
+        if (operation in CONSTRAINED_ARITHMETIC and not name.endswith('ppcf128') and
+                (operation in FP128_ARITHMETIC or not name.endswith('f128'))):
             return 'constrained_arithmetic'
         if operation in VP_FLOAT_MINMAX:
             return 'constrained_minmax'
@@ -711,11 +712,13 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.fpto[su]i\.sat\.(?:{VECTOR_OVERLOAD})?i[1-9][0-9]*\.{FLOAT_WITH_X87}',name):
         return 'float_saturating'
     if re.fullmatch(r'llvm\.(?:minnum|maxnum|minimum|maximum|minimumnum|maximumnum)\.'+
-                    FLOAT_WITH_X87,name):
+                    FLOAT_PAYLOAD_OVERLOAD,name):
         return 'float_minmax'
-    reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_WITH_X87_ELEMENT}',name)
-    if reduction and reduction[1] in FLOAT_REDUCTIONS:
-        return 'float_reduce'
+    reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}({FLOAT_PAYLOAD_ELEMENT})',name)
+    if reduction:
+        op,element = reduction.groups()
+        if op in FLOAT_EXTREMA_REDUCTIONS or (element!='ppcf128' and op in ('fadd','fmul')):
+            return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
     if name in ('llvm.va_start.p0','llvm.va_end.p0','llvm.va_copy.p0'): return 'va_list'
@@ -761,9 +764,9 @@ def intrinsic_kind(name):
     if vp_float:
         op,element = vp_float.groups()
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or
-                element!='ppcf128' and (op in VP_FLOAT_ROUND or op in VP_FLOAT_BINARY or
-                                        op in FLOAT_FUSED or op=='sqrt' or reduction_op in FLOAT_REDUCTIONS)):
+        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_MINMAX or reduction_op in FLOAT_EXTREMA_REDUCTIONS or
+                element!='ppcf128' and (op in VP_FLOAT_ROUND or op in CONSTRAINED_ARITHMETIC or
+                                        reduction_op in ('fadd','fmul'))):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_WITH_X87_ELEMENT}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4739,7 +4742,8 @@ class Lowering:
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
-                                    allow_bfloat=True,allow_quad=True,allow_x87=True)
+                                    allow_bfloat=True,allow_quad=True,allow_x87=True,
+                                    allow_double_double=kind in ('float_minmax','float_reduce'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -5390,10 +5394,11 @@ class Lowering:
         return output_mode,input_mode
 
     def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False,
-                                  x86_runtime=False, allow_bfloat=False, allow_quad=False, allow_x87=False):
+                                  x86_runtime=False, allow_bfloat=False, allow_quad=False, allow_x87=False,
+                                  allow_double_double=False):
         modes = self.floating_denormal_modes(
             function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half,x86_runtime=x86_runtime,
-            allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=allow_x87)
+            allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=allow_x87,allow_double_double=allow_double_double)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
@@ -5520,7 +5525,8 @@ class Lowering:
         if scaling:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
-                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=True)
+                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=True,
+                                             allow_double_double=not scaling)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
@@ -7027,9 +7033,9 @@ class Lowering:
         zero = Scalar(Value((0,)*(len(bits)-1)+(sign,)),data.poison)
         return self.mux(subnormal,zero,data)
 
-    def finish_float_denormals(self, result, mode, exceptions, *, tiny=None, fraction_width=None):
+    def finish_float_denormals(self, result, mode, exceptions, *, tiny=None, fraction_width=None, double_double=False):
         if mode!='x86-ftz':
-            return self.flush_float_subnormal(result,mode,fraction_width=fraction_width)
+            return self.flush_float_subnormal(result,mode,fraction_width=fraction_width,double_double=double_double)
         if tiny is None: tiny = self.floating_is_subnormal(result.value,fraction_width)
         flush = self.c.AND(self.x86_mxcsr_ftz,tiny)
         if exceptions!=0:
@@ -9360,22 +9366,32 @@ class Lowering:
         return tuple(map(lane,data)) if isinstance(data,tuple) else lane(data)
 
     def floating_minmax(self, operation, args, modes, *, propagate_snan=False, exceptions=0,
-                        fraction_width=None):
+                        fraction_width=None, double_double=False):
         c = self.c
         output_mode,input_mode = modes
+        maximum = operation.startswith('max')
 
         def lane(left, right):
             if left.value.width==X87_STORAGE_WIDTH:
                 return self.x87_arithmetic((left,right),lane)
-            left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
-            right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
+            left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width,double_double=double_double)
+            right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width,double_double=double_double)
             a,b = left.value,right.value
+            compared_snan = 0
+            if double_double:
+                compare,unordered,compared_snan = self.double_double_comparison(a,b,'lt' if maximum else 'gt')
+                a,_ = self.double_double_parts(a)
+                b,_ = self.double_double_parts(b)
             fraction_bits = fraction_width or FLOAT_FRACTION_WIDTHS[a.width]
             a_mag,b_mag = Value(a.bits[:-1]),Value(b.bits[:-1])
             a_nan,b_nan = self.floating_is_nan(a_mag,fraction_bits),self.floating_is_nan(b_mag,fraction_bits)
-            take_left = self.floating_order(a.bits[-1],b.bits[-1],a_mag,b_mag)
-            if operation.startswith('max'):
-                take_left = c.NOT(take_left)
+            if double_double:
+                mixed_zero = c.AND(c.XOR(a.bits[-1],b.bits[-1]),c.NOT(c.OR(c.nonzero(a_mag),c.nonzero(b_mag))))
+                # Match APFloat's high-component zero ordering and keep the
+                # first input when the comparison does not select the second.
+                take_left = c.MUX(mixed_zero,c.XOR(int(maximum),a.bits[-1]),c.OR(unordered,c.NOT(compare)))
+            else:
+                take_left = c.XOR(int(maximum),self.floating_order(a.bits[-1],b.bits[-1],a_mag,b_mag))
             if operation in ('minimum','maximum'):
                 result_nan = c.OR(a_nan,b_nan)
             else:
@@ -9386,18 +9402,20 @@ class Lowering:
                                          self.floating_is_snan(b_mag,b_nan,fraction_bits))
                     result_nan = c.OR(result_nan,signaling_nan)
                 take_left = c.OR(b_nan,c.AND(c.NOT(a_nan),take_left))
-            preferred_nan = ((1<<(a.width-fraction_bits))-1)<<(fraction_bits-1)
+            preferred_nan = c.const(((1<<(a.width-fraction_bits))-1)<<(fraction_bits-1),a.width)
+            if double_double: preferred_nan = self.pack_double_double(preferred_nan,c.const(0,64))
             numeric = self.mux(take_left,left,right)
-            result = self.mux(result_nan,Scalar(c.const(preferred_nan,a.width)),numeric)
+            result = self.mux(result_nan,Scalar(preferred_nan),numeric)
             # SSE extrema select an operand without producing a tiny rounded result.
-            result = self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_bits)
+            result = self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_bits,
+                                                 double_double=double_double)
             poison = c.OR(left.poison,right.poison)
             if exceptions!=0:
                 invalid = c.OR(self.floating_is_snan(a_mag,a_nan,fraction_bits),
                                self.floating_is_snan(b_mag,b_nan,fraction_bits))
                 if input_mode=='x86-daz' or output_mode=='x86-ftz':
                     self.raise_x86_denormal_status(exceptions,(left,right),suppressed=c.OR(a_nan,b_nan))
-                self.raise_fp_arithmetic_status(exceptions,poison,invalid=invalid)
+                self.raise_fp_arithmetic_status(exceptions,poison,invalid=c.OR(invalid,compared_snan))
             return self.add_poison(result,poison)
 
         left,right = args
@@ -9405,7 +9423,7 @@ class Lowering:
             return tuple(lane(a,b) for a,b in zip(left,right))
         return lane(left,right)
 
-    def floating_reduce(self, operation, args, modes, *, fraction_width=None):
+    def floating_reduce(self, operation, args, modes, *, fraction_width=None, double_double=False):
         if operation in ('fadd','fmul'):
             result,lanes = args
             for lane in lanes:
@@ -9415,17 +9433,21 @@ class Lowering:
         lanes, = args
         operation = FLOAT_EXTREMA_REDUCTIONS[operation]
         output_mode,input_mode = modes
-        values = tuple(self.flush_float_subnormal(lane,input_mode,fraction_width=fraction_width) for lane in lanes)
+        values = tuple(self.flush_float_subnormal(lane,input_mode,fraction_width=fraction_width,
+                                                  double_double=double_double) for lane in lanes)
         result = values[0]
         # Compare the input values before applying the reduction's output mode.
         # An intermediate flush could turn a negative subnormal into +0 and
         # cause that +0 to beat an original -0 in a maximum.
         if len(values)==1:
-            result = self.floating_minmax(operation,(result,result),('ieee','ieee'),fraction_width=fraction_width)
+            result = self.floating_minmax(operation,(result,result),('ieee','ieee'),fraction_width=fraction_width,
+                                          double_double=double_double)
         else:
             for lane in values[1:]:
-                result = self.floating_minmax(operation,(result,lane),('ieee','ieee'),fraction_width=fraction_width)
-        return self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_width)
+                result = self.floating_minmax(operation,(result,lane),('ieee','ieee'),fraction_width=fraction_width,
+                                              double_double=double_double)
+        return self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_width,
+                                           double_double=double_double)
 
     def binary(self, inst, a, b, active, *, opcode=None, flags=None):
         c, op = self.c, opcode or inst.opcode
@@ -10158,7 +10180,8 @@ class Lowering:
                 quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
-                                               allow_quad=quad,allow_x87=True)
+                                               allow_quad=quad,allow_x87=True,
+                                               allow_double_double=op in VP_FLOAT_MINMAX or reduction)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS,
@@ -10202,7 +10225,8 @@ class Lowering:
             result,values = args[:2]
             operation = op[7:]
             if operation in FLOAT_REDUCTIONS:
-                return self.vp_floating_reduce(operation,result,values,enabled,modes,fraction_width=source_fraction)
+                return self.vp_floating_reduce(operation,result,values,enabled,modes,fraction_width=source_fraction,
+                                               double_double=double_double)
             for on,lane in zip(enabled,values):
                 if on!=0: result = self.mux(on,calculate(operation,[result,lane],c.AND(active,on)),result)
             return result
@@ -10253,7 +10277,7 @@ class Lowering:
             elif op=='sqrt':
                 value = self.floating_sqrt(values[0],modes[1],fraction_width=source_fraction)
             elif op in VP_FLOAT_MINMAX:
-                value = self.floating_minmax(op,values,modes,fraction_width=source_fraction)
+                value = self.floating_minmax(op,values,modes,fraction_width=source_fraction,double_double=double_double)
             elif op=='frem':
                 value = self.floating_remainder(*values,modes,widened_binary32=widened_binary32,
                                                 fraction_width=source_fraction)
@@ -10285,7 +10309,8 @@ class Lowering:
             result.append(self.mux(on,value,zero))
         return tuple(result)
 
-    def vp_floating_reduce(self, operation, start, values, enabled, modes, *, fraction_width=None):
+    def vp_floating_reduce(self, operation, start, values, enabled, modes, *, fraction_width=None,
+                           double_double=False):
         extreme = FLOAT_EXTREMA_REDUCTIONS.get(operation)
         if not extreme:
             result = start
@@ -10297,16 +10322,19 @@ class Lowering:
         if not any(enabled):
             return start
         output_mode,input_mode = modes
-        result = self.flush_float_subnormal(start,input_mode,fraction_width=fraction_width)
+        result = self.flush_float_subnormal(start,input_mode,fraction_width=fraction_width,double_double=double_double)
         any_enabled = 0
         # Keep intermediates in the input domain until the final output flush.
         for on,lane in zip(enabled,values):
             if on!=0:
-                lane = self.flush_float_subnormal(lane,input_mode,fraction_width=fraction_width)
-                value = self.floating_minmax(extreme,(result,lane),('ieee','ieee'),fraction_width=fraction_width)
+                lane = self.flush_float_subnormal(lane,input_mode,fraction_width=fraction_width,
+                                                  double_double=double_double)
+                value = self.floating_minmax(extreme,(result,lane),('ieee','ieee'),fraction_width=fraction_width,
+                                             double_double=double_double)
                 result = self.mux(on,value,result)
                 any_enabled = self.c.OR(any_enabled,on)
-        result = self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_width)
+        result = self.finish_float_denormals(result,output_mode,0,tiny=0,fraction_width=fraction_width,
+                                            double_double=double_double)
         return self.mux(any_enabled,result,start)
 
     def check_vp_structure(self, inst, definition, operands, parameters):
@@ -15461,7 +15489,8 @@ class Lowering:
                     with self.x87_float_environment(inst.type,active):
                         result = self.floating_minmax(definition.name.split('.')[-2],args,self.float_minmax_modes[inst],
                                                       propagate_snan=kind=='constrained_minmax',exceptions=exceptions,
-                                                      fraction_width=self.bfloat_fraction_width(inst.type))
+                                                      fraction_width=self.bfloat_fraction_width(inst.type),
+                                                      double_double=self.is_double_double(inst.type))
                 elif kind in ('float_round','constrained_round'):
                     with self.x87_float_environment(operands[0].type,active):
                         policy,input_mode = self.integral_rounding_controls(inst,args[0],self.live(active))
@@ -15527,7 +15556,8 @@ class Lowering:
                                                         fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='float_reduce':
                     result = self.floating_reduce(definition.name.split('.')[3],args,self.float_arithmetic_modes[inst],
-                                                  fraction_width=self.bfloat_fraction_width(inst.type))
+                                                  fraction_width=self.bfloat_fraction_width(inst.type),
+                                                  double_double=self.is_double_double(inst.type))
                 elif kind=='float_matrix':
                     modes = self.float_arithmetic_modes[inst] if definition.name.startswith('llvm.matrix.multiply.') else None
                     result = self.matrix(definition.name,args,active,modes=modes,
