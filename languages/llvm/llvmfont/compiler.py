@@ -7,6 +7,7 @@ wires, including control, poison, memory addressing and execution-limit flags.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -453,6 +454,7 @@ ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
 FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','fdiv','frem','sqrt'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
+X87_ARITHMETIC = CONSTRAINED_ARITHMETIC-{'frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
                                      'constrained_integer_round','constrained_minmax','constrained_ldexp',
@@ -680,20 +682,23 @@ def intrinsic_kind(name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
-    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_fma'
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_WITH_X87,name): return 'float_fma'
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_IEEE_OVERLOAD}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_IEEE_OVERLOAD,name):
         return 'constrained_powi'
     if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
-    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_WITH_X87,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_WITH_X87,name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_IEEE_OVERLOAD,name)
-    if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
-            constrained[1] in FP128_ARITHMETIC or not name.endswith('f128')):
-        return 'constrained_arithmetic'
-    if constrained and constrained[1] in VP_FLOAT_MINMAX:
-        return 'constrained_minmax'
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_WITH_X87,name)
+    if constrained:
+        operation = constrained[1]
+        if name.endswith('f80'):
+            if operation in X87_ARITHMETIC: return 'constrained_arithmetic'
+        elif operation in CONSTRAINED_ARITHMETIC and (operation in FP128_ARITHMETIC or not name.endswith('f128')):
+            return 'constrained_arithmetic'
+        elif operation in VP_FLOAT_MINMAX:
+            return 'constrained_minmax'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_IEEE_OVERLOAD,name):
@@ -757,7 +762,7 @@ def intrinsic_kind(name):
     vp_float = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}({FLOAT_WITH_X87_ELEMENT})',name)
     if vp_float:
         op,element = vp_float.groups()
-        if op in VP_FLOAT_PAYLOAD_OPS: return 'vp_float'
+        if op in VP_FLOAT_PAYLOAD_OPS or element=='f80' and op in X87_ARITHMETIC: return 'vp_float'
         reduction_op = op[7:] if op.startswith('reduce.') else None
         if element!='f80' and (op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or op in FP128_ARITHMETIC or
                               reduction_op in FLOAT_REDUCTIONS or element!='f128' and op in VP_FLOAT_BINARY):
@@ -4397,7 +4402,8 @@ class Lowering:
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation,allow_half=True,
                                                    x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True,
-                                                   allow_quad=inst.opcode in FP128_ARITHMETIC)
+                                                   allow_quad=inst.opcode in FP128_ARITHMETIC,
+                                                   allow_x87=inst.opcode in FLOAT_BINARY)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
@@ -4730,7 +4736,8 @@ class Lowering:
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
-                                    allow_bfloat=True,allow_quad=True,allow_x87=kind=='float_canonicalize')
+                                    allow_bfloat=True,allow_quad=True,
+                                    allow_x87=kind in ('float_fma','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4756,7 +4763,7 @@ class Lowering:
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                                     function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                                    allow_quad=True)[1]
+                                    allow_quad=True,allow_x87=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True,allow_bfloat=True,
@@ -5378,10 +5385,10 @@ class Lowering:
         return output_mode,input_mode
 
     def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False,
-                                  x86_runtime=False, allow_bfloat=False, allow_quad=False):
+                                  x86_runtime=False, allow_bfloat=False, allow_quad=False, allow_x87=False):
         modes = self.floating_denormal_modes(
             function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half,x86_runtime=x86_runtime,
-            allow_bfloat=allow_bfloat,allow_quad=allow_quad)
+            allow_bfloat=allow_bfloat,allow_quad=allow_quad,allow_x87=allow_x87)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
@@ -5472,11 +5479,12 @@ class Lowering:
         if operation=='sqrt':
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                 function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True,x86_runtime=True,
-                allow_bfloat=True,allow_quad=True)[1]
+                allow_bfloat=True,allow_quad=True,allow_x87=True)[1]
         else:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
-                x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FP128_ARITHMETIC)
+                x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FP128_ARITHMETIC,
+                allow_x87=operation in X87_ARITHMETIC)
             if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
@@ -6599,7 +6607,7 @@ class Lowering:
         bits = magnitude.value.bits[:-1]+donor.value.bits[-1:]
         return Scalar(Value(bits),self.c.OR(magnitude.poison,donor.poison),origins=magnitude.origins)
 
-    def unpack_x87(self, value):
+    def unpack_x87(self, value, *, signal_unsupported=False):
         """Decode an explicit integer bit into the implicit x87 numerical format."""
         c = self.c
         fraction_bits = X87_FRACTION_WIDTH
@@ -6613,14 +6621,28 @@ class Lowering:
         exponent = tuple(c.OR(bit,unsupported) for bit in exponent)
         # APFloat classifies unnormals and pseudo-infinities as NaNs. Set
         # a low payload bit only when the implicit encoding would be infinity.
-        needs_payload = c.AND(unsupported,c.NOT(c.nonzero(fraction)))
-        payload = (c.OR(fraction.bits[0],needs_payload),)+fraction.bits[1:]
+        if signal_unsupported:
+            payload = (c.OR(fraction.bits[0],unsupported),)+fraction.bits[1:-1]+(
+                c.AND(fraction.bits[-1],c.NOT(unsupported)),)
+        else:
+            needs_payload = c.AND(unsupported,c.NOT(c.nonzero(fraction)))
+            payload = (c.OR(fraction.bits[0],needs_payload),)+fraction.bits[1:]
         return Value(payload+exponent+value.bits[-1:]),unsupported
 
     def pack_x87(self, value):
         fraction_bits = X87_FRACTION_WIDTH
         integer_bit = self.c.nonzero(Value(value.bits[fraction_bits:-1]))
         return Value(value.bits[:fraction_bits]+(integer_bit,)+value.bits[fraction_bits:])
+
+    def x87_arithmetic(self, operands, operation):
+        """Run a rounding circuit at x87 precision and restore its explicit bit."""
+        implicit = []
+        for operand in operands:
+            # Hardware arithmetic raises invalid on any unsupported encoding.
+            value,_ = self.unpack_x87(operand.value,signal_unsupported=True)
+            implicit.append(Scalar(value,operand.poison,origins=operand.origins))
+        result = operation(*implicit)
+        return Scalar(self.pack_x87(result.value),result.poison,origins=result.origins)
 
     def floating_classes(self, value, fraction_width=None):
         c = self.c
@@ -7675,6 +7697,24 @@ class Lowering:
         c = self.c
         self.fp_status = c.mux(active,c.bitwise('or',self.fp_status,flags),self.fp_status)
 
+    @contextmanager
+    def x87_float_environment(self, typ, active, *, check_precision=False):
+        element = next(iter(typ.elements)) if typ.is_vector else typ
+        if not self.x86_mxcsr or str(element)!='x86_fp80':
+            yield
+            return
+        if check_precision:
+            c = self.c
+            precision = Value(self.x86_x87_context.bits[8:10])
+            self.flag('trap.unsupported_fp_control',c.NOT(c.eq(precision,c.const(3,2))),self.live(active))
+        rounding,status = self.rounding_state,self.fp_status
+        self.rounding_state,self.fp_status = self.x86_x87_rounding,self.x86_x87_status
+        try:
+            yield
+        finally:
+            self.x86_x87_status = self.fp_status
+            self.rounding_state,self.fp_status = rounding,status
+
     def raise_x86_denormal_status(self, active, operands, *, suppressed=0):
         if self.x86_mxcsr_observed and operands[0].value.width in (32,64):
             c = self.c
@@ -7879,6 +7919,9 @@ class Lowering:
             return tuple(self.floating_binary(op,a,b,modes,rounding=rounding,exceptions=exceptions,
                                               fraction_width=fraction_width)
                          for a,b in zip(left,right))
+        if left.value.width==X87_STORAGE_WIDTH:
+            return self.x87_arithmetic((left,right),lambda a,b: self.floating_binary(
+                op,a,b,modes,rounding=rounding,exceptions=exceptions))
         if op=='fmul':
             return self.floating_multiply(left,right,modes,rounding=rounding,exceptions=exceptions,
                                           fraction_width=fraction_width)
@@ -7887,6 +7930,24 @@ class Lowering:
                                         fraction_width=fraction_width)
         return self.floating_add(left,right,modes,subtract=op=='fsub',rounding=rounding,exceptions=exceptions,
                                  fraction_width=fraction_width)
+
+    def floating_constrained_arithmetic(self, inst, operation, args, active, exceptions):
+        check_precision = operation in FLOAT_BINARY or operation=='sqrt'
+        with self.x87_float_environment(inst.type,active,check_precision=check_precision):
+            rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
+            fraction_width = self.bfloat_fraction_width(inst.type)
+            if operation=='sqrt':
+                return self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding,
+                                          exceptions=exceptions,fraction_width=fraction_width)
+            modes = self.float_arithmetic_modes[inst]
+            if operation in FLOAT_FUSED:
+                return self.floating_fma(*args,modes,rounding=rounding,exceptions=exceptions,
+                                         fraction_width=fraction_width)
+            if operation=='frem':
+                return self.floating_remainder(*args,modes,widened_binary32=inst in self.remainders_from_binary32,
+                                               exceptions=exceptions,fraction_width=fraction_width)
+            return self.floating_binary(operation,*args,modes,rounding=rounding,exceptions=exceptions,
+                                        fraction_width=fraction_width)
 
     def floating_add(self, left, right, modes, *, subtract, rounding='tonearest', exceptions=0,
                      fraction_width=None):
@@ -8201,6 +8262,9 @@ class Lowering:
             return tuple(self.floating_fma(a,b,z,modes,rounding=rounding,exceptions=exceptions,
                                                fraction_width=fraction_width)
                          for a,b,z in zip(left,right,addend))
+        if left.value.width==X87_STORAGE_WIDTH:
+            return self.x87_arithmetic((left,right,addend),lambda a,b,z: self.floating_fma(
+                a,b,z,modes,rounding=rounding,exceptions=exceptions))
         c = self.c
         output_mode,input_mode = modes
         left,right,addend = (self.flush_float_subnormal(value,input_mode,fraction_width=fraction_width)
@@ -8651,6 +8715,9 @@ class Lowering:
         if isinstance(data,tuple):
             return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding,exceptions=exceptions,
                                             fraction_width=fraction_width) for lane in data)
+        if data.value.width==X87_STORAGE_WIDTH:
+            return self.x87_arithmetic((data,),lambda lane: self.floating_sqrt(
+                lane,input_mode,rounding=rounding,exceptions=exceptions))
         c = self.c
         data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
         width = data.value.width
@@ -9971,7 +10038,7 @@ class Lowering:
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                    allow_quad=True,allow_x87=op=='fcmp')
+                    allow_quad=True,allow_x87=op in ('fcmp','sqrt'))
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True,allow_bfloat=True,
@@ -9984,7 +10051,7 @@ class Lowering:
                 quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
-                                               allow_quad=quad)
+                                               allow_quad=quad,allow_x87=op in X87_ARITHMETIC)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True,allow_quad=True,allow_x87=op in VP_FLOAT_PAYLOAD_OPS)
@@ -15338,26 +15405,13 @@ class Lowering:
                                          fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='constrained_arithmetic':
                     operation = definition.name.split('.')[3]
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
-                    fraction_width = self.bfloat_fraction_width(inst.type)
-                    if operation=='sqrt':
-                        result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding,
-                                                    exceptions=exceptions,fraction_width=fraction_width)
-                    elif operation in FLOAT_FUSED:
-                        result = self.floating_fma(*args,self.float_arithmetic_modes[inst],rounding=rounding,
-                                                   exceptions=exceptions,fraction_width=fraction_width)
-                    elif operation=='frem':
-                        result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
-                                                         widened_binary32=inst in self.remainders_from_binary32,
-                                                         exceptions=exceptions,fraction_width=fraction_width)
-                    else:
-                        result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding,
-                                                      exceptions=exceptions,fraction_width=fraction_width)
+                    result = self.floating_constrained_arithmetic(inst,operation,args,active,exceptions)
                 elif kind=='constrained_compare':
-                    result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
-                                                   exceptions=exceptions,active=self.live(active),
-                                                   fraction_width=self.bfloat_fraction_width(operands[0].type),
-                                                   signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
+                    with self.x87_float_environment(operands[0].type,active):
+                        result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
+                                                       exceptions=exceptions,active=self.live(active),
+                                                       fraction_width=self.bfloat_fraction_width(operands[0].type),
+                                                       signaling=name.startswith('llvm.experimental.constrained.fcmps.'))
                 elif kind=='constrained_cast':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)

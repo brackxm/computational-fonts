@@ -228,12 +228,12 @@ def test_addition_rejects_unsupported_environment(attributes, flags, error):
 
 
 def test_addition_rejects_other_float_formats():
-    source = '''define i80 @compute() {
-        %sum = fadd x86_fp80 poison, undef
-        %bits = bitcast x86_fp80 %sum to i80
-        ret i80 %bits
+    source = '''define i128 @compute() {
+        %sum = fadd ppc_fp128 poison, undef
+        %bits = bitcast ppc_fp128 %sum to i128
+        ret i128 %bits
     }'''
-    with pytest.raises(LLVMError, match='unsupported type x86_fp80'):
+    with pytest.raises(LLVMError, match='unsupported type ppc_fp128'):
         compile_ir(source)
 
 

@@ -238,7 +238,7 @@ tests and further backend work.
 | Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, and binary128 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, and binary128 to signed integers |
-| Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, and binary128. Ordinary operations round to nearest with ties to even. |
+| Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128. Ordinary operations round to nearest with ties to even. |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `llvm.canonicalize` with static input and output denormal modes |
@@ -745,6 +745,15 @@ round directly at the destination precision. Casts to `x86_fp80` emit the
 explicit integer bit on normals, infinities, and NaNs. Constrained casts
 honor the rounding and exception controls, and fixed and scalable VP casts
 apply only to enabled lanes.
+
+`x87-arithmetic.ll` and its LLVM 23 bitcode exercise addition, subtraction,
+multiplication, division, square root, and fused multiply-add at the 64-bit
+x87 significand precision. Scalar, vector, and VP forms share the same rounding
+circuits. Constrained operations support all five static modes and dynamic
+rounding. On x86 targets they use the x87 rounding mode and update the standard
+IEEE flags in the x87 status word. Constrained add, subtract, multiply, divide,
+and square root require the extended precision setting in the x87 control word.
+[LLVM constrained arithmetic](https://llvm.org/docs/LangRef.html#constrained-floating-point-intrinsics)
 
 Text IR and bitcode support LLVM 23's function attribute
 `denormal_fpenv(output|input, float: output|input)` alongside the legacy
@@ -4640,7 +4649,7 @@ types depend on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
-| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, and binary128 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
+| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, `x86_fp80`, and binary128 `fadd`, `fsub`, `fmul`, `fdiv`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign` |
 | Floating-point remainder | Binary16/binary32 `frem`. Binary64 and binary128 `frem` accept a literal divisor or two operands directly widened from binary32. |
 | Floating-point min/max | Bfloat, binary16, binary32, binary64, and binary128 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Bfloat, binary16, binary32, binary64, and binary128 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
