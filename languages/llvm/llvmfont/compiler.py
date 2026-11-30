@@ -676,8 +676,8 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_OVERLOAD_WITH_BFLOAT}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name):
         return 'constrained_powi'
-    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_WITH_BFLOAT}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
-    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_WITH_BFLOAT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
+    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
+    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_IEEE_OVERLOAD,name)
@@ -686,7 +686,7 @@ def intrinsic_kind(name):
         return 'constrained_arithmetic'
     if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
-    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_WITH_BFLOAT}\.\1i[1-9][0-9]*',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_IEEE_OVERLOAD,name):
         return 'float_round'
@@ -4723,7 +4723,7 @@ class Lowering:
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
-                                    allow_bfloat=True,allow_quad=kind in ('float_minmax','float_reduce','float_canonicalize'))
+                                    allow_bfloat=True,allow_quad=kind!='float_fma')
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4751,7 +4751,8 @@ class Lowering:
                                     function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
-                                    function,operands[0].type,operation,allow_half=True,allow_bfloat=True)[1]
+                                    function,operands[0].type,operation,allow_half=True,allow_bfloat=True,
+                                    allow_quad=True)[1]
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -5490,7 +5491,7 @@ class Lowering:
         if scaling:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
-                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=not scaling)
+                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
