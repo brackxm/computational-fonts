@@ -9,6 +9,7 @@ import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
@@ -253,5 +254,6 @@ def test_clang_ldexp_bitcode_reproduces_font(tmp_path):
     bundled = HERE / 'fonts/clang_floating_ldexp.ttf'
     with font(tmp_path, path, function='floating_ldexp', **demo_options(path.with_suffix('.ll').name)) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x3fc00000, 3) == 0x41400000

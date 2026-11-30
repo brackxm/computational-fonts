@@ -240,7 +240,7 @@ tests and further backend work.
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, and binary64 to signed integers |
 | Floating arithmetic | Scalar and vector bfloat, binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
-| Floating decomposition and scaling | Scalar and vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
+| Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
 | Floating remainder | Exact scalar and vector bfloat, binary16, and binary32 `frem`. Binary64 accepts a literal divisor or two operands directly widened from binary32. These profiles also apply to constrained and VP forms. |
 | Floating conversion | Scalar and vector `fpext`, `fptrunc`, and `llvm.fptrunc.round` across binary16, binary32 and binary64 |
@@ -876,7 +876,7 @@ lane poisons the result. The usual gate and glyph limits apply to fully
 dynamic vectors.
 See the [LLVM ordered reduction rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-vector-reduce-fadd-intrinsic).
 
-`llvm.ldexp` scales a binary16, binary32, or binary64 value by an integer power of two.
+`llvm.ldexp` scales a bfloat, binary16, binary32, or binary64 value by an integer power of two.
 Each lane takes a signed i1–i128 exponent. The compiler rounds tiny results to
 nearest with ties to even and preserves gradual underflow in IEEE mode.
 Overflow produces signed infinity, and underflow to zero preserves the sign.
@@ -897,7 +897,9 @@ mode. Signed zeros and
 infinities keep their bits. NaNs keep their sign and payload and become quiet.
 The font returns exponent zero for zero, infinity, and NaN. Poison affects both
 fields of the corresponding lane. Virtual pointer origins follow the fraction.
-The `half-frexp.ll` demo exposes both binary16 decomposition fields.
+The `half-frexp.ll` demo exposes both binary16 decomposition fields. The
+`bfloat-exponents.ll` demo and its bitcode cover bfloat decomposition, vector
+scaling, and constrained underflow.
 See the [LLVM decomposition rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-frexp-intrinsic).
 
 `llvm.canonicalize` quiets signaling NaNs while keeping their sign and payload.
@@ -1329,15 +1331,15 @@ the rounding mode metadata. [LLVM constrained fused multiply-add](https://releas
 
 Constrained `sqrt` accepts all five static rounding modes for binary16,
 binary32, and binary64. The `constrained-half-square-root.ll` demo returns all
-five binary16 results. Constrained `ldexp` accepts the same modes for all three
-formats.
+five binary16 results. Constrained `ldexp` accepts the same modes for bfloat,
+binary16, binary32, and binary64.
 In IEEE denormal mode, directed scaling can return a finite value at overflow
 or retain the smallest subnormal at underflow. The `constrained-directed-math.ll`
 demo compares the neighboring square roots of two and shows how scaling
 toward zero or toward positive infinity changes the result. [LLVM constrained math](https://releases.llvm.org/20.1.0/docs/LangRef.html#constrained-libm-equivalent-intrinsics)
 
 Constrained `minnum`, `maxnum`, `minimum`, `maximum`, and `ldexp` support
-scalar and vector binary16, binary32, and binary64. `ldexp` takes matching
+scalar and vector bfloat, binary16, binary32, and binary64. `ldexp` takes matching
 signed i1–i128 exponents and accepts all five static rounding modes. Constrained
 `minnum` and `maxnum` return a quiet NaN for
 a signaling-NaN operand, including when the other operand is numeric.
