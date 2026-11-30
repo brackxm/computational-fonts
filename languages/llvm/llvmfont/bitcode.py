@@ -26,7 +26,7 @@ _VALUE_SYMTAB, _VST_OFFSET, _VST_FNENTRY = 14,13,3
 DENORMAL_FPENV_KIND = 106
 DENORMAL_ATTR_NAMES = ('denormal-fp-math','denormal-fp-math-f32')
 DENORMAL_MODES = ('ieee','preserve-sign','positive-zero','dynamic')
-MODERN_ENUM_ATTRS = {107:'nooutline',109:'noipa'}
+MODERN_ENUM_ATTRS = {105:'nocreateundeforpoison',107:'nooutline',109:'noipa'}
 MODERN_ATTRIBUTE_KINDS = (DENORMAL_FPENV_KIND,*MODERN_ENUM_ATTRS)
 _GLOBALVAR, _COMDAT, _ALIAS, _IFUNC = 7,12,14,18
 # Optional partition string offsets in module v2 records.

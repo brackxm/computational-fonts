@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_llvm import LLVMError, compile_ir, evaluate, font
+from test_llvm import LLVMError, Limits, compile_ir, evaluate, font
 from llvmfont.compiler import parse
 
 
@@ -59,6 +59,118 @@ def test_decimal_rounding_preserves_nonzero_tail_beyond_the_midpoint():
 def test_wide_and_bfloat_literals_import_at_their_own_precision(typ,literal,bits):
     with parse(f'@value = constant {typ} {literal}') as numeric, parse(f'@value = constant {typ} {bits}') as raw:
         assert str(numeric.get_global_variable('value')) == str(raw.get_global_variable('value'))
+
+
+@pytest.mark.parametrize('form',['text','bitcode','big-endian'])
+def test_extended_floating_literals_execute_through_storage_and_calls(tmp_path,form):
+    example = EXAMPLES/'extended-floating-literals.ll'
+    lead,tail = 0x3ff0000000000000,0x3c90000000000000
+    source = example.with_suffix('.bc') if form=='bitcode' else example.read_text()
+    if form=='big-endian':
+        source = source.replace('"e-p:', '"E-p:')
+        lead,tail = tail,lead
+    if form=='bitcode':
+        with parse(source.read_bytes()) as module:
+            assert any(b'nocreateundeforpoison' in attrs for attrs in module.get_function('transport').attributes)
+    unchanged = (0xff95,0x8000,0x8000000000000003,0x3fff)
+    default = (0x1234,0xffff000000000000)
+    inputs = (0x9e21,0x7fff000000000000)
+    with font(tmp_path,source,function='compute',optimize=True,limits=Limits(max_memory_bytes=128)) as machine:
+        assert machine.invoke(1,*inputs)==(*unchanged,*default,lead,tail,lead,tail)
+        assert machine.invoke(0,*inputs)==(*unchanged,*inputs,lead,tail,lead,tail)
+        assert machine.manifest['optimization_skipped']=={'reason':'floating-bit-operations'}
+    with font(tmp_path,source,function='vector_sign') as machine:
+        assert machine.invoke(0,0x8000)==(0x7f95,0x8000)
+        assert machine.invoke(0x8000,0)==(0xff95,0)
+
+
+@pytest.mark.parametrize('endian',['e','E'])
+def test_x87_store_preserves_allocation_padding(tmp_path,endian):
+    source = f'''
+    target datalayout = "{endian}-p:64:64-f80:128"
+    define {{i80,i8}} @compute(i80 %bits, i8 %sentinel) {{
+      %slot = alloca x86_fp80
+      %padding = getelementptr i8, ptr %slot, i32 10
+      store i8 %sentinel, ptr %padding
+      %fp = bitcast i80 %bits to x86_fp80
+      store x86_fp80 %fp, ptr %slot
+      %value = load x86_fp80, ptr %slot
+      %raw = bitcast x86_fp80 %value to i80
+      %byte = load i8, ptr %padding
+      %a = insertvalue {{i80,i8}} poison, i80 %raw, 0
+      %out = insertvalue {{i80,i8}} %a, i8 %byte, 1
+      ret {{i80,i8}} %out
+    }}'''
+    with font(tmp_path,source) as machine:
+        assert machine.invoke(0x8000000000000003,0x3fff,173)==(0x8000000000000003,0x3fff,173)
+
+
+@pytest.mark.parametrize('typ,words', [
+    ('bfloat',(0xff95,)),
+    ('x86_fp80',(0x8000000000000003,0x3fff)),
+    ('fp128',(0x1234,0xffff000000000000)),
+    ('ppc_fp128',(0x3ff0000000000000,0x3c90000000000000)),
+])
+def test_extended_float_entry_transports_exact_integer_registers(tmp_path,typ,words):
+    source = f'define {typ} @compute({typ} %x) {{ ret {typ} %x }}'
+    with pytest.raises(LLVMError,match='unsupported integer type'):
+        compile_ir(source)
+    with font(tmp_path,source,float_entry=True) as machine:
+        assert machine.invoke(*words)==(words[0] if len(words)==1 else words)
+        if len(words)>1:
+            abi = machine.manifest['entry_abi']
+            assert abi['wide_parameters'][0]['type']==abi['wide_results'][0]['type']==typ
+
+
+@pytest.mark.parametrize('typ,width,suffix,payload', [
+    ('bfloat',16,'bf16',0x7f95),
+    ('x86_fp80',80,'f80',0x7fff8000000000000015),
+    ('fp128',128,'f128',0x7fff0000000000000000000000001234),
+    ('ppc_fp128',128,'ppcf128',0xbc900000000000003ff0000000000000),
+])
+@pytest.mark.parametrize('endian',['e','E'])
+def test_extended_float_sign_operations_preserve_payload(typ,width,suffix,payload,endian):
+    source = f'''
+    target datalayout = "{endian}-p:64:64"
+    declare {typ} @llvm.fabs.{suffix}({typ})
+    declare {typ} @llvm.copysign.{suffix}({typ}, {typ})
+    define {{i{width},i{width},i{width}}} @compute(i{width} %bits, i{width} %donor) {{
+      %value = bitcast i{width} %bits to {typ}
+      %sign = bitcast i{width} %donor to {typ}
+      %neg = fneg {typ} %value
+      %abs = call {typ} @llvm.fabs.{suffix}({typ} %value)
+      %copy = call {typ} @llvm.copysign.{suffix}({typ} %value, {typ} %sign)
+      %n = bitcast {typ} %neg to i{width}
+      %a = bitcast {typ} %abs to i{width}
+      %c = bitcast {typ} %copy to i{width}
+      %r0 = insertvalue {{i{width},i{width},i{width}}} poison, i{width} %n, 0
+      %r1 = insertvalue {{i{width},i{width},i{width}}} %r0, i{width} %a, 1
+      %out = insertvalue {{i{width},i{width},i{width}}} %r1, i{width} %c, 2
+      ret {{i{width},i{width},i{width}}} %out
+    }}'''
+    leading_sign = 1<<(width-1)
+    flips = leading_sign
+    if typ=='ppc_fp128':
+        flips |= 1<<63
+        if endian=='E':
+            payload = (payload>>64) | ((payload & ((1<<64)-1))<<64)
+        else:
+            leading_sign = 1<<63
+
+    def words(bits):
+        return tuple((bits>>offset)&((1<<64)-1) for offset in range(0,width,64))
+
+    program = compile_ir(source)
+    positive,negative = words(payload),words(payload^flips)
+    assert evaluate(program,(*positive,*words(leading_sign)))==((*negative,*positive,*negative),set())
+    assert evaluate(program,(*negative,*words(0)))==((*positive,*positive,*positive),set())
+
+
+@pytest.mark.parametrize('typ',['bfloat','x86_fp80','fp128','ppc_fp128'])
+def test_extended_float_arithmetic_rejects_formats_without_numeric_lowering(typ):
+    source = f'define {typ} @compute({typ} %x) {{ %r = fadd {typ} %x, %x\n ret {typ} %r }}'
+    with pytest.raises(LLVMError,match=f'unsupported type {typ}'):
+        compile_ir(source,float_entry=True)
 
 
 def test_rewriting_ignores_identifiers_strings_and_comments():

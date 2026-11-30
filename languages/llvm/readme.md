@@ -177,6 +177,13 @@ indices and LLVM types in `entry_abi.float_parameters` and
 `entry_abi.float_results`. The carriers are `i16`, `i32`, and `i64` IEEE bit
 patterns.
 
+`--float-entry` also exposes `bfloat`, `x86_fp80`, `fp128`, and
+`ppc_fp128` as exact integer registers. `bfloat` uses an `i16` register.
+The wider formats use least-significant-first registers, with a 16-bit upper
+register for `x86_fp80` and a 64-bit upper register for the 128-bit formats.
+The integer representation of `ppc_fp128` follows the module's byte order.
+Use integer arguments and results for these formats.
+
 ~~~sh
 /tmp/llvmfont-env/bin/python languages/llvm/build.py --float-entry \
   languages/llvm/examples/floating-entry.ll -o /tmp/floating-entry.ttf
@@ -701,7 +708,12 @@ round directly to the operand's format with ties to even. The importer
 preserves signed zeros and NaN payloads according to that format's LLVM
 semantics. `floating-literals.ll` and its LLVM 23.1.7 bitcode exercise
 literal operands, a global initializer, and a vector splat in the same
-program. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
+program. `extended-floating-literals.ll` and its bitcode show exact payloads
+through memory, bitcasts, select, and closed calls for `bfloat`, `x86_fp80`,
+`fp128`, and `ppc_fp128`. These formats also support scalar and vector
+`fneg`, `llvm.fabs`, and `llvm.copysign`. The PowerPC double-double layout
+stores its leading double before its trailing double on both byte orders.
+Sign changes flip both components while keeping their magnitudes. [LLVM 23 floating-point literal changes](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir)
 
 `fcmp` implements all sixteen predicates for scalar and vector binary16,
 binary32, and binary64 values.
@@ -1810,8 +1822,8 @@ unsupported semantic metadata,
 partial-object or unproven lifetime markers, and unlisted atomic memory intrinsics.
 Vectors above 16 lanes exceed the resource limit. A GEP that selects a lane
 within a vector requires byte-addressable lanes. Unlisted intrinsics and
-target-specific SIMD intrinsics remain unsupported. Unlisted floating arithmetic, other
-floating formats, other fast-math flags and floating entry values without
+target-specific SIMD intrinsics remain unsupported. Unlisted floating arithmetic,
+fast-math flags and floating entry values without
 `--float-entry` remain unsupported.
 The probability intrinsic's constant `double` operand is a compile-time hint in [0,1].
 Operand bundles are supported for `llvm.assume` and for the `"preallocated"`
@@ -3548,8 +3560,10 @@ Text IR and bitcode accept LLVM 23's `noipa` and `nooutline` attributes,
 including attribute groups and call sites. A module carrying `noipa` bypasses
 the optional passes so older readers respect the interprocedural analysis
 boundary. The pipeline performs no outlining. LLVM 20 and 22 retain the flags
-as string attributes when serializing a parsed module. The
-`function-attributes-23.ll` example and its LLVM 23.1.7 bitcode also exercise
+as string attributes when serializing a parsed module. These readers also
+accept bitcode carrying `nocreateundeforpoison`, which LLVM 23 emits for
+intrinsics such as `llvm.copysign`. The `function-attributes-23.ll` example
+and its LLVM 23.1.7 bitcode also exercise
 `denormal_fpenv` and `!callgraph` on functions and `!callee_type` on an
 indirect call. LLVM 22 receives equivalent call-site tuples with a leading
 zero. The function-level `!callgraph` tuples retain their LLVM 23 form.

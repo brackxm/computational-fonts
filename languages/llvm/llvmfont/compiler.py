@@ -30,7 +30,7 @@ from .bitcode import (
     preserve_modern_function_attributes_bitcode,
     preserve_newer_instructions, preserve_null_pointer_layout_bitcode, temporary_intrinsic_name,
 )
-from .floating_literals import FloatingLiteralError, normalize_floating_literals
+from .floating_literals import FORMATS as FLOAT_LITERAL_FORMATS, FloatingLiteralError, normalize_floating_literals
 
 
 class LLVMError(ValueError):
@@ -127,17 +127,20 @@ def integer_width(typ):
 
 
 FLOAT_BIT_WIDTHS = {'half':16,'float':32,'double':64}
+FLOAT_STORAGE_WIDTHS = {name:fmt[0] for name,fmt in FLOAT_LITERAL_FORMATS.items()} | {'ppc_fp128':128}
+EXTENDED_FLOAT_TYPES = FLOAT_STORAGE_WIDTHS.keys()-FLOAT_BIT_WIDTHS.keys()
 BYTE_TYPES_METADATA = '!fontcircuit.byte.types'
 BYTE_CAST_METADATA = '!fontcircuit.byte.cast'
 BYTE_CARRIER = re.compile(r'i([1-9][0-9]{3})')
 INTEGER_RANGE_ATTRIBUTE = re.compile(r'\brange\(i([1-9][0-9]*) (-?\d+), (-?\d+)\)')
-CONSTANT_ELEMENT_TYPE = r'(?:ptr|i[1-9][0-9]*|half|float|double)'
+CONSTANT_SCALAR_BITS = r'(?:i[1-9][0-9]*|'+'|'.join(FLOAT_STORAGE_WIDTHS)+')'
+CONSTANT_ELEMENT_TYPE = rf'(?:ptr|{CONSTANT_SCALAR_BITS})'
 CONSTANT_VALUE_TYPE = rf'(?:<(?:vscale x )?[1-9][0-9]* x {CONSTANT_ELEMENT_TYPE}>|{CONSTANT_ELEMENT_TYPE})'
 
 
 def bit_width(typ):
-    """Scalar storage width; floating values are exact IEEE bit payloads."""
-    return FLOAT_BIT_WIDTHS.get(str(typ)) or byte_width(typ) or integer_width(typ)
+    """Scalar storage width, including exact floating-point encodings."""
+    return FLOAT_STORAGE_WIDTHS.get(str(typ)) or byte_width(typ) or integer_width(typ)
 
 
 def byte_width(typ):
@@ -254,8 +257,10 @@ def mask_strings(text):
 
 
 DENORMAL_FPENV_ATTR = re.compile(r'(?<![-a-zA-Z0-9$._%@!])denormal_fpenv\s*\(([^()]*)\)',re.ASCII)
-MODERN_FUNCTION_FLAG = re.compile(r'(?<![-a-zA-Z0-9$._%@!])(noipa|nooutline)(?![-a-zA-Z0-9$._]|\s*:)')
-FUNCTION_FLAG_SPELLINGS = {'nooutline':'nooutline','noipa':'llvmfont.noipa'}
+FUNCTION_FLAG_SPELLINGS = {'nooutline':'nooutline','noipa':'llvmfont.noipa',
+                           'nocreateundeforpoison':'llvmfont.nocreateundeforpoison'}
+MODERN_FUNCTION_FLAG = re.compile(
+    r'(?<![-a-zA-Z0-9$._%@!])('+'|'.join(FUNCTION_FLAG_SPELLINGS)+r')(?![-a-zA-Z0-9$._]|\s*:)')
 STRING_ATTRIBUTES = re.compile(r'"((?:[^"\\]|\\.)*)"(?:="((?:[^"\\]|\\.)*)")?')
 DENORMAL_FPENV_MODES = dict(zip(('ieee','preservesign','positivezero','dynamic'),DENORMAL_MODES))
 DENORMAL_MODE_PAIR = r'(ieee|preservesign|positivezero|dynamic)(?:\s*\|\s*(ieee|preservesign|positivezero|dynamic))?'
@@ -453,6 +458,7 @@ NOFPCLASS_INTRINSICS = frozenset(('constrained_cast','constrained_compare','cons
                                  'constrained_integer_round'))
 FLOAT_ELEMENT_OVERLOAD = r'f(?:16|32|64)'
 FLOAT_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?{FLOAT_ELEMENT_OVERLOAD}'
+FLOAT_SIGN_OVERLOAD = rf'(?:{VECTOR_OVERLOAD})?(?:{FLOAT_ELEMENT_OVERLOAD}|bf16|f80|f128|ppcf128)'
 FLOAT_NARROW_OVERLOADS = rf'({VECTOR_OVERLOAD}|)(?:f16\.\1f(?:32|64)|f32\.\1f64)'
 VP_FLOAT_MINMAX = frozenset(('minimum','maximum','minnum','maxnum'))
 VP_FLOAT_BINARY = FLOAT_BINARY | VP_FLOAT_MINMAX | {'frem'}
@@ -611,8 +617,9 @@ def vp_memory_parts(name):
 
 
 def overloaded_type(overload):
-    scalable,lanes,element = re.fullmatch(r'(?:(nx)?v([1-9][0-9]*))?([ifp][0-9]+)',overload).groups()
-    element = {'f16':'half','f32':'float','f64':'double','p0':'ptr'}.get(element,element)
+    scalable,lanes,element = re.fullmatch(r'(?:(nx)?v([1-9][0-9]*))?([ifp][0-9]+|bf16|ppcf128)',overload).groups()
+    element = {'f16':'half','bf16':'bfloat','f32':'float','f64':'double','f80':'x86_fp80','f128':'fp128',
+               'ppcf128':'ppc_fp128','p0':'ptr'}.get(element,element)
     return f'<{"vscale x " if scalable else ""}{lanes} x {element}>' if lanes else element
 
 
@@ -649,7 +656,8 @@ def intrinsic_kind(name):
     if (re.fullmatch(rf'llvm\.experimental\.constrained\.fpto[su]i\.({VECTOR_OVERLOAD}|)i[1-9][0-9]*\.\1{FLOAT_ELEMENT_OVERLOAD}',name) or
             re.fullmatch(rf'llvm\.experimental\.constrained\.[su]itofp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name)):
         return 'constrained_cast'
-    if re.fullmatch(r'llvm\.(?:fabs|copysign|is\.fpclass)\.'+FLOAT_OVERLOAD,name):
+    if (re.fullmatch(r'llvm\.(?:fabs|copysign)\.'+FLOAT_SIGN_OVERLOAD,name) or
+            re.fullmatch(r'llvm\.is\.fpclass\.'+FLOAT_OVERLOAD,name)):
         return 'float_bits'
     if re.fullmatch(r'llvm\.fptrunc\.round\.'+FLOAT_NARROW_OVERLOADS,name):
         return 'float_fptrunc_round'
@@ -2786,7 +2794,7 @@ class Lowering:
             if typ.is_struct and typ.is_opaque_struct: raise LLVMError('opaque structure')
             elements = self.aggregate_elements(typ)
             return tuple(self.zero(t, poison, _budget, _depth+1) for t in elements)
-        if str(typ) in FLOAT_BIT_WIDTHS: self.floating_bits_used = True
+        if str(typ) in FLOAT_STORAGE_WIDTHS: self.floating_bits_used = True
         return Scalar(self.c.const(0,bit_width(typ)), poison)
 
     def operand(self, operand, env):
@@ -2822,7 +2830,7 @@ class Lowering:
         zero = self.zero(typ)
         if text in ('zeroinitializer','undef','null'): return zero
         if text == 'poison': return self.zero(typ,1)
-        scalar_bits = r'(?:i[1-9][0-9]*|half|float|double)'
+        scalar_bits = CONSTANT_SCALAR_BITS
         bitcast = re.fullmatch(rf'bitcast\s*\((<(?:vscale x )?\d+ x {scalar_bits}>|{scalar_bits}) (.*) to [^()]+\)',text,re.S)
         if bitcast:
             source = self.typed_source(bitcast[1])
@@ -2904,24 +2912,36 @@ class Lowering:
             fields = split_top(body) if body else []
             if len(fields)!=len(elements): raise LLVMError('aggregate initializer has wrong element count')
             return tuple(self.constant(t,self.untyped(t,part),alias_path) for t,part in zip(elements,fields))
-        if str(typ) in FLOAT_BIT_WIDTHS:
+        if str(typ) in FLOAT_STORAGE_WIDTHS:
             key = str(typ),text
             if key not in self.floating_constants:
-                # Let LLVM fold the bitcast without passing through a host
-                # float, which could quiet signaling NaNs or round payloads.
-                width = bit_width(typ)
-                try:
-                    with llvm.create_context() as context, llvm.parse_assembly(
-                            f'@bits = constant i{width} bitcast ({typ} {text} to i{width})',context=context) as module:
-                        module.verify()
-                        literal = str(module.get_global_variable('bits')).split(f'constant i{width} ',1)[1]
-                        self.floating_constants[key] = int(literal)
-                except (RuntimeError,ValueError):
-                    raise LLVMError(f'unsupported floating bit constant: {text}') from None
+                self.floating_constants[key] = self.floating_constant_bits(typ,text)
             return Scalar(self.c.const(self.floating_constants[key],bit_width(typ)))
         try: number = {'true':1,'false':0}[text] if text in ('true','false') else int(text)
         except ValueError: raise LLVMError(f'unsupported integer constant: {text}') from None
         return Scalar(self.c.const(number,bit_width(typ)))
+
+    def floating_constant_bits(self, typ, text):
+        try:
+            if str(typ)=='ppc_fp128':
+                # The leading double occupies the first eight bytes on both layouts.
+                # LLVM leaves this constant bitcast unevaluated until code generation.
+                spelling = normalize_floating_literals(f'{typ} {text}').partition(' ')[2]
+                words = re.fullmatch(r'0xM([0-9a-fA-F]{16})([0-9a-fA-F]{16})',spelling)
+                if words is not None:
+                    lead,tail = (int(word,16) for word in words.groups())
+                    return (lead<<64)|tail if self.big_endian else (tail<<64)|lead
+            else:
+                # Keep signaling NaNs and payloads by folding in LLVM.
+                width = bit_width(typ)
+                with llvm.create_context() as context, llvm.parse_assembly(
+                        f'@bits = constant i{width} bitcast ({typ} {text} to i{width})',context=context) as module:
+                    module.verify()
+                    literal = str(module.get_global_variable('bits')).split(f'constant i{width} ',1)[1]
+                    return int(literal)
+        except (RuntimeError,ValueError):
+            pass
+        raise LLVMError(f'unsupported floating bit constant: {text}')
 
     @staticmethod
     def llvm_bytes(text):
@@ -3031,15 +3051,15 @@ class Lowering:
                                                   convention not in ARM32_AAPCS_CONVENTIONS)):
             raise LLVMError(f'unsupported variadic calling convention: {convention}')
 
-    def check_variadic_integer_types(self, types):
+    def check_variadic_carrier_types(self, types):
         # The native variadic layouts still classify wide integer carriers
         # using at most two doublewords. An i256 would lose its high fields.
-        def has_i256(typ):
+        def check(typ):
             if typ.is_struct or typ.is_array or typ.is_vector:
-                return any(has_i256(member) for member in typ.elements)
-            return str(typ)=='i256'
-        if any(map(has_i256,types)):
-            raise LLVMError('i256 values are unsupported in variadic ABI carriers')
+                for member in typ.elements: check(member)
+            elif str(typ)=='i256' or str(typ) in EXTENDED_FLOAT_TYPES:
+                raise LLVMError(f'{typ} values are unsupported in variadic ABI carriers')
+        for typ in types: check(typ)
 
     def win32_variadic_inreg_count(self, variadic, parameters):
         if self.va_list_abi!='win32' or not variadic: return 0
@@ -4100,7 +4120,7 @@ class Lowering:
         self.check_definition(function)
         typ = function.global_value_type
         if typ.is_function_vararg:
-            self.check_variadic_integer_types((typ.get_function_return(),*typ.get_function_parameters()))
+            self.check_variadic_carrier_types((typ.get_function_return(),*typ.get_function_parameters()))
         declaration = self.function_header(function)
         header = syntax_text(declaration.rsplit('{',1)[0])
         if self.va_list_abi in ('aapcs64','darwin_arm64','windows_arm64'):
@@ -4341,7 +4361,9 @@ class Lowering:
                     self.fcmp_modes[inst] = self.floating_denormal_modes(
                         function,operands[0].type,'floating comparisons',allow_half=True,x86_runtime=True)[1]
                 if inst.opcode=='fneg':
-                    self.floating_type(inst.type,'floating sign negation',allow_half=True)
+                    element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                    bit_width(element)
+                    self.floating_bits_used = True
                 if inst.opcode in FLOAT_PRECISION_CASTS:
                     self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True)
                 if inst.opcode in FLOAT_BINARY or inst.opcode=='frem':
@@ -4382,6 +4404,7 @@ class Lowering:
                     for typ in (inst.type,operands[0].type):
                         lane = self.vector_elements(typ)[0] if typ.is_vector else typ
                         if not (self.virtual_pointers and str(lane)=='ptr'): bit_width(lane)
+                        if str(lane) in EXTENDED_FLOAT_TYPES: self.floating_bits_used = True
                 if inst.opcode in ('ptrtoint','ptrtoaddr','inttoptr'):
                     for typ in (inst.type,operands[0].type):
                         lane = self.vector_elements(typ)[0] if typ.is_vector else typ
@@ -4391,7 +4414,7 @@ class Lowering:
                 if inst.opcode in ('load','store') and not atomic:
                     self.validate_memory_type(inst.type if inst.opcode=='load' else operands[0].type)
                 if inst.opcode=='va_arg' and inst not in self.byte_casts:
-                    self.check_variadic_integer_types((inst.type,))
+                    self.check_variadic_carrier_types((inst.type,))
                     if self.has_scalable_size(inst.type):
                         raise LLVMError('scalable vector va_arg carriers are unsupported')
                     self.check_va_list(operands[0],va_list_abi)
@@ -4477,7 +4500,7 @@ class Lowering:
                         self.check_variadic_convention(convention,call_abi)
                         count = len(signature[1])
                         types = tuple(x.type for x in operands[count:-1])
-                        self.check_variadic_integer_types(types)
+                        self.check_variadic_carrier_types(types)
                         if any(self.has_scalable_size(typ) for typ in types):
                             raise LLVMError('scalable vectors are unsupported as variadic arguments')
                         for typ,parameter in zip(types,parameters[count:]):
@@ -4656,6 +4679,9 @@ class Lowering:
                             if classify and (operands[1].value_kind.name!='constant_int' or
                                              operands[1].get_constant_value()>1023):
                                 raise LLVMError('is.fpclass requires a constant i32 class mask between 0 and 1023')
+                            if kind=='float_bits' and not classify:
+                                element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                                if str(element) in EXTENDED_FLOAT_TYPES: self.floating_bits_used = True
                             attributes = ' '.join(parameters)+' '+self.function_header(definition)
                             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                                 raise LLVMError('unsupported ABI attribute on floating bit intrinsic')
@@ -6486,11 +6512,24 @@ class Lowering:
         fraction = Value(value.bits[:fraction_width])
         return c.AND(c.NOT(c.nonzero(exponent)),c.nonzero(fraction))
 
-    def floating_sign(self, value, *, negate):
+    def flip_double_double_sign(self, value, flip):
+        bits = list(value.value.bits)
+        # Negation flips the sign of each component, including signed zeros.
+        for i in (63,127): bits[i] = self.c.XOR(bits[i],flip)
+        return Scalar(Value(tuple(bits)),value.poison,origins=value.origins)
+
+    def floating_sign(self, value, *, negate, double_double=False):
+        if double_double:
+            leading_sign = 127 if self.big_endian else 63
+            return self.flip_double_double_sign(value,1 if negate else value.value.bits[leading_sign])
         sign = self.c.NOT(value.value.bits[-1]) if negate else 0
         return Scalar(Value(value.value.bits[:-1]+(sign,)),value.poison,origins=value.origins)
 
-    def floating_copy_sign(self, magnitude, donor):
+    def floating_copy_sign(self, magnitude, donor, *, double_double=False):
+        if double_double:
+            leading_sign = 127 if self.big_endian else 63
+            flip = self.c.XOR(magnitude.value.bits[leading_sign],donor.value.bits[leading_sign])
+            return self.add_poison(self.flip_double_double_sign(magnitude,flip),donor.poison)
         bits = magnitude.value.bits[:-1]+donor.value.bits[-1:]
         return Scalar(Value(bits),self.c.OR(magnitude.poison,donor.poison),origins=magnitude.origins)
 
@@ -9000,9 +9039,10 @@ class Lowering:
                 return tuple(self.intrinsic_value(name,operands,active) for operands in lane_args)
             if classify:
                 return self.floating_class(magnitude,args[1])
+            double_double = name.endswith('ppcf128')
             if not name.startswith('llvm.copysign.'):
-                return self.floating_sign(magnitude,negate=False)
-            return self.floating_copy_sign(*args)
+                return self.floating_sign(magnitude,negate=False,double_double=double_double)
+            return self.floating_copy_sign(*args,double_double=double_double)
         if kind=='invariant':
             poison = self.any_poison(tuple(args))
             if poison!=0: self.flag('trap.unsupported_poison_invariant',poison,active)
@@ -12375,7 +12415,8 @@ class Lowering:
                 adapter.setdefault('float_parameters',[]).append({'argument':start,'name':name,'type':str(typ)})
             elif width>64:
                 adapter.setdefault('wide_parameters',[]).append({
-                    'name':name,'type':f'i{width}','arguments':list(range(start,len(types))),
+                    'name':name,'type':str(typ) if str(typ) in EXTENDED_FLOAT_TYPES else f'i{width}',
+                    'arguments':list(range(start,len(types))),
                     'order':'least-significant-first'})
             return Scalar(Value(tuple(bits)))
         def fields(recurse, typ, name):
@@ -15092,8 +15133,11 @@ class Lowering:
         if op in FLOAT_MATH_OPS:
             if op=='fneg':
                 data = args[0]
-                result = (tuple(self.floating_sign(lane,negate=True) for lane in data) if isinstance(data,tuple)
-                          else self.floating_sign(data,negate=True))
+                element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
+                double_double = str(element)=='ppc_fp128'
+                def negate(lane):
+                    return self.floating_sign(lane,negate=True,double_double=double_double)
+                result = tuple(map(negate,data)) if isinstance(data,tuple) else negate(data)
             elif op=='frem':
                 result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
                                                  widened_binary32=inst in self.remainders_from_binary32)
@@ -15920,7 +15964,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                 adapter.setdefault('float_results',[]).append({'result':start,'path':list(path),'type':str(typ)})
             elif value.value.width>64:
                 adapter.setdefault('wide_results',[]).append({
-                    'type':f'i{value.value.width}','path':list(path),'results':list(range(start,len(results))),
+                    'type':str(typ) if str(typ) in EXTENDED_FLOAT_TYPES else f'i{value.value.width}',
+                    'path':list(path),'results':list(range(start,len(results))),
                     'order':'least-significant-first'})
     flatten(result,result_buffer[1] if result_buffer else entry.global_value_type.get_function_return())
     limit_values = dict(vars(limits))

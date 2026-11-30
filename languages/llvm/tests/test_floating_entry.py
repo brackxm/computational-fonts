@@ -108,7 +108,7 @@ def test_float_entry_option_does_not_annotate_integer_carriers():
     ('define void @compute(ptr byval({ float, ptr }) %input) { ret void }', 'unsupported integer type'),
     ('define void @compute(ptr sret({ float, ptr }) %out) { ret void }', 'unsupported integer type'),
     ('define ptr @compute(float %v) { ret ptr null }', 'pointer results are unsupported'),
-    ('define bfloat @compute(bfloat %v) { ret bfloat %v }', 'unsupported integer type'),
+    ('define i129 @compute(i129 %v) { ret i129 %v }', 'unsupported integer type'),
 ])
 def test_floating_entry_keeps_unsupported_type_guards(source, message):
     with pytest.raises(LLVMError, match=message):
