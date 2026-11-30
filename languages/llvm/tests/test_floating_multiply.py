@@ -7,6 +7,7 @@ import json
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
@@ -174,12 +175,12 @@ def test_multiplication_rejects_unsupported_environment(width, attributes, flags
 
 
 def test_multiplication_rejects_other_float_formats():
-    source = '''define i16 @compute() {
-        %product = fmul bfloat poison, undef
-        %bits = bitcast bfloat %product to i16
-        ret i16 %bits
+    source = '''define i128 @compute() {
+        %product = fmul fp128 poison, undef
+        %bits = bitcast fp128 %product to i128
+        ret i128 %bits
     }'''
-    with pytest.raises(LLVMError, match='unsupported type bfloat for floating multiplication'):
+    with pytest.raises(LLVMError, match='unsupported type fp128 for floating multiplication'):
         compile_ir(source)
 
 
@@ -189,7 +190,8 @@ def test_clang_multiplication_bitcode(tmp_path):
     options = demo_options(source.with_suffix('.ll').name)
     with font(tmp_path, source, function='floating_multiply', **options) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x3fc00000, 0x3f800001) == 0x3fc00002
         assert machine.invoke(1, 0x3f000000) == 0
         assert machine.invoke(1, 0x3f000001) == 1

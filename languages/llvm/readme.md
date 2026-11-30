@@ -238,7 +238,7 @@ tests and further backend work.
 | Ordered floating reductions | Fixed and scalable binary16/binary32/binary64 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, and binary64 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, and binary64 to signed integers |
-| Floating arithmetic | Scalar and vector binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
+| Floating arithmetic | Scalar and vector bfloat, binary16, binary32, and binary64 `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt`, `llvm.fma`, and `llvm.fmuladd` with ties-to-even rounding |
 | Floating integer powers | Scalar and vector binary16/binary32/binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector binary16, binary32, and binary64 `llvm.frexp` and `llvm.ldexp` with signed i1–i128 exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector binary16, binary32, and binary64 `llvm.canonicalize` with static input and output denormal modes |
@@ -1456,6 +1456,15 @@ for nonfinite inputs or an out-of-range integer result. Saturating intrinsics cl
 and return zero for NaNs. `bfloat-integer.ll` and its LLVM 23.1.7 bitcode
 exercise these conversions and integral rounding.
 [LLVM saturating conversion rules](https://releases.llvm.org/23.1.0/docs/LangRef.html#llvm-fptosi-sat-intrinsic)
+
+`bfloat` arithmetic supports `fadd`, `fsub`, `fmul`, `fdiv`, `frem`,
+`sqrt`, and fused multiply-add. The compiler rounds directly at bfloat
+precision and uses the same denormal and exception rules as the other modeled
+IEEE formats. Constrained arithmetic supports the five static rounding modes.
+Vector predication applies the active mask and vector length to each lane.
+Atomic `fadd` and `fsub` use the same rounding in the single-thread memory
+model. `bfloat-arithmetic.ll` and its LLVM 23.1.7 bitcode exercise these paths.
+[LLVM floating-point instructions](https://releases.llvm.org/23.1.0/docs/LangRef.html#binary-operations)
 
 `nofpclass` checks raw binary16, bfloat, binary32, and binary64 classes before denormal
 flushing on function arguments and results, including typed entries. The

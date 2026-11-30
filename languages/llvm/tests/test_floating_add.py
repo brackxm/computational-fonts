@@ -7,6 +7,7 @@ import json
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, font
 from build_examples import demo_options
@@ -227,12 +228,12 @@ def test_addition_rejects_unsupported_environment(attributes, flags, error):
 
 
 def test_addition_rejects_other_float_formats():
-    source = '''define i16 @compute() {
-        %sum = fadd bfloat poison, undef
-        %bits = bitcast bfloat %sum to i16
-        ret i16 %bits
+    source = '''define i128 @compute() {
+        %sum = fadd fp128 poison, undef
+        %bits = bitcast fp128 %sum to i128
+        ret i128 %bits
     }'''
-    with pytest.raises(LLVMError, match='unsupported type bfloat'):
+    with pytest.raises(LLVMError, match='unsupported type fp128'):
         compile_ir(source)
 
 
@@ -242,7 +243,8 @@ def test_clang_float_add_sub_bitcode(tmp_path):
     options = demo_options(source.with_suffix('.ll').name)
     with font(tmp_path, source, function='floating_addsub', **options) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x3f800000, 0x33800000, 0) == 0x3f800000
         assert machine.invoke(0x3f800000, 0x33800001, 0) == 0x3f800001
         assert machine.invoke(0x00800000, 0x007fffff, 1) == 1

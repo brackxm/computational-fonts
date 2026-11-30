@@ -9,6 +9,7 @@ import shutil
 import subprocess
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, WasmTrap, compile_ir, evaluate, font
 from build_examples import demo_options
@@ -299,5 +300,6 @@ def test_clang_fma_bitcode_reproduces_font(tmp_path):
     options = demo_options(source.with_suffix('.ll').name)
     with font(tmp_path, source, function='floating_fma', **options) as machine:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         assert machine.invoke(0x3f800001, 0x3f7ffffe, 0xbf800000) == float_bits(-2.0**-46, 32)

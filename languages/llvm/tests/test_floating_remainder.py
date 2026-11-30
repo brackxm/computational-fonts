@@ -7,6 +7,7 @@ import json
 import random
 
 import pytest
+from llvmlite import binding as llvm
 
 from test_llvm import HERE, LLVMError, Limits, ResourceLimit, WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
@@ -183,6 +184,7 @@ def test_clang_remainder_bitcode_builds_and_runs_at_default_limits(tmp_path):
         tmp_path, remainder_ir(), link_flags=('-lm',)
     ) as native:
         assert (tmp_path / 'test.ttf').read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        assert machine.manifest == {**manifest, 'llvm_version': list(llvm.llvm_version_info)}
         for a, b in cases:
             assert machine.invoke(a, b) == preferred_nan(native(a, b)), (hex(a), hex(b))

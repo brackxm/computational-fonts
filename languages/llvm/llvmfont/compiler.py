@@ -666,18 +666,18 @@ def intrinsic_kind(name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
-    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_OVERLOAD,name): return 'float_fma'
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_fma'
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_OVERLOAD}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_OVERLOAD,name):
         return 'constrained_powi'
     if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
-    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD,name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_OVERLOAD,name): return 'float_canonicalize'
-    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_OVERLOAD,name)
+    constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC:
         return 'constrained_arithmetic'
-    if constrained and constrained[1] in VP_FLOAT_MINMAX:
+    if constrained and constrained[1] in VP_FLOAT_MINMAX and not name.endswith('bf16'):
         return 'constrained_minmax'
     if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
@@ -745,8 +745,9 @@ def intrinsic_kind(name):
                 op.startswith('reduce.') and op[7:] in FLOAT_REDUCTIONS):
             return 'vp_float'
     vp_bfloat = re.fullmatch(rf'llvm\.vp\.(.+)\.{VECTOR_OVERLOAD}bf16',name)
-    if vp_bfloat and (vp_bfloat[1] in VP_FLOAT_ROUND or
-                      vp_bfloat[1] in ('fneg','fabs','fcmp','is.fpclass','copysign','select','merge')):
+    if vp_bfloat and (vp_bfloat[1] in FLOAT_BINARY or vp_bfloat[1] in FLOAT_FUSED or
+                      vp_bfloat[1] in VP_FLOAT_ROUND or
+                      vp_bfloat[1] in ('fneg','fabs','fcmp','is.fpclass','copysign','select','merge','sqrt','frem')):
         return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4386,7 +4387,7 @@ class Lowering:
                     operation = {'fmul':'floating multiplication','fdiv':'floating division',
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation,allow_half=True,
-                                                   x86_runtime=inst.opcode in FLOAT_BINARY)
+                                                   x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
@@ -4718,7 +4719,8 @@ class Lowering:
                                 value_type = operands[-2].type if kind=='float_reduce' else inst.type
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
-                                    x86_runtime=kind in ('float_minmax','float_fma','float_reduce'))
+                                    x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
+                                    allow_bfloat=kind=='float_fma')
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4741,7 +4743,7 @@ class Lowering:
                                 self.float_rounding[inst] = policy,'ieee',(0,0,0,0),None
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=True,x86_runtime=True)[1]
+                                    function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True)[1]
@@ -5202,7 +5204,8 @@ class Lowering:
         if opcode in ('load','store') or typ.is_vector: self.validate_memory_type(typ)
         if operation in ATOMIC_FLOAT_RMW:
             self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,
-                                           allow_half=True,x86_runtime=True)
+                                           allow_half=True,x86_runtime=True,
+                                           allow_bfloat=operation not in ATOMIC_FLOAT_EXTREMA)
             attributes = self.function_attributes.get(function,'')
             if re.search(r'\bstrictfp\b',mask_strings(attributes)):
                 if self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
@@ -5265,7 +5268,8 @@ class Lowering:
                                           propagate_snan=strict,exceptions=exceptions)
         else:
             rounding = self.current_float_rounding('dynamic',exceptions) if strict else 'tonearest'
-            result = self.floating_binary(operation,old,operand,modes,rounding=rounding,exceptions=exceptions)
+            result = self.floating_binary(operation,old,operand,modes,rounding=rounding,exceptions=exceptions,
+                                          fraction_width=self.bfloat_fraction_width(inst.type))
         self.end_loongarch_fp_operation()
         return result
 
@@ -5355,9 +5359,10 @@ class Lowering:
         return output_mode,input_mode
 
     def check_floating_arithmetic(self, inst, function, operation, *, allow_strictfp=False, allow_half=False,
-                                  x86_runtime=False):
+                                  x86_runtime=False, allow_bfloat=False):
         modes = self.floating_denormal_modes(
-            function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half,x86_runtime=x86_runtime)
+            function,inst.type,operation,allow_strictfp=allow_strictfp,allow_half=allow_half,x86_runtime=x86_runtime,
+            allow_bfloat=allow_bfloat)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         self.float_arithmetic_modes[inst] = modes
@@ -5374,7 +5379,7 @@ class Lowering:
 
     def check_floating_remainder(self, inst, operands, instruction_map, *, allow_half=False):
         divisor = operands[1]
-        if self.floating_type(divisor.type,'floating remainder',allow_half=allow_half)!='double':
+        if self.floating_type(divisor.type,'floating remainder',allow_half=allow_half,allow_bfloat=True)!='double':
             return
         if all(self.is_binary32_extension(instruction_map.get(operand)) for operand in operands[:2]):
             self.remainders_from_binary32.add(inst)
@@ -5443,10 +5448,12 @@ class Lowering:
             raise LLVMError('unsupported ABI attribute on constrained arithmetic intrinsic')
         if operation=='sqrt':
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True,x86_runtime=True)[1]
+                function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True,x86_runtime=True,
+                allow_bfloat=True)[1]
         else:
             self.check_floating_arithmetic(
-                inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,x86_runtime=operation!='frem')
+                inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
+                x86_runtime=operation!='frem',allow_bfloat=True)
             if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
@@ -7802,23 +7809,29 @@ class Lowering:
             return c.MUX(cancellation,self.rounding_is(rounding,'downward'),sign)
         return c.AND(sign,c.OR(c.NOT(opposite),c.nonzero(magnitude)))
 
-    def floating_binary(self, op, left, right, modes, *, rounding='tonearest', exceptions=0):
+    def floating_binary(self, op, left, right, modes, *, rounding='tonearest', exceptions=0,
+                        fraction_width=None):
         if isinstance(left,tuple):
-            return tuple(self.floating_binary(op,a,b,modes,rounding=rounding,exceptions=exceptions)
+            return tuple(self.floating_binary(op,a,b,modes,rounding=rounding,exceptions=exceptions,
+                                              fraction_width=fraction_width)
                          for a,b in zip(left,right))
         if op=='fmul':
-            return self.floating_multiply(left,right,modes,rounding=rounding,exceptions=exceptions)
+            return self.floating_multiply(left,right,modes,rounding=rounding,exceptions=exceptions,
+                                          fraction_width=fraction_width)
         if op=='fdiv':
-            return self.floating_divide(left,right,modes,rounding=rounding,exceptions=exceptions)
-        return self.floating_add(left,right,modes,subtract=op=='fsub',rounding=rounding,exceptions=exceptions)
+            return self.floating_divide(left,right,modes,rounding=rounding,exceptions=exceptions,
+                                        fraction_width=fraction_width)
+        return self.floating_add(left,right,modes,subtract=op=='fsub',rounding=rounding,exceptions=exceptions,
+                                 fraction_width=fraction_width)
 
-    def floating_add(self, left, right, modes, *, subtract, rounding='tonearest', exceptions=0):
+    def floating_add(self, left, right, modes, *, subtract, rounding='tonearest', exceptions=0,
+                     fraction_width=None):
         c = self.c
         output_mode,input_mode = modes
-        left = self.flush_float_subnormal(left,input_mode)
-        right = self.flush_float_subnormal(right,input_mode)
+        left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
+        right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
         width = left.value.width
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         max_exponent = c.const(-1,exponent_width)
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
@@ -7879,20 +7892,20 @@ class Lowering:
         poison = c.OR(left.poison,right.poison)
         value = Scalar(Value(magnitude.bits+(sign,)),poison,
                        origins=self.merge_origins(left.origins,right.origins))
-        a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+        a_nan,b_nan = self.floating_is_nan(a_mag,fraction_width),self.floating_is_nan(b_mag,fraction_width)
         input_nan = c.OR(a_nan,b_nan)
         invalid = c.AND(different_signs,c.AND(a_inf,b_inf))
         nan = c.OR(input_nan,invalid)
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
         if exceptions!=0:
-            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan,fraction_width),self.floating_is_snan(b_mag,b_nan,fraction_width))
             # Same-format addition and subtraction produce exact subnormal results.
             self.raise_x86_denormal_status(exceptions,(left,right),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=c.NOT(c.OR(input_nan,infinite_operand)),
                                          discarded=c.OR(*retained.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
-        return self.finish_float_denormals(result,output_mode,exceptions)
+        return self.finish_float_denormals(result,output_mode,exceptions,fraction_width=fraction_width)
 
     def normalized_float_product(self, left, right, fraction_width, exponent_width, *, fan_in=2):
         """Return the exact normalized product and its extended biased exponent."""
@@ -7910,13 +7923,14 @@ class Lowering:
         biased = c.add(combined,c.const(1-bias,exponent_bits))
         return normalized,c.add(biased,self.resize(distance,exponent_bits),True)
 
-    def floating_multiply(self, left, right, modes, *, rounding='tonearest', exceptions=0):
+    def floating_multiply(self, left, right, modes, *, rounding='tonearest', exceptions=0,
+                          fraction_width=None):
         c = self.c
         output_mode,input_mode = modes
-        left = self.flush_float_subnormal(left,input_mode)
-        right = self.flush_float_subnormal(right,input_mode)
+        left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
+        right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
         width = left.value.width
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         precision = fraction_width+1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
@@ -7949,7 +7963,7 @@ class Lowering:
         value = Scalar(Value(magnitude.bits+(sign,)),poison,
                        origins=self.merge_origins(left.origins,right.origins))
         invalid = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
-        a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+        a_nan,b_nan = self.floating_is_nan(a_mag,fraction_width),self.floating_is_nan(b_mag,fraction_width)
         nan = c.OR(invalid,c.OR(a_nan,b_nan))
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
@@ -7960,12 +7974,13 @@ class Lowering:
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
             if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
         if exceptions!=0:
-            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan,fraction_width),self.floating_is_snan(b_mag,b_nan,fraction_width))
             self.raise_x86_denormal_status(exceptions,(left,right),suppressed=nan)
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan))
-        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny,
+                                           fraction_width=fraction_width)
 
     def floating_powi(self, base, exponent, modes, *, rounding='tonearest', exceptions=0):
         if isinstance(base,tuple):
@@ -8028,15 +8043,18 @@ class Lowering:
             result = self.mux(negative,reciprocal,result)
         return result
 
-    def floating_fma(self, left, right, addend, modes, *, rounding='tonearest', exceptions=0):
+    def floating_fma(self, left, right, addend, modes, *, rounding='tonearest', exceptions=0,
+                     fraction_width=None):
         if isinstance(left,tuple):
-            return tuple(self.floating_fma(a,b,z,modes,rounding=rounding,exceptions=exceptions)
+            return tuple(self.floating_fma(a,b,z,modes,rounding=rounding,exceptions=exceptions,
+                                               fraction_width=fraction_width)
                          for a,b,z in zip(left,right,addend))
         c = self.c
         output_mode,input_mode = modes
-        left,right,addend = (self.flush_float_subnormal(value,input_mode) for value in (left,right,addend))
+        left,right,addend = (self.flush_float_subnormal(value,input_mode,fraction_width=fraction_width)
+                            for value in (left,right,addend))
         width = left.value.width
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         a_mag,b_mag,z_mag = (Value(value.value.bits[:-1]) for value in (left,right,addend))
         product_sign = c.XOR(left.value.bits[-1],right.value.bits[-1])
@@ -8103,7 +8121,7 @@ class Lowering:
         a_zero,b_zero = c.NOT(c.nonzero(a_mag)),c.NOT(c.nonzero(b_mag))
         invalid_product = c.OR(c.AND(a_inf,b_zero),c.AND(b_inf,a_zero))
         invalid_sum = c.AND(subtract,c.AND(product_inf,z_inf))
-        a_nan,b_nan,z_nan = (self.floating_is_nan(magnitude) for magnitude in (a_mag,b_mag,z_mag))
+        a_nan,b_nan,z_nan = (self.floating_is_nan(magnitude,fraction_width) for magnitude in (a_mag,b_mag,z_mag))
         nan = c.OR(c.OR(invalid_product,invalid_sum),c.OR(c.OR(a_nan,b_nan),z_nan))
         poison = c.OR(c.OR(left.poison,right.poison),addend.poison)
         origins = self.merge_origins(left.origins,right.origins,addend.origins)
@@ -8117,7 +8135,7 @@ class Lowering:
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
             if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
         if exceptions!=0:
-            snan = c.nonzero(Value(tuple(self.floating_is_snan(mag,is_nan)
+            snan = c.nonzero(Value(tuple(self.floating_is_snan(mag,is_nan,fraction_width)
                                         for mag,is_nan in ((a_mag,a_nan),(b_mag,b_nan),(z_mag,z_nan)))))
             no_nan = c.NOT(input_nan)
             invalid = c.OR(snan,c.AND(no_nan,invalid_sum))
@@ -8127,15 +8145,17 @@ class Lowering:
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=invalid)
-        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny,
+                                           fraction_width=fraction_width)
 
-    def floating_divide(self, left, right, modes, *, rounding='tonearest', exceptions=0):
+    def floating_divide(self, left, right, modes, *, rounding='tonearest', exceptions=0,
+                        fraction_width=None):
         c = self.c
         output_mode,input_mode = modes
-        left = self.flush_float_subnormal(left,input_mode)
-        right = self.flush_float_subnormal(right,input_mode)
+        left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
+        right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
         width = left.value.width
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
@@ -8182,7 +8202,7 @@ class Lowering:
         value = Scalar(Value(magnitude.bits+(sign,)),poison,
                        origins=self.merge_origins(left.origins,right.origins))
         invalid = c.OR(c.AND(a_zero,b_zero),c.AND(a_inf,b_inf))
-        a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
+        a_nan,b_nan = self.floating_is_nan(a_mag,fraction_width),self.floating_is_nan(b_mag,fraction_width)
         nan = c.OR(invalid,c.OR(a_nan,b_nan))
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(nan,Scalar(c.const(preferred_nan,width),poison),value)
@@ -8194,28 +8214,30 @@ class Lowering:
             tiny = self.floating_tiny(retained,subnormal,c.eq(exponent,c.const(0,exponent_bits)),rounding,away)
             if output_mode=='x86-ftz': flush_tiny = c.AND(finite_nonzero,tiny)
         if exceptions!=0:
-            snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+            snan = c.OR(self.floating_is_snan(a_mag,a_nan,fraction_width),self.floating_is_snan(b_mag,b_nan,fraction_width))
             dividebyzero = c.AND(a_finite_nonzero,b_zero)
             self.raise_x86_denormal_status(exceptions,(left,right),suppressed=c.OR(nan,dividebyzero))
             self.raise_fp_rounded_status(exceptions,poison,finite=finite_nonzero,tiny=tiny,
                                          discarded=c.OR(*significand.bits[:2]),overflow=c.OR(overflow,c.eq(rounded,infinity)),
                                          invalid=c.OR(invalid,snan),dividebyzero=dividebyzero)
-        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny)
+        return self.finish_float_denormals(result,output_mode,exceptions,tiny=flush_tiny,
+                                           fraction_width=fraction_width)
 
-    def raise_fp_remainder_status(self, active, left, right):
+    def raise_fp_remainder_status(self, active, left, right, *, fraction_width=None):
         c = self.c
         width = left.value.width
-        fraction = FLOAT_FRACTION_WIDTHS[width]
-        infinity = c.const(((1<<(width-fraction-1))-1)<<fraction,width-1)
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
+        infinity = c.const(((1<<(width-fraction_width-1))-1)<<fraction_width,width-1)
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
-        a_nan,b_nan = self.floating_is_nan(a_mag),self.floating_is_nan(b_mag)
-        snan = c.OR(self.floating_is_snan(a_mag,a_nan),self.floating_is_snan(b_mag,b_nan))
+        a_nan,b_nan = self.floating_is_nan(a_mag,fraction_width),self.floating_is_nan(b_mag,fraction_width)
+        snan = c.OR(self.floating_is_snan(a_mag,a_nan,fraction_width),self.floating_is_snan(b_mag,b_nan,fraction_width))
         domain_error = c.OR(c.eq(a_mag,infinity),c.NOT(c.nonzero(b_mag)))
         invalid = c.OR(snan,c.AND(c.NOT(c.OR(a_nan,b_nan)),domain_error))
         # A defined floating remainder is exact, including subnormal results.
         self.raise_fp_arithmetic_status(active,c.OR(left.poison,right.poison),invalid=invalid)
 
-    def floating_remainder(self, left, right, modes, *, widened_binary32=False, exceptions=0):
+    def floating_remainder(self, left, right, modes, *, widened_binary32=False, exceptions=0,
+                           fraction_width=None):
         if widened_binary32:
             # The exact remainder of two binary32 values also fits binary32.
             # Binary32 subnormals are normal in the actual binary64 operation,
@@ -8229,17 +8251,18 @@ class Lowering:
             remainder = self.floating_remainder(*operands,ieee)
             return self.floating_convert(remainder,ieee,result_width=64)
         if isinstance(left,tuple):
-            return tuple(self.floating_remainder(a,b,modes,exceptions=exceptions) for a,b in zip(left,right))
+            return tuple(self.floating_remainder(a,b,modes,exceptions=exceptions,fraction_width=fraction_width)
+                         for a,b in zip(left,right))
         c = self.c
         output_mode,input_mode = modes
-        left = self.flush_float_subnormal(left,input_mode)
-        right = self.flush_float_subnormal(right,input_mode)
+        left = self.flush_float_subnormal(left,input_mode,fraction_width=fraction_width)
+        right = self.flush_float_subnormal(right,input_mode,fraction_width=fraction_width)
         if exceptions!=0:
-            self.raise_fp_remainder_status(exceptions,left,right)
+            self.raise_fp_remainder_status(exceptions,left,right,fraction_width=fraction_width)
         width = left.value.width
         if width==64:
             return self.floating_remainder_f64(left,right,output_mode)
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         infinite_exponent = (1<<exponent_width)-1
         a_mag,b_mag = Value(left.value.bits[:-1]),Value(right.value.bits[:-1])
@@ -8262,10 +8285,10 @@ class Lowering:
 
         infinity = c.const(infinite_exponent<<fraction_width,width-1)
         bad_dividend = c.NOT(c.lt(a_mag,infinity))
-        bad_divisor = c.OR(c.NOT(c.nonzero(b_mag)),self.floating_is_nan(b_mag))
+        bad_divisor = c.OR(c.NOT(c.nonzero(b_mag)),self.floating_is_nan(b_mag,fraction_width))
         preferred_nan = ((1<<(exponent_width+1))-1)<<(fraction_width-1)
         result = self.mux(c.OR(bad_dividend,bad_divisor),Scalar(c.const(preferred_nan,width),poison),result)
-        return self.flush_float_subnormal(result,output_mode)
+        return self.flush_float_subnormal(result,output_mode,fraction_width=fraction_width)
 
     def pack_floating_remainder(self, remainder, unit_exponent, sign):
         c = self.c
@@ -8449,13 +8472,15 @@ class Lowering:
         exponent = c.mux(special,c.const(0,exponent_result_width),exponent)
         return self.mux(special,special_fraction,fraction),Scalar(exponent,data.poison)
 
-    def floating_sqrt(self, data, input_mode, *, rounding='tonearest', exceptions=0):
+    def floating_sqrt(self, data, input_mode, *, rounding='tonearest', exceptions=0,
+                      fraction_width=None):
         if isinstance(data,tuple):
-            return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding,exceptions=exceptions) for lane in data)
+            return tuple(self.floating_sqrt(lane,input_mode,rounding=rounding,exceptions=exceptions,
+                                            fraction_width=fraction_width) for lane in data)
         c = self.c
-        data = self.flush_float_subnormal(data,input_mode)
+        data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
         width = data.value.width
-        fraction_width = FLOAT_FRACTION_WIDTHS[width]
+        fraction_width = fraction_width or FLOAT_FRACTION_WIDTHS[width]
         exponent_width = width-fraction_width-1
         precision = fraction_width+1
         bias = (1<<(exponent_width-1))-1
@@ -8483,7 +8508,7 @@ class Lowering:
         infinity = c.const(((1<<exponent_width)-1)<<fraction_width,width-1)
         result = self.mux(c.OR(zero,c.eq(magnitude,infinity)),data,value)
         negative = c.AND(sign,c.NOT(zero))
-        nan = self.floating_is_nan(magnitude)
+        nan = self.floating_is_nan(magnitude,fraction_width)
         invalid = c.OR(negative,nan)
         if exceptions!=0:
             snan = c.AND(nan,c.NOT(magnitude.bits[fraction_width-1]))
@@ -9749,7 +9774,7 @@ class Lowering:
                 self.check_x86_integer_input_mode(inst,operands[0].type,function)
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
-                    function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=op!='sqrt')
+                    function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True)
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True,allow_bfloat=True)
@@ -9758,7 +9783,8 @@ class Lowering:
                 if op in ('fptosi','fptoui'):
                     self.check_x86_integer_input_mode(inst,operands[0].type,function)
             else:
-                self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',x86_runtime=op!='frem')
+                self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
+                                               x86_runtime=op!='frem',allow_bfloat=True)
         else:
             self.floating_type(operands[1 if selection else 0].type,f'VP {op}',allow_half=element=='f16',
                                allow_bfloat=True)
@@ -9846,15 +9872,16 @@ class Lowering:
             elif op=='copysign':
                 value = self.floating_copy_sign(*values)
             elif op in FLOAT_FUSED:
-                value = self.floating_fma(*values,modes)
+                value = self.floating_fma(*values,modes,fraction_width=source_fraction)
             elif op=='sqrt':
-                value = self.floating_sqrt(values[0],modes[1])
+                value = self.floating_sqrt(values[0],modes[1],fraction_width=source_fraction)
             elif op in VP_FLOAT_MINMAX:
                 value = self.floating_minmax(op,values,modes)
             elif op=='frem':
-                value = self.floating_remainder(*values,modes,widened_binary32=widened_binary32)
+                value = self.floating_remainder(*values,modes,widened_binary32=widened_binary32,
+                                                fraction_width=source_fraction)
             elif op in FLOAT_BINARY:
-                value = self.floating_binary(op,*values,modes)
+                value = self.floating_binary(op,*values,modes,fraction_width=source_fraction)
             elif op=='icmp':
                 a,b,predicate = values
                 if isinstance(a,Pointer):
@@ -15061,9 +15088,11 @@ class Lowering:
                                                              exceptions=exceptions,signal_inexact=signal_inexact,
                                                              fraction_width=self.bfloat_fraction_width(operands[0].type))
                 elif kind=='float_sqrt':
-                    result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst])
+                    result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],
+                                                fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='float_fma':
-                    result = self.floating_fma(*args,self.float_fma_modes[inst])
+                    result = self.floating_fma(*args,self.float_fma_modes[inst],
+                                               fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind in ('float_powi','constrained_powi'):
                     modes = self.float_arithmetic_modes[inst]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
@@ -15098,19 +15127,20 @@ class Lowering:
                 elif kind=='constrained_arithmetic':
                     operation = definition.name.split('.')[3]
                     rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
+                    fraction_width = self.bfloat_fraction_width(inst.type)
                     if operation=='sqrt':
                         result = self.floating_sqrt(args[0],self.float_sqrt_modes[inst],rounding=rounding,
-                                                    exceptions=exceptions)
+                                                    exceptions=exceptions,fraction_width=fraction_width)
                     elif operation in FLOAT_FUSED:
                         result = self.floating_fma(*args,self.float_arithmetic_modes[inst],rounding=rounding,
-                                                   exceptions=exceptions)
+                                                   exceptions=exceptions,fraction_width=fraction_width)
                     elif operation=='frem':
                         result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
                                                          widened_binary32=inst in self.remainders_from_binary32,
-                                                         exceptions=exceptions)
+                                                         exceptions=exceptions,fraction_width=fraction_width)
                     else:
                         result = self.floating_binary(operation,*args,self.float_arithmetic_modes[inst],rounding=rounding,
-                                                      exceptions=exceptions)
+                                                      exceptions=exceptions,fraction_width=fraction_width)
                 elif kind=='constrained_compare':
                     result = self.floating_compare(self.constrained_fcmp_predicates[inst],*args,self.fcmp_modes[inst],
                                                    exceptions=exceptions,active=self.live(active),
@@ -15230,6 +15260,7 @@ class Lowering:
             result = self.floating_precision_cast(inst,operands[0].type,args[0])
             return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type))
         if op in FLOAT_MATH_OPS:
+            fraction_width = self.bfloat_fraction_width(inst.type)
             if op=='fneg':
                 data = args[0]
                 element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
@@ -15239,10 +15270,11 @@ class Lowering:
                 result = tuple(map(negate,data)) if isinstance(data,tuple) else negate(data)
             elif op=='frem':
                 result = self.floating_remainder(*args,self.float_arithmetic_modes[inst],
-                                                 widened_binary32=inst in self.remainders_from_binary32)
+                                                 widened_binary32=inst in self.remainders_from_binary32,
+                                                 fraction_width=fraction_width)
             else:
-                result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
-            return self.poison_float_classes(result,mask,self.bfloat_fraction_width(inst.type))
+                result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst],fraction_width=fraction_width)
+            return self.poison_float_classes(result,mask,fraction_width)
         if op in INT_FLOAT_CASTS:
             nneg = False
             if op=='uitofp':
