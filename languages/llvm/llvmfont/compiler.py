@@ -685,8 +685,8 @@ def intrinsic_kind(name):
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_IEEE_OVERLOAD}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_IEEE_OVERLOAD,name):
         return 'constrained_powi'
-    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
-    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
+    if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
+    if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name): return 'float_frexp'
     if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_WITH_X87,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_WITH_X87,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_WITH_X87,name)
@@ -696,7 +696,7 @@ def intrinsic_kind(name):
             return 'constrained_arithmetic'
         if operation in VP_FLOAT_MINMAX and not name.endswith('f80'):
             return 'constrained_minmax'
-    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name):
+    if re.fullmatch(rf'llvm\.experimental\.constrained\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_WITH_X87_ELEMENT}\.\1i[1-9][0-9]*',name):
         return 'constrained_ldexp'
     if re.fullmatch(r'llvm\.(?:floor|ceil|trunc|round|roundeven|rint|nearbyint)\.'+FLOAT_IEEE_OVERLOAD,name):
         return 'float_round'
@@ -4733,7 +4733,7 @@ class Lowering:
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
                                     allow_bfloat=True,allow_quad=True,
-                                    allow_x87=kind in ('float_fma','float_canonicalize'))
+                                    allow_x87=kind in ('float_fma','float_ldexp','float_canonicalize'))
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -4763,7 +4763,7 @@ class Lowering:
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True,allow_bfloat=True,
-                                    allow_quad=True)[1]
+                                    allow_quad=True,allow_x87=True)[1]
                             self.floating_bit_intrinsics.add(definition.name)
                         if kind=='invariant':
                             start = definition.name=='llvm.invariant.start.p0'
@@ -5511,7 +5511,7 @@ class Lowering:
         if scaling:
             self.float_rounding_modes[inst] = self.float_rounding_metadata(operands[-3],operation)
         modes = self.floating_denormal_modes(function,inst.type,operation,allow_strictfp=True,allow_half=True,
-                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True)
+                                             x86_runtime=not scaling,allow_bfloat=True,allow_quad=True,allow_x87=scaling)
         if modes[0]=='dynamic':
             raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
         if inst in self.float_exception_ops and modes[0] not in ('ieee','x86-ftz'):
@@ -8610,6 +8610,9 @@ class Lowering:
             return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan,rounding=rounding,
                                              exceptions=exceptions,fraction_width=fraction_width)
                          for lane,exponent in zip(data,scale))
+        if data.value.width==X87_STORAGE_WIDTH:
+            return self.x87_arithmetic((data,),lambda value: self.floating_ldexp(
+                value,scale,modes,quiet_nan=quiet_nan,rounding=rounding,exceptions=exceptions))
         c = self.c
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
@@ -8689,6 +8692,11 @@ class Lowering:
             fractions,exponents = zip(*(self.floating_frexp(lane,input_mode,exponent_result_width,
                                                             fraction_width=fraction_width) for lane in data))
             return fractions,exponents
+        if data.value.width==X87_STORAGE_WIDTH:
+            implicit,_ = self.unpack_x87(data.value)
+            fraction,exponent = self.floating_frexp(Scalar(implicit,data.poison,origins=data.origins),
+                                                     input_mode,exponent_result_width)
+            return Scalar(self.pack_x87(fraction.value),fraction.poison,origins=fraction.origins),exponent
         c = self.c
         data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
         width = data.value.width
@@ -15389,10 +15397,11 @@ class Lowering:
                                                     fraction_width=fraction_width)
                     result = self.add_poison(result,args[1].poison)
                 elif kind in ('float_ldexp','constrained_ldexp'):
-                    rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
-                    result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
-                                                 quiet_nan=kind=='constrained_ldexp',rounding=rounding,
-                                                 exceptions=exceptions,fraction_width=self.bfloat_fraction_width(inst.type))
+                    with self.x87_float_environment(inst.type,active):
+                        rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
+                        result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
+                                                     quiet_nan=kind=='constrained_ldexp',rounding=rounding,
+                                                     exceptions=exceptions,fraction_width=self.bfloat_fraction_width(inst.type))
                 elif kind=='float_frexp':
                     exponent_type = list(inst.type.elements)[1]
                     element = self.vector_elements(exponent_type)[0] if exponent_type.is_vector else exponent_type
