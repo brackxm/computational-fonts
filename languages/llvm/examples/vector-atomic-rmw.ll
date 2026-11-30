@@ -45,3 +45,17 @@ define {i32, i32, i32, i32} @pointer_exchange(i1 %choice) {
   %result = insertvalue {i32, i32, i32, i32} %r2, i32 %d, 3
   ret {i32, i32, i32, i32} %result
 }
+
+define {<2 x i16>, <2 x i16>} @bfloat_exchange(<2 x i16> %input) strictfp {
+  %slots = alloca [3 x bfloat], align 4
+  %base = getelementptr bfloat, ptr %slots, i64 1
+  store <2 x bfloat> <bfloat 0xRFF81, bfloat -0.0>, ptr %base, align 2
+  %new = bitcast <2 x i16> %input to <2 x bfloat>
+  %old = atomicrmw elementwise xchg ptr %base, <2 x bfloat> %new acq_rel, align 2
+  %now = load <2 x bfloat>, ptr %base, align 2
+  %prior_bits = bitcast <2 x bfloat> %old to <2 x i16>
+  %new_bits = bitcast <2 x bfloat> %now to <2 x i16>
+  %pair = insertvalue {<2 x i16>, <2 x i16>} poison, <2 x i16> %prior_bits, 0
+  %result = insertvalue {<2 x i16>, <2 x i16>} %pair, <2 x i16> %new_bits, 1
+  ret {<2 x i16>, <2 x i16>} %result
+}

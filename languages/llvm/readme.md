@@ -2146,8 +2146,8 @@ address and comes with LLVM 23.1.7 bitcode.
 LLVM 23 vector integer RMWs apply the corresponding scalar arithmetic or
 bitwise rule independently to each lane. Whole-vector forms also support
 packed integer lanes when the total bit width is a power of two of at least
-eight bits. Elementwise exchange copies integer, floating-point, and
-default-space pointer lanes bit for bit. It returns the old lanes and
+eight bits. Elementwise exchange copies integer, default-space pointer,
+bfloat, binary16, binary32, and binary64 lanes bit for bit. It returns the old lanes and
 preserves pointer identities for subsequent loads and indirect calls. The
 `vector-atomic-rmw.ll` example and its LLVM 23.1.7 bitcode run with LLVM 20
 and 22. The compiler skips optional LLVM passes for these RMWs and records

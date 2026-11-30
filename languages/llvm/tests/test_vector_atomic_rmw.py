@@ -80,6 +80,14 @@ def test_elementwise_exchange_is_bitwise_for_float_lanes():
     assert evaluate(program,(0xfc42,0)) == ((0x7c01,0x8000,0xfc42,0),set())
 
 
+@pytest.mark.parametrize('extension',['ll','bc'])
+def test_bfloat_elementwise_exchange_preserves_raw_bits_at_lane_alignment(tmp_path,extension):
+    fixture = HERE/'examples'/f'vector-atomic-rmw.{extension}'
+    with font(tmp_path,fixture,function='bfloat_exchange',optimize=True) as machine:
+        assert machine.invoke(0x7f81,1)==(0xff81,0x8000,0x7f81,1)
+        assert machine.invoke(0,0xffc5)==(0xff81,0x8000,0,0xffc5)
+
+
 def test_whole_vector_rmw_keeps_packed_integer_lanes():
     source = '''
     @cell = global i8 119, align 1

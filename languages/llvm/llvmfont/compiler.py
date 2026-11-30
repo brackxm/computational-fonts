@@ -1061,7 +1061,7 @@ ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
 VECTOR_ATOMIC_RMW = re.compile(
-    r'llvm\.fontcircuit\.atomic\.rmw\.([a-z_]+)\.(v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f16|f32|f64))')
+    rf'llvm\.fontcircuit\.atomic\.rmw\.([a-z_]+)\.(v[1-9][0-9]*(?:i[1-9][0-9]*|p0|{FLOAT_ELEMENT_WITH_BFLOAT}))')
 ATOMIC_RMW_ORDERINGS = ('monotonic','acquire','release','acq_rel','seq_cst')
 
 
@@ -1751,7 +1751,7 @@ def normalize_vector_atomic_rmw_text(source):
         count = count.lstrip('0')
         if opening!='<' or times!='x' or not count.isdecimal(): continue
         if re.fullmatch(r'i[0-9]+',lane): lane = 'i'+lane[1:].lstrip('0')
-        if not re.fullmatch(r'i[1-9][0-9]*|ptr|half|float|double',lane): continue
+        if lane not in VECTOR_OVERLOAD_SUFFIXES and not re.fullmatch(r'i[1-9][0-9]*',lane): continue
         closing = comma+5
         if lane=='ptr' and words[closing:closing+4]==['addrspace','(','0',')']: closing += 4
         if closing>=len(words) or words[closing]!='>':
@@ -1777,7 +1777,7 @@ def normalize_vector_atomic_rmw_text(source):
                 raise LLVMError('invalid atomic alignment')
             align = int(number)
         vector = f'<{count} x {lane}>'
-        suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(lane,lane)
+        suffix = VECTOR_OVERLOAD_SUFFIXES.get(lane,lane)
         name = f'@llvm.fontcircuit.atomic.rmw.{operation}.v{count}{suffix}'
         if name not in globals_:
             declarations[name] = f'declare {vector} {name}(ptr, {vector}, i32, i64, i1, i1)'
