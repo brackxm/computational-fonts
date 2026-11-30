@@ -191,11 +191,11 @@ def test_half_saturation_tracks_pointer_origins_only_for_valid_results(tmp_path)
     (saturating_ir(129, 64), 'unsupported integer type'),
     (saturating_ir(129, 16), 'unsupported integer type'),
     (saturating_ir(8, 16, attributes='strictfp'), 'strictfp saturating float-to-integer casts'),
-    ('''declare i8 @llvm.fptoui.sat.i8.f128(fp128)
-        define i8 @compute() {
-            %r = call i8 @llvm.fptoui.sat.i8.f128(fp128 poison)
-            ret i8 %r
-        }''', 'unsupported intrinsic'),
+    ('''declare i129 @llvm.fptoui.sat.i129.f128(fp128)
+        define i129 @compute() {
+            %r = call i129 @llvm.fptoui.sat.i129.f128(fp128 poison)
+            ret i129 %r
+        }''', 'unsupported integer type'),
 ])
 def test_unsupported_saturation_profiles(source, message):
     with pytest.raises(LLVMError, match=message):

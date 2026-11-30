@@ -7991,9 +7991,13 @@ class Lowering:
         extra = c.AND(c.AND(inward,c.OR(sticky,guard)),self.rounding_is(rounding,'towardzero'))
         return c.OR(c.AND(increment,c.NOT(suppress)),extra)
 
-    def round_float_significand(self, significand, exponent, exponent_width, subnormal, *, rounding='tonearest', away=0):
+    def round_float_significand(self, significand, exponent, exponent_width, subnormal, *, rounding='tonearest',
+                                away=0, residual_signs=None):
         c = self.c
         increment = self.floating_round_increment(significand,rounding,away)
+        if residual_signs is not None:
+            sign,total_sign = residual_signs
+            increment = self.round_double_double_residual(significand,rounding,sign,total_sign,increment)
         encoded_exponent = c.mux(subnormal,c.const(0,exponent_width),self.resize(exponent,exponent_width))
         packed = Value(significand.bits[2:-1]+encoded_exponent.bits)
         return c.add_if(packed,c.const(1,packed.width),increment)
@@ -8725,22 +8729,22 @@ class Lowering:
         remainder_exponent = self.resize(c.mux(smaller_unit,exponent_wide,divisor_unit),exponent.width)
         return remainder,remainder_exponent
 
-    def floating_ldexp(self, data, scale, modes, *, quiet_nan=False, rounding='tonearest', exceptions=0,
+    def floating_ldexp(self, data, scale, modes, *, constrained=False, rounding='tonearest', exceptions=0,
                        fraction_width=None, double_double=False):
         if isinstance(data,tuple):
-            return tuple(self.floating_ldexp(lane,exponent,modes,quiet_nan=quiet_nan,rounding=rounding,
+            return tuple(self.floating_ldexp(lane,exponent,modes,constrained=constrained,rounding=rounding,
                                              exceptions=exceptions,fraction_width=fraction_width,
                                              double_double=double_double)
                          for lane,exponent in zip(data,scale))
         if double_double:
-            return self.double_double_ldexp(data,scale,modes,rounding,exceptions)
+            return self.double_double_ldexp(data,scale,modes,rounding,exceptions,constrained=constrained)
         if data.value.width==X87_STORAGE_WIDTH:
             return self.x87_arithmetic((data,),lambda value: self.floating_ldexp(
-                value,scale,modes,quiet_nan=quiet_nan,rounding=rounding,exceptions=exceptions))
-        return self.floating_ldexp_scalar(data,scale,modes,quiet_nan,rounding,exceptions,fraction_width)[0]
+                value,scale,modes,constrained=constrained,rounding=rounding,exceptions=exceptions))
+        return self.floating_ldexp_scalar(data,scale,modes,constrained,rounding,exceptions,fraction_width)[0]
 
     def floating_ldexp_scalar(self, data, scale, modes, quiet_nan, rounding, exceptions,
-                              fraction_width=None, *, residual=None):
+                              fraction_width=None, *, residual=None, total_sign=None, fan_in=2):
         c = self.c
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode,fraction_width=fraction_width)
@@ -8750,7 +8754,7 @@ class Lowering:
         magnitude = Value(data.value.bits[:-1])
         sign = data.value.bits[-1]
         significand,input_exponent = self.floating_significand(magnitude,fraction_width)
-        significand,distance = self.normalize_unsigned(significand)
+        significand,distance = self.normalize_unsigned(significand,fan_in=fan_in)
         base_width = exponent_width+1
         base = c.add(self.resize(input_exponent,base_width),self.resize(distance,base_width),True)
 
@@ -8763,12 +8767,37 @@ class Lowering:
         shift = c.mux(subnormal,c.add(one,exponent,True),c.const(0,exponent_bits))
         retained = Value((0,0)+significand.bits)
         away = self.floating_round_away(rounding,sign)
-        shifted = self.shift_right_jam(retained,shift)
-        rounded = self.round_float_significand(
-            shifted,exponent,exponent_width,subnormal,rounding=rounding,away=away)
-
+        shifted = self.shift_right_jam(retained,shift,fan_in=fan_in)
         infinite_exponent = (1<<exponent_width)-1
         infinity = c.const(infinite_exponent<<fraction_width,width-1)
+
+        rounds_pair = 0
+        if residual is not None:
+            nearest = c.OR(self.rounding_is(rounding,'tonearest'),self.rounding_is(rounding,'tonearestaway'))
+            finite_nonzero = c.AND(significand.bits[-1],c.lt(magnitude,infinity))
+            # Below the smallest normal binade the combined result is one
+            # binary64 value. Directed rounding also needs the combined
+            # value in that binade, where the spacing is one subnormal unit.
+            boundary = c.OR(subnormal,c.AND(c.NOT(nearest),c.eq(exponent,one)))
+            rounds_pair = c.AND(finite_nonzero,boundary)
+            tail_magnitude = Value(residual.bits[:-1])
+            has_residual = c.AND(c.nonzero(tail_magnitude),c.lt(tail_magnitude,infinity))
+            round_sum = c.AND(rounds_pair,has_residual)
+            inward = c.XOR(sign,residual.bits[-1])
+            sticky,guard = shifted.bits[:2]
+            # A normalized residual changes nearest rounding only when
+            # the leading part scaled to an exact midpoint.
+            midpoint = c.AND(c.AND(nearest,round_sum),c.AND(guard,c.NOT(sticky)))
+            guard = c.AND(guard,c.NOT(c.AND(midpoint,inward)))
+            # A directed result changes when the leading part was an exact
+            # multiple of the subnormal unit and the tail crosses that point.
+            crosses = c.AND(c.AND(c.NOT(nearest),round_sum),c.NOT(c.OR(*shifted.bits[:2])))
+            adjust = c.AND(crosses,c.XOR(inward,away))
+            shifted = Value((c.OR(sticky,midpoint),guard)+shifted.bits[2:])
+        rounded = self.round_float_significand(
+            shifted,exponent,exponent_width,subnormal,rounding=rounding,away=away,
+            residual_signs=(sign,total_sign) if total_sign is not None else None)
+
         overflow_magnitude = self.floating_overflow_magnitude(infinity,rounding,away)
         overflow = c.NOT(c.lt(exponent,c.const(infinite_exponent,exponent_bits),signed=True))
         result_magnitude = c.mux(overflow,overflow_magnitude,rounded)
@@ -8779,26 +8808,16 @@ class Lowering:
         # also quiets signaling NaNs. Neither path suppresses operand poison.
         special = c.OR(c.NOT(significand.bits[-1]),
                        c.eq(Value(magnitude.bits[fraction_width:]),c.const(infinite_exponent,exponent_width)))
-        discarded = c.OR(*shifted.bits[:2]) if exceptions!=0 or residual is not None else 0
-        tiny,rounds_pair = subnormal,0
+        discarded = c.OR(*shifted.bits[:2]) if exceptions!=0 else 0
+        tiny = subnormal
         if residual is not None:
-            nearest = c.OR(self.rounding_is(rounding,'tonearest'),self.rounding_is(rounding,'tonearestaway'))
-            # At and below the smallest normal binade the leading component's ulp
-            # is one binary64 subnormal unit. No nonzero residual fits there.
-            above_smallest = c.lt(one,exponent,signed=True)
-            rounds_pair = c.NOT(c.OR(nearest,c.OR(special,above_smallest)))
-            tail_magnitude = Value(residual.bits[:-1])
-            has_residual = c.AND(c.nonzero(tail_magnitude),c.lt(tail_magnitude,infinity))
-            # A normalized residual can cross a lattice point only when the
-            # scaled leading component lies exactly on one.
-            crosses = c.AND(c.AND(rounds_pair,has_residual),c.NOT(discarded))
-            inward = c.XOR(sign,residual.bits[-1])
-            adjust = c.AND(crosses,c.XOR(inward,away))
-            smallest_normal = c.const(1<<fraction_width,width-1)
-            below_normal = c.AND(c.AND(crosses,inward),c.eq(rounded,smallest_normal))
-            tiny = c.OR(subnormal,below_normal)
-            discarded = c.OR(discarded,c.AND(rounds_pair,has_residual))
-            result_magnitude = c.add_subtract(result_magnitude,self.resize(Value((adjust,)),width-1),inward)
+            if exceptions!=0:
+                smallest_normal = c.const(1<<fraction_width,width-1)
+                below_normal = c.AND(c.AND(crosses,inward),c.eq(rounded,smallest_normal))
+                tiny = c.OR(subnormal,below_normal)
+                discarded = c.OR(discarded,round_sum)
+            if adjust!=0:
+                result_magnitude = c.add_subtract(result_magnitude,self.resize(Value((adjust,)),width-1),inward)
         result = Scalar(Value(result_magnitude.bits+(sign,)),poison,origins=origins)
         if exceptions!=0:
             nan = self.floating_is_nan(magnitude,fraction_width)
@@ -8812,25 +8831,41 @@ class Lowering:
         result = self.flush_float_subnormal(self.mux(special,original,result),output_mode,fraction_width=fraction_width)
         return result,overflow,special,rounds_pair
 
-    def double_double_ldexp(self, data, scale, modes, rounding, exceptions):
+    def double_double_ldexp(self, data, scale, modes, rounding, exceptions, *, constrained):
         c = self.c
         output_mode,input_mode = modes
         data = self.flush_float_subnormal(data,input_mode,double_double=True)
+        if scale.value.width>13:
+            # Beyond the signed i13 range, every nonzero finite binary64
+            # component is already outside the rounding boundaries.
+            sign = scale.value.bits[-1]
+            upper = scale.value.bits[12:-1]
+            differences = tuple(c.gate((sign,*upper[i:i+3]),lambda sign,*bits: any(bit!=sign for bit in bits))
+                                for i in range(0,len(upper),3))
+            in_range = c.NOT(c.nonzero(Value(differences),fan_in=4))
+            limit = Value((c.NOT(sign),)*12+(sign,))
+            clamped = c.mux(in_range,Value(scale.value.bits[:13]),limit)
+            scale = Scalar(clamped,scale.poison,origins=scale.origins)
         high,low = self.double_double_parts(data.value)
         high = Scalar(high,data.poison,origins=data.origins)
         low = Scalar(low,data.poison,origins=data.origins)
         ieee = ('ieee','ieee')
-        # APFloat scales the components separately. At the low end of the
-        # leading component's range, directed rounding uses a single binary64
-        # result so that rounding the residual cannot leave overlapping words.
+        # Ordinary scaling follows APFloat's component-wise rounding.
+        # Constrained scaling combines the components near underflow.
         directed = rounding not in ('tonearest','tonearestaway')
         leading,overflow,special,rounds_pair = self.floating_ldexp_scalar(
-            high,scale,ieee,True,rounding,exceptions,residual=low.value if directed else None)
+            high,scale,ieee,True,rounding,exceptions,residual=low.value if constrained else None,fan_in=4)
         infinity = c.const(0x7ff0000000000000,63)
         leading_magnitude = Value(leading.value.bits[:-1])
         if exceptions!=0:
             exceptions = c.AND(exceptions,c.NOT(c.OR(c.OR(special,overflow),rounds_pair)))
-        trailing = self.floating_ldexp(low,scale,ieee,quiet_nan=True,rounding=rounding,exceptions=exceptions)
+        total_sign = None
+        if rounding in ('towardzero','tonearestaway','dynamic'):
+            # A residual can point toward zero even when its own magnitude
+            # grows. Use the pair's sign for toward-zero and ties-away modes.
+            total_sign = c.MUX(special,low.value.bits[-1],high.value.bits[-1])
+        trailing,_,_,_ = self.floating_ldexp_scalar(
+            low,scale,ieee,True,rounding,exceptions,total_sign=total_sign,fan_in=4)
         # An infinite leading component fully determines the result.
         infinite = c.eq(leading_magnitude,infinity)
         low_bits = c.mux(c.OR(infinite,rounds_pair),c.const(0,64),trailing.value)
@@ -8840,8 +8875,51 @@ class Lowering:
             finite_overflow = c.AND(overflow,c.NOT(c.OR(special,infinite)))
             max_residual = Value(c.const(0x7c8ffffffffffffe,63).bits+(leading.value.bits[-1],))
             low_bits = c.mux(finite_overflow,max_residual,low_bits)
-        result = Scalar(self.pack_double_double(leading.value,low_bits),leading.poison,origins=leading.origins)
+        leading_bits,low_bits = self.renormalize_scaled_double_pair(leading.value,low_bits)
+        result = Scalar(self.pack_double_double(leading_bits,low_bits),leading.poison,origins=leading.origins)
         return self.flush_float_subnormal(result,output_mode,double_double=True)
+
+    def renormalize_scaled_double_pair(self, high, low):
+        c = self.c
+        # Binary64 encodes the count of minimum subnormal units up to the
+        # smallest normal value directly. Larger counts miss both tests.
+        units = Value(low.bits[:53])
+        if not any(units.bits): return high,low
+        high_magnitude = Value(high.bits[:-1])
+        exponent = Value(high_magnitude.bits[52:])
+        # A residual rounded in the subnormal range can cross the midpoint
+        # between consecutive leading components. Keep the sum exact while
+        # restoring its normalized pair for comparisons and further arithmetic.
+        normal_leading = c.AND(c.nonzero(exponent,fan_in=4),c.lt(exponent,c.const(0x7ff,11)))
+        small_residual = c.NOT(c.nonzero(Value(low.bits[53:-1]),fan_in=4))
+        normalize = c.AND(normal_leading,small_residual)
+        if normalize==0: return high,low
+
+        # Measure the distance to the adjacent binary64 value in minimum
+        # subnormal units. Below a power of two the spacing is half as large,
+        # except at the boundary with subnormals.
+        inward = c.XOR(high.bits[-1],low.bits[-1])
+        power_of_two = c.NOT(c.nonzero(Value(high_magnitude.bits[:52]),fan_in=4))
+        smaller_spacing = c.AND(c.AND(inward,power_of_two),c.NOT(c.eq(exponent,c.const(1,11))))
+        shift = c.add(exponent,c.const(-1,11))
+        shift = c.add_if(shift,c.const(-1,11),smaller_spacing)
+        distance = self.shift('shl',c.const(1,54),shift)
+        twice_residual = Value((0,)+units.bits)
+        midpoint = c.NOT(c.nonzero(c.bitwise('xor',distance,twice_residual),fan_in=4))
+        # A normalized input has at most half a step of residual. Rounding
+        # can reach the midpoint, or the adjacent value if a step is one unit.
+        one_unit = c.AND(units.bits[0],c.NOT(c.nonzero(Value(units.bits[1:]),fan_in=4)))
+        full_step = c.AND(c.NOT(c.nonzero(shift,fan_in=4)),one_unit)
+        representable_distance = c.lt(shift,c.const(54,11))
+        move = c.AND(c.AND(normalize,representable_distance),c.OR(full_step,c.AND(midpoint,high.bits[0])))
+        leading = c.add_subtract(high_magnitude,self.resize(Value((move,)),63),inward)
+        # At a midpoint only the residual's sign changes. In the one-unit
+        # case its sole set bit is the lowest bit, and the new tail is +0.
+        clear_tail = c.AND(move,full_step)
+        low_bit = c.AND(low.bits[0],c.NOT(clear_tail))
+        low_sign = c.AND(c.XOR(low.bits[-1],move),c.NOT(clear_tail))
+        trailing = Value((low_bit,)+low.bits[1:-1]+(low_sign,))
+        return Value(leading.bits+(high.bits[-1],)),trailing
 
     def quiet_float_nan(self, data, fraction_width=None):
         """Set the quiet bit of a NaN without changing its sign or payload."""
@@ -15900,7 +15978,7 @@ class Lowering:
                     with self.x87_float_environment(inst.type,active):
                         rounding = self.current_float_rounding(self.float_rounding_modes.get(inst,'tonearest'),active)
                         result = self.floating_ldexp(*args,self.float_arithmetic_modes[inst],
-                                                     quiet_nan=kind=='constrained_ldexp',rounding=rounding,
+                                                     constrained=kind=='constrained_ldexp',rounding=rounding,
                                                      exceptions=exceptions,fraction_width=self.bfloat_fraction_width(inst.type),
                                                      double_double=self.is_double_double(inst.type))
                 elif kind=='float_frexp':

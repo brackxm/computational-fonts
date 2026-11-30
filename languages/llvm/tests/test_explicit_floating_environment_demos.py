@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay the explicit-rounding and constrained floating-point examples."""
 import ctypes
-import json
 import shutil
 import subprocess
 import sys
@@ -10,7 +9,7 @@ import sys
 import pytest
 from llvmlite import binding as llvm
 
-from test_llvm import HERE, WasmTrap, compile_ir, evaluate, font
+from test_llvm import HERE, WasmTrap, compile_ir, evaluate, font, assert_font_matches_bundle, verified_demo_bitcode
 from build_examples import DEMOS, demo_options
 from test_floating_integer import float_bits
 
@@ -38,14 +37,10 @@ from test_floating_integer import float_bits
 def test_floating_environment_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     path = HERE / 'examples' / source
-    binary = path.with_suffix('.bc').read_bytes()
-    with llvm.create_context() as context, llvm.parse_assembly(path.read_text(), context=context) as module:
-        module.verify()
-        assert module.as_bitcode() == binary
     bundled = HERE / 'fonts' / f'{name}.ttf'
+    binary = verified_demo_bitcode(path,bundled)
     with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
-        assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        assert_font_matches_bundle(machine.path,bundled)
         assert machine.invoke(*inputs) == expected
         if demo == 'floating_entry':
             values = machine.invoke_typed(1.5, 2.5, -0.0, 0.5, 7)

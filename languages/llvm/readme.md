@@ -972,10 +972,15 @@ LLVM 23.1.7 bitcode decompose and reconstruct binary128 vectors. The
 `ppc-double-exponents.ll` exercises PowerPC double-double `frexp` and `ldexp`.
 Decomposition uses both components to choose the exponent. It can round away
 a residual that becomes too small to represent in the fraction. Scaling
-normally rounds each binary64 component separately, following LLVM's APFloat.
+normally rounds each binary64 component separately, following LLVM's APFloat,
+and renormalizes the result when a subnormal residual changes the leading
+component.
 Both operations quiet signaling NaNs while retaining their sign and payload.
-Directed constrained scaling rounds the combined value at the bottom of the
-binary64 range and uses the signed double-double limit on finite overflow.
+Constrained scaling rounds the combined value below the smallest binary64
+normal value. Directed rounding also combines the components in the smallest
+normal binade and selects the signed double-double limit on finite overflow.
+Toward-zero and ties-away rounding use the sign of the combined value when
+rounding a residual.
 [LLVM APFloat implementation](https://llvm.org/doxygen/APFloat_8cpp_source.html)
 
 `llvm.canonicalize` quiets signaling NaNs while keeping their sign and payload.

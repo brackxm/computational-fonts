@@ -9,7 +9,7 @@ import subprocess
 import pytest
 from llvmlite import binding as llvm
 
-from test_llvm import HERE, font, evaluate
+from test_llvm import HERE, assert_font_matches_bundle, font, evaluate
 from test_bits_hints import bitcode
 from test_matrices import native_matrix
 from test_masked_memory import encode
@@ -370,5 +370,4 @@ def test_matrix_memory_bitcode_reproduces_bundled_fonts(name,source,function,arg
     with font(tmp_path,HERE/'examples'/source.replace('.ll','.bc'),function=function,**demo_options(source)) as machine:
         assert machine.invoke(*args)==expected
         bundled=HERE/'fonts'/(name+'.ttf')
-        assert (tmp_path/'test.ttf').read_bytes()==bundled.read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==bundled.with_suffix('.json').read_bytes()
+        assert_font_matches_bundle(tmp_path/'test.ttf',bundled)

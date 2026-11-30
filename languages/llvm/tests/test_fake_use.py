@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from test_llvm import HERE, font
+from test_llvm import HERE, assert_font_matches_bundle, font
 from test_bits_hints import bitcode
 from test_vectors import native_vector
 from test_masked_memory import encode
@@ -37,6 +37,7 @@ def test_scalar_fake_use_native(width,binary,optimize,tmp_path):
 
 
 @pytest.mark.parametrize('typ,operand,setup,definitions',[
+ ('bfloat','1.0','',''),
  ('float','1.0','',''),
  ('double','%v','%bits=zext i8 %x to i64\n%v=bitcast i64 %bits to double',''),
  ('i32','poison','',''),
@@ -110,14 +111,13 @@ done:ret i32 7}'''
         assert machine.invoke(0)==7
 
 
-@pytest.mark.parametrize('invalid',['zero','two','fixed','bfloat','wide','lanes','address_space','external','bundle','varargs','indirect'])
+@pytest.mark.parametrize('invalid',['zero','two','fixed','wide','lanes','address_space','external','bundle','varargs','indirect'])
 @pytest.mark.parametrize('optimize',[False,True])
 def test_invalid_fake_use_profiles(invalid,optimize):
     if invalid in ('zero','two'):
         operand='' if invalid=='zero' else 'i32 %x,i32 %x'
         text='declare void @llvm.fake.use(...)\ndefine i32 @compute(i32 %x){call void (...) @llvm.fake.use('+operand+')\nret i32 %x}'
     elif invalid=='fixed':text='declare void @llvm.fake.use(i32)\ndefine i32 @compute(i32 %x){call void @llvm.fake.use(i32 %x)\nret i32 %x}'
-    elif invalid=='bfloat':text=source('bfloat','1.0')
     elif invalid=='wide':text=source('i129','0')
     elif invalid=='lanes':text=source('<17 x i8>','zeroinitializer')
     elif invalid=='address_space':text=source('ptr addrspace(1)','null')
@@ -153,5 +153,4 @@ FAKE_USE_DEMOS=[d for d in DEMOS if 'fake-use' in d[1]]
 def test_fake_use_bitcode_reproduces_bundled_fonts(name,path,function,args,expected,tmp_path):
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        assert_font_matches_bundle(tmp_path/'test.ttf',HERE/'fonts'/(name+'.ttf'))

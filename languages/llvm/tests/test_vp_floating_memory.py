@@ -4,7 +4,7 @@
 
 import pytest
 
-from test_llvm import LLVMError, WasmTrap, compile_ir, evaluate, font
+from test_llvm import WasmTrap, compile_ir, evaluate, font
 from test_bits_hints import bitcode
 from test_floating_bits import payloads
 from test_vectors import native_vector
@@ -219,11 +219,12 @@ define i32 @compute(i32 %x, i1 %forged) {{
             machine.invoke(109, 1)
 
 
-def test_unsupported_bfloat_vp_memory_rejected_before_optimization():
+def test_bfloat_vp_load_keeps_exact_bits_with_optimization():
     source = '''declare <2 x bfloat> @llvm.vp.load.v2bf16.p0(ptr, <2 x i1>, i32)
-define void @compute() {
-  %v = call <2 x bfloat> @llvm.vp.load.v2bf16.p0(ptr null, <2 x i1> zeroinitializer, i32 0)
-  ret void
+@data = constant <2 x bfloat> <bfloat 0xR7F81, bfloat 0xR8000>
+define <2 x i16> @compute() {
+  %v = call <2 x bfloat> @llvm.vp.load.v2bf16.p0(ptr @data, <2 x i1> <i1 true, i1 true>, i32 2)
+  %bits = bitcast <2 x bfloat> %v to <2 x i16>
+  ret <2 x i16> %bits
 }'''
-    with pytest.raises(LLVMError, match='unsupported intrinsic'):
-        compile_ir(source, optimize=True)
+    assert evaluate(compile_ir(source,optimize=True),())==((0x7f81,0x8000),set())

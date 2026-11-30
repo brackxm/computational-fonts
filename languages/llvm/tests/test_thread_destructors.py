@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from test_llvm import HERE, font, evaluate
+from test_llvm import HERE, assert_font_matches_bundle, font, evaluate
 from test_bits_hints import bitcode
 from test_checks import driver, invoke_native
 from test_new_delete import CPP_LINK
@@ -241,5 +241,4 @@ THREAD_DEMOS=[d for d in DEMOS if d[1] in ('thread-destructors.ll','clang-thread
 def test_thread_cleanup_bitcode_reproduces_bundled_fonts(name,path,function,args,expected,tmp_path):
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        assert_font_matches_bundle(tmp_path/'test.ttf',HERE/'fonts'/(name+'.ttf'))

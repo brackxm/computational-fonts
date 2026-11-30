@@ -220,8 +220,9 @@ def test_strided_limits_and_unsupported_types(op):
     text+=('%v=' if op=='load' else '')+f'call {typ if op=="load" else "void"} @{name}({arguments})\nret void}}'
     with pytest.raises(ResourceLimit): compile_ir(text,function='compute')
     with pytest.raises(ResourceLimit): compile_ir(source(op),function='compute',limits=Limits(max_memory_bytes=3))
-    for width in (129,256):
-        with pytest.raises(LLVMError): compile_ir(source(op,width),function='compute')
+    for width in (129,257):
+        with pytest.raises(LLVMError,match='unsupported integer type'):
+            compile_ir(source(op,width),function='compute',limits=Limits(max_memory_bytes=512))
 
 
 @pytest.mark.parametrize('binary,optimize',[(False,False),(False,True),(True,False),(True,True)])

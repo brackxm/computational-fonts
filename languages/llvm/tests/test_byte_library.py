@@ -3,16 +3,14 @@
 """Bounded byte-library operations compared with native linked library calls."""
 import ctypes
 import itertools
-import json
 import os
 import random
 import shutil
 import subprocess
 
 import pytest
-from llvmlite import binding as llvm
 
-from test_llvm import HERE, font
+from test_llvm import HERE, font, assert_font_matches_bundle, verified_demo_bitcode
 from build_examples import DEMOS, demo_options
 from test_bits_hints import bitcode
 from test_vectors import native_vector
@@ -25,14 +23,10 @@ from fontcircuit.gsub.circuit import ResourceLimit
 def test_clang_string_search_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     path = HERE / 'examples' / source
-    binary = path.with_suffix('.bc').read_bytes()
-    with llvm.create_context() as context, llvm.parse_assembly(path.read_text(), context=context) as module:
-        module.verify()
-        assert module.as_bitcode() == binary
     bundled = HERE / 'fonts' / f'{name}.ttf'
+    binary = verified_demo_bitcode(path,bundled)
     with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
-        assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        assert_font_matches_bundle(machine.path,bundled)
         assert machine.invoke(*inputs) == expected
 
 

@@ -7,7 +7,7 @@ import json
 import pytest
 from llvmlite import binding as llvm
 
-from test_llvm import HERE, font
+from test_llvm import HERE, font, assert_font_matches_bundle, verified_demo_bitcode
 from build_examples import DEMOS, demo_options
 
 
@@ -20,14 +20,17 @@ from build_examples import DEMOS, demo_options
 def test_vp_floating_example_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     ir = HERE / 'examples' / source
-    binary = ir.with_suffix('.bc').read_bytes()
-    with llvm.create_context() as context, llvm.parse_assembly(ir.read_text(), context=context) as module:
-        module.verify()
-        assert module.as_bitcode() == binary
     bundled = HERE / 'fonts' / f'{name}.ttf'
+    binary = verified_demo_bitcode(ir,bundled)
+    version_fields = None
+    if demo=='half_vector_structure' and llvm.llvm_version_info>=(22,):
+        # The newer reader upgrades the legacy splice in this fixture.
+        manifest = json.loads(bundled.with_suffix('.json').read_text())
+        names = ['llvm.vector.splice.left.v4f16' if name=='llvm.vector.splice.v4f16' else name
+                 for name in manifest['vector_structure_intrinsics']]
+        version_fields = {'vector_structure_intrinsics':names}
     with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
-        assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        assert_font_matches_bundle(machine.path,bundled,version_fields=version_fields)
         assert machine.invoke(*inputs) == expected
 
 

@@ -11,7 +11,7 @@ import subprocess
 import pytest
 from llvmlite import binding as llvm
 
-from test_llvm import HERE, font
+from test_llvm import HERE, assert_font_matches_bundle, font
 from test_bits_hints import bitcode
 from test_vectors import native_vector
 from test_masked_memory import encode
@@ -228,5 +228,4 @@ VP_SEARCH_DEMOS=[d for d in DEMOS if d[1] in ('vp-search.ll','clang-vp-search-re
 def test_vp_search_bitcode_reproduces_bundled_fonts(name,path,function,args,expected,tmp_path):
     with font(tmp_path,HERE/'examples'/path.replace('.ll','.bc'),function=function,**demo_options(path)) as machine:
         assert machine.invoke(*args)==expected
-        assert (tmp_path/'test.ttf').read_bytes()==(HERE/'fonts'/(name+'.ttf')).read_bytes()
-        assert (tmp_path/'test.json').read_bytes()==(HERE/'fonts'/(name+'.json')).read_bytes()
+        assert_font_matches_bundle(tmp_path/'test.ttf',HERE/'fonts'/(name+'.ttf'))

@@ -254,13 +254,6 @@
       "constant": 0
     },
     {
-      "wire": 36,
-      "kind": "gate",
-      "argument": -1,
-      "bit": -1,
-      "constant": 0
-    },
-    {
       "wire": 37,
       "kind": "gate",
       "argument": -1,
@@ -2130,7 +2123,7 @@
       "constant": 0
     },
     {
-      "wire": 305,
+      "wire": 304,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -2312,7 +2305,7 @@
       "constant": 0
     },
     {
-      "wire": 332,
+      "wire": 331,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -3880,7 +3873,7 @@
       "constant": 0
     },
     {
-      "wire": 557,
+      "wire": 556,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -16683,7 +16676,7 @@
       "constant": 0
     },
     {
-      "wire": 2387,
+      "wire": 2386,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -16858,7 +16851,7 @@
       "constant": 0
     },
     {
-      "wire": 2413,
+      "wire": 2412,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -18587,7 +18580,7 @@
       "constant": 0
     },
     {
-      "wire": 2661,
+      "wire": 2660,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -30956,7 +30949,7 @@
       "constant": 0
     },
     {
-      "wire": 4429,
+      "wire": 4428,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -31138,7 +31131,7 @@
       "constant": 0
     },
     {
-      "wire": 4456,
+      "wire": 4455,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -32867,7 +32860,7 @@
       "constant": 0
     },
     {
-      "wire": 4704,
+      "wire": 4703,
       "kind": "gate",
       "argument": -1,
       "bit": -1,
@@ -35938,11 +35931,17 @@
       "argument": -1,
       "bit": -1,
       "constant": 0
+    },
+    {
+      "wire": 5143,
+      "kind": "gate",
+      "argument": -1,
+      "bit": -1,
+      "constant": 0
     }
   ],
   "results": [
     [
-      5109,
       5110,
       5111,
       5112,
@@ -35973,19 +35972,20 @@
       5137,
       5138,
       5139,
-      5140
+      5140,
+      5141
     ]
   ],
   "flags": {
-    "limit.block_steps": 5141,
-    "trap.poison_result": 5142
+    "limit.block_steps": 5142,
+    "trap.poison_result": 5143
   },
   "metrics": {
     "wires": 5133,
     "gates": 5098,
     "glyphs": 15366,
     "lookups": 3814,
-    "font_bytes": 729144,
+    "font_bytes": 729148,
     "gate_groups": 3812,
     "lookup_batch_size": 1,
     "unpacked_gate_groups": 3812,
@@ -35993,7 +35993,7 @@
     "gate_subtables": 3812,
     "coalesced_gate_groups": 0
   },
-  "font_sha256": "790ada7dafa4603b4b6f665b090aa61f24008059e87dc346390920748c570fbd",
+  "font_sha256": "e62609ca55f25af5171bac5075cce1d0eecec963e2a037e5dc69ef89d049bc5b",
   "language": "llvm",
   "llvm_subset": "bounded-integer-v1",
   "function": "floating_powi_runtime",

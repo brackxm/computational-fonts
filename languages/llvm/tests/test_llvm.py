@@ -3,6 +3,7 @@
 """Differential LLVM/native references and real HarfBuzz GSUB execution."""
 import ctypes
 import itertools
+import json
 import os
 from pathlib import Path
 import random
@@ -16,6 +17,7 @@ from llvmlite import binding as llvm
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(HERE))
 from llvmfont import build, compile_ir, LLVMError, Limits
+from build_examples import DEMOS, demo_options
 from fontcircuit.runtime import NativeFont, WasmTrap, ExecutionBoundExceeded, IncompleteShaping
 from fontcircuit.gsub.circuit import ResourceLimit
 
@@ -24,6 +26,32 @@ def font(tmp_path,source,**options):
     path = tmp_path/'test.ttf'
     build(source,path,**options)
     return NativeFont(path)
+
+
+def assert_font_matches_bundle(output,bundled,*,version_fields=None):
+    """Check the font bytes and account for the reader version in the manifest."""
+    assert output.read_bytes()==bundled.read_bytes()
+    expected_json = bundled.with_suffix('.json').read_bytes()
+    actual_json = output.with_suffix('.json').read_bytes()
+    manifest = json.loads(expected_json)
+    version = list(llvm.llvm_version_info)
+    if manifest['llvm_version']==version:
+        assert actual_json==expected_json
+    else:
+        manifest['llvm_version'] = version
+        if version_fields is not None: manifest.update(version_fields)
+        assert json.loads(actual_json)==manifest
+
+
+def verified_demo_bitcode(source,bundled):
+    """Check the IR and compare its serialized bytes on the producing reader."""
+    binary = source.with_suffix('.bc').read_bytes()
+    manifest = json.loads(bundled.with_suffix('.json').read_text())
+    with llvm.create_context() as context, llvm.parse_assembly(source.read_text(),context=context) as module:
+        module.verify()
+        if manifest['llvm_version']==list(llvm.llvm_version_info):
+            assert module.as_bitcode()==binary
+    return binary
 
 
 def evaluate(program,args):
@@ -280,7 +308,6 @@ def test_bitcode_and_llvm_optimization(tmp_path):
     ('define i32 @f(ptr %p) { %r = call i32 %p()\nret i32 %r }','integer type'),
     ('declare i32 @g(i32)\ndefine i32 @f(i32 %a) { %r = call i32 @g(i32 %a)\nret i32 %r }','external'),
     ('define i32 @f(ptr %x) { %r = icmp samesign ult ptr %x, null\nret i32 0 }','ordered pointer comparison'),
-    ('define i32 @f(i32 %x) { %p = alloca inalloca i8\nret i32 %x }','modifier'),
     ('define i129 @f(i129 %x) { ret i129 %x }','integer type'),
 ])
 def test_explicit_rejections(source,match):
@@ -464,17 +491,23 @@ def test_zext_nneg_and_identifier_names(tmp_path):
         with pytest.raises(WasmTrap,match='poison_result'): machine.invoke(128)
 
 
-def test_checked_in_fonts_and_bitcode_reproduce(tmp_path):
-    from importlib.util import spec_from_file_location,module_from_spec
-    spec = spec_from_file_location('llvm_examples',HERE/'build_examples.py')
-    examples = module_from_spec(spec)
-    spec.loader.exec_module(examples)
-    import json
-    for name,source,function,args,expected in examples.DEMOS:
-        path = tmp_path/f'{name}.ttf'
-        manifest = build(HERE/'examples'/source,path,function=function,**examples.demo_options(source))
-        bundled = HERE/'fonts'/path.name
-        assert path.read_bytes()==bundled.read_bytes()
-        assert manifest==json.loads(bundled.with_suffix('.json').read_text())
-    for source,name,args,expected in [('clang.bc','indexed',(2,100),111),('rust.bc','rust_mix',(2,3),643)]:
-        with font(tmp_path,HERE/'examples'/source,function=name) as machine: assert machine.invoke(*args)==expected
+@pytest.mark.parametrize('name,source,function', [
+    pytest.param(name,source,function,id=name) for name,source,function,_,_ in DEMOS
+])
+def test_checked_in_fonts_reproduce(tmp_path,name,source,function):
+    bundled = HERE/'fonts'/f'{name}.ttf'
+    expected = json.loads(bundled.with_suffix('.json').read_text())
+    if expected['llvm_version']!=list(llvm.llvm_version_info):
+        pytest.skip('exact font reproduction uses the producing LLVM reader')
+    path = tmp_path/bundled.name
+    manifest = build(HERE/'examples'/source,path,function=function,**demo_options(source))
+    assert path.read_bytes()==bundled.read_bytes()
+    assert manifest==expected
+
+
+@pytest.mark.parametrize('source,name,args,expected', [
+    ('clang.bc','indexed',(2,100),111),('rust.bc','rust_mix',(2,3),643),
+])
+def test_checked_in_frontend_bitcode_executes(tmp_path,source,name,args,expected):
+    with font(tmp_path,HERE/'examples'/source,function=name) as machine:
+        assert machine.invoke(*args)==expected

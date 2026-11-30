@@ -1,12 +1,10 @@
 # Copyright 2026 Michael Brackx
 # SPDX-License-Identifier: Apache-2.0
 """Replay the floating matrix and integer-result rounding demos from bitcode."""
-import json
 
 import pytest
-from llvmlite import binding as llvm
 
-from test_llvm import HERE, NativeFont, WasmTrap, font
+from test_llvm import HERE, NativeFont, WasmTrap, font, assert_font_matches_bundle, verified_demo_bitcode
 from build_examples import DEMOS, demo_options
 
 
@@ -14,14 +12,10 @@ from build_examples import DEMOS, demo_options
 def test_floating_demo_reproduces_font(demo, tmp_path):
     name, source, function, inputs, expected = next(entry for entry in DEMOS if entry[0] == demo)
     ir = HERE / 'examples' / source
-    binary = ir.with_suffix('.bc').read_bytes()
-    with llvm.create_context() as context, llvm.parse_assembly(ir.read_text(), context=context) as module:
-        module.verify()
-        assert module.as_bitcode() == binary
     bundled = HERE / 'fonts' / f'{name}.ttf'
+    binary = verified_demo_bitcode(ir,bundled)
     with font(tmp_path, binary, function=function, **demo_options(source)) as machine:
-        assert machine.path.read_bytes() == bundled.read_bytes()
-        assert machine.manifest == json.loads(bundled.with_suffix('.json').read_text())
+        assert_font_matches_bundle(machine.path,bundled)
         assert machine.invoke(*inputs) == expected
 
 
