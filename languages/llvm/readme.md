@@ -238,7 +238,7 @@ tests and further backend work.
 | Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, and binary128 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, and binary128 to signed integers |
-| Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `llvm.fma`, and `llvm.fmuladd` for bfloat, binary16, binary32, binary64, and binary128. Division and square root support formats through binary64. Ordinary operations round to nearest with ties to even. |
+| Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `llvm.fma`, `llvm.fmuladd`, and `llvm.sqrt` for bfloat, binary16, binary32, binary64, and binary128. Division supports formats through binary64. Ordinary operations round to nearest with ties to even. |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.canonicalize` with static input and output denormal modes |
@@ -248,7 +248,7 @@ tests and further backend work.
 | LLVM `half` values | Scalar and vector binary16 constants, storage, bitcasts, `fneg`, `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass`, `fcmp`, and precision casts between `half` and `float` or `double` |
 | LLVM `bfloat` values | Scalar and vector comparisons, classification, sign operations, and precision casts with `float` and `double`. Constrained and vector-predicated forms cover comparisons and precision casts. |
 | Floating entry ABI | Opt-in scalar and fixed-vector `half`, `float` and `double` inputs and results, including flattened `byval`, `byref`, `sret` and result fields |
-| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags |
+| Constrained floating-point operations | Binary16/binary32/binary64 arithmetic, remainder, square root, fused multiply-add, comparisons, precision and integer casts, integral rounding, extrema, exponent scaling, and integer powers with masked IEEE exception flags. Binary128 includes addition, subtraction, multiplication, fused multiply-add, and square root. |
 | Floating-point contracts | Scalar and fixed-vector bfloat, binary16, binary32, binary64, and binary128 `nofpclass` on functions and supported calls. `nnan`, `ninf`, and `nsz` on supported formats for `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fcmp`, `fpext`, `fptrunc`, constrained integer-to-float casts, and constrained rounding that returns floating-point values. |
 | Integer/float casts | Scalar and vector `sitofp`, `uitofp` (including `nneg`), `fptosi` and `fptoui` between supported integer widths and bfloat, binary16, binary32, binary64, or binary128 |
 | Saturating float-to-integer | Scalar and vector `llvm.fptosi.sat` and `llvm.fptoui.sat` from bfloat, binary16, binary32, binary64, or binary128 to supported integer widths |
@@ -832,14 +832,17 @@ representable in binary32, so the compiler computes it in that format and
 widens the result. The same profiles apply to constrained and
 vector-predicated binary64 remainder.
 
-`llvm.sqrt` computes scalar and vector square roots in binary16,
-binary32, and binary64. It uses an integer square root to compute the guard
+`llvm.sqrt` computes scalar and vector square roots in bfloat, binary16,
+binary32, binary64, and binary128. It uses an integer square root to compute the guard
 bit and tests the remaining radicand for ties-to-even rounding. It preserves
 signed zero and positive infinity. Negative nonzero inputs and NaNs produce
 the preferred quiet NaN. Static input denormal modes apply before the operation. Every
 positive finite result is normal, including roots of subnormal inputs.
 Poison propagates per lane, and numeric results retain virtual pointer origins.
 The `half-square-root.ll` demo exposes the operation through a typed binary16 entry.
+The `fp128-sqrt.ll` example uses integer bit carriers for scalar and scalable VP
+roots. Constrained binary128 roots support the five static rounding modes and
+can report invalid and inexact exceptions.
 See the [LLVM square root rules](https://releases.llvm.org/20.1.0/docs/LangRef.html#llvm-sqrt-intrinsic).
 
 `llvm.fma` keeps the exact product through addition and rounds the sum
@@ -4606,7 +4609,7 @@ types depend on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
-| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, and binary128 `fadd`, `fsub`, `fmul`, `fma`, `fmuladd`, `fneg`, `fabs`, and `copysign`. Formats through binary64 also support `fdiv` and `sqrt`. |
+| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, and binary128 `fadd`, `fsub`, `fmul`, `fma`, `fmuladd`, `sqrt`, `fneg`, `fabs`, and `copysign`. Formats through binary64 also support `fdiv`. |
 | Floating-point remainder | Binary16/binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Bfloat, binary16, binary32, binary64, and binary128 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Bfloat, binary16, binary32, binary64, and binary128 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |

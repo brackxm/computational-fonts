@@ -451,7 +451,7 @@ FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|musttail|notail)\s+)?\w+\s+((?:(?:fast
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
-FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul'}
+FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','sqrt'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
@@ -679,7 +679,7 @@ def intrinsic_kind(name):
         return 'constrained_powi'
     if re.fullmatch(rf'llvm\.ldexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_ldexp'
     if re.fullmatch(rf'llvm\.frexp\.({VECTOR_OVERLOAD}|){FLOAT_IEEE_ELEMENT_OVERLOAD}\.\1i[1-9][0-9]*',name): return 'float_frexp'
-    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_sqrt'
+    if re.fullmatch(r'llvm\.sqrt\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_sqrt'
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_IEEE_OVERLOAD,name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
@@ -753,7 +753,7 @@ def intrinsic_kind(name):
         reduction_op = op[7:] if op.startswith('reduce.') else None
         if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or
                 op in FP128_ARITHMETIC or reduction_op in FLOAT_REDUCTIONS or
-                element!='f128' and (op in VP_FLOAT_BINARY or op=='sqrt')):
+                element!='f128' and op in VP_FLOAT_BINARY):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4748,7 +4748,8 @@ class Lowering:
                                 self.float_rounding[inst] = policy,'ieee',(0,0,0,0),None
                             if kind=='float_sqrt':
                                 self.float_sqrt_modes[inst] = self.floating_denormal_modes(
-                                    function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True)[1]
+                                    function,inst.type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
+                                    allow_quad=True)[1]
                             if kind=='float_frexp':
                                 self.float_frexp_modes[inst] = self.floating_denormal_modes(
                                     function,operands[0].type,operation,allow_half=True,allow_bfloat=True,
@@ -5460,7 +5461,7 @@ class Lowering:
         if operation=='sqrt':
             self.float_sqrt_modes[inst] = self.floating_denormal_modes(
                 function,inst.type,'constrained square root',allow_strictfp=True,allow_half=True,x86_runtime=True,
-                allow_bfloat=True)[1]
+                allow_bfloat=True,allow_quad=True)[1]
         else:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
@@ -9815,7 +9816,7 @@ class Lowering:
             elif op in VP_FLOAT_ROUND or op in ('fcmp','sqrt'):
                 self.float_arithmetic_modes[inst] = self.floating_denormal_modes(
                     function,operands[0].type,operation,allow_half=True,x86_runtime=True,allow_bfloat=True,
-                    allow_quad=op!='sqrt')
+                    allow_quad=True)
             elif op in FLOAT_PRECISION_CASTS:
                 # LLVM verification already checks the cast direction.
                 self.check_float_precision_cast(inst,operands[0].type,function,allow_half=True,allow_bfloat=True,
