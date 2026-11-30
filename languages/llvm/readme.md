@@ -1998,7 +1998,7 @@ the compiler verifies a copy of the module with the vector atomic qualifiers
 removed, checks the original atomic rules, and lowers the original instructions.
 It skips the optional LLVM passes for these modules. The corresponding manifest
 reason is `vector-atomic-verification`.
-Atomic values require alignment at least their store size.
+Whole-value atomics require alignment at least their store size.
 Runtime addresses must satisfy
 the stated alignment and ordinary bounds/lifetime checks. Integer RMWs support
 `xchg`, `add/sub`, `and/nand/or/xor`, signed/unsigned `min/max`, `uinc_wrap`,
@@ -2052,6 +2052,16 @@ observed LoongArch cause register reflects the last lane. The
 address and comes with LLVM 23.1.7 bitcode.
 [LLVM 23 atomic RMW](https://releases.llvm.org/23.1.0/docs/LangRef.html#atomicrmw-instruction)
 [LLVM 23 elementwise atomics](https://releases.llvm.org/23.1.0/docs/LangRef.html#elementwise-atomic-operations)
+
+LLVM 23 vector integer RMWs apply the corresponding scalar arithmetic or
+bitwise rule independently to each lane. Whole-vector forms also support
+packed integer lanes when the total bit width is a power of two of at least
+eight bits. Elementwise exchange copies integer, floating-point, and
+default-space pointer lanes bit for bit. It returns the old lanes and
+preserves pointer identities for subsequent loads and indirect calls. The
+`vector-atomic-rmw.ll` example and its LLVM 23.1.7 bitcode run with LLVM 20
+and 22. The compiler skips optional LLVM passes for these RMWs and records
+`vector-atomic-rmw` in the manifest unless another skip reason applies.
 
 Masked vector memory performs one guarded access per enabled lane. Disabled
 lanes do not read or write memory, including outside an allocation, through a

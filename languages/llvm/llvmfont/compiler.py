@@ -664,6 +664,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.vp\.cttz\.elts\.i[1-9][0-9]*\.'+INTEGER_VECTOR_OVERLOAD,name): return 'vp_search'
     if re.fullmatch(r'llvm\.(?:memcpy|memmove)\.element\.unordered\.atomic\.p0\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
     if re.fullmatch(r'llvm\.memset\.element\.unordered\.atomic\.p0\.i[1-9][0-9]*',name): return 'atomic_memory'
+    if VECTOR_ATOMIC_RMW.fullmatch(name): return 'atomic_vector_rmw'
     if re.fullmatch(rf'llvm\.experimental\.vector\.histogram\.(?:add|uadd\.sat|umax|umin)\.{VECTOR_OVERLOAD}p0\.i[1-9][0-9]*',name):
         return 'histogram'
     matrix_shape = r'v[1-9][0-9]*(?:i[1-9][0-9]*|f(?:16|32|64))'
@@ -998,6 +999,9 @@ PTRTOADDR_METADATA = '!fontcircuit.ptrtoaddr'
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
                                 'uinc_wrap','udec_wrap','usub_cond','usub_sat'}
+VECTOR_ATOMIC_RMW = re.compile(
+    r'llvm\.fontcircuit\.atomic\.rmw\.([a-z_]+)\.(v[1-9][0-9]*(?:i[1-9][0-9]*|p0|f16|f32|f64))')
+ATOMIC_RMW_ORDERINGS = ('monotonic','acquire','release','acq_rel','seq_cst')
 
 
 def external_exception_pointer_type(suffix):
@@ -1446,15 +1450,93 @@ def verify_vector_atomic_module(module):
     return True
 
 
+_IR_COMPAT_TOKEN = re.compile(
+    r';[^\n]*|[@%$!](?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)|"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+|\S')
+
+
+def normalize_vector_atomic_rmw_text(source):
+    """Use typed calls for vector RMWs that old LLVM assembly parsers reject."""
+    if 'atomicrmw' not in source or '<' not in source: return source
+    tokens = [match for match in _IR_COMPAT_TOKEN.finditer(source) if not match[0].startswith(';')]
+    words = [match[0] for match in tokens]
+    globals_ = set(word for word in words if word.startswith('@'))
+    stops = set(ATOMIC_RMW_ORDERINGS) | {'syncscope'}
+
+    def top_token(start, targets):
+        depth = 0
+        for index in range(start,len(words)):
+            word = words[index]
+            if depth==0:
+                if word in targets: return index
+                if word in ('=','}','atomicrmw'): break
+            if word in ('[','{','(','<'): depth += 1
+            if word in (']','}',')','>'): depth -= 1
+        return None
+
+    declarations = {}
+    pieces = []
+    start = 0
+    for index,word in enumerate(words):
+        if word!='atomicrmw': continue
+        at = index+1
+        volatile = words[at:at+1]==['volatile']
+        at += volatile
+        elementwise = words[at:at+1]==['elementwise']
+        at += elementwise
+        if at>=len(words) or words[at] not in ATOMIC_RMW-ATOMIC_FLOAT_RMW: continue
+        operation = words[at]
+        comma = top_token(at+1,{','})
+        if comma is None or comma+6>=len(words): continue
+        opening,count,times,lane = words[comma+1:comma+5]
+        count = count.lstrip('0')
+        if opening!='<' or times!='x' or not count.isdecimal(): continue
+        if re.fullmatch(r'i[0-9]+',lane): lane = 'i'+lane[1:].lstrip('0')
+        if not re.fullmatch(r'i[1-9][0-9]*|ptr|half|float|double',lane): continue
+        closing = comma+5
+        if lane=='ptr' and words[closing:closing+4]==['addrspace','(','0',')']: closing += 4
+        if closing>=len(words) or words[closing]!='>':
+            continue
+        ordering = top_token(closing+1,stops)
+        if ordering is None or ordering==closing+1: continue
+        operand_end = ordering
+        if words[ordering]=='syncscope':
+            scope = words[ordering+1:ordering+4]
+            if len(scope)!=3 or scope[0]!='(' or scope[2]!=')' or not scope[1].startswith('"'):
+                continue
+            if Lowering.llvm_bytes(scope[1][1:-1])!=b'singlethread':
+                raise LLVMError('only default and singlethread atomic scopes are supported')
+            ordering += 4
+        if ordering>=len(words) or words[ordering] not in ATOMIC_RMW_ORDERINGS: continue
+        align = 0  # LLVM defaults the omitted alignment to the entire vector size.
+        end = ordering
+        if words[ordering+1:ordering+3]==[',','align']:
+            end = ordering+3
+            number = words[end].lstrip('0') if end<len(words) else ''
+            if not number.isdecimal(): continue
+            if len(number)>10 or int(number)>1<<32:
+                raise LLVMError('invalid atomic alignment')
+            align = int(number)
+        vector = f'<{count} x {lane}>'
+        suffix = {'ptr':'p0','half':'f16','float':'f32','double':'f64'}.get(lane,lane)
+        name = f'@llvm.fontcircuit.atomic.rmw.{operation}.v{count}{suffix}'
+        if name not in globals_:
+            declarations[name] = f'declare {vector} {name}(ptr, {vector}, i32, i64, i1, i1)'
+        pointer = source[tokens[at+1].start():tokens[comma].start()]
+        value = source[tokens[comma+1].start():tokens[operand_end].start()]
+        code = ATOMIC_RMW_ORDERINGS.index(words[ordering])
+        call = f'call {vector} {name}({pointer}, {value}, i32 {code}, i64 {align}, i1 {int(elementwise)}, i1 {int(volatile)})'
+        pieces.extend((source[start:tokens[index].start()],call))
+        start = tokens[end].end()
+    if not pieces: return source
+    return ''.join((*pieces,source[start:],'\n','\n'.join(declarations.values()),'\n'))
+
+
 def preserve_newer_instructions_text(source, *, older_reader):
     operations_to_scan = INT_TO_FLOAT_CASTS | {'atomicrmw'}
     if older_reader: operations_to_scan |= {'ptrtoint','ptrtoaddr'}
     if not any(name in source for name in operations_to_scan):
         return source,{}
-    quoted = r'"(?:[^"\\]|\\.)*"'
-    identifier = r'[-a-zA-Z$._0-9]+'
-    token_pattern = rf';[^\n]*|[@%$!](?:{quoted}|{identifier})|{quoted}|{identifier}|\S'
-    tokens = (match for match in re.finditer(token_pattern,source) if not match[0].startswith(';'))
+    tokens = (match for match in _IR_COMPAT_TOKEN.finditer(source) if not match[0].startswith(';'))
     counts = dict.fromkeys(('atomicrmw','ptrtoint',*sorted(INT_TO_FLOAT_CASTS)),0)
     operations = {key:{} for key in counts}
     atomic_compat = ATOMIC_EXTREMA_COMPAT if older_reader else ATOMIC_NUMBER_EXTREMA_COMPAT
@@ -1601,6 +1683,7 @@ def parse(source):
             if llvm.llvm_version_info<(23,): text,denormal_marker = preserve_denormal_fpenv_text(text)
             text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
             if not modern_cast_flags:
+                text = normalize_vector_atomic_rmw_text(text)
                 text,rewrites = preserve_newer_instructions_text(text,older_reader=not newer_intrinsics)
             text = normalize_vector_intrinsic_text(text)
             if llvm.llvm_version_info<(23,):
@@ -1616,14 +1699,20 @@ def parse(source):
                 context.close()
                 context = llvm.create_context()
                 module = llvm.parse_assembly(compatible,context=context)
-        if denormal_marker is not None:
-            reparse(restore_denormal_fpenv_text(module,denormal_marker,upgrade_legacy=is_bitcode))
+        if denormal_marker is not None or rewrites or is_bitcode and not modern_cast_flags:
+            original = str(module)
+            compatible = (restore_denormal_fpenv_text(module,denormal_marker,upgrade_legacy=is_bitcode)
+                          if denormal_marker is not None else original)
+            if rewrites: compatible = attach_instruction_compatibility(compatible,rewrites)
+            if is_bitcode and not modern_cast_flags:
+                # The old binary reader materializes vector RMWs that its
+                # assembly reader and verifier do not accept.
+                compatible = normalize_vector_atomic_rmw_text(compatible)
+            if compatible is not original: reparse(compatible)
         normalized = normalize_preserved_intrinsics(module,aliases,auxiliary) if aliases else None
         if not newer_intrinsics:
             if normalized is not None: reparse(normalized)
             normalized = normalize_newer_intrinsic_signatures(module)
-        if rewrites:
-            normalized = attach_instruction_compatibility(str(module) if normalized is None else normalized,rewrites)
         if normalized is not None:
             reparse(normalized)
         normalize_vector_memory_overloads(module)
@@ -1834,6 +1923,8 @@ class Lowering:
         self.cxx_placement_used = False
         self.atomic_memory_used = False
         self.atomic_rmw_operations = {}
+        self.atomic_rmw_alignments = {}
+        self.atomic_vector_rmws = set()
         self.elementwise_atomic_rmws = set()
         self.address_only_casts = set()
         self.native_address_cast_used = bool(re.search(r'(?<![-a-zA-Z$._0-9@%!])ptrtoaddr ',syntax))
@@ -3825,8 +3916,10 @@ class Lowering:
                     flags = set(encoded[1].split())
                     if not flags or flags-INT_TO_FLOAT_FLAGS:
                         raise LLVMError('invalid integer-to-float compatibility flags')
-                if ATOMIC_ELEMENTWISE_METADATA in tags and inst.opcode!='atomicrmw':
+                if ATOMIC_ELEMENTWISE_METADATA in tags and inst.opcode!='atomicrmw' and kind!='atomic_vector_rmw':
                     raise LLVMError('elementwise atomic metadata requires atomicrmw')
+                if kind=='atomic_vector_rmw' and tags & {'!range','!callees'}:
+                    raise LLVMError('unsupported semantic metadata on vector atomicrmw')
                 if flags:
                     integer_to_float_call = kind=='constrained_cast' and callee_name.split('.')[3] in INT_TO_FLOAT_CASTS
                     cast_instruction = inst.opcode in INT_TO_FLOAT_CASTS
@@ -4389,6 +4482,8 @@ class Lowering:
                             self.check_atomic_memory(inst,callee_name,operands,definition)
                             self.atomic_memory_intrinsics.add(callee_name)
                             self.atomic_memory_used = True
+                        if kind=='atomic_vector_rmw':
+                            self.check_vector_atomic_rmw_call(inst,definition,operands,function)
                         if kind=='lifetime':
                             if inst.opcode!='call': raise LLVMError('lifetime markers require ordinary calls')
                             self.check_lifetime(definition,operands,instruction_map,static_allocas)
@@ -4587,29 +4682,63 @@ class Lowering:
             value = operands[0]
         return None
 
-    def check_atomic(self, inst, operands, function):
+    def check_vector_atomic_rmw_call(self, inst, definition, operands, function):
+        operation,overload = VECTOR_ATOMIC_RMW.fullmatch(definition.name).groups()
+        vector = overloaded_type(overload)
+        signature = definition.global_value_type
+        expected = ('ptr',vector,'i32','i64','i1','i1')
+        prefix,_,bundles = call_parts(inst)
+        if (inst.opcode!='call' or not rhs_text(inst).startswith('call ') or
+                not definition.is_declaration or signature.is_function_vararg or
+                str(inst.type)!=vector or str(signature.get_function_return())!=vector or
+                tuple(map(str,signature.get_function_parameters()))!=expected or
+                tuple(str(operand.type) for operand in operands[:-1])!=expected or
+                operation not in ATOMIC_RMW-ATOMIC_FLOAT_RMW or
+                bundles or calling_convention(prefix)!='ccc' or
+                calling_convention(self.function_header(definition))!='ccc' or
+                any(definition.attributes) or any(inst.attributes)):
+            raise LLVMError('invalid vector atomicrmw compatibility call')
+        controls = operands[2:-1]
+        if any(value.value_kind.name!='constant_int' for value in controls):
+            raise LLVMError('vector atomicrmw controls require integer constants')
+        order,alignment,elementwise,_ = (value.get_constant_value() for value in controls)
+        if order>=len(ATOMIC_RMW_ORDERINGS) or alignment>1<<32:
+            raise LLVMError('invalid vector atomicrmw ordering or alignment')
+        self.check_atomic(inst,operands[:2],function,
+                          rmw=(operation,ATOMIC_RMW_ORDERINGS[order],alignment,bool(elementwise)))
+
+    def check_atomic(self, inst, operands, function, *, rmw=None):
         text = rhs_text(inst)
+        opcode = 'atomicrmw' if rmw is not None else inst.opcode
         scope = re.search(r'\bsyncscope\(',mask_strings(text))
         if scope:
             value = re.match(r'syncscope\("((?:[^"\\]|\\.)*)"\)',text[scope.start():])
             if value is None or self.llvm_bytes(value[1])!=b'singlethread':
                 raise LLVMError('only default and singlethread atomic scopes are supported')
         self.atomic_memory_used = True
-        if inst.opcode=='fence': return
+        if opcode=='fence': return
+        alignment = re.search(r'\balign (\d+)',syntax_text(text))
+        alignment = int(alignment[1]) if alignment else None
         operation = None
         elementwise = False
-        if inst.opcode=='atomicrmw':
-            modifiers = re.match(r'atomicrmw (?:volatile )?(elementwise )?(\w+)',text)
-            elementwise,operation = bool(modifiers[1]),modifiers[2]
-            if ATOMIC_ELEMENTWISE_METADATA in metadata_tags(inst):
+        if opcode=='atomicrmw':
+            if rmw is None:
+                modifiers = re.match(r'atomicrmw (?:volatile )?(elementwise )?(\w+)',text)
+                elementwise,operation = bool(modifiers[1]),modifiers[2]
+                seq_cst = bool(re.search(r'\bseq_cst(?=,\s+align\b)',syntax_text(text)))
+            else:
+                operation,order,alignment,elementwise = rmw
+                seq_cst = order=='seq_cst'
+            tags = metadata_tags(inst)
+            if ATOMIC_ELEMENTWISE_METADATA in tags:
                 if elementwise or self.metadata_values(inst,ATOMIC_ELEMENTWISE_METADATA):
                     raise LLVMError('invalid elementwise atomic metadata')
                 elementwise = True
             if elementwise:
-                if re.search(r'\bseq_cst(?=,\s+align\b)',syntax_text(text)):
+                if seq_cst:
                     raise LLVMError('elementwise atomicrmw cannot use seq_cst ordering')
                 self.elementwise_atomic_rmws.add(inst)
-            if inst in self.metadata_texts and ATOMIC_EXTREMA_METADATA in metadata_tags(inst):
+            if ATOMIC_EXTREMA_METADATA in tags:
                 fields = self.metadata_values(inst,ATOMIC_EXTREMA_METADATA)
                 exact = next((name for name in ATOMIC_EXTREMA_COMPAT if fields==[f'!"{name}"']),None)
                 if ATOMIC_EXTREMA_COMPAT.get(exact)!=operation:
@@ -4617,25 +4746,32 @@ class Lowering:
                 operation = exact
             if operation not in ATOMIC_RMW: raise LLVMError('unsupported atomicrmw operation: '+operation)
             self.atomic_rmw_operations[inst] = operation
-        typ = inst.type if inst.opcode=='load' else operands[0].type if inst.opcode=='store' else operands[1].type
+        typ = inst.type if opcode=='load' else operands[0].type if opcode=='store' else operands[1].type
         if elementwise and typ.type_kind.name!='vector':
             raise LLVMError('elementwise atomicrmw requires a fixed vector')
         if typ.is_vector:
             if typ.type_kind.name!='vector':
                 raise LLVMError('atomic vectors must have a fixed lane count')
-            if inst.opcode not in ('load','store') and operation not in ATOMIC_FLOAT_RMW:
-                raise LLVMError('atomic vectors require a load, store, or floating read-modify-write operation')
+            if opcode=='cmpxchg':
+                raise LLVMError('atomic compare-exchange requires a scalar type')
             lanes = self.vector_elements(typ)
+            if opcode=='atomicrmw' and operation not in ATOMIC_FLOAT_RMW:
+                self.atomic_vector_rmws.add(inst)
+                if operation=='xchg':
+                    if not elementwise: raise LLVMError('atomic vector exchange requires elementwise atomicrmw')
+                else:
+                    integer_width(lanes[0])
             lane_width = self.pointer_width if lanes[0].is_pointer else bit_width(lanes[0])
             width = len(lanes)*lane_width
         else:
             width = self.pointer_width if str(typ)=='ptr' else bit_width(typ)
         access_width = lane_width if elementwise else width
-        alignment = re.search(r'\balign (\d+)',syntax_text(text))
+        if rmw is not None and alignment==0: alignment = width//8
         if (width<8 or width&(width-1) or access_width<8 or access_width&(access_width-1) or
-                alignment is None or int(alignment[1])<access_width//8):
+                alignment is None or alignment<access_width//8 or alignment&(alignment-1)):
             raise LLVMError('atomics require natural alignment and a power-of-two value width of at least eight bits')
-        if inst.opcode in ('load','store'): self.validate_memory_type(typ)
+        if opcode=='atomicrmw': self.atomic_rmw_alignments[inst] = alignment
+        if opcode in ('load','store') or typ.is_vector: self.validate_memory_type(typ)
         if operation in ATOMIC_FLOAT_RMW:
             self.check_floating_arithmetic(inst,function,'floating atomic arithmetic',allow_strictfp=True,
                                            allow_half=True,x86_runtime=True)
@@ -4648,10 +4784,12 @@ class Lowering:
     def atomic_instruction(self, inst, args, active):
         """Sequential atomic effects in a fresh, closed module instance."""
         c,op = self.c,inst.opcode
+        if inst in self.atomic_rmw_operations: op = 'atomicrmw'
         if op=='fence': return ()
         operands = list(inst.operands)
         typ = inst.type if op=='load' else operands[0].type if op=='store' else operands[1].type
-        alignment = int(re.search(r'\balign (\d+)',syntax_text(str(inst)))[1])
+        alignment = (self.atomic_rmw_alignments[inst] if op=='atomicrmw' else
+                     int(re.search(r'\balign (\d+)',syntax_text(str(inst)))[1]))
         pointer = args[-1] if op in ('load','store') else args[0]
         if op=='store':
             self.flag('trap.unsupported_poison_atomic',self.any_poison(args[0]),active)
@@ -4684,23 +4822,8 @@ class Lowering:
             else:
                 new = self.atomic_floating_update(inst,operation,old,new,active)
         elif operation!='xchg':
-            a,b = old.value,new.value
-            width = a.width
-            if operation in ('add','sub'): value = c.add(a,b,operation=='sub')
-            elif operation in ('and','or','xor','nand'):
-                value = c.bitwise('and' if operation=='nand' else operation,a,b)
-                if operation=='nand': value = Value(tuple(c.NOT(bit) for bit in value.bits))
-            elif operation in ('max','min','umax','umin'):
-                less = c.lt(a,b,not operation.startswith('u'))
-                value = c.mux(less,b,a) if operation.endswith('max') else c.mux(less,a,b)
-            elif operation=='uinc_wrap':
-                value = c.mux(c.lt(a,b),c.add(a,c.const(1,width)),c.const(0,width))
-            elif operation=='udec_wrap':
-                wrap = c.OR(c.NOT(c.nonzero(a)),c.lt(b,a))
-                value = c.mux(wrap,b,c.add(a,c.const(1,width),True))
-            else:
-                value = c.mux(c.lt(a,b),a if operation=='usub_cond' else c.const(0,width),c.add(a,b,True))
-            new = Scalar(value,origins=self.value_origins((old,args[1])))
+            new = (tuple(self.atomic_integer_update(operation,a,b) for a,b in zip(old,new))
+                   if typ.is_vector else self.atomic_integer_update(operation,old,new))
         self.memory_access(pointer,typ,active,new,alignment)
         return old
 
@@ -4717,6 +4840,26 @@ class Lowering:
             result = self.floating_binary(operation,old,operand,modes,rounding=rounding,exceptions=exceptions)
         self.end_loongarch_fp_operation()
         return result
+
+    def atomic_integer_update(self, operation, old, operand):
+        c = self.c
+        a,b = old.value,operand.value
+        width = a.width
+        if operation in ('add','sub'): value = c.add(a,b,operation=='sub')
+        elif operation in ('and','or','xor','nand'):
+            value = c.bitwise('and' if operation=='nand' else operation,a,b)
+            if operation=='nand': value = Value(tuple(c.NOT(bit) for bit in value.bits))
+        elif operation in ('max','min','umax','umin'):
+            less = c.lt(a,b,not operation.startswith('u'))
+            value = c.mux(less,b,a) if operation.endswith('max') else c.mux(less,a,b)
+        elif operation=='uinc_wrap':
+            value = c.mux(c.lt(a,b),c.add(a,c.const(1,width)),c.const(0,width))
+        elif operation=='udec_wrap':
+            wrap = c.OR(c.NOT(c.nonzero(a)),c.lt(b,a))
+            value = c.mux(wrap,b,c.add(a,c.const(1,width),True))
+        else:
+            value = c.mux(c.lt(a,b),a if operation=='usub_cond' else c.const(0,width),c.add(a,b,True))
+        return Scalar(value,origins=self.value_origins((old,operand)))
 
     def allocation_stride(self, inst):
         if inst not in self.alloca_strides:
@@ -14171,6 +14314,8 @@ class Lowering:
     def instruction(self, inst, env, active, depth, allocations, preallocated):
         c, op = self.c, inst.opcode
         operands = call_operands(inst) if op in ('call','invoke') else list(inst.operands)
+        if op=='call' and inst in self.atomic_rmw_operations:
+            return self.atomic_instruction(inst,[self.operand(operand,env) for operand in operands[:2]],active)
         if op == 'alloca':
             if inst in allocations: return allocations[inst]
             if inst in self.inalloca_allocations and operands[0].value_kind.name=='constant_int':
@@ -15113,7 +15258,8 @@ def compile_module(module, function, limits, optimize, lowerings, pointer_model=
                             if lowering.overaligned_vector_gep else {'reason':'histogram-memory-effects'}
                             if lowering.histogram_intrinsics else {'reason':'atomic-memory-pointer-payloads'}
                             if lowering.atomic_memory_intrinsics and not lowering.virtual_pointers else {'reason':'vector-atomic-verification'}
-                            if getattr(module,'_llvmfont_vector_atomics',False) else {'reason':'annotation-pointer-payloads'}
+                            if getattr(module,'_llvmfont_vector_atomics',False) else {'reason':'vector-atomic-rmw'}
+                            if lowering.atomic_vector_rmws else {'reason':'annotation-pointer-payloads'}
                             if lowering.annotation_intrinsics and not lowering.virtual_pointers and
                                (lowering.pointer_storage_used or lowering.pointer_memory_used) else {'reason':'packed-vector-memory'}
                             if lowering.packed_vector_memory_used else {'reason':'ifunc-resolution'}
