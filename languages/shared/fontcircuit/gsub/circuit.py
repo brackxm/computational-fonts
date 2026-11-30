@@ -447,6 +447,32 @@ class Circuit:
             remainder = Value(restored.bits[:-1])
         return Value(tuple(quotient)), remainder
 
+    def nonrestoring_fractional_divmod(self, remainder: Value, divisor: Value,
+                                      bits: int) -> tuple[Value,Value]:
+        """Divide (remainder << bits) by divisor using paired adder gates.
+
+        As in fractional_divmod, the inputs have equal width and
+        0 <= remainder < divisor. A negative partial remainder is the
+        unsigned remainder minus the divisor. Shifting and adding the
+        divisor in the next step folds that correction into the trial.
+        """
+        if self.known(remainder)==0:
+            return self.const(0,bits),remainder
+        padded_divisor = Value(divisor.bits+(0,))
+        partial = Value(remainder.bits+(0,))
+        quotient = [0]*bits
+        subtract = 1
+        for index in reversed(range(bits)):
+            # Each new partial remainder is in [-divisor, divisor). The
+            # shifted intermediate can wrap at this width without changing
+            # the result of the subsequent addition or subtraction.
+            shifted = Value((0,)+partial.bits[:-1])
+            partial = self.add_subtract(shifted,padded_divisor,subtract)
+            subtract = self.NOT(partial.bits[-1])
+            quotient[index] = subtract
+        restored = self.add_if(Value(partial.bits[:-1]),divisor,partial.bits[-1])
+        return Value(tuple(quotient)),restored
+
     def unsigned_sqrtrem(self, value: Value) -> tuple[Value,Value]:
         """Return floor(sqrt(value)) and the remainder after squaring it."""
         if value.width % 2:

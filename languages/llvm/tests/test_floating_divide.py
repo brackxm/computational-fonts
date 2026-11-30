@@ -176,12 +176,12 @@ def test_division_rejects_unsupported_environment(attributes, flags, error):
 
 
 def test_division_rejects_other_float_formats():
-    source = '''define i128 @compute() {
-        %quotient = fdiv fp128 poison, undef
-        %bits = bitcast fp128 %quotient to i128
-        ret i128 %bits
+    source = '''define i80 @compute() {
+        %quotient = fdiv x86_fp80 poison, undef
+        %bits = bitcast x86_fp80 %quotient to i80
+        ret i80 %bits
     }'''
-    with pytest.raises(LLVMError, match='unsupported type fp128 for floating division'):
+    with pytest.raises(LLVMError, match='unsupported type x86_fp80 for floating division'):
         compile_ir(source)
 
 

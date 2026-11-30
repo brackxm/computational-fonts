@@ -451,7 +451,7 @@ FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|musttail|notail)\s+)?\w+\s+((?:(?:fast
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
-FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','sqrt'}
+FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul','fdiv','sqrt'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
@@ -8201,7 +8201,10 @@ class Lowering:
         double_numerator = c.lt(a_sig,b_sig)
         numerator = c.mux(double_numerator,Value((0,)+a_sig.bits),self.resize(a_sig,precision+1))
         remainder = c.add(numerator,self.resize(b_sig,precision+1),True)
-        fraction,remainder = c.fractional_divmod(self.resize(remainder,precision),b_sig,precision)
+        # Pair matching sum and carry gates for the wider divider so its
+        # contextual lookups fit within the OpenType offset limits.
+        divide = c.nonrestoring_fractional_divmod if precision>64 else c.fractional_divmod
+        fraction,remainder = divide(self.resize(remainder,precision),b_sig,precision)
         retained = Value((c.nonzero(remainder),)+fraction.bits+(1,))
 
         exponent_bits = exponent_width+2
