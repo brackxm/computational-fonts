@@ -133,3 +133,31 @@ def test_virtual_null_and_raw_zero_have_distinct_objectsize_and_alignment():
     program = compile_ir(source,pointer_model='virtual',optimize=True)
     assert evaluate(program,[0]) == ((0,0xffffffff), set())
     assert 'trap.undefined_behavior' in evaluate(program,[1])[1]
+
+
+def test_conditional_pointer_store_distinguishes_raw_zero_from_null():
+    source = '''
+    target datalayout = "e-po:64:64"
+    @_ZTV1A = constant { [1 x i32] } zeroinitializer
+    @slot = global i64 0
+    @message = constant [2 x i8] c"x\\00"
+    declare void @_ZSt20__throw_length_errorPKc(ptr)
+    define i1 @compute(i1 %use_null, i1 %error) {
+      br i1 %error, label %fail, label %choose
+    fail:
+      call void @_ZSt20__throw_length_errorPKc(ptr @message)
+      unreachable
+    choose:
+      br i1 %use_null, label %write, label %read
+    write:
+      store ptr null, ptr @slot
+      br label %read
+    read:
+      %loaded = load ptr, ptr @slot
+      %isnull = icmp eq ptr %loaded, null
+      ret i1 %isnull
+    }'''
+    # Relative vtables and exception messages keep tags on virtual pointer bytes.
+    program = compile_ir(source,pointer_model='virtual')
+    assert evaluate(program,[0,0]) == ((0,), set())
+    assert evaluate(program,[1,0]) == ((1,), set())

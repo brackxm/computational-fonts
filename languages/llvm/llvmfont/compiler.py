@@ -2305,11 +2305,11 @@ class Lowering:
             empty = PointerByte(Pointer(c.const(0,32),c.const(0,64)),c.const(0,3),0)
             a,b = yes.provenance or empty,no.provenance or empty
             if self.virtual_pointers:
-                # Zero-filled virtual memory also encodes a complete null
-                # pointer when selected alongside an intact pointer store.
-                if yes.provenance is None and c.known(yes.value)==0:
+                # A byte with the null encoding can also come from an untyped store.
+                null_byte = self.null_pointer_bits & 255
+                if yes.provenance is None and c.known(yes.value)==null_byte:
                     a = PointerByte(empty.pointer,b.lane,1)
-                if no.provenance is None and c.known(no.value)==0:
+                if no.provenance is None and c.known(no.value)==null_byte:
                     b = PointerByte(empty.pointer,a.lane,1)
             provenance = PointerByte(self.mux(condition,a.pointer,b.pointer),
                                      c.mux(condition,a.lane,b.lane),c.MUX(condition,a.valid,b.valid))
