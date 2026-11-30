@@ -26,6 +26,9 @@ _CHAR6 = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._'
 _FUNCTION_BLOCK, _ATOMICRMW_OLD, _ATOMICRMW = 12,38,59
 _CONSTANTS, _CONSTANT_CAST, _INSTRUCTION_CAST = 11,11,3
 _PTRTOINT, _PTRTOADDR = 9,13
+_INT_TO_FLOAT_CASTS = {5:'uitofp',6:'sitofp'}
+# Fast-math bitcode uses bits 1–7. UIToFP shifts them up one bit for nneg.
+CAST_FAST_MATH_FLAGS = ('nnan','ninf','nsz','arcp','contract','afn','reassoc')
 # LLVM 22's IEEE extrema and the older opcodes used to carry them through LLVM 20.
 _ATOMIC_EXTREMA = {19:(13,'fmaximum'),20:(14,'fminimum')}
 
@@ -443,19 +446,6 @@ def check_address_constants(block, block_info):
             raise BitcodeError('ptrtoaddr constant expressions require the LLVM 22 reader')
 
 
-def reject_newer_address_constants(data):
-    _,stream = bitcode_stream(data)
-    for entries,block_info in module_records(stream):
-        for entry in entries:
-            if not isinstance(entry,Block): continue
-            if entry.code==_CONSTANTS:
-                check_address_constants(entry,block_info)
-            elif entry.code==_FUNCTION_BLOCK:
-                for child in entry.stream.entries(entry.width,block_info,entry.code):
-                    if isinstance(child,Block) and child.code==_CONSTANTS:
-                        check_address_constants(child,block_info)
-
-
 def skip_relative_value(values, slot):
     if slot>=len(values) or values[slot]>0xffffffff:
         raise BitcodeError('invalid bitcode value ID')
@@ -463,24 +453,28 @@ def skip_relative_value(values, slot):
     return slot+(1 if 0<values[slot]<0x80000000 else 2)
 
 
-def preserve_newer_instructions(data):
+def preserve_newer_instructions(data, *, older_reader):
     """Make newer instructions readable and retain their exact operations."""
     start,stream = bitcode_stream(data)
     output = None
-    counts = {'atomicrmw':0,'ptrtoint':0}
+    counts = dict.fromkeys(('atomicrmw','ptrtoint',*_INT_TO_FLOAT_CASTS.values()),0)
     operations = {key:{} for key in counts}
     for entries,module_info in module_records(stream):
         version = 0
         for function in entries:
             if isinstance(function,Record) and function.code==1 and len(function.values)==1:
                 version = function.values[0]
+            if older_reader and isinstance(function,Block) and function.code==_CONSTANTS:
+                check_address_constants(function,module_info)
             if not isinstance(function,Block) or function.code!=_FUNCTION_BLOCK: continue
             records = function.stream.entries(function.width,module_info,function.code,
-                                              tracked=(_ATOMICRMW,_INSTRUCTION_CAST))
+                                              tracked=(_ATOMICRMW,_INSTRUCTION_CAST) if older_reader else ())
             for record in records:
+                if older_reader and isinstance(record,Block) and record.code==_CONSTANTS:
+                    check_address_constants(record,module_info)
                 if not isinstance(record,Record) or not version: continue
                 values = record.values
-                if record.code in (_ATOMICRMW,_ATOMICRMW_OLD):
+                if older_reader and record.code in (_ATOMICRMW,_ATOMICRMW_OLD):
                     group = 'atomicrmw'
                     counts[group] += 1
                     if record.code==_ATOMICRMW_OLD: continue
@@ -488,9 +482,18 @@ def preserve_newer_instructions(data):
                     if len(values)-slot not in (4,5): raise BitcodeError('invalid atomicrmw record')
                     replacement = _ATOMIC_EXTREMA.get(values[slot])
                 elif record.code==_INSTRUCTION_CAST:
-                    group = 'ptrtoint'
                     slot = skip_relative_value(values,0)+1
                     if len(values)-slot not in (1,2): raise BitcodeError('invalid cast record')
+                    group = _INT_TO_FLOAT_CASTS.get(values[slot])
+                    if group:
+                        counts[group] += 1
+                        if len(values)==slot+2:
+                            bits = values[slot+1]>>int(group=='uitofp')
+                            flags = [name for bit,name in enumerate(CAST_FAST_MATH_FLAGS,1) if bits & (1<<bit)]
+                            if flags: operations[group][counts[group]] = ' '.join(flags)
+                        continue
+                    if not older_reader: continue
+                    group = 'ptrtoint'
                     if values[slot] not in (_PTRTOINT,_PTRTOADDR): continue
                     counts[group] += 1
                     replacement = (_PTRTOINT,'ptrtoaddr') if values[slot]==_PTRTOADDR else None

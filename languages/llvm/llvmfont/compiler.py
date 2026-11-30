@@ -20,9 +20,9 @@ from fontcircuit.gsub.circuit import Circuit, Value, ResourceLimit, emit_font
 
 from . import inline_asm
 from .bitcode import (
-    BitcodeError, DENORMAL_ATTR_NAMES, DENORMAL_FPENV_KIND, DENORMAL_MODES, DIRECTIONAL_SPLICE, LIFETIME_NAMES,
-    MASKED_WITH_ALIGNMENT, denormal_fpenv_marker, preserve_denormal_fpenv_bitcode, preserve_intrinsic_names,
-    preserve_newer_instructions, reject_newer_address_constants, temporary_intrinsic_name,
+    BitcodeError, CAST_FAST_MATH_FLAGS, DENORMAL_ATTR_NAMES, DENORMAL_FPENV_KIND, DENORMAL_MODES,
+    DIRECTIONAL_SPLICE, LIFETIME_NAMES, MASKED_WITH_ALIGNMENT, denormal_fpenv_marker,
+    preserve_denormal_fpenv_bitcode, preserve_intrinsic_names, preserve_newer_instructions, temporary_intrinsic_name,
 )
 from .floating_literals import FloatingLiteralError, normalize_floating_literals
 
@@ -420,7 +420,9 @@ VP_FLOAT_ROUND = {'ceil':'ceil','floor':'floor','rint':'roundeven','nearbyint':'
 VP_FLOAT_INTEGER_ROUND = frozenset(('lrint','llrint'))
 FLOAT_PRECISION_CASTS = frozenset(('fpext','fptrunc'))
 FLOAT_MATH_FLAG_OPS = FLOAT_MATH_OPS | FLOAT_PRECISION_CASTS | {'fcmp'}
-INT_FLOAT_CASTS = frozenset(('sitofp','uitofp','fptosi','fptoui'))
+INT_TO_FLOAT_CASTS = frozenset(('sitofp','uitofp'))
+INT_FLOAT_CASTS = INT_TO_FLOAT_CASTS | {'fptosi','fptoui'}
+INT_TO_FLOAT_FLAGS = frozenset((*CAST_FAST_MATH_FLAGS,'fast'))
 FLOAT_FRACTION_WIDTHS = {16:10,32:23,64:52}
 FLOAT_ONE_BITS = {16:0x3c00,32:0x3f800000,64:0x3ff0000000000000}
 STATIC_IEEE_ROUNDING_MODE = re.compile(r'!"round\.(tonearest|tonearestaway|downward|upward|towardzero)"')
@@ -988,6 +990,7 @@ DEFINED_LINKAGES = (SYMBOL_LINKAGES-{'weak','linkonce'}) | {'weak_any','linkonce
 ATOMIC_FLOAT_EXTREMA = {'fmin':'minnum','fmax':'maxnum','fminimum':'minimum','fmaximum':'maximum'}
 ATOMIC_EXTREMA_COMPAT = {'fminimum':'fmin','fmaximum':'fmax'}
 ATOMIC_EXTREMA_METADATA = '!fontcircuit.atomic.extrema'
+CAST_FLAGS_METADATA = '!fontcircuit.fp.cast.flags'
 PTRTOADDR_METADATA = '!fontcircuit.ptrtoaddr'
 ATOMIC_FLOAT_RMW = {'fadd','fsub'} | ATOMIC_FLOAT_EXTREMA.keys()
 ATOMIC_RMW = ATOMIC_FLOAT_RMW | {'xchg','add','sub','and','nand','or','xor','max','min','umax','umin',
@@ -1440,21 +1443,35 @@ def verify_vector_atomic_module(module):
     return True
 
 
-def preserve_newer_instructions_text(source):
-    if 'ptrtoaddr' not in source and not any(name in source for name in ATOMIC_EXTREMA_COMPAT):
+def preserve_newer_instructions_text(source, *, older_reader):
+    operations_to_scan = INT_TO_FLOAT_CASTS
+    if older_reader: operations_to_scan |= {'ptrtoint','ptrtoaddr','atomicrmw'}
+    if not any(name in source for name in operations_to_scan):
         return source,{}
     quoted = r'"(?:[^"\\]|\\.)*"'
     identifier = r'[-a-zA-Z$._0-9]+'
     token_pattern = rf';[^\n]*|[@%$!](?:{quoted}|{identifier})|{quoted}|{identifier}|\S'
     tokens = (match for match in re.finditer(token_pattern,source) if not match[0].startswith(';'))
-    counts = {'atomicrmw':0,'ptrtoint':0}
+    counts = dict.fromkeys(('atomicrmw','ptrtoint',*sorted(INT_TO_FLOAT_CASTS)),0)
     operations = {key:{} for key in counts}
     chunks = []
     start = 0
     for keyword in tokens:
-        if keyword[0] not in ('atomicrmw','ptrtoint','ptrtoaddr'): continue
+        if keyword[0] not in operations_to_scan: continue
         operand = next(tokens,None)
         if operand is None: break
+        if keyword[0] in INT_TO_FLOAT_CASTS:
+            if operand[0] in ('(',':'): continue
+            group = keyword[0]
+            counts[group] += 1
+            flags = []
+            while operand is not None and operand[0] in INT_TO_FLOAT_FLAGS:
+                flags.append(operand[0])
+                chunks.append(source[start:operand.start()])
+                start = operand.end()
+                operand = next(tokens,None)
+            if flags: operations[group][counts[group]] = ' '.join(flags)
+            continue
         if keyword[0]=='atomicrmw':
             if operand[0]=='volatile': operand = next(tokens,None)
             if operand is None or operand[0] not in ATOMIC_RMW: continue
@@ -1480,8 +1497,10 @@ def preserve_newer_instructions_text(source):
 def attach_instruction_compatibility(text, rewrites):
     # LLVM's canonical spelling gives each of these instructions a single line.
     local = r'%(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)'
-    pattern = rf'(?m)^[ \t]+(?:{local} = )?(?P<group>atomicrmw|ptrtoint)(?: (?:volatile )?(?P<operation>[a-z_]+))?\b[^\n]*$'
+    pattern = rf'(?m)^[ \t]+(?:{local} = )?(?P<group>atomicrmw|ptrtoint|sitofp|uitofp)(?: (?:volatile )?(?P<operation>[a-z_]+))?\b[^\n]*$'
     counts = Counter()
+    tags = {'atomicrmw':ATOMIC_EXTREMA_METADATA,'ptrtoint':PTRTOADDR_METADATA,
+            **dict.fromkeys(INT_TO_FLOAT_CASTS,CAST_FLAGS_METADATA)}
 
     def attach(match):
         group = match['group']
@@ -1491,7 +1510,7 @@ def attach_instruction_compatibility(text, rewrites):
         if operation is None: return match[0]
         if group=='atomicrmw' and match['operation']!=ATOMIC_EXTREMA_COMPAT[operation]:
             raise LLVMError('could not associate an atomic extrema opcode with its instruction')
-        tag = ATOMIC_EXTREMA_METADATA if group=='atomicrmw' else PTRTOADDR_METADATA
+        tag = tags[group]
         if tag+' ' in mask_strings(match[0]):
             raise LLVMError(f'conflicting {tag} metadata')
         return match[0]+f', {tag} !{{!"{operation}"}}'
@@ -1539,29 +1558,20 @@ def parse(source):
         aliases = {}
         auxiliary = set()
         newer_intrinsics = llvm.llvm_version_info>=(22,)
+        modern_cast_flags = llvm.llvm_version_info>=(23,)
         denormal_marker = None
         rewrites = {}
         is_bitcode = isinstance(source,bytes) and source.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b'))
         if is_bitcode:
             source,aliases,auxiliary = preserve_intrinsic_names(source,older_reader=not newer_intrinsics)
-            if not newer_intrinsics: reject_newer_address_constants(source)
+            if not modern_cast_flags:
+                source,rewrites = preserve_newer_instructions(source,older_reader=not newer_intrinsics)
             try:
-                try:
-                    module = llvm.parse_bitcode(source,context=context)
-                except RuntimeError as error:
-                    if (llvm.llvm_version_info>=(23,) or
-                            f'Unknown attribute kind ({DENORMAL_FPENV_KIND})' not in str(error)):
-                        raise
-                    compatible,denormal_marker = preserve_denormal_fpenv_bitcode(source)
-                    if denormal_marker is None: raise
-                    source = compatible
-                    context.close()
-                    context = llvm.create_context()
-                    module = llvm.parse_bitcode(source,context=context)
+                module = llvm.parse_bitcode(source,context=context)
             except RuntimeError as error:
-                if newer_intrinsics or 'Invalid record' not in str(error): raise
-                compatible,rewrites = preserve_newer_instructions(source)
-                if not rewrites: raise
+                if modern_cast_flags or f'Unknown attribute kind ({DENORMAL_FPENV_KIND})' not in str(error): raise
+                compatible,denormal_marker = preserve_denormal_fpenv_bitcode(source)
+                if denormal_marker is None: raise
                 context.close()
                 context = llvm.create_context()
                 module = llvm.parse_bitcode(compatible,context=context)
@@ -1569,7 +1579,8 @@ def parse(source):
             text = source.decode('utf-8') if isinstance(source,bytes) else source
             if llvm.llvm_version_info<(23,): text,denormal_marker = preserve_denormal_fpenv_text(text)
             text,aliases = preserve_intrinsic_text(text,older_reader=not newer_intrinsics)
-            if not newer_intrinsics: text,rewrites = preserve_newer_instructions_text(text)
+            if not modern_cast_flags:
+                text,rewrites = preserve_newer_instructions_text(text,older_reader=not newer_intrinsics)
             text = normalize_vector_intrinsic_text(text)
             if llvm.llvm_version_info<(23,):
                 # Old APFloat readers can abort before reporting a parse
@@ -3781,19 +3792,31 @@ class Lowering:
                         raise LLVMError(f'unsupported operand: {str(operand).strip()} ({operand_kind})')
                 if re.search(r'\baddrspace\b',syntax):
                     raise LLVMError(f'unsupported instruction modifier: {text.strip()}')
-                flags = FAST_MATH_FLAGS.match(rhs_text(inst))
+                tags = metadata_tags(inst)
+                spelling = FAST_MATH_FLAGS.match(rhs_text(inst))
+                flags = set(spelling[1].split()) if spelling else set()
+                if CAST_FLAGS_METADATA in tags:
+                    fields = self.metadata_values(inst,CAST_FLAGS_METADATA)
+                    encoded = re.fullmatch(r'!"([a-z ]+)"',fields[0]) if len(fields)==1 else None
+                    if inst.opcode not in INT_TO_FLOAT_CASTS or flags or encoded is None:
+                        raise LLVMError('invalid integer-to-float compatibility metadata')
+                    flags = set(encoded[1].split())
+                    if not flags or flags-INT_TO_FLOAT_FLAGS:
+                        raise LLVMError('invalid integer-to-float compatibility flags')
                 if flags:
-                    flags = set(flags[1].split())
-                    integer_to_float_call = kind=='constrained_cast' and callee_name.split('.')[3] in ('sitofp','uitofp')
-                    flagged_call = integer_to_float_call or kind=='constrained_round'
-                    if ((inst.opcode not in FLOAT_MATH_FLAG_OPS and not flagged_call) or
-                            flags-FLOAT_MATH_FLAGS.keys()):
+                    integer_to_float_call = kind=='constrained_cast' and callee_name.split('.')[3] in INT_TO_FLOAT_CASTS
+                    cast_instruction = inst.opcode in INT_TO_FLOAT_CASTS
+                    integer_to_float = cast_instruction or integer_to_float_call
+                    eligible = inst.opcode in FLOAT_MATH_FLAG_OPS or integer_to_float or kind=='constrained_round'
+                    supported = INT_TO_FLOAT_FLAGS if cast_instruction else FLOAT_MATH_FLAGS.keys()
+                    if not eligible or flags-supported:
                         raise LLVMError('unsupported fast-math flags on floating bit operation')
-                    if not integer_to_float_call:
+                    if not integer_to_float:
                         self.check_float_class_type(operands[0].type,'fast-math flags')
-                    if flagged_call or inst.opcode in FLOAT_PRECISION_CASTS:
+                    if integer_to_float or kind=='constrained_round' or inst.opcode in FLOAT_PRECISION_CASTS:
                         self.check_float_class_type(inst.type,'fast-math flags')
-                    self.float_math_masks[inst] = sum(FLOAT_MATH_FLAGS[flag] for flag in flags)
+                    self.float_math_masks[inst] = (FLOAT_CLASS_MASKS['nan'] | FLOAT_CLASS_MASKS['inf'] if 'fast' in flags
+                                                   else sum(FLOAT_MATH_FLAGS.get(flag,0) for flag in flags))
                 atomic = is_atomic(inst)
                 if atomic: self.check_atomic(inst,operands,function)
                 if inst.opcode=='switch':
@@ -3835,7 +3858,6 @@ class Lowering:
                         if comparison[1]: self.pointer_samesign_used = True
                         if not self.virtual_pointers and comparison[2] not in ('eq','ne'):
                             raise LLVMError('ordered pointer comparison is unsupported')
-                tags = metadata_tags(inst)
                 if PTRTOADDR_METADATA in tags:
                     if inst.opcode!='ptrtoint' or self.metadata_values(inst,PTRTOADDR_METADATA)!=['!"ptrtoaddr"']:
                         raise LLVMError('invalid ptrtoaddr compatibility metadata')
@@ -14374,7 +14396,8 @@ class Lowering:
         if op=='fcmp':
             predicate = next(token for token in rhs_text(inst).split()[1:] if token not in FLOAT_MATH_FLAGS)
             return self.floating_compare(predicate,*args,self.fcmp_modes[inst],class_mask=mask)
-        if mask: args = [self.poison_float_classes(arg,mask) for arg in args]
+        if mask and op not in INT_TO_FLOAT_CASTS:
+            args = [self.poison_float_classes(arg,mask) for arg in args]
         if op in FLOAT_PRECISION_CASTS:
             element = self.vector_elements(inst.type)[0] if inst.type.is_vector else inst.type
             result = self.floating_convert(args[0],self.float_conversion_modes[inst],result_width=bit_width(element))
@@ -14391,9 +14414,15 @@ class Lowering:
                 result = self.floating_binary(op,*args,self.float_arithmetic_modes[inst])
             return self.poison_float_classes(result,mask)
         if op in INT_FLOAT_CASTS:
-            nneg = op=='uitofp' and rhs_text(inst).split()[1]=='nneg'
+            nneg = False
+            if op=='uitofp':
+                text = rhs_text(inst)
+                flags = FAST_MATH_FLAGS.match(text)
+                modifiers = text[flags.end():] if flags else text.removeprefix('uitofp').lstrip()
+                nneg = modifiers.startswith('nneg ')
             input_mode = self.float_conversion_modes.get(inst,('ieee','ieee'))[1]
-            return self.integer_float_cast(op,args[0],inst.type,nneg=nneg,input_mode=input_mode)
+            result = self.integer_float_cast(op,args[0],inst.type,nneg=nneg,input_mode=input_mode)
+            return self.poison_float_classes(result,mask)
         arithmetic = {'add','sub','mul','udiv','sdiv','urem','srem','and','or','xor','shl','lshr','ashr',
                       'icmp','trunc','sext','zext'}
         if op in arithmetic:

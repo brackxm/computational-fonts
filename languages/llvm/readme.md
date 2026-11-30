@@ -929,6 +929,12 @@ format using round-to-nearest, ties-to-even. Rounding can produce positive
 infinity at the upper end of unsigned i128 when converting to binary32.
 For binary16, integer magnitudes of 65520 and above round to signed infinity.
 `uitofp nneg` produces poison if the source sign bit is set.
+Both casts accept LLVM 23 fast-math flags in text IR and bitcode, including
+with the LLVM 20 and 22 readers. `ninf` and `fast` turn a rounded infinity
+into poison in its lane. `uitofp` can combine these flags with `nneg`.
+The `integer-fp-fast-math.ll` example exercises both promises and freezes
+a vector with an overflowing lane. [LLVM 23 fast-math flags](https://releases.llvm.org/23.1.0/docs/LangRef.html#fast-math-flags)
+
 `fptosi` and `fptoui` truncate toward zero before checking whether the
 integer fits. For example, `fptoui` of −0.5 yields zero, and `fptosi` of
 −128.5 to i8 yields −128. NaNs, infinities, and out-of-range results produce
