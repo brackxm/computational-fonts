@@ -1,6 +1,6 @@
 """Compact GSUB serializer with shared 0/1 write lookups.
 
-Layout follows OpenType GSUB types 1, 6 (formats 1 and 2), and 7. Small batches
+Layout follows OpenType GSUB types 1, 2, 6 (formats 1 and 2), and 7. Small batches
 share filtering sets and use a common wildcard class for unrelated cells.
 Headers and extension wrappers stay within both levels of Offset16 limits.
 Identical rule sets and definitions share storage within bounded offset windows.
@@ -204,8 +204,10 @@ def batched_gate_subtable(group,circuit,gids,exposed,*,companions=()):
         for value in (0,1):
             back_classes[gids[f'w{wire}_{value}']]=next_class
             source_classes[wire,value]=next_class;next_class+=1
-        # An uninitialized operand must never match a constrained input bit.
-        if f'w{wire}_u' in gids:back_classes[gids[f'w{wire}_u']]=1
+        # Only the original layout has a distinct uninitialized glyph.
+        scratch=gids.get(f'w{wire}_u')
+        if scratch is not None and scratch!=gids[f'w{wire}_0']:
+            back_classes[scratch]=1
     rules={destination:[] for destination in destinations}
     for item in groups:
         for destination,context,values,result in gate_contexts(item,circuit,exposed):
@@ -213,7 +215,7 @@ def batched_gate_subtable(group,circuit,gids,exposed,*,companions=()):
             # Other groups' operands have distinct classes too. Enumerate only
             # those intervening bits, preserving the original don't-care rule.
             # These operands precede the destination and are already initialized
-            # in tape order. Uninitialized operands fail closed.
+            # in tape order. The runtime also checks every gate's completion.
             for pattern_extra in product((0,1),repeat=len(extra)):
                 all_values={**values,**dict(zip(extra,pattern_extra))}
                 classes=[source_classes[wire,all_values[wire]] if wire in all_values else 0
@@ -303,9 +305,30 @@ def gate_batches(groups,size,gids):
     return batches
 
 
-def attach_tables(font,circuit,live,names,*,batch_size=None,coalesce=None):
+def marked_writes(gates,gids,marker):
+    """A resolved cell consists of its value glyph followed by a marker."""
+    writes=[[],[]]
+    done=gids[marker]
+    # Each sequence, its offset and its coverage entry occupy ten bytes.
+    for start in range(0,len(gates),6000):
+        chunk=gates[start:start+6000]
+        header_size=6+2*len(chunk)
+        scratch=coverage([gids[f'w{i}_u'] for i in chunk])
+        coverage_offset=header_size+6*len(chunk)
+        header=u16(1,coverage_offset,len(chunk),*range(header_size,coverage_offset,6))
+        for bit,subtables in enumerate(writes):
+            sequences=b''.join(u16(2,gids[f'w{i}_{bit}'],done) for i in chunk)
+            subtables.append(header+sequences+scratch)
+    return writes
+
+
+def attach_tables(font,circuit,live,names,*,batch_size=None,coalesce=None,gate_marker=None):
     gids={name:i for i,name in enumerate(names)}
     gates=[i for i in live if circuit.wires[i].kind=='gate']
+    if gate_marker:
+        gids.update((f'w{i}_u',gids[f'w{i}_0']) for i in gates)
+    writes=marked_writes(gates,gids,gate_marker) if gate_marker else None
+    write_counts=list(map(len,writes)) if writes else [1,1]
     # Pair gates with identical source sets (e.g. full-adder sum and carry).
     # Each pair is scheduled at its first wire; all its sources precede that wire.
     groups=[];pending={}
@@ -331,7 +354,7 @@ def attach_tables(font,circuit,live,names,*,batch_size=None,coalesce=None):
                              for batch in batches]
             packets=[coalesced_packets(batch,circuit,exposed) if merged else [[group] for group in batch]
                      for batch,exposed in zip(batches,exposed_batches)]
-            layout=lookup_layout([1,1]+[len(items) for items in packets])
+            layout=lookup_layout(write_counts+[len(items) for items in packets])
             if layout is not None:break
         else:continue
         has_class_singletons=any(len(batch)==1 and not coverage_cache_exception(batch[0],gids)
@@ -340,7 +363,8 @@ def attach_tables(font,circuit,live,names,*,batch_size=None,coalesce=None):
         # Compare both encodings: very small circuits may prefer Format 1.
         for class_singletons in (False,True) if has_class_singletons else (False,):
             metrics=_attach_layout(font,circuit,gates,names,gids,groups,batches,
-                                   exposed_batches,packets,layout,chosen,class_singletons=class_singletons)
+                                   exposed_batches,packets,layout,chosen,class_singletons=class_singletons,
+                                   writes=writes)
             # Other font tables and the ABI do not depend on this layout choice.
             size=sum((len(font.getTableData(tag))+3)&~3 for tag in ('GSUB','GDEF'))
             if best is None or size<best[0]:
@@ -355,33 +379,39 @@ def attach_tables(font,circuit,live,names,*,batch_size=None,coalesce=None):
 
 
 def _attach_layout(font,circuit,gates,names,gids,groups,batches,exposed_batches,packets,layout,chosen,
-                   class_singletons=False):
+                   class_singletons=False,writes=None):
     """Serialize a feasible layout; callers may compare alternative policies."""
-    # Shared SingleSubstFormat1 lookups: all scratch glyphs are ordered 0,1,u.
-    scratch=[gids[f'w{i}_u'] for i in gates]
-    scratch_coverage=coverage(scratch)
-    # Both write lookups cover the same scratch cells. Their six-byte headers
-    # point forward to one shared coverage after the two headers.
-    payloads=[[struct.pack('>HHh',1,offset,delta)] for offset,delta in ((12,-2),(6,-1))]
-    payloads += [[gate_subtable(packet[0],circuit,gids)
-                  if len(batch)==1 and (not class_singletons or coverage_cache_exception(packet[0],gids)) else
-                  batched_gate_subtable(packet[0],circuit,gids,exposed,companions=packet[1:])
-                  for packet in items] for batch,exposed,items in zip(batches,exposed_batches,packets)]
+    gate_payloads=[[gate_subtable(packet[0],circuit,gids)
+                    if len(batch)==1 and (not class_singletons or coverage_cache_exception(packet[0],gids)) else
+                    batched_gate_subtable(packet[0],circuit,gids,exposed,companions=packet[1:])
+                    for packet in items] for batch,exposed,items in zip(batches,exposed_batches,packets)]
+    if writes is None:
+        # SingleSubstFormat1 writes have six-byte headers pointing to one
+        # shared coverage. The glyph IDs for each gate are ordered 0,1,u.
+        scratch_coverage=coverage([gids[f'w{i}_u'] for i in gates])
+        write_blocks=[struct.pack('>HHh',1,offset,delta) for offset,delta in ((12,-2),(6,-1))]
+        write_data=b''.join(write_blocks)+scratch_coverage
+        payloads=[[block] for block in write_blocks]+gate_payloads
+        write_type=1
+    else:
+        write_blocks=writes[0]+writes[1]
+        write_data=b''.join(write_blocks)
+        payloads=writes+gate_payloads
+        write_type=2
     count=len(payloads)
     positions,extensions,payload_start=layout
     prefix=bytearray(payload_start)
     prefix[:2+2*count]=u16(count,*positions)
-    packed,offsets=pack_chained_subtables(payload for subtables in payloads[2:] for payload in subtables)
-    zero,one=payloads[0][0],payloads[1][0]
-    gate_start=payload_start+len(zero)+len(one)+len(scratch_coverage)
-    targets=iter([payload_start,payload_start+len(zero),*(gate_start+offset for offset in offsets)])
+    packed,offsets=pack_chained_subtables(payload for subtables in gate_payloads for payload in subtables)
+    gate_start=payload_start+len(write_data)
+    targets=iter([*block_offsets(write_blocks,payload_start),*(gate_start+offset for offset in offsets)])
     for i,subtables in enumerate(payloads):
         header=u16(7,0 if i<2 else 0x10,len(subtables),*(pos-positions[i] for pos in extensions[i]))
         if i>=2:header+=u16(i-2)
         prefix[positions[i]:positions[i]+len(header)]=header
         for extension_pos in extensions[i]:
-            prefix[extension_pos:extension_pos+8]=struct.pack('>HHI',1,1 if i<2 else 6,next(targets)-extension_pos)
-    lookup_list=bytes(prefix)+zero+one+scratch_coverage+packed
+            prefix[extension_pos:extension_pos+8]=struct.pack('>HHI',1,write_type if i<2 else 6,next(targets)-extension_pos)
+    lookup_list=bytes(prefix)+write_data+packed
     script_list=u16(1)+b'DFLT'+u16(8)+u16(4,0)+u16(0,0xffff,1,0)
     feature_list=u16(1)+b'calt'+u16(8)+u16(0,len(batches),*range(2,count))
     raw=struct.pack('>IHHH',0x00010000,10,10+len(script_list),10+len(script_list)+len(feature_list))
@@ -400,6 +430,10 @@ def _attach_layout(font,circuit,gates,names,gids,groups,batches,exposed_batches,
             members += [f'w{i}_{v}' for i in group for v in (0,1,'u')]
         else:
             members=[f'w{s}_{v}' for s in exposed for v in (0,1,'u') if f'w{s}_{v}' in gids]
+        if writes is not None:
+            # Collapse logical scratch aliases and leave the completion mark
+            # outside every filtering set, so it never counts as an operand.
+            members={names[gids[name]] for name in members}
         sets.Coverage.append(buildCoverage(members,gids))
     gdef.table.MarkGlyphSetsDef=sets;font['GDEF']=gdef
     return len(gates),count,{'gate_groups':len(groups),'lookup_batch_size':chosen,

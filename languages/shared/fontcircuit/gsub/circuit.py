@@ -1,9 +1,9 @@
 """Reusable bit-register IR and native GSUB Boolean-circuit backend.
 
-Each wire occupies one immutable position on a glyph tape. Gates read earlier
-wires using mark-filtered chained contextual substitutions. Scratch wires start
-UNINITIALIZED, never with an assumed result. No program input/output tables are
-built; a gate has at most sixteen local truth-table entries.
+Gates read earlier wires using mark-filtered chained contextual substitutions.
+Every resolved wire keeps its identity on the tape. The runtime checks that
+every gate completed before decoding the outputs. A gate has at most sixteen
+local truth-table entries.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -17,6 +17,9 @@ import sys
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+
+MAX_POST_GLYPHS = (1<<16)-258+2
 
 
 class ResourceLimit(ValueError):
@@ -285,6 +288,49 @@ class Circuit:
             acc = Value(acc.bits[:i] + tail.bits)
         return acc
 
+    def widening_mul(self, a: Value, b: Value) -> Value:
+        """Compute the exact unsigned product at twice the operand width."""
+        if a.width != b.width:
+            raise ValueError('integer operand width mismatch')
+        width = a.width
+
+        def resize(value, bits):
+            return Value(value.bits[:bits] + (0,)*max(0,bits-value.width))
+
+        # Below this width, the fused partial-product adder is cheaper than
+        # the additions for splitting.
+        if width <= 24:
+            return self.mul(resize(a,2*width),resize(b,2*width))
+        a_constant, b_constant = self.known(a), self.known(b)
+        if a_constant is not None and b_constant is not None:
+            return self.const(a_constant*b_constant,2*width)
+        if a_constant is not None:
+            a,b = b,a
+            b_constant = a_constant
+        # A sparse constant multiplier needs only a few rows. Dense
+        # constants still benefit from splitting.
+        if b_constant is not None and b_constant.bit_count()<=4:
+            return self.mul(resize(a,2*width),resize(b,2*width))
+
+        # Karatsuba splitting finds the cross terms with a third smaller
+        # multiplication. The cross term fits in width+1 bits even when the
+        # two halves have different widths.
+        split = (width+1)//2
+        a_low, a_high = Value(a.bits[:split]), Value(a.bits[split:])
+        b_low, b_high = Value(b.bits[:split]), Value(b.bits[split:])
+        low = self.widening_mul(a_low,b_low)
+        high = self.widening_mul(a_high,b_high)
+        sum_width = split+1
+        a_sum = self.add(resize(a_low,sum_width),resize(a_high,sum_width))
+        b_sum = self.add(resize(b_low,sum_width),resize(b_high,sum_width))
+        combined = self.widening_mul(a_sum,b_sum)
+        cross_width = width+1
+        cross = self.add(resize(combined,cross_width),resize(low,cross_width),subtract=True)
+        cross = self.add(cross,resize(high,cross_width),subtract=True)
+        outer = Value(low.bits+high.bits)
+        upper = self.add(Value(outer.bits[split:]),resize(cross,2*width-split))
+        return Value(outer.bits[:split]+upper.bits)
+
     def count(self, op: str, a: Value) -> Value:
         n = a.width.bit_length()
         count = self.const(0,n)
@@ -476,12 +522,21 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
     for i in live:
         names.extend((glyph(i,0),glyph(i,1)))
         if circuit.wires[i].kind == 'gate': names.append(glyph(i,'u'))
-    if len(names) >= 65535:
-        raise ResourceLimit('OpenType glyph-count limit exceeded')
+    gate_marker = None
     # .notdef and space are standard Macintosh names. Format 2 of the post
     # table assigns every register name a uint16 index starting at 258.
-    if len(names) - 2 > (1 << 16) - 258:
-        raise ResourceLimit('OpenType post glyph-name index limit exceeded')
+    if len(names)>MAX_POST_GLYPHS:
+        # A shared completion marker saves one glyph ID per gate, while
+        # still allowing the runtime to detect an unfinished gate.
+        compact = [name for name in names if not name.endswith('_u')]+['gate.done']
+        if len(compact)<=MAX_POST_GLYPHS:
+            names,gate_marker = compact,'gate.done'
+        elif len(names)>=65535:
+            raise ResourceLimit('OpenType glyph-count limit exceeded')
+        else:
+            raise ResourceLimit('OpenType post glyph-name index limit exceeded')
+    abi_version = 2 if gate_marker else 1
+    abi = f'wasm-gsub-registers-v{abi_version}'
     # Machine registers use empty glyph outlines and a fixed PUA mapping.
     fb = FontBuilder(1000,isTTF=True)
     fb.setupGlyphOrder(names)
@@ -490,11 +545,11 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
     fb.setupHorizontalMetrics({name:(0,0) for name in names})
     fb.setupHorizontalHeader(ascent=800,descent=-200)
     font_names = {'familyName':'Wasm GSUB Registers','styleName':'Regular',
-                      'uniqueFontIdentifier':'wasm-gsub-registers-v1',
+                      'uniqueFontIdentifier':abi,
                       'fullName':'Wasm GSUB Registers','psName':'WasmGSUBRegisters'}
     if font_family is not None:
         font_names.update(familyName=font_family, fullName=font_family,
-                          uniqueFontIdentifier=font_family.replace(' ', '') + '-v1',
+                          uniqueFontIdentifier=f"{font_family.replace(' ', '')}-v{abi_version}",
                           psName=font_family.replace(' ', ''),
                           copyright='Copyright 2026 Michael Brackx',
                           licenseDescription='Licensed under the Apache License, Version 2.0.',
@@ -506,7 +561,7 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
     fb.font.recalcTimestamp=False
     from .tables import attach_tables
     gates,lookup_count,packing=attach_tables(fb.font,circuit,live,names,batch_size=lookup_batch_size,
-                                           coalesce=lookup_coalescing)
+                                           coalesce=lookup_coalescing,gate_marker=gate_marker)
     if compact_extensions:
         sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
         try:
@@ -536,7 +591,8 @@ def emit_font(circuit: Circuit, results: list[Value], flags: dict[str,int],
             raise ResourceLimit('font layout capacity exceeded; reduce compilation bounds') from exc
         raise
     manifest = {
-        'abi':'wasm-gsub-registers-v1', 'parameter_types':parameter_types,
+        'abi':abi,
+        'parameter_types':parameter_types,
         'result_types':result_types, 'tape':[
             {'wire':i,'kind':circuit.wires[i].kind,'argument':circuit.wires[i].argument,
              'bit':circuit.wires[i].bit,'constant':circuit.wires[i].constant} for i in live],

@@ -451,6 +451,7 @@ FAST_MATH_FLAGS = re.compile(r'(?:(?:tail|musttail|notail)\s+)?\w+\s+((?:(?:fast
 GEP_PREFIX = re.compile(r'^getelementptr\s+((?:(?:inbounds|nuw|nusw)\s+)*)')
 ICMP_PREDICATE = re.compile(r'\bicmp\s+(samesign\s+)?(\w+)')
 FLOAT_FUSED = frozenset(('fma','fmuladd'))
+FP128_ARITHMETIC = FLOAT_ADD_SUB | FLOAT_FUSED | {'fmul'}
 CONSTRAINED_ARITHMETIC = FLOAT_BINARY | FLOAT_FUSED | {'sqrt','frem'}
 FLOAT_METADATA_CONTROLS = frozenset(('float_fptrunc_round','constrained_arithmetic','constrained_compare',
                                      'constrained_fpext','constrained_fptrunc','constrained_cast','constrained_round',
@@ -672,7 +673,7 @@ def intrinsic_kind(name):
         return 'float_fptrunc_round'
     if re.fullmatch(r'llvm\.convert\.(?:to|from)\.fp16\.f(?:32|64)',name):
         return 'float_half_conversion'
-    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name): return 'float_fma'
+    if re.fullmatch(r'llvm\.(?:fma|fmuladd)\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_fma'
     if re.fullmatch(rf'llvm\.powi\.{FLOAT_OVERLOAD_WITH_BFLOAT}\.i[1-9][0-9]*',name): return 'float_powi'
     if re.fullmatch(r'llvm\.experimental\.constrained\.powi\.'+FLOAT_OVERLOAD_WITH_BFLOAT,name):
         return 'constrained_powi'
@@ -682,7 +683,7 @@ def intrinsic_kind(name):
     if re.fullmatch(r'llvm\.canonicalize\.'+FLOAT_IEEE_OVERLOAD,name): return 'float_canonicalize'
     constrained = re.fullmatch(r'llvm\.experimental\.constrained\.([a-z]+)\.'+FLOAT_IEEE_OVERLOAD,name)
     if constrained and constrained[1] in CONSTRAINED_ARITHMETIC and (
-            constrained[1] in FLOAT_ADD_SUB or not name.endswith('f128')):
+            constrained[1] in FP128_ARITHMETIC or not name.endswith('f128')):
         return 'constrained_arithmetic'
     if constrained and constrained[1] in VP_FLOAT_MINMAX:
         return 'constrained_minmax'
@@ -703,7 +704,7 @@ def intrinsic_kind(name):
                     FLOAT_IEEE_OVERLOAD,name):
         return 'float_minmax'
     reduction = re.fullmatch(rf'llvm\.vector\.reduce\.(f[a-z]+)\.{VECTOR_OVERLOAD}{FLOAT_IEEE_ELEMENT_OVERLOAD}',name)
-    if reduction and reduction[1] in FLOAT_REDUCTIONS and (reduction[1]!='fmul' or not name.endswith('f128')):
+    if reduction and reduction[1] in FLOAT_REDUCTIONS:
         return 'float_reduce'
     if name in ('llvm.invariant.start.p0','llvm.invariant.end.p0'): return 'invariant'
     if name=='llvm.experimental.noalias.scope.decl': return 'noalias_scope'
@@ -750,10 +751,9 @@ def intrinsic_kind(name):
     if vp_float:
         op,element = vp_float.groups()
         reduction_op = op[7:] if op.startswith('reduce.') else None
-        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or
-                op in VP_FLOAT_MINMAX or op in FLOAT_ADD_SUB or
-                (reduction_op in FLOAT_REDUCTIONS and (reduction_op!='fmul' or element!='f128')) or
-                element!='f128' and (op in VP_FLOAT_BINARY or op in FLOAT_FUSED or op=='sqrt')):
+        if (op in VP_FLOAT_PAYLOAD_OPS or op in VP_FLOAT_ROUND or op in VP_FLOAT_MINMAX or
+                op in FP128_ARITHMETIC or reduction_op in FLOAT_REDUCTIONS or
+                element!='f128' and (op in VP_FLOAT_BINARY or op=='sqrt')):
             return 'vp_float'
     cast_overload = rf'{VECTOR_OVERLOAD}(?:{FLOAT_IEEE_ELEMENT_OVERLOAD}|i[1-9][0-9]*)'
     vp_cast = re.fullmatch(rf'llvm\.vp\.([a-z]+)\.{cast_overload}\.{cast_overload}',name)
@@ -4390,7 +4390,7 @@ class Lowering:
                                  'frem':'floating remainder'}.get(inst.opcode,'floating addition and subtraction')
                     self.check_floating_arithmetic(inst,function,operation,allow_half=True,
                                                    x86_runtime=inst.opcode in FLOAT_BINARY,allow_bfloat=True,
-                                                   allow_quad=inst.opcode in FLOAT_ADD_SUB)
+                                                   allow_quad=inst.opcode in FP128_ARITHMETIC)
                 if inst.opcode in INT_FLOAT_CASTS:
                     self.check_integer_float_cast(inst.opcode,operands[0].type,inst.type,function,allow_half=True)
                     if inst.opcode in ('fptosi','fptoui'):
@@ -4723,7 +4723,7 @@ class Lowering:
                                 modes = self.floating_denormal_modes(
                                     function,value_type,operation,allow_half=True,
                                     x86_runtime=kind in ('float_minmax','float_fma','float_reduce'),
-                                    allow_bfloat=True,allow_quad=kind!='float_fma')
+                                    allow_bfloat=True,allow_quad=True)
                                 if modes[0]=='dynamic':
                                     raise LLVMError(f'dynamic output denormal mode is unsupported for {operation}')
                                 mode_table = {'float_minmax':self.float_minmax_modes,
@@ -5464,7 +5464,7 @@ class Lowering:
         else:
             self.check_floating_arithmetic(
                 inst,function,'constrained arithmetic',allow_strictfp=True,allow_half=True,
-                x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FLOAT_ADD_SUB)
+                x86_runtime=operation!='frem',allow_bfloat=True,allow_quad=operation in FP128_ARITHMETIC)
             if inst in self.float_exception_ops and self.float_arithmetic_modes[inst][0] not in ('ieee','x86-ftz'):
                 raise LLVMError('constrained arithmetic with observable exceptions requires IEEE output denormals')
 
@@ -7929,7 +7929,10 @@ class Lowering:
         bias = (1<<(exponent_width-1))-1
         a_sig,a_exp = self.floating_significand(left,fraction_width)
         b_sig,b_exp = self.floating_significand(right,fraction_width)
-        product = c.mul(self.resize(a_sig,2*precision),self.resize(b_sig,2*precision))
+        if precision>64:
+            product = c.widening_mul(a_sig,b_sig)
+        else:
+            product = c.mul(self.resize(a_sig,2*precision),self.resize(b_sig,2*precision))
         normalized,distance = self.normalize_unsigned(product,fan_in=fan_in)
         # The leading bit is at position 2*precision-1. Extra exponent bits
         # cover products outside the destination format.
@@ -9555,7 +9558,7 @@ class Lowering:
         element = elements[0][0]
         if str(element) in FLOAT_STORAGE_WIDTHS:
             self.floating_type(inst.type,'floating matrix operations',allow_half=True,allow_bfloat=True,
-                               allow_quad=not multiply)
+                               allow_quad=True)
             attributes = ' '.join(parameters)+' '+self.function_header(definition)
             if re.search(r'\b(?:byval|sret|byref|inalloca|preallocated|inreg|nest|swiftself|swiftasync|swifterror|nofpclass|alignstack)\b',syntax_text(attributes)):
                 raise LLVMError('unsupported ABI attribute on floating matrix intrinsic')
@@ -9563,7 +9566,7 @@ class Lowering:
                 if any(re.search(r'\bstrictfp\b',mask_strings(attr.decode())) for attr in inst.attributes):
                     raise LLVMError('strictfp floating matrix multiplication is unsupported')
                 self.check_floating_arithmetic(inst,function,'floating matrix multiplication',
-                                               allow_half=True,x86_runtime=True,allow_bfloat=True)
+                                               allow_half=True,x86_runtime=True,allow_bfloat=True,allow_quad=True)
         else:
             integer_width(element)
         dimensions = operands[len(data):-1]
@@ -9822,7 +9825,7 @@ class Lowering:
                 if op in ('fptosi','fptoui'):
                     self.check_x86_integer_input_mode(inst,operands[0].type,function)
             else:
-                quad = op in FLOAT_ADD_SUB or op in VP_FLOAT_MINMAX or (reduction and op[7:]!='fmul')
+                quad = op in FP128_ARITHMETIC or op in VP_FLOAT_MINMAX or reduction
                 self.check_floating_arithmetic(inst,function,operation,allow_half=element=='f16',
                                                x86_runtime=op!='frem',allow_bfloat=True,
                                                allow_quad=quad)

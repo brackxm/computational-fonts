@@ -28,16 +28,24 @@ PYTHONPATH=languages/shared python3 -m fontcircuit.runtime program.ttf 123 77
 
 The `wasmfont.runtime`, `wasmfont.harfbuzz` and `wasmfont.gsub` modules forward
 existing imports to this package. They contain no separate backend or runtime.
-The `wasm-gsub-registers-v1` ABI identifier, generated font names and serialized
-font contents retain their existing meanings. Language frontends own source
-parsing, lowering, execution bounds and port/function metadata. The shared
-runtime serializes inputs and decodes shaped bits without interpreting source.
+Language frontends own source parsing, lowering, execution bounds and
+port/function metadata. The shared runtime serializes inputs and decodes
+shaped bits without interpreting source.
+
+The emitter uses `wasm-gsub-registers-v1` whenever its three glyphs per gate
+fit the font's glyph and glyph-name limits. Larger circuits can use
+`wasm-gsub-registers-v2`, which allocates two glyphs per wire and one shared
+completion marker. Each GSUB gate write inserts the marker after the bit it
+computed. Gate lookups skip markers when reading operands. Both native and
+browser runtimes require a marker immediately after every computed gate
+before returning results. Fonts that fit v1 keep their original encoding.
+[OpenType multiple substitution](https://learn.microsoft.com/en-us/typography/opentype/spec/gsub#lookup-type-2-multiple-substitution-subtable)
 
 The GSUB serializer shares identical rule sets, coverages and class definitions
 between chained contextual subtables. Headers precede their shared blocks in
 bounded offset windows sized by their distinct stored blocks, keeping every
-16-bit reference forward and in range. Both write lookups also share one scratch
-coverage. Automatic layout selection compares separate and coalesced gate
+16-bit reference forward and in range. The two v1 write lookups share one
+scratch coverage. Automatic layout selection compares separate and coalesced gate
 subtables at each policy's smallest feasible batch size and keeps the smaller
 serialized GSUB/GDEF pair. Singleton groups also compare glyph-based and
 class-based rules, retaining the smaller encoding. Backtrack class zero is the

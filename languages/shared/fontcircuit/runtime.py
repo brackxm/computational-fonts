@@ -1,7 +1,8 @@
 """Encode inputs, shape once with HarfBuzz, and unpack result bits.
 
 This module deliberately has no dependency on the Wasm evaluator or circuit IR.
-Scratch cells are always 'u' (uninitialized). The decoder refuses partial runs.
+The decoder checks each scratch cell or its completion marker before returning
+results.
 """
 from __future__ import annotations
 import argparse
@@ -37,7 +38,7 @@ _FLOAT_FORMATS = {
 
 
 def register_layout(manifest):
-    """Validate the v1 ABI and return its complete glyph order.
+    """Validate the register ABI and return its complete glyph order.
 
     Native circuit tests also use integer widths other than Wasm's i32/i64.
     """
@@ -47,7 +48,8 @@ def register_layout(manifest):
         bits=int(typ[1:])
         if bits>32766:invalid()
         return bits
-    if not isinstance(manifest,dict) or manifest.get('abi')!='wasm-gsub-registers-v1':invalid()
+    if not isinstance(manifest,dict) or manifest.get('abi') not in ('wasm-gsub-registers-v1','wasm-gsub-registers-v2'):invalid()
+    marked=manifest['abi']=='wasm-gsub-registers-v2'
     if any(not isinstance(manifest.get(key),list) for key in ('parameter_types','result_types','results','tape')):invalid()
     if not isinstance(manifest.get('flags'),dict):invalid()
     digest=manifest.get('font_sha256')
@@ -68,7 +70,8 @@ def register_layout(manifest):
             if type(bit) is not int or not 0<=bit<parameters[argument]:invalid()
         if kind=='constant' and (type(entry.get('constant')) is not int or entry['constant'] not in (0,1)):invalid()
         names.extend((f'w{wire}_0',f'w{wire}_1'))
-        if kind=='gate':names.append(f'w{wire}_u')
+        if kind=='gate' and not marked:names.append(f'w{wire}_u')
+    if marked:names.append('gate.done')
     if len(names)>=65535:invalid()
     for bits,expected in zip(manifest['results'],results):
         if not isinstance(bits,list) or len(bits)!=expected:invalid()
@@ -184,6 +187,11 @@ class NativeFont:
         self.path=Path(font_path)
         self.manifest=json.loads(Path(manifest_path or self.path.with_suffix('.json')).read_text())
         order=register_layout(self.manifest)
+        self.marked_gates=self.manifest['abi']=='wasm-gsub-registers-v2'
+        tape=self.manifest['tape']
+        self.shaped_length=len(tape)
+        if self.marked_gates:
+            self.shaped_length+=sum(entry['kind']=='gate' for entry in tape)
         if hashlib.sha256(self.path.read_bytes()).hexdigest()!=self.manifest['font_sha256']:
             raise ValueError('font does not match its ABI manifest')
         self.shaper=TokenShaper(font_path,expected_order=order)
@@ -196,19 +204,23 @@ class NativeFont:
             kind=entry['kind']
             if kind=='argument':value=(args[entry['argument']]>>entry['bit'])&1
             elif kind=='constant':value=entry['constant']
-            elif kind=='gate':value='u'
+            elif kind=='gate':value=0 if self.marked_gates else 'u'
             else:raise ValueError('invalid tape entry')
             tokens.append(f"w{entry['wire']}_{value}")
         return tokens
 
     def decode(self,tokens):
         tape=self.manifest['tape']
-        if len(tokens)!=len(tape):raise IncompleteShaping('shaping changed the tape length')
+        if len(tokens)!=self.shaped_length:raise IncompleteShaping('shaping changed the tape length')
         values={}
-        for entry,token in zip(tape,tokens):
+        shaped=iter(tokens)
+        for entry in tape:
+            token=next(shaped)
             wire=entry['wire']
             if token not in (f'w{wire}_0',f'w{wire}_1'):
                 raise IncompleteShaping(f'wire {wire} is uninitialized or misplaced; no result is valid')
+            if self.marked_gates and entry['kind']=='gate' and next(shaped)!='gate.done':
+                raise IncompleteShaping(f'wire {wire} is missing its completion marker')
             bit=int(token[-1]);values[wire]=bit
             if entry['kind']=='constant' and bit!=entry['constant']:
                 raise IncompleteShaping('corrupted constant cell')

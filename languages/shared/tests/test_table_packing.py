@@ -15,6 +15,7 @@ from fontTools.ttLib.tables.otTables import ChainContextSubst
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fontcircuit.gsub import tables
+from fontcircuit.gsub import circuit as circuit_module
 from fontcircuit.gsub.circuit import Circuit, ResourceLimit, Value, emit_font
 from fontcircuit.runtime import IncompleteShaping, NativeFont
 
@@ -34,6 +35,34 @@ def test_large_register_fonts_report_the_first_glyph_capacity_limit(argument_wid
         emit_font(circuit, [result], {}, [f'i{argument_width}'], ['i1'], output)
     assert not output.exists()
     assert not output.with_suffix('.json').exists()
+
+
+@pytest.mark.parametrize('batch_size,coalesce', [(1,False), (8,True)])
+def test_compact_tape_checks_every_gate_completion(tmp_path,monkeypatch,batch_size,coalesce):
+    circuit=Circuit()
+    a,b=[circuit.argument(i,3) for i in range(2)]
+    total=circuit.add(a,b)
+    result=circuit.add(total,a)
+    # Each result bit gets one additional live gate during materialization.
+    live_wires=len(circuit.reachable(result.bits))+result.width
+    monkeypatch.setattr(circuit_module,'MAX_POST_GLYPHS',3+2*live_wires)
+    path=tmp_path/'marked.ttf'
+    manifest=emit_font(circuit,[result],{},['i3','i3'],['i3'],path,
+                       lookup_batch_size=batch_size,lookup_coalescing=coalesce)
+    assert manifest['abi']=='wasm-gsub-registers-v2'
+    with TTFont(path) as font:
+        assert font['name'].getDebugName(3)==manifest['abi']
+    with NativeFont(path) as font:
+        for a,b in product(range(8),repeat=2):
+            assert font.invoke(a,b)==(2*a+b)&7
+        encoded=font.encode((1,2))
+        with pytest.raises(IncompleteShaping,match='tape length'):
+            font.decode(font.shaper.shape(encoded,enabled=False))
+        tokens=font.shaper.shape(encoded)
+        first_marker=tokens.index('gate.done')
+        tokens[first_marker]=tokens[first_marker-1]
+        with pytest.raises(IncompleteShaping,match='missing its completion marker'):
+            font.decode(tokens)
 
 
 def xml(table, font):

@@ -175,12 +175,12 @@ def test_multiplication_rejects_unsupported_environment(width, attributes, flags
 
 
 def test_multiplication_rejects_other_float_formats():
-    source = '''define i128 @compute() {
-        %product = fmul fp128 poison, undef
-        %bits = bitcast fp128 %product to i128
-        ret i128 %bits
+    source = '''define i80 @compute() {
+        %product = fmul x86_fp80 poison, undef
+        %bits = bitcast x86_fp80 %product to i80
+        ret i80 %bits
     }'''
-    with pytest.raises(LLVMError, match='unsupported type fp128 for floating multiplication'):
+    with pytest.raises(LLVMError, match='unsupported type x86_fp80 for floating multiplication'):
         compile_ir(source)
 
 

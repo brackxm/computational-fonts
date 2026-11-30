@@ -128,5 +128,5 @@ def test_vp_remainder_is_bounded_for_two_independently_dynamic_lanes(tmp_path):
     source = vp_remainder_ir(2)
     with pytest.raises(ResourceLimit, match='max_gates=24000'):
         compile_ir(source)
-    with pytest.raises(ResourceLimit, match='OpenType glyph-count limit exceeded'):
+    with pytest.raises(ResourceLimit, match='GSUB lookup layout capacity exceeded'):
         build(source, tmp_path/'too-large.ttf', limits=Limits(max_gates=32000))

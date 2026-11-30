@@ -235,10 +235,10 @@ tests and further backend work.
 | Floating bit payloads | IEEE binary16/binary32/binary64 values, scalar and vector `llvm.fabs`, `llvm.copysign`, `llvm.is.fpclass` and `fneg`, storage, bitcasts, and integer entry wrappers |
 | Floating min/max | Scalar and vector `llvm.minimum`, `maximum`, `minnum`, `maxnum`, `minimumnum` and `maximumnum` for bfloat, binary16, binary32, binary64, and binary128 |
 | Floating extrema reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fmin`, `fmax`, `fminimum`, and `fmaximum` |
-| Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` with a scalar start value. The same forms support `fmul` through binary64. |
+| Ordered floating reductions | Fixed and scalable bfloat, binary16, binary32, binary64, and binary128 `llvm.vector.reduce.fadd` and `fmul` with a scalar start value |
 | Floating rounding | Scalar and vector `llvm.floor`, `ceil`, `trunc`, `round`, `roundeven`, `rint` and `nearbyint` for bfloat, binary16, binary32, binary64, and binary128 |
 | Integer-result rounding | Scalar and vector `llvm.lround`, `llround`, `lrint`, and `llrint` from bfloat, binary16, binary32, binary64, and binary128 to signed integers |
-| Floating arithmetic | Scalar and vector `fadd` and `fsub` for bfloat, binary16, binary32, binary64, and binary128. Multiplication, division, square root and fused multiply-add support the formats through binary64. Ordinary operations round to nearest with ties to even. |
+| Floating arithmetic | Scalar and vector `fadd`, `fsub`, `fmul`, `llvm.fma`, and `llvm.fmuladd` for bfloat, binary16, binary32, binary64, and binary128. Division and square root support formats through binary64. Ordinary operations round to nearest with ties to even. |
 | Floating integer powers | Scalar and vector bfloat, binary16, binary32, and binary64 `llvm.powi` with a signed scalar i1–i128 exponent, subject to circuit limits |
 | Floating decomposition and scaling | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.frexp` and `llvm.ldexp` with signed exponents and matching lane counts |
 | Floating canonicalization | Scalar and vector bfloat, binary16, binary32, binary64, and binary128 `llvm.canonicalize` with static input and output denormal modes |
@@ -299,7 +299,7 @@ tests and further backend work.
 | Loop dependence masks | Fixed and scalable `llvm.loop.dependence.raw.mask` and `llvm.loop.dependence.war.mask` with integer addresses or virtual pointers, constant byte strides, and address wrapping checks. |
 | Vector scale and chunk lengths | `llvm.vscale` with a provable exact scale. `llvm.experimental.get.vector.length` for unsigned i1–i128 counts and factors 1–16, including scalable queries with an exact scale or a count guaranteed to fit the minimum capacity. |
 | Vector search | Fixed and scalable integer `llvm.experimental.cttz.elts` and `llvm.vp.cttz.elts`, masked integer `llvm.experimental.vector.match` with a fixed lookup vector, and `llvm.experimental.vector.extract.last.active` for integer, pointer, bfloat, binary16, binary32, binary64, and binary128 lanes. |
-| Matrices | Fixed integer, bfloat, binary16, binary32, binary64, and binary128 transpose and column-major load/store. Integer and floating formats through binary64 also support multiplication. |
+| Matrices | Fixed integer, bfloat, binary16, binary32, binary64, and binary128 transpose, multiplication, and column-major load/store with volatile flags, checked shapes, padded columns, runtime strides, and per-output poison |
 | Vector predication | Fixed and scalable integer `llvm.vp.*` arithmetic, bit operations, min/max, saturation, conversions, comparisons and reductions. Fixed and scalable binary16/binary32/binary64 arithmetic, fused multiply-add, square root, signs, comparison, classification, min/max, casts, integral rounding, selection and reductions. Integer and pointer selection, pointer comparisons and opt-in pointer casts also support scalable shapes. |
 | Runtime termination | `llvm.trap`, `llvm.ubsantrap` with constant i8 code, and standard direct/indirect `abort()`; shape-local termination crosses call frames and constructors |
 | Pointer/SSA identities | `llvm.launder.invariant.group.p0`, `llvm.strip.invariant.group.p0`, and `llvm.ssa.copy` for supported scalars, vectors, and aggregates |
@@ -1539,8 +1539,13 @@ binary128 addition at 113-bit precision, VP subtraction, ordered sums, and
 atomic addition. Constrained binary128 addition and subtraction accept all
 five static rounding modes and report IEEE exception flags.
 `floating-multiply.c` multiplies two binary32 payloads and returns the product
-through the integer register interface. `floating-divide.c` uses the same
-interface to divide two binary32 payloads.
+through the integer register interface. `fp128-multiply.ll` and its LLVM 23.1.7
+bitcode exercise fully dynamic binary128 multiplication and fused multiply-add.
+The multiplier computes the full 226-bit significand product. The fused
+operation uses that product before rounding once, including after cancellation.
+A scalar multiplication with two runtime operands fits the default gate budget.
+The fully dynamic fused example uses `Limits(max_gates=30000)` in the Python API.
+`floating-divide.c` uses integer registers to divide two binary32 payloads.
 `half-arithmetic.c` uses `_Float16` for addition, subtraction, and multiplication.
 The checked-in Clang `-O1` output retains the three direct `half` operations.
 The demo fonts expose typed binary16 inputs and results and cover halfway
@@ -4601,14 +4606,14 @@ types depend on the operation.
 | Integer intrinsics | `abs`, `smin`, `smax`, `umin`, `umax`, `bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `fshl`, `fshr` |
 | Saturation | `sadd.sat`, `uadd.sat`, `ssub.sat`, `usub.sat` |
 | Conversion/comparison | `trunc`, `zext`, `sext`; opt-in `ptrtoint`, `inttoptr`; integer/pointer `icmp` with a literal metadata predicate string |
-| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, and binary128 `fadd`, `fsub`, `fneg`, `fabs`, and `copysign`. The formats through binary64 also support `fmul`, `fdiv`, `fma`, `fmuladd`, and `sqrt`. |
+| Floating-point arithmetic and signs | Bfloat, binary16, binary32, binary64, and binary128 `fadd`, `fsub`, `fmul`, `fma`, `fmuladd`, `fneg`, `fabs`, and `copysign`. Formats through binary64 also support `fdiv` and `sqrt`. |
 | Floating-point remainder | Binary16/binary32 `frem`; binary64 `frem` with a literal divisor or two operands directly widened from binary32 |
 | Floating-point min/max | Bfloat, binary16, binary32, binary64, and binary128 `minimum`, `maximum`, `minnum`, and `maxnum` |
 | Floating-point predicates | Bfloat, binary16, binary32, binary64, and binary128 `fcmp` with a literal metadata predicate string and `is.fpclass` with a constant i32 class mask in [0,1023] |
 | Floating-point casts | `fpext` and `fptrunc` among bfloat, binary16, binary32, binary64, and binary128 where the cast changes bit width. `sitofp`, `uitofp`, `fptosi`, and `fptoui` between those formats and integers. |
 | Floating-point integral rounding | Bfloat, binary16, binary32, binary64, and binary128 `ceil`, `floor`, `rint`, `nearbyint`, `round`, `roundeven`, and `roundtozero`, plus `lrint` and `llrint` to supported signed integer widths |
 | Integer reductions | `reduce.add/mul/and/or/xor/smin/smax/umin/umax`, including the scalar starting value |
-| Floating-point reductions | Bfloat, binary16, binary32, binary64, and binary128 `reduce.fadd/fmin/fmax/fminimum/fmaximum`, including the scalar starting value. The formats through binary64 also support `reduce.fmul`. |
+| Floating-point reductions | Bfloat, binary16, binary32, binary64, and binary128 `reduce.fadd/fmul/fmin/fmax/fminimum/fmaximum`, including the scalar starting value |
 | Selection | `select` and `merge` for integer, default-space pointer, bfloat, binary16, binary32, binary64, and binary128 vectors |
 | Memory | `load`, `load.ff`, `store`, `gather`, and `scatter`, including typed pointer, bfloat, binary16, binary32, binary64, and binary128 payloads |
 
