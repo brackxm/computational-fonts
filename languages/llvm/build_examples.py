@@ -17,6 +17,9 @@ from fontcircuit import harfbuzz
 
 HERE = Path(__file__).resolve().parent
 DEMOS = [
+    ('pixel_art_filter','pixel-art-filter.ll','pixel_art_filter',
+     (0,0xff0000ff,0x8000ff00,0xffffffff)*4+(128,0x9cefbd),
+     (0,0xff4d4d4d,0x809cefbd,0xff9cefbd)*4),
     ('constrained_half_comparisons','constrained-half-comparisons.ll','constrained_half_comparisons',
      (32769,64513,0,15360),(1,0,0,1,0,0)),
     ('constrained_half_integer_casts','constrained-half-integer-casts.ll','constrained_half_integer_casts',
@@ -515,7 +518,7 @@ DEMOS = [
 
 
 def demo_limits(source):
-    if source=='clang-floating-remainder.ll': return Limits()
+    if source in ('clang-floating-remainder.ll','pixel-art-filter.ll'): return Limits()
     if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)
     if source=='noalias-scopes.ll': return Limits(max_steps=4)
     if source=='clang-noalias-scopes.ll': return Limits(max_steps=10,max_memory_bytes=128)

@@ -8,7 +8,29 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-435 executable fonts, paired manifests and benchmark results.
+436 executable fonts, paired manifests and benchmark results.
+
+## Pixel-art filter
+
+The [browser preview](playground.html) compares an original 4 × 4 RGBA sprite
+with its filtered output. HarfBuzz executes one font call per tile. The font
+tints pixels at or above the selected luminance threshold, converts the
+remaining pixels to grayscale, and preserves each input alpha byte.
+
+From the repository root, run `python3 -m http.server --bind 127.0.0.1 8000`
+and open `http://localhost:8000/languages/llvm/playground.html`. The preview
+loads the bundled HarfBuzz WASM, font, and manifest over HTTP on localhost
+or HTTPS.
+
+To regenerate the IR from C using Clang 22 and rebuild the bundled font with
+the pinned LLVM test environment:
+
+~~~sh
+(cd languages/llvm/examples && clang --target=x86_64-unknown-linux-gnu -O2 \
+  -S -emit-llvm pixel-art-filter.c -o pixel-art-filter.ll)
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/pixel-art-filter.ll -o languages/llvm/fonts/pixel_art_filter.ttf
+~~~
 
 ## Quick start
 
@@ -5114,7 +5136,7 @@ environment used for LLVM validation before running `fontbuild/tests`.
 /tmp/llvmfont-env/bin/python -m pytest fontbuild/tests -q
 node --test languages/wasm/tests/test_playground.mjs \
   languages/verilog/tests/test_playground.mjs
-node --test languages/llvm/tests/test_harfbuzzjs.mjs
+node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs
 ~~~
 
 The suite exhaustively checks all 65,536 input pairs for each 8-bit arithmetic,

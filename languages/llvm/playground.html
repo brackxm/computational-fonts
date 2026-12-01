@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel-art filter · Computational fonts</title>
+<style>
+:root {
+  color-scheme: light;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #242337;
+  background: #f6f2e9;
+  --panel: #222237;
+  --panel-text: #f6f2e9;
+  --panel-muted: #c9c7d7;
+  --accent: #bdef9c;
+}
+* { box-sizing: border-box; }
+body { max-width: 1120px; margin: 0 auto; padding: 0 clamp(16px, 4vw, 40px); }
+a { color: inherit; text-underline-offset: .24em; }
+a:hover { color: #385e3e; }
+a:focus-visible, input:focus-visible { outline: 3px solid #6f9e57; outline-offset: 4px; }
+.bar {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 20px 0;
+  border-bottom: 1px solid #d6cec1;
+  font-size: .9rem;
+}
+.bar a:first-child { font-weight: 650; }
+.intro { padding: clamp(24px, 5vw, 56px) 0 30px; }
+h1 {
+  margin: 0 0 10px;
+  font: 400 clamp(2.8rem, 8vw, 5.7rem)/1 Georgia, serif;
+  letter-spacing: -.055em;
+}
+.intro p { max-width: 45ch; margin: 0; color: #565366; font-size: 1.08rem; }
+.editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(190px, 245px);
+  gap: clamp(18px, 3vw, 32px);
+  padding: clamp(14px, 4vw, 38px);
+  border-radius: 18px;
+  background: var(--panel);
+  color: var(--panel-text);
+}
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(8px, 3vw, 28px); }
+figure {
+  min-width: 0;
+  margin: 0;
+  padding: clamp(8px, 2vw, 20px);
+  border: 1px solid #5b576e;
+  border-radius: 12px;
+  background: #2b2a42;
+}
+figcaption { margin-bottom: 12px; font-size: .9rem; font-weight: 650; }
+canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  border: 1px solid #68647b;
+  background: repeating-conic-gradient(#4c485f 0% 25%, #3b374d 0% 50%) 0 0 / 20px 20px;
+  image-rendering: pixelated;
+}
+.controls {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  align-self: stretch;
+  padding: 8px 0 0 clamp(16px, 3vw, 30px);
+  border-left: 1px solid #5b576e;
+}
+.label, .range-ends, .tint-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.label { font-weight: 650; }
+output, .range-ends { font: .85rem ui-monospace, monospace; }
+output { color: var(--accent); }
+.range-ends { color: var(--panel-muted); }
+input[type="range"] { display: block; width: 100%; margin: 12px 0 5px; accent-color: var(--accent); }
+.tint-row { margin-top: 8px; }
+input[type="color"] {
+  width: 64px;
+  height: 40px;
+  padding: 3px;
+  border: 1px solid #89849f;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+input:disabled { opacity: .7; cursor: default; }
+.hint, .status { margin: 0; font-size: .85rem; color: var(--panel-muted); }
+.hint { margin-top: 10px; }
+.status { min-height: 1.5em; margin-top: auto; }
+.status[data-error] { color: #ffbaaa; }
+.downloads { margin: 16px 0 28px; color: #565366; font-size: .9rem; }
+@media (max-width: 680px) {
+  .editor { grid-template-columns: 1fr; }
+  .controls { gap: 18px; padding: 16px 0 0; border-left: 0; border-top: 1px solid #5b576e; }
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <a href="../../index.html#demos">← Computational fonts</a>
+  <a href="examples/pixel-art-filter.c">C source</a>
+</header>
+<main>
+  <div class="intro">
+    <h1>Pixel-art filter</h1>
+    <p>A 4 × 4 sprite, filtered by an OpenType font.</p>
+  </div>
+  <div class="editor">
+    <div class="tiles">
+      <figure>
+        <figcaption>Original</figcaption>
+        <canvas id="original" width="4" height="4" role="img" aria-label="Original 4 by 4 sprite"></canvas>
+      </figure>
+      <figure>
+        <figcaption>Filtered</figcaption>
+        <canvas id="filtered" width="4" height="4" role="img" aria-label="Sprite filtered with the selected threshold and tint"></canvas>
+      </figure>
+    </div>
+    <div class="controls">
+      <div>
+        <div class="label">
+          <label for="threshold">Threshold</label>
+          <output id="threshold-value" for="threshold" aria-hidden="true">132</output>
+        </div>
+        <input id="threshold" type="range" min="0" max="255" value="132" aria-describedby="threshold-help" disabled>
+        <div class="range-ends" aria-hidden="true"><span>0</span><span>255</span></div>
+        <p id="threshold-help" class="hint">Pixels at or above the threshold take the tint. The rest turn gray.</p>
+      </div>
+      <div>
+        <label class="label" for="tint">Tint</label>
+        <div class="tint-row">
+          <input id="tint" type="color" value="#bdef9c" disabled>
+          <output id="tint-value" for="tint" aria-hidden="true">#BDEF9C</output>
+        </div>
+      </div>
+      <p class="status" id="status" role="status"></p>
+      <noscript><p class="status">Enable JavaScript to run HarfBuzz in the browser.</p></noscript>
+    </div>
+  </div>
+  <p class="downloads"><a href="fonts/pixel_art_filter.ttf" download>Download the font</a> · <a href="fonts/pixel_art_filter.json" download>Manifest</a> · <a href="examples/pixel-art-filter.ll">LLVM IR</a></p>
+</main>
+<script type="module">
+const status = document.querySelector('#status');
+if (location.protocol === 'file:') {
+  status.dataset.error = '';
+  status.textContent = 'Open this preview through a local HTTP server or HTTPS.';
+} else {
+  status.textContent = 'Loading the filter font…';
+  import('./playground/pixel-art-filter.mjs')
+    .then(({startPixelArtFilter}) => startPixelArtFilter())
+    .catch(error => {
+      status.dataset.error = '';
+      status.textContent = error.message;
+    });
+}
+</script>
+</body>
+</html>
