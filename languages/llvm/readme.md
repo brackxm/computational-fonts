@@ -8,28 +8,44 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-436 executable fonts, paired manifests and benchmark results.
+437 executable fonts, paired manifests and benchmark results.
 
-## Pixel-art filter
+## Sprite decoder and pixel-art filter
 
-The [browser preview](playground.html) compares an original 4 × 4 RGBA sprite
-with its filtered output. HarfBuzz executes one font call per tile. The font
-tints pixels at or above the selected luminance threshold, converts the
-remaining pixels to grayscale, and preserves each input alpha byte.
+In the [browser preview](playground.html), edit the runs for a 4 × 4 RGBA
+sprite and compare the decoded tile with its filtered output. The browser
+packs each two-digit hex token into a byte. The decoder font checks the run
+count, lengths, and palette indices, then expands the runs in row order.
+The filter font tints pixels at or above the luminance threshold, converts
+the remaining pixels to grayscale, and preserves each input alpha byte.
+Threshold and tint changes reuse the last decoded tile.
+
+Each byte has a run length in the high nibble (1–15) and a palette index in
+the low nibble (0–7). Color 0 is transparent. Runs can cross rows. For example,
+`83 84` fills the tile with eight amber pixels followed by eight cream
+pixels. The decoder takes 16 byte registers followed by the number of used
+registers and returns a status followed by 16 packed RGBA pixels. Status 0
+means success. Status values 1–5 report too many runs, a zero length, an
+invalid palette index, an underfilled tile, or an overfilled tile, respectively.
+Pixel results are zero on error.
 
 From the repository root, run `python3 -m http.server --bind 127.0.0.1 8000`
 and open `http://localhost:8000/languages/llvm/playground.html`. The preview
-loads the bundled HarfBuzz WASM, font, and manifest over HTTP on localhost
+loads the bundled HarfBuzz WASM, fonts, and manifests over HTTP on localhost
 or HTTPS.
 
-To regenerate the IR from C using Clang 22 and rebuild the bundled font with
+To regenerate the IR from C using Clang 22 and rebuild the bundled fonts with
 the pinned LLVM test environment:
 
 ~~~sh
 (cd languages/llvm/examples && clang --target=x86_64-unknown-linux-gnu -O2 \
   -S -emit-llvm pixel-art-filter.c -o pixel-art-filter.ll)
+(cd languages/llvm/examples && clang --target=x86_64-unknown-linux-gnu -O2 \
+  -S -emit-llvm sprite-decoder.c -o sprite-decoder.ll)
 /tmp/llvmfont-env/bin/python languages/llvm/build.py \
   languages/llvm/examples/pixel-art-filter.ll -o languages/llvm/fonts/pixel_art_filter.ttf
+/tmp/llvmfont-env/bin/python languages/llvm/build.py --max-memory-bytes 128 \
+  languages/llvm/examples/sprite-decoder.ll -o languages/llvm/fonts/sprite_decoder.ttf
 ~~~
 
 ## Quick start
