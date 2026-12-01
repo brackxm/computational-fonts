@@ -8,7 +8,42 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-437 executable fonts, paired manifests and benchmark results.
+438 executable fonts, paired manifests and benchmark results.
+
+## Tiny expression calculator
+
+The [browser calculator](calculator.html) accepts signed 16-bit integers and
+up to three operations using `+`, `-`, `*`, and `/`. Multiplication and
+division bind more tightly than addition and subtraction. Parentheses group
+operations, and division truncates toward zero. The font reports division by
+zero and overflow at any intermediate step. For example, `(12 + 8) * 3 - 7`
+returns `53`.
+
+The browser parses and orders the operations. A single HarfBuzz call evaluates
+the whole program in the font. The font takes four signed 16-bit literals and
+a packed 32-bit instruction word. The low three bytes each contain an operator
+(0–3 for addition, subtraction, multiplication, and division) in bits 0–1, the
+left register in bits 2–4, and the right register in bits 5–7. Registers 0–3
+hold the literals, registers 4–6 receive the corresponding instruction
+results, and register 7 is zero. The high byte of the instruction word is
+reserved and must be zero. The browser pads short programs with additions of
+zero, so register 6 holds the answer.
+
+The result packs the signed answer in the low 16 bits and the status in the
+high 16 bits. Status 0 means success. Status values 1–3 indicate division by
+zero, overflow, or an invalid instruction word. The answer bits are zero on
+error.
+
+Serve the repository over localhost or HTTPS. To regenerate the IR with Clang
+22 and rebuild the font with the pinned LLVM test environment, run the
+following from the repository root.
+
+~~~sh
+(cd languages/llvm/examples && clang --target=x86_64-unknown-linux-gnu -O2 \
+  -S -emit-llvm tiny-expression.c -o tiny-expression.ll)
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/tiny-expression.ll -o languages/llvm/fonts/tiny_expression.ttf
+~~~
 
 ## Sprite decoder and pixel-art filter
 
@@ -5152,7 +5187,7 @@ environment used for LLVM validation before running `fontbuild/tests`.
 /tmp/llvmfont-env/bin/python -m pytest fontbuild/tests -q
 node --test languages/wasm/tests/test_playground.mjs \
   languages/verilog/tests/test_playground.mjs
-node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs
+node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs languages/llvm/tests/test_tiny_expression.mjs
 ~~~
 
 The suite exhaustively checks all 65,536 input pairs for each 8-bit arithmetic,

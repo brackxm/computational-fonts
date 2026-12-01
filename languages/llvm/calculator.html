@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Evaluate a short integer expression with an LLVM program compiled into an OpenType font.">
+<title>Tiny expression calculator</title>
+<style>
+:root {
+  color-scheme: light;
+  background: #f3f2e8;
+  color: #233933;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { max-width: 860px; margin: 0 auto; padding: 0 clamp(16px, 5vw, 40px); }
+a { color: #226158; text-underline-offset: .23em; }
+:focus-visible { outline: 3px solid #1e6d63; outline-offset: 4px; }
+header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 20px 0;
+  border-bottom: 1px solid #b5c3b9;
+  font-size: .9rem;
+}
+header a:first-child { font-weight: 650; }
+h1 {
+  margin: clamp(24px, 6vw, 54px) 0 12px;
+  font: 400 clamp(2.4rem, 7vw, 4.95rem)/1 Georgia, serif;
+  letter-spacing: -.05em;
+}
+.intro { margin: 0 0 24px; color: #415b52; }
+form {
+  padding: clamp(16px, 5vw, 32px);
+  border: 1px solid #b5c3b9;
+  border-radius: 14px;
+  background: #fffef9;
+}
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+label { display: block; margin-bottom: 8px; font-weight: 650; }
+.entry { display: flex; flex-wrap: wrap; gap: 12px; }
+input, button { font: inherit; color: inherit; border: 1px solid #7d978b; border-radius: 6px; }
+input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: 10px 12px;
+  background: #fff;
+  font: 1.15rem/1.5 ui-monospace, monospace;
+}
+input[aria-invalid="true"] { border-color: #9c3c39; }
+button { padding: 8px 14px; cursor: pointer; background: transparent; }
+button:not(:disabled):hover { background: #e8eee8; }
+button[type="submit"] { background: #264f44; color: #fff; border-color: #264f44; font-weight: 650; }
+button[type="submit"]:not(:disabled):hover { background: #173c33; }
+button:disabled, input:disabled { opacity: .7; cursor: default; }
+.hint { margin: 8px 0 22px; color: #415b52; font-size: .88rem; }
+.result {
+  margin: 18px 0 0;
+  padding: 12px 18px;
+  border: 1px solid #b5c3b9;
+  border-radius: 8px;
+  background: #e8eee8;
+  font-weight: 650;
+}
+output { display: block; margin-top: 4px; font: 1.2rem/1.5 ui-monospace, monospace; overflow-wrap: anywhere; }
+output[data-error] { color: #8d2926; }
+.examples { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-top: 18px; font-size: .85rem; }
+footer { margin: 20px 0 32px; color: #415b52; font-size: .88rem; }
+@media (max-width: 380px) { button[type="submit"] { width: 100%; } }
+</style>
+</head>
+<body>
+<header>
+  <a href="../../">Computational fonts</a>
+  <a href="readme.md#tiny-expression-calculator">LLVM compiler documentation</a>
+</header>
+<main>
+  <h1>Tiny expression calculator</h1>
+  <p class="intro">Enter an expression. A font compiled from LLVM IR calculates the result.</p>
+  <form id="calculator">
+    <fieldset disabled>
+      <label for="expression">Expression</label>
+      <div class="entry">
+        <input id="expression" type="text" value="(12 + 8) * 3 - 7" autocomplete="off" spellcheck="false"
+          aria-describedby="expression-hint" aria-errormessage="result">
+        <button type="submit">Calculate</button>
+      </div>
+      <p class="hint" id="expression-hint">Use up to three operations (+, −, ×, ÷) with integers from −32768 to 32767. Parentheses group operations. Division truncates toward zero.</p>
+      <div class="examples" role="group" aria-label="Example expressions">
+        <span>Try</span>
+        <button type="button" data-expression="2 + 3 * 4">2 + 3 × 4</button>
+        <button type="button" data-expression="(12 + 8) * 3 - 7">(12 + 8) × 3 − 7</button>
+        <button type="button" data-expression="-17 / 5">−17 ÷ 5</button>
+        <button type="button" data-expression="32767 + 1">32767 + 1</button>
+      </div>
+    </fieldset>
+    <p class="result">
+      <label for="result">Result</label>
+      <output id="result" for="expression" aria-atomic="true">Loading the calculator font…</output>
+    </p>
+    <noscript><p>Enable JavaScript to run the calculator font.</p></noscript>
+  </form>
+</main>
+<footer>
+  <a href="examples/tiny-expression.c">C source</a> ·
+  <a href="examples/tiny-expression.ll">LLVM IR</a> ·
+  <a href="fonts/tiny_expression.ttf">Font</a> ·
+  <a href="fonts/tiny_expression.json">Manifest</a>
+</footer>
+<script>
+const result = document.querySelector('#result');
+function reportLoadError(message) {
+  result.setAttribute('data-error', '');
+  result.value = message;
+}
+if (location.protocol === 'file:') {
+  reportLoadError('Serve the repository over localhost or HTTPS to load the calculator font.');
+} else {
+  import('./playground/tiny-expression.mjs').then(module => module.startExpressionCalculator())
+    .catch(error => reportLoadError(error.message));
+}
+</script>
+</body>
+</html>

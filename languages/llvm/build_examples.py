@@ -24,6 +24,7 @@ DEMOS = [
      (0x10,0x24,0x10,0x11,0x23,0x12,0x15,0x26,0x11,0x10,0x27,0x10,0,0,0,0,12),
      (0,0,0xffbff2ff,0xffbff2ff,0,0xff804755,0xff62bbff,0xff62bbff,0xff8065dc,
       0xff79622d,0xffbbc867,0xffbbc867,0xff804755,0,0xff956854,0xff956854,0)),
+    ('tiny_expression','tiny-expression.ll','tiny_expression',(12,8,3,7,0x755220),53),
     ('constrained_half_comparisons','constrained-half-comparisons.ll','constrained_half_comparisons',
      (32769,64513,0,15360),(1,0,0,1,0,0)),
     ('constrained_half_integer_casts','constrained-half-integer-casts.ll','constrained_half_integer_casts',
@@ -522,7 +523,7 @@ DEMOS = [
 
 
 def demo_limits(source):
-    if source in ('clang-floating-remainder.ll','pixel-art-filter.ll'): return Limits()
+    if source in ('clang-floating-remainder.ll','pixel-art-filter.ll','tiny-expression.ll'): return Limits()
     if source=='sprite-decoder.ll': return Limits(max_memory_bytes=128)
     if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)
     if source=='noalias-scopes.ll': return Limits(max_steps=4)
