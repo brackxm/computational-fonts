@@ -8,7 +8,46 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-438 executable fonts, paired manifests and benchmark results.
+439 executable fonts, paired manifests and benchmark results.
+
+## Binary telemetry decoder
+
+The [browser telemetry decoder](telemetry.html) reads a 12-byte demo sensor
+frame. Enter two hex digits per byte. Spaces and line breaks between bytes are
+optional. For example, `A5 10 2A 02 01 ED 00 E6 01 E4 0C 59` reports sensor
+`0x2A`, sequence 258, temperature 23.7 °C, humidity 48.6%, and voltage 3.300 V.
+On a checksum mismatch, the decoder shows the received last byte and the
+checksum computed from the preceding bytes. The mismatch can come from an
+altered payload or an altered checksum byte.
+
+| Byte offsets | Field | Encoding |
+|---|---|---|
+| 0 | Marker | `A5` |
+| 1 | Version and flags | Version 1 in the high nibble. Bits 0 and 1 flag low battery and sensor fault. Bits 2 and 3 must be zero. |
+| 2 | Sensor ID | Unsigned byte |
+| 3–4 | Sequence | Unsigned 16-bit integer, little-endian |
+| 5–6 | Temperature | Signed 16-bit integer, little-endian, in tenths of a degree Celsius |
+| 7–8 | Relative humidity | Unsigned 16-bit integer, little-endian, in tenths of a percent (0–1000) |
+| 9–10 | Supply voltage | Unsigned 16-bit integer, little-endian, in millivolts |
+| 11 | CRC-8 | Bytes 0–10, MSB first, polynomial `0x07`, initial value 0, final XOR 0 |
+
+The browser packs the bytes into three little-endian 32-bit words. One HarfBuzz
+call returns eight 32-bit registers in order: status, computed checksum, flags,
+sensor ID, sequence, signed temperature, humidity, and voltage. Status 0 means
+success. Status values 1–5 indicate the first failure in this order: wrong
+marker, checksum mismatch, unsupported version, reserved flags, or out-of-range
+humidity. The six reading registers are zero on error.
+
+Serve the repository over localhost or HTTPS. To regenerate the IR with Clang
+22 and rebuild the font with the pinned LLVM test environment, run the
+following from the repository root.
+
+~~~sh
+(cd languages/llvm/examples && clang --target=x86_64-unknown-linux-gnu -O2 \
+  -S -emit-llvm binary-telemetry.c -o binary-telemetry.ll)
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/binary-telemetry.ll -o languages/llvm/fonts/binary_telemetry.ttf
+~~~
 
 ## Tiny expression calculator
 
@@ -5187,7 +5226,8 @@ environment used for LLVM validation before running `fontbuild/tests`.
 /tmp/llvmfont-env/bin/python -m pytest fontbuild/tests -q
 node --test languages/wasm/tests/test_playground.mjs \
   languages/verilog/tests/test_playground.mjs
-node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs languages/llvm/tests/test_tiny_expression.mjs
+node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs \
+  languages/llvm/tests/test_tiny_expression.mjs languages/llvm/tests/test_binary_telemetry.mjs
 ~~~
 
 The suite exhaustively checks all 65,536 input pairs for each 8-bit arithmetic,

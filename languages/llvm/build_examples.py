@@ -25,6 +25,8 @@ DEMOS = [
      (0,0,0xffbff2ff,0xffbff2ff,0,0xff804755,0xff62bbff,0xff62bbff,0xff8065dc,
       0xff79622d,0xffbbc867,0xffbbc867,0xff804755,0,0xff956854,0xff956854,0)),
     ('tiny_expression','tiny-expression.ll','tiny_expression',(12,8,3,7,0x755220),53),
+    ('binary_telemetry','binary-telemetry.ll','telemetry_decode',
+     (0x022a10a5,0xe600ed01,0x590ce401),(0,0x59,0,42,258,237,486,3300)),
     ('constrained_half_comparisons','constrained-half-comparisons.ll','constrained_half_comparisons',
      (32769,64513,0,15360),(1,0,0,1,0,0)),
     ('constrained_half_integer_casts','constrained-half-integer-casts.ll','constrained_half_integer_casts',
@@ -523,7 +525,8 @@ DEMOS = [
 
 
 def demo_limits(source):
-    if source in ('clang-floating-remainder.ll','pixel-art-filter.ll','tiny-expression.ll'): return Limits()
+    if source in ('clang-floating-remainder.ll','pixel-art-filter.ll','tiny-expression.ll',
+                  'binary-telemetry.ll'): return Limits()
     if source=='sprite-decoder.ll': return Limits(max_memory_bytes=128)
     if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)
     if source=='noalias-scopes.ll': return Limits(max_steps=4)

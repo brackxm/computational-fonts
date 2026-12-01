@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Decode a 12-byte sensor frame with an OpenType font compiled from LLVM IR.">
+<title>Binary telemetry decoder</title>
+<style>
+:root {
+  color-scheme: light;
+  background: #edf2f4;
+  color: #172f39;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { max-width: 1050px; margin: 0 auto; padding: 0 clamp(16px, 5vw, 40px); }
+a { color: #20576a; text-underline-offset: .23em; }
+:focus-visible { outline: 3px solid #25677d; outline-offset: 4px; }
+header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 20px 0;
+  border-bottom: 1px solid #afc1c8;
+  font-size: .9rem;
+}
+header a:first-child { font-weight: 650; }
+h1 {
+  margin: clamp(24px, 6vw, 54px) 0 12px;
+  font: 400 clamp(2.4rem, 6.8vw, 4.9rem)/1 Georgia, serif;
+  letter-spacing: -.05em;
+}
+.intro { margin: 0 0 26px; color: #375362; }
+.decoder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.16fr);
+  gap: 20px;
+}
+.panel {
+  min-width: 0;
+  padding: clamp(16px, 3vw, 26px);
+  border: 1px solid #afc1c8;
+  border-radius: 12px;
+  background: #fff;
+}
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+label, h2 { display: block; margin: 0 0 8px; font-size: 1.2rem; font-weight: 650; }
+.hint { margin: 0 0 15px; color: #375362; font-size: .9rem; }
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 5.3em;
+  margin-bottom: 15px;
+  padding: 10px 12px;
+  resize: vertical;
+  border: 1px solid #75919c;
+  border-radius: 6px;
+  background: #f3f7f8;
+  color: inherit;
+  font: 1.05rem/1.6 ui-monospace, monospace;
+}
+textarea[aria-invalid="true"] { border-color: #9c3c39; }
+button {
+  padding: 8px 12px;
+  border: 1px solid #75919c;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+button:not(:disabled):hover { background: #e4eef2; }
+button[type="submit"] { background: #20576a; color: #fff; border-color: #20576a; font-weight: 650; }
+button[type="submit"]:not(:disabled):hover { background: #174352; }
+button:disabled { opacity: .7; cursor: default; }
+.examples { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-top: 20px; font-size: .85rem; }
+.status { margin: 12px 0 0; color: #375362; }
+.status[data-error] { color: #8d2926; }
+.readings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.readings div { padding: 10px; border: 1px solid #afc1c8; border-radius: 6px; background: #f3f7f8; }
+.readings dt { font-size: .85rem; font-weight: 600; }
+.readings dd { margin: 4px 0 0; font: 1rem/1.4 ui-monospace, monospace; overflow-wrap: anywhere; }
+footer { margin: 20px 0 32px; color: #375362; font-size: .88rem; }
+@media (max-width: 680px) { .decoder { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <a href="../../">Computational fonts</a>
+  <a href="readme.md#binary-telemetry-decoder">Frame format</a>
+</header>
+<main>
+  <h1>Binary telemetry decoder</h1>
+  <p class="intro">Paste a sensor frame in hexadecimal. A font compiled from LLVM IR validates the checksum and decodes the readings.</p>
+  <div class="decoder">
+    <form class="panel" id="telemetry">
+      <label for="frame">Hex frame</label>
+      <p class="hint" id="frame-hint">Enter exactly 12 bytes. Spaces and line breaks between bytes are optional.</p>
+      <textarea id="frame" rows="2" autocomplete="off" spellcheck="false"
+        aria-describedby="frame-hint" aria-errormessage="decode-status">A5 10 2A 02 01 ED 00 E6 01 E4 0C 59</textarea>
+      <fieldset disabled>
+        <button type="submit">Decode frame</button>
+        <p class="status" id="decode-status" role="status" aria-atomic="true">Enable JavaScript to run the decoder font.</p>
+        <div class="examples" role="group" aria-label="Example frames">
+          <span>Try</span>
+          <button type="button" data-frame="A5 10 2A 02 01 ED 00 E6 01 E4 0C 59">Normal</button>
+          <button type="button" data-frame="A5 11 07 FF FF 82 FF E8 03 BE 0A 6B">Low battery</button>
+          <button type="button" data-frame="A5 12 FF 01 80 00 00 00 00 C2 0B 05">Sensor fault</button>
+          <button type="button" data-frame="A5 10 2A 02 01 ED 00 E6 01 E4 0C 58">Bad checksum</button>
+        </div>
+      </fieldset>
+    </form>
+    <section class="panel" id="readings" aria-labelledby="readings-title" hidden>
+      <h2 id="readings-title">Decoded readings</h2>
+      <dl class="readings">
+        <div><dt>Sensor ID</dt><dd data-reading="sensor"></dd></div>
+        <div><dt>Sequence</dt><dd data-reading="sequence"></dd></div>
+        <div><dt>Temperature</dt><dd data-reading="temperature"></dd></div>
+        <div><dt>Relative humidity</dt><dd data-reading="humidity"></dd></div>
+        <div><dt>Supply voltage</dt><dd data-reading="voltage"></dd></div>
+        <div><dt>Flags</dt><dd data-reading="flags"></dd></div>
+      </dl>
+    </section>
+  </div>
+</main>
+<footer>
+  <a href="examples/binary-telemetry.c">C source</a> ·
+  <a href="examples/binary-telemetry.ll">LLVM IR</a> ·
+  <a href="fonts/binary_telemetry.ttf" download>Font</a> ·
+  <a href="fonts/binary_telemetry.json" download>Manifest</a>
+</footer>
+<script>
+const statusOutput = document.querySelector('#decode-status');
+function reportLoadError(message) {
+  statusOutput.setAttribute('data-error', '');
+  statusOutput.textContent = message;
+}
+if (location.protocol === 'file:' || !globalThis.crypto?.subtle) {
+  reportLoadError('Serve the repository over localhost or HTTPS to load the decoder font.');
+} else {
+  statusOutput.textContent = 'Loading the decoder font…';
+  import('./playground/binary-telemetry.mjs').then(module => module.startTelemetryDecoder())
+    .catch(error => reportLoadError(error.message));
+}
+</script>
+</body>
+</html>
