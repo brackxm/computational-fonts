@@ -962,5 +962,28 @@
       "Rolling checksum"
     ],
     "language": "C"
+  },
+  {
+    "id": "tinygo-telemetry",
+    "title": "Compiled Go \u00b7 telemetry decoder",
+    "description": "Decode a 12-byte frame from three little-endian words. The hex result holds sequence (4 digits), humidity (4), signed temperature (4), CRC-8 (2), and status (2), in that order. Humidity and temperature are in tenths of a percent and tenths of \u00b0C. Status 00 means success. Status 01\u201305 report an invalid marker, checksum, version, flags, or humidity.",
+    "parameters": [
+      "Bytes 0\u20133",
+      "Bytes 4\u20137",
+      "Bytes 8\u201311"
+    ],
+    "arguments": [
+      "0x022a10a5",
+      "0xe600ed01",
+      "0x590ce401"
+    ],
+    "font": "tinygo-telemetry.ttf",
+    "manifest": "tinygo-telemetry.json",
+    "module": "tinygo-telemetry.wasm",
+    "source": "// Copyright 2026 Michael Brackx\n// SPDX-License-Identifier: Apache-2.0\npackage main\n\nfunc main() {}\n\n// Each argument contains four frame bytes in little-endian order.\n// The result holds status, CRC-8, temperature, humidity, and sequence, from low\n// to high bits. Temperature is a signed 16-bit count of tenths of a degree.\n//\n//export run\nfunc decodeTelemetry(a, b, c uint32) uint64 {\n\tframe := [12]byte{\n\t\tbyte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24),\n\t\tbyte(b), byte(b >> 8), byte(b >> 16), byte(b >> 24),\n\t\tbyte(c), byte(c >> 8), byte(c >> 16), byte(c >> 24),\n\t}\n\n\tvar crc byte\n\tfor _, value := range frame[:11] {\n\t\tcrc ^= value\n\t\tfor bit := 0; bit < 8; bit++ {\n\t\t\t// A byte mask keeps the CRC bitwise in TinyGo's optimized IR.\n\t\t\tcrc = crc<<1 ^ (-(crc >> 7) & 0x07)\n\t\t}\n\t}\n\n\thumidity := littleEndian16(frame[7], frame[8])\n\tvar status uint64\n\tswitch {\n\tcase frame[0] != 0xa5:\n\t\tstatus = 1\n\tcase frame[11] != crc:\n\t\tstatus = 2\n\tcase frame[1]>>4 != 1:\n\t\tstatus = 3\n\tcase frame[1]&0x0c != 0:\n\t\tstatus = 4\n\tcase humidity > 1000:\n\t\tstatus = 5\n\t}\n\tresult := uint64(crc)<<8 | status\n\tif status != 0 {\n\t\treturn result\n\t}\n\ttemperature := littleEndian16(frame[5], frame[6])\n\tsequence := littleEndian16(frame[3], frame[4])\n\treturn result | uint64(temperature)<<16 | uint64(humidity)<<32 | uint64(sequence)<<48\n}\n\nfunc littleEndian16(low, high byte) uint16 {\n\treturn uint16(low) | uint16(high)<<8\n}\n",
+    "result_labels": [
+      "Packed telemetry"
+    ],
+    "language": "Go"
   }
 ]

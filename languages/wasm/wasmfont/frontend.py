@@ -709,8 +709,16 @@ def binary(module: Module) -> bytes:
 def load(path: str | Path) -> tuple[Module,bytes]:
     path=Path(path)
     if path.suffix.lower()=='.wat':
-        module=parse_text(path.read_text());data=binary(module)
-    else:data=path.read_bytes()
+        return load_text(path.read_text(encoding='utf-8'))
+    return _load_data(path.read_bytes())
+
+
+def load_text(text: str) -> tuple[Module,bytes]:
+    """Assemble WAT and validate the resulting WebAssembly bytes."""
+    return _load_data(binary(parse_text(text)))
+
+
+def _load_data(data: bytes) -> tuple[Module,bytes]:
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'module.wasm';p.write_bytes(data);module=load_binary(p)
     return module,data

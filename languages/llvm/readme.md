@@ -8,7 +8,7 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-439 executable fonts, paired manifests and benchmark results.
+440 executable fonts, paired manifests and benchmark results.
 
 ## Binary telemetry decoder
 
@@ -48,6 +48,53 @@ following from the repository root.
 /tmp/llvmfont-env/bin/python languages/llvm/build.py \
   languages/llvm/examples/binary-telemetry.ll -o languages/llvm/fonts/binary_telemetry.ttf
 ~~~
+
+### TinyGo telemetry example
+
+The [shared Go example](../shared/examples/tinygo-telemetry.go) validates the same
+frame format and compiles through both the LLVM and Wasm backends. Its entry
+point `run` takes three little-endian 32-bit words. Its 64-bit result packs
+status, computed CRC-8, temperature, humidity, and sequence from low to high
+bits, with widths 8, 8, 16, 16, and 16. The three reading fields are zero on
+error. Read temperature as a signed 16-bit value. For the sample frame above
+the result is `0x0102_01e6_00ed_59_00`.
+
+~~~sh
+/tmp/llvmfont-env/bin/python languages/llvm/run.py \
+  languages/llvm/fonts/tinygo_telemetry.ttf 0x022a10a5 0xe600ed01 0x590ce401
+# 72622631361009920
+~~~
+
+To regenerate both examples, use the official Linux amd64 release of TinyGo
+0.45.0 with Go 1.27.4 and the pinned LLVM Python environment from Quick start.
+Run these commands from the repository root. The Go source uses TinyGo's
+`//export` directive to give the standalone function the same scalar ABI on
+both backends.
+
+~~~sh
+tinygo_examples=$(mktemp -d)
+for format in ll wasm; do
+  tinygo build -target=wasm-unknown -gc=none -scheduler=none -panic=trap \
+    -no-debug -opt=2 -o "$tinygo_examples/telemetry.$format" \
+    ./languages/shared/examples/tinygo-telemetry.go
+done
+cp "$tinygo_examples/telemetry.ll" languages/llvm/examples/tinygo-telemetry.ll
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/tinygo-telemetry.ll --function run --max-steps 24 \
+  -o languages/llvm/fonts/tinygo_telemetry.ttf
+
+"$(tinygo env TINYGOROOT)/bin/wasm-opt" "$tinygo_examples/telemetry.wasm" \
+  --remove-exports '--pass-arg=remove-exports@fmin*' \
+  --remove-exports '--pass-arg=remove-exports@fmax*' \
+  --remove-empty-function-exports --remove-unused-module-elements \
+  -o languages/wasm/examples/tinygo-telemetry.wasm
+/tmp/llvmfont-env/bin/python languages/wasm/build_playground.py --example tinygo-telemetry
+~~~
+
+The Wasm build discards the runtime's unused floating-point helper exports and
+the empty `_initialize` export. The bundled module has no imports. The Wasm
+font backs the 12-byte stack frame at address 65524 and gives the CRC loop
+12 iterations. The LLVM compiler uses a 24-block limit.
 
 ## Tiny expression calculator
 

@@ -1,10 +1,12 @@
 """Differential tests: complete modules -> GSUB -> HarfBuzz versus V8."""
 import hashlib
 import json
+import os
 import random
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 import pytest
 from wasmfont.compiler import compile_source,Limits,NativeCompiler
 from wasmfont.frontend import load,parse_text,binary,validate
@@ -12,6 +14,271 @@ from wasmfont.oracle import execute_binary
 from wasmfont.runtime import NativeFont,TokenShaper,WasmTrap,ExecutionBoundExceeded,IncompleteShaping
 from wasmfont.gsub.circuit import Circuit,Value,emit_font,ResourceLimit
 from fontTools.ttLib import TTFont
+
+
+def test_rebuild_one_playground_example(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    reference = root / 'playground' / 'assets'
+    example = 'tinygo-telemetry'
+    catalog = tmp_path / 'catalog.json'
+    previous = [{'id': 'compose', 'title': 'Existing example'},
+                {'id': example, 'title': 'Old TinyGo entry'},
+                {'id': 'add', 'title': 'Another existing example'}]
+    catalog.write_text(json.dumps(previous))
+    sibling = tmp_path / 'compose.ttf'
+    sibling.write_bytes(b'existing asset')
+    subprocess.run([sys.executable, str(root / 'build_playground.py'),
+                    '--output-dir', str(tmp_path), '--example', example], check=True)
+    updated = json.loads(catalog.read_text())
+    expected = next(entry for entry in json.loads((reference / catalog.name).read_text())
+                    if entry['id'] == example)
+    assert updated == [previous[0], expected, previous[2]]
+    assert sibling.read_bytes() == b'existing asset'
+    for extension in ('ttf', 'json', 'wasm'):
+        filename = f'{example}.{extension}'
+        assert (tmp_path / filename).read_bytes() == (reference / filename).read_bytes()
+
+
+def test_playground_rebuild_uses_one_input_snapshot(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = '''
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import build_playground as playground
+from wasmfont import compiler
+from wasmfont.frontend import binary, load, parse_text
+
+workspace = Path(sys.argv[2])
+name = 'tinygo-telemetry'
+filename = f'{name}.wasm'
+original = (playground.ROOT / 'examples' / filename).read_bytes()
+playground.ROOT = workspace / 'wasm'
+source = playground.ROOT / 'examples' / filename
+source.parent.mkdir(parents=True)
+source.write_bytes(original)
+output = workspace / 'assets'
+output.mkdir()
+previous = {'catalog.json': b'[]', f'{name}.ttf': b'previous font',
+            f'{name}.json': b'previous manifest', filename: b'previous module'}
+for asset, data in previous.items():
+    (output / asset).write_bytes(data)
+
+try:
+    playground.build(output, example=name)
+except FileNotFoundError as error:
+    assert Path(error.filename).name == f'{name}.go'
+else:
+    raise AssertionError('The Go source was missing')
+assert {asset: (output / asset).read_bytes() for asset in previous} == previous
+
+go = workspace / 'shared' / 'examples' / f'{name}.go'
+go.parent.mkdir(parents=True)
+go.write_text('package main\\n')
+replacement = binary(parse_text('(module (func (export "run") (param i32 i32 i32) (result i64) i64.const 42))'))
+
+def load_then_replace(path):
+    loaded = load(path)
+    source.write_bytes(replacement)
+    return loaded
+
+playground.load = compiler.load = load_then_replace
+playground.build(output, example=name)
+assert (output / filename).read_bytes() == original
+manifest = json.loads((output / f'{name}.json').read_text())
+assert manifest['source_sha256'] == hashlib.sha256(original).hexdigest()
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), str(tmp_path)], check=True)
+
+
+def test_overlapping_playground_rebuilds_keep_both_catalog_entries(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = '''
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import sys
+from threading import Barrier
+
+sys.path.insert(0, sys.argv[1])
+import build_playground as playground
+
+output = Path(sys.argv[2])
+catalog = output / 'catalog.json'
+catalog.write_text('[{"id": "existing"}]')
+names = ('compose', 'tinygo-telemetry')
+barrier = Barrier(2, timeout=30)
+compile_module = playground.compile_module
+
+def compile_together(*args, **kwargs):
+    barrier.wait()
+    return compile_module(*args, **kwargs)
+
+playground.compile_module = compile_together
+with ThreadPoolExecutor(2) as pool:
+    builds = [pool.submit(playground.build, output, example=name) for name in names]
+    for build in builds:
+        build.result(timeout=30)
+
+entries = json.loads(catalog.read_text())
+assert entries[0] == {'id': 'existing'}
+assert {entry['id'] for entry in entries[1:]} == set(names)
+for entry in entries[1:]:
+    manifest = json.loads((output / entry['manifest']).read_text())
+    assert manifest['font_sha256'] == hashlib.sha256((output / entry['font']).read_bytes()).hexdigest()
+    assert manifest['source_sha256'] == hashlib.sha256((output / entry['module']).read_bytes()).hexdigest()
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), str(tmp_path)], check=True)
+
+
+def test_playground_build_compiles_the_displayed_wat(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = r'''
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import build_playground as playground
+from wasmfont.frontend import binary, load, parse_text
+
+workspace = Path(sys.argv[2])
+playground.ROOT = workspace / 'wasm'
+source = playground.ROOT / 'examples' / 'compose.wat'
+source.parent.mkdir(parents=True)
+original = ';; \u03bc\n(module (func (export "run") (param i32 i32) (result i32) i32.const 17))'
+edited = original.replace('const 17', 'const 42')
+source.write_text(original, encoding='utf-8')
+read_text = Path.read_text
+
+def edit_after_read(path, *args, **kwargs):
+    text = read_text(path, *args, **kwargs)
+    if path == source:
+        source.write_text(edited, encoding='utf-8')
+    return text
+
+Path.read_text = edit_after_read
+output = workspace / 'assets'
+playground.build(output, example='compose')
+entry = json.loads((output / 'catalog.json').read_text())[0]
+assert entry['source'] == original
+assert (output / entry['module']).read_bytes() == binary(parse_text(original))
+assert load(source)[1] == binary(parse_text(edited))
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), str(tmp_path)],
+                   env={**os.environ, 'LC_ALL': 'C', 'PYTHONUTF8': '0'}, check=True)
+
+
+@pytest.mark.parametrize('existing,failure,interrupt', [
+    (True, 'compose.json', False),
+    (True, 'catalog.json', False),
+    (False, 'catalog.json', False),
+    (True, 'compose.ttf', True),
+    (True, 'catalog.json', True),
+    (False, 'compose.ttf', True),
+])
+def test_playground_publish_rolls_back_on_replacement_failure(tmp_path, existing, failure, interrupt):
+    root = Path(__file__).resolve().parents[1]
+    script = '''
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import build_playground as playground
+
+workspace = Path(sys.argv[2])
+output = workspace / 'assets'
+output.mkdir()
+if sys.argv[3] == 'True':
+    playground.build(output, example='compose')
+
+def published():
+    return {path.name: path.read_bytes() for path in output.iterdir()
+            if not path.name.startswith('.playground-build')}
+
+before = published()
+playground.ROOT = workspace / 'wasm'
+source = playground.ROOT / 'examples' / 'compose.wat'
+source.parent.mkdir(parents=True)
+source.write_text('(module (func (export "run") (param i32 i32) (result i32) i32.const 42))')
+replace = Path.replace
+interrupt = sys.argv[5] == 'True'
+
+def fail_replacement(path, target):
+    if target == output / sys.argv[4] and path.parent.name.startswith('.playground-build-'):
+        if interrupt:
+            replace(path, target)
+            raise KeyboardInterrupt('interrupted after replacement')
+        raise PermissionError('replacement failure')
+    return replace(path, target)
+
+Path.replace = fail_replacement
+expected_error = KeyboardInterrupt if interrupt else PermissionError
+try:
+    playground.build(output, example='compose')
+except expected_error as error:
+    assert str(error) == ('interrupted after replacement' if interrupt else 'replacement failure')
+else:
+    raise AssertionError('The replacement was supposed to fail')
+finally:
+    Path.replace = replace
+assert published() == before
+assert not list(output.glob('.playground-build-*'))
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), str(tmp_path),
+                    str(existing), failure, str(interrupt)], check=True)
+
+
+def test_playground_preserves_backup_when_rollback_fails(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = '''
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import build_playground as playground
+
+workspace = Path(sys.argv[2])
+output = workspace / 'assets'
+playground.build(output, example='compose')
+previous = {name: (output / name).read_bytes()
+            for name in ('compose.ttf', 'compose.json', 'compose.wasm', 'catalog.json')}
+playground.ROOT = workspace / 'wasm'
+source = playground.ROOT / 'examples' / 'compose.wat'
+source.parent.mkdir(parents=True)
+source.write_text('(module (func (export "run") (param i32 i32) (result i32) i32.const 42))')
+
+replace = Path.replace
+def fail_publish_and_restore(path, destination):
+    if destination == output / 'catalog.json':
+        raise PermissionError('catalog replacement denied')
+    if destination == output / 'compose.json' and path.parent.name == 'previous':
+        raise PermissionError('manifest restoration denied')
+    return replace(path, destination)
+
+Path.replace = fail_publish_and_restore
+try:
+    playground.build(output, example='compose')
+except playground.PublishRollbackError as error:
+    staging, = output.glob('.playground-build-*')
+    backup = staging / 'previous' / 'compose.json'
+    assert str(backup.parent) in str(error)
+    assert str(output / backup.name) in str(error)
+else:
+    raise AssertionError('The rollback should fail')
+finally:
+    Path.replace = replace
+
+assert backup.read_bytes() == previous[backup.name]
+assert (output / backup.name).read_bytes() != previous[backup.name]
+backup.replace(output / backup.name)
+assert {name: (output / name).read_bytes() for name in previous} == previous
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), str(tmp_path)], check=True)
 
 
 def differential(tmp_path,wat,cases,*,limits=None,binary_input=False):

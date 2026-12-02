@@ -24,6 +24,34 @@ test('integer arguments preserve all 64 bits and accept signed base prefixes', (
   }
 });
 
+test('the TinyGo telemetry example agrees across LLVM, Wasm, and V8', async () => {
+  const {entry, font} = await fixture('tinygo-telemetry');
+  const llvmAssets = new URL('../../llvm/fonts/', import.meta.url);
+  const llvmBytes = await readFile(new URL('tinygo_telemetry.ttf', llvmAssets));
+  const llvmManifest = JSON.parse(await readFile(new URL('tinygo_telemetry.json', llvmAssets)));
+  const llvm = await RegisterFont.create(hb, llvmBytes, llvmManifest);
+  const module = await WebAssembly.compile(await readFile(new URL(entry.module, assets)));
+  assert.deepEqual(WebAssembly.Module.imports(module), []);
+  const native = new WebAssembly.Instance(module);
+
+  const frames = [
+    ['a5102a0201ed00e601e40c59', '0x010201e600ed5900'],
+    ['a51107ffff82ffe803be0a6b', '0xffff03e8ff826b00'],
+    ['a4102a0201ed00e601e40c59', '0x0000000000004601'],
+    ['a5102a0201ed00e601e40c58', '0x0000000000005902'],
+    ['a5202a0201ed00e601e40ce8', '0x000000000000e803'],
+    ['a5142a0201ed00e601e40cfe', '0x000000000000fe04'],
+    ['a5102a0201ed00e604e40c99', '0x0000000000009905'],
+  ];
+  for (const [hex, expected] of frames) {
+    const bytes = Buffer.from(hex, 'hex');
+    const words = [0, 4, 8].map(offset => bytes.readUInt32LE(offset));
+    assert.equal(BigInt.asUintN(64, native.exports.run(...words)), BigInt(expected), hex);
+    assert.equal(font.invoke(words).results[0].hex, expected, hex);
+    assert.equal(llvm.invoke(words).results[0].hex, expected, hex);
+  }
+});
+
 for (const entry of catalog) {
   test(`${entry.id}: browser HarfBuzz results agree with fresh V8 instances`, async () => {
     const {font, manifest} = await fixture(entry.id);

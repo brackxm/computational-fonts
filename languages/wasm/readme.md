@@ -21,7 +21,7 @@ Serve the repository root:
 python3 -m http.server 8000
 ```
 
-Open <http://localhost:8000/languages/wasm/playground.html>. Forty-three bundled examples
+Open <http://localhost:8000/languages/wasm/playground.html>. Forty-four bundled examples
 cover 32/64-bit expressions, wrapping addition, branches, loops, recursion,
 memory, division, multiplication, bit counting and compiled C. Change arguments
 to run them; decimal, hexadecimal and binary input retain all 64 bits. Results
@@ -75,6 +75,11 @@ callback library, then tail-calls the selected reference directly.
 to select full-width i64 addition, XOR or division.
 **Compiled C · packet checksum** copies up to seven payload bytes into a local
 stack buffer and computes a wrapping rolling checksum in a separate helper.
+**Compiled Go · telemetry decoder** validates a 12-byte frame and returns
+packed sensor readings, the computed CRC-8, and a status. The same [TinyGo
+source](../shared/examples/tinygo-telemetry.go) also runs through the LLVM
+backend. See [the frame layout and regeneration
+commands](../llvm/readme.md#tinygo-telemetry-example).
 **Change and grow a function table** installs a passive segment, drops it,
 selects a function reference, replaces a slot and grows another slot with that
 reference. It calls the new slot and counts the result's set bits.

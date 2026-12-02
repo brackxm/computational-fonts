@@ -625,6 +625,11 @@ class NativeCompiler(MemoryLowering,TableLowering):
 
 def compile_source(source,output,*,export=None,limits=None):
     module,data=load(source)
+    return compile_module(module,data,output,export=export,limits=limits)
+
+
+def compile_module(module,data,output,*,export=None,limits=None):
+    """Compile the validated module and matching bytes returned by the frontend."""
     compiler=NativeCompiler(module,limits)
     try:values,fn,index,export=compiler.lower(export)
     except ResourceLimit as exc:raise CompilationCapacity(exc,compiler) from exc

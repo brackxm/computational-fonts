@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rebuild the bundled static playground fonts, manifests and example catalog."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
+from shutil import copy2, rmtree
+from tempfile import mkdtemp
 
-from wasmfont.frontend import load
-from wasmfont.compiler import compile_source
+from wasmfont.frontend import load, load_text
+from wasmfont.compiler import compile_module
 from build_examples import EXAMPLE_LIMITS
 
 ROOT = Path(__file__).resolve().parent
@@ -54,27 +58,39 @@ EXAMPLES = (
     ('c-callbacks', 'Compiled C · function pointers', 'Load a volatile C function pointer and pass it to a non-inlined helper. Operation 0 adds, 1 XORs, and 2 divides full-width unsigned i64 inputs. Other operations trap. A zero divisor traps only for operation 2.', ['a', 'b', 'operation'], ['100', '7', '2']),
     ('c-tail-callbacks', 'Compiled C · tail-call callbacks', 'The callback C source compiled with -mtail-call: run tail-calls its helper, which tail-calls the selected function pointer. Both calls reuse one frame. Operation 0 adds, 1 XORs, and 2 divides unsigned i64 inputs; other operations trap.', ['a', 'b', 'operation'], ['100', '7', '2']),
     ('c-packet', 'Compiled C · packet checksum', 'Copy 0–7 payload bytes from an embedded packet into a local stack buffer, add the adjustment to each byte, then compute a 32-bit rolling checksum in a helper. Counts above the packet header’s limit trap; each invocation starts fresh.', ['payload bytes', 'byte adjustment'], ['7', '10']),
+    ('tinygo-telemetry', 'Compiled Go · telemetry decoder',
+     'Decode a 12-byte frame from three little-endian words. The hex result holds sequence (4 digits), humidity (4), signed temperature (4), CRC-8 (2), and status (2), in that order. '
+     'Humidity and temperature are in tenths of a percent and tenths of °C. Status 00 means success. Status 01–05 report an invalid marker, checksum, version, flags, or humidity.',
+     ['Bytes 0–3', 'Bytes 4–7', 'Bytes 8–11'], ['0x022a10a5', '0xe600ed01', '0x590ce401']),
 )
 
 
-def build(output):
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    catalog = []
-    for name, title, description, parameters, arguments in EXAMPLES:
-        is_c = name.startswith('c-')
-        c_source={'c-array':'array','c-sparse-array':'sparse_array','c-callbacks':'callbacks','c-tail-callbacks':'callbacks','c-packet':'packet'}.get(name,'mix')
-        c_binary='callbacks_tail' if name=='c-tail-callbacks' else c_source
-        source = ROOT / 'examples' / (f'{c_binary}.wasm' if is_c else f'{name}.wat')
+def compile_examples(output, examples):
+    catalog = {}
+    for name, title, description, parameters, arguments in examples:
+        if name == 'tinygo-telemetry':
+            source = ROOT / 'examples' / f'{name}.wasm'
+            display_source = ROOT.parent / 'shared' / 'examples' / f'{name}.go'
+            language = 'Go'
+        elif name.startswith('c-'):
+            c_source={'c-array':'array','c-sparse-array':'sparse_array','c-callbacks':'callbacks','c-tail-callbacks':'callbacks','c-packet':'packet'}.get(name,'mix')
+            c_binary='callbacks_tail' if name=='c-tail-callbacks' else c_source
+            source = ROOT / 'examples' / f'{c_binary}.wasm'
+            display_source = ROOT / 'examples' / f'{c_source}.c'
+            language = 'C'
+        else:
+            source = display_source = ROOT / 'examples' / f'{name}.wat'
+            language = 'WAT'
         export = 'run64' if name == 'c-mix64' else 'add' if name == 'add' else 'run'
         limits=EXAMPLE_LIMITS.get(name)
-        manifest = compile_source(source, output / f'{name}.ttf', export=export, limits=limits)
-        _, data = load(source)
+        source_text = display_source.read_text(encoding='utf-8')
+        module, data = load_text(source_text) if language == 'WAT' else load(source)
+        manifest = compile_module(module, data, output / f'{name}.ttf', export=export, limits=limits)
         (output / f'{name}.wasm').write_bytes(data)
-        catalog.append({'id': name, 'title': title, 'description': description,
+        catalog[name] = {'id': name, 'title': title, 'description': description,
                         'parameters': parameters, 'arguments': arguments,
                         'font': f'{name}.ttf', 'manifest': f'{name}.json', 'module': f'{name}.wasm',
-                        'source': (ROOT / 'examples' / f'{c_source}.c' if is_c else source).read_text(),
+                        'source': source_text,
                         'result_labels': (['Quotient', 'Remainder'] if name.startswith('divide64_') else
                                           ['Checksum', 'Remainder + rounds'] if name in ('division_loop64','tail_calls','tail_reference64') else
                                           ['Bytes 0–7 (little endian)', 'Bytes 8–15 (little endian)'] if name in ('bulk_memory','passive_data') else
@@ -90,13 +106,99 @@ def build(output):
                                           ['Selected result'] if name in ('c-callbacks','c-tail-callbacks') else
                                           ['Selected result'] if name in ('constant_layout','nullable_callbacks','typed_callbacks') else
                                           ['Rolling checksum'] if name == 'c-packet' else
+                                          ['Packed telemetry'] if name == 'tinygo-telemetry' else
                                           ['Product', 'Set bits'] if name == 'divmulcount64' else []),
-                        'language': 'C' if is_c else 'WAT'})
+                        'language': language}
         print(name, json.dumps(manifest['metrics']))
-    (output / 'catalog.json').write_text(json.dumps(catalog, indent=2) + '\n')
+    return catalog
+
+
+@contextmanager
+def publish_lock(output):
+    # Keep one lock file per output directory so waiting builds share its inode.
+    with (output / '.playground-build.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+class PublishRollbackError(OSError):
+    """Keep the staging directory when a published file could not be restored."""
+
+
+def restore_asset(source, target, backup):
+    try:
+        # A successful rename removes the staged source, even if interrupted on return.
+        if source.exists():
+            return
+        if backup is None:
+            target.unlink(missing_ok=True)
+        else:
+            backup.replace(target)
+    except (OSError, KeyboardInterrupt) as error:
+        raise PublishRollbackError(
+            f'Could not roll back {target}. Recovery files remain in {source.parent / "previous"}.'
+        ) from error
+
+
+def replace_assets(staging, output, filenames):
+    backups = staging / 'previous'
+    backups.mkdir()
+    with ExitStack() as rollback:
+        for filename in filenames:
+            source = staging / filename
+            target = output / filename
+            backup = backups / filename
+            try:
+                copy2(target, backup, follow_symlinks=False)
+            except FileNotFoundError:
+                backup = None
+            rollback.callback(restore_asset, source, target, backup)
+            source.replace(target)
+        rollback.pop_all()
+
+
+def build(output, *, example=None):
+    output = Path(output)
+    examples = EXAMPLES if example is None else tuple(entry for entry in EXAMPLES if entry[0] == example)
+    if not examples:
+        raise ValueError(f'unknown example: {example}')
+    output.mkdir(parents=True, exist_ok=True)
+    catalog_path = output / 'catalog.json'
+    staging = Path(mkdtemp(dir=output, prefix='.playground-build-'))
+    keep_recovery_files = False
+    try:
+        entries = compile_examples(staging, examples)
+        with publish_lock(output):
+            catalog = {}
+            if example is not None and catalog_path.exists():
+                catalog = {entry['id']: entry for entry in json.loads(catalog_path.read_text())}
+            catalog.update(entries)
+            staged_catalog = staging / catalog_path.name
+            staged_catalog.write_text(json.dumps(list(catalog.values()), indent=2) + '\n')
+            files = [entry[key] for entry in entries.values() for key in ('font', 'manifest', 'module')]
+            replace_assets(staging, output, [*files, catalog_path.name])
+    except PublishRollbackError:
+        keep_recovery_files = True
+        raise
+    finally:
+        if not keep_recovery_files:
+            rmtree(staging)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'playground' / 'assets')
-    build(parser.parse_args().output_dir)
+    parser.add_argument('--example', choices=[entry[0] for entry in EXAMPLES],
+                        help='rebuild one example and preserve other catalog entries')
+    args = parser.parse_args()
+    build(args.output_dir, example=args.example)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build every demonstration locally, including the supplied C-produced Wasm."""
+"""Build every demonstration locally, including the supplied C and Go binaries."""
 import argparse
 import json
 from pathlib import Path
@@ -15,6 +15,7 @@ EXAMPLE_LIMITS={
     'indexed_words':Limits(memory_bytes=64,max_gates=8000),
     'c-callbacks':Limits(memory_regions=((65536,12),)),
     'c-packet':Limits(memory_regions=((65504,8),(65536,8))),
+    'tinygo-telemetry':Limits(loop_iterations=12,memory_regions=((65524,12),)),
     'tail_calls':Limits(call_depth=1),
     'tail_reference64':Limits(call_depth=1),
     'typed_dispatch':Limits(call_depth=1),
@@ -47,6 +48,7 @@ def main():
     builds += [(ROOT/'examples'/(name+'.wasm'),'c-'+name.replace('_','-'),'run')
                for name in ('array','sparse_array','callbacks','packet')]
     builds.append((ROOT/'examples'/'callbacks_tail.wasm','c-tail-callbacks','run'))
+    builds.append((ROOT/'examples'/'tinygo-telemetry.wasm','tinygo-telemetry','run'))
     report={}
     for source,name,export in builds:
         limits=EXAMPLE_LIMITS.get(name)
