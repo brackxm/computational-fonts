@@ -8,7 +8,43 @@ recompilation. No complete-program input/output enumeration is used.
 
 This is a working compiler for the subset below, **not general LLVM
 compatibility**. Examples include actual Clang and Rust LLVM IR and bitcode,
-440 executable fonts, paired manifests and benchmark results.
+441 executable fonts, paired manifests and benchmark results.
+
+## TinyGo temperature sparkline
+
+The [sparkline preview](sparkline.html) plots eight temperatures and lets you
+switch between the LLVM and Wasm fonts. Both are compiled from the [same TinyGo
+program](../shared/examples/tinygo-sparkline/main.go). The font clips the input
+to −20–50 °C, rounds to the nearest 10 °C with ties toward the warmer row, and
+fills the vertical span between each sample and its predecessor. The browser
+packs the inputs and paints the returned mask on an 8 × 8 canvas.
+
+The entry point `run` takes two 64-bit words. Each word packs four signed
+16-bit temperatures in tenths of a degree Celsius, earliest in the low bits.
+The result is a 64-bit pixel mask. Its low byte is the leftmost column, and
+bit 0 of each byte is the top row.
+
+Regenerate the assets from the repository root with the same TinyGo 0.45.0,
+Go 1.27.4, and pinned Python environment as the [TinyGo telemetry
+example](#tinygo-telemetry-example).
+
+~~~sh
+tinygo_sparkline=$(mktemp -d)
+for format in ll wasm; do
+  tinygo build -target=wasm-unknown -gc=none -scheduler=none -panic=trap \
+    -no-debug -opt=2 -o "$tinygo_sparkline/sparkline.$format" \
+    ./languages/shared/examples/tinygo-sparkline/main.go
+done
+cp "$tinygo_sparkline/sparkline.ll" languages/llvm/examples/tinygo-sparkline.ll
+/tmp/llvmfont-env/bin/python languages/llvm/build.py \
+  languages/llvm/examples/tinygo-sparkline.ll --function run -o languages/llvm/fonts/tinygo_sparkline.ttf
+"$(tinygo env TINYGOROOT)/bin/wasm-opt" "$tinygo_sparkline/sparkline.wasm" \
+  --remove-exports '--pass-arg=remove-exports@fmin*' \
+  --remove-exports '--pass-arg=remove-exports@fmax*' \
+  --remove-empty-function-exports --remove-unused-module-elements \
+  -o languages/wasm/examples/tinygo-sparkline.wasm
+/tmp/llvmfont-env/bin/python languages/wasm/build_playground.py --example tinygo-sparkline
+~~~
 
 ## Binary telemetry decoder
 
@@ -5274,7 +5310,8 @@ environment used for LLVM validation before running `fontbuild/tests`.
 node --test languages/wasm/tests/test_playground.mjs \
   languages/verilog/tests/test_playground.mjs
 node --test languages/llvm/tests/test_harfbuzzjs.mjs languages/llvm/tests/test_pixel_art_filter.mjs \
-  languages/llvm/tests/test_tiny_expression.mjs languages/llvm/tests/test_binary_telemetry.mjs
+  languages/llvm/tests/test_tiny_expression.mjs languages/llvm/tests/test_binary_telemetry.mjs \
+  languages/llvm/tests/test_tinygo_sparkline.mjs
 ~~~
 
 The suite exhaustively checks all 65,536 input pairs for each 8-bit arithmetic,

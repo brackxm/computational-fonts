@@ -14,6 +14,10 @@ from wasmfont.compiler import compile_module
 from build_examples import EXAMPLE_LIMITS
 
 ROOT = Path(__file__).resolve().parent
+GO_SOURCES = {
+    'tinygo-telemetry': 'tinygo-telemetry.go',
+    'tinygo-sparkline': 'tinygo-sparkline/main.go',
+}
 EXAMPLES = (
     ('compose', 'Independent expressions', '(a + b) XOR (a − b), with 32-bit wrapping.', ['a', 'b'], ['123', '77']),
     ('add', 'Wrapping addition', 'Add two i32 integers. Try 4294967295 + 1.', ['a', 'b'], ['4294967295', '1']),
@@ -62,15 +66,18 @@ EXAMPLES = (
      'Decode a 12-byte frame from three little-endian words. The hex result holds sequence (4 digits), humidity (4), signed temperature (4), CRC-8 (2), and status (2), in that order. '
      'Humidity and temperature are in tenths of a percent and tenths of °C. Status 00 means success. Status 01–05 report an invalid marker, checksum, version, flags, or humidity.',
      ['Bytes 0–3', 'Bytes 4–7', 'Bytes 8–11'], ['0x022a10a5', '0xe600ed01', '0x590ce401']),
+    ('tinygo-sparkline', 'Compiled Go · temperature sparkline',
+     'Plot eight signed 16-bit temperatures in tenths of a degree Celsius. Pack four samples into each word, earliest in the low bits. The result holds one byte per column, leftmost in the low byte, with bit 0 at the top.',
+     ['Readings 1–4', 'Readings 5–8'], ['0x006400c80000ff9c', '0x012c00c80190012c']),
 )
 
 
 def compile_examples(output, examples):
     catalog = {}
     for name, title, description, parameters, arguments in examples:
-        if name == 'tinygo-telemetry':
+        if name in GO_SOURCES:
             source = ROOT / 'examples' / f'{name}.wasm'
-            display_source = ROOT.parent / 'shared' / 'examples' / f'{name}.go'
+            display_source = ROOT.parent / 'shared' / 'examples' / GO_SOURCES[name]
             language = 'Go'
         elif name.startswith('c-'):
             c_source={'c-array':'array','c-sparse-array':'sparse_array','c-callbacks':'callbacks','c-tail-callbacks':'callbacks','c-packet':'packet'}.get(name,'mix')
@@ -107,6 +114,7 @@ def compile_examples(output, examples):
                                           ['Selected result'] if name in ('constant_layout','nullable_callbacks','typed_callbacks') else
                                           ['Rolling checksum'] if name == 'c-packet' else
                                           ['Packed telemetry'] if name == 'tinygo-telemetry' else
+                                          ['Pixel mask'] if name == 'tinygo-sparkline' else
                                           ['Product', 'Set bits'] if name == 'divmulcount64' else []),
                         'language': language}
         print(name, json.dumps(manifest['metrics']))

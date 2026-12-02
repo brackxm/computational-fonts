@@ -985,5 +985,26 @@
       "Packed telemetry"
     ],
     "language": "Go"
+  },
+  {
+    "id": "tinygo-sparkline",
+    "title": "Compiled Go \u00b7 temperature sparkline",
+    "description": "Plot eight signed 16-bit temperatures in tenths of a degree Celsius. Pack four samples into each word, earliest in the low bits. The result holds one byte per column, leftmost in the low byte, with bit 0 at the top.",
+    "parameters": [
+      "Readings 1\u20134",
+      "Readings 5\u20138"
+    ],
+    "arguments": [
+      "0x006400c80000ff9c",
+      "0x012c00c80190012c"
+    ],
+    "font": "tinygo-sparkline.ttf",
+    "manifest": "tinygo-sparkline.json",
+    "module": "tinygo-sparkline.wasm",
+    "source": "// Copyright 2026 Michael Brackx\n// SPDX-License-Identifier: Apache-2.0\npackage main\n\nfunc main() {}\n\n// Each word holds four signed 16-bit temperatures in tenths of a degree,\n// starting at its least significant bits. Each result byte is one column,\n// starting at the left. Within a byte, bit 0 is the top row.\n//\n//export run\nfunc sparkline(first, last uint64) uint64 {\n\tprevious := temperatureRow(int16(first))\n\tvar pixels uint64\n\tfor column := uint(0); column < 8; column++ {\n\t\trow := temperatureRow(int16(first))\n\t\ttop, bottom := min(row, previous), max(row, previous)\n\t\t// Fill the inclusive span from the preceding row to the current row.\n\t\tspan := uint8(0xff) << top & (uint8(0xff) >> (7 - bottom))\n\t\tpixels |= uint64(span) << (column * 8)\n\t\tprevious = row\n\t\tfirst, last = first>>16|last<<48, last>>16\n\t}\n\treturn pixels\n}\n\nfunc temperatureRow(tenths int16) uint {\n\tclamped := min(max(tenths, -200), 500)\n\treturn uint(7 - (int32(clamped)+250)/100)\n}\n",
+    "result_labels": [
+      "Pixel mask"
+    ],
+    "language": "Go"
   }
 ]

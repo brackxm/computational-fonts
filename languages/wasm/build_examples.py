@@ -48,7 +48,8 @@ def main():
     builds += [(ROOT/'examples'/(name+'.wasm'),'c-'+name.replace('_','-'),'run')
                for name in ('array','sparse_array','callbacks','packet')]
     builds.append((ROOT/'examples'/'callbacks_tail.wasm','c-tail-callbacks','run'))
-    builds.append((ROOT/'examples'/'tinygo-telemetry.wasm','tinygo-telemetry','run'))
+    builds += [(ROOT/'examples'/(name+'.wasm'),name,'run')
+               for name in ('tinygo-telemetry','tinygo-sparkline')]
     report={}
     for source,name,export in builds:
         limits=EXAMPLE_LIMITS.get(name)

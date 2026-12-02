@@ -29,6 +29,8 @@ DEMOS = [
      (0x022a10a5,0xe600ed01,0x590ce401),(0,0x59,0,42,258,237,486,3300)),
     ('tinygo_telemetry','tinygo-telemetry.ll','run',
      (0x022a10a5,0xe600ed01,0x590ce401),0x010201e600ed5900),
+    ('tinygo_sparkline','tinygo-sparkline.ll','run',
+     (0x006400c80000ff9c,0x012c00c80190012c),0x0c0e061c18386040),
     ('constrained_half_comparisons','constrained-half-comparisons.ll','constrained_half_comparisons',
      (32769,64513,0,15360),(1,0,0,1,0,0)),
     ('constrained_half_integer_casts','constrained-half-integer-casts.ll','constrained_half_integer_casts',
@@ -528,7 +530,7 @@ DEMOS = [
 
 def demo_limits(source):
     if source in ('clang-floating-remainder.ll','pixel-art-filter.ll','tiny-expression.ll',
-                  'binary-telemetry.ll'): return Limits()
+                  'binary-telemetry.ll','tinygo-sparkline.ll'): return Limits()
     if source=='sprite-decoder.ll': return Limits(max_memory_bytes=128)
     if source=='tinygo-telemetry.ll': return Limits(max_steps=24)
     if source in ('invariant-regions.ll','clang-invariant-regions.ll'): return Limits(max_steps=12)

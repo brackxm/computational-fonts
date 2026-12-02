@@ -21,7 +21,7 @@ Serve the repository root:
 python3 -m http.server 8000
 ```
 
-Open <http://localhost:8000/languages/wasm/playground.html>. Forty-four bundled examples
+Open <http://localhost:8000/languages/wasm/playground.html>. Forty-five bundled examples
 cover 32/64-bit expressions, wrapping addition, branches, loops, recursion,
 memory, division, multiplication, bit counting and compiled C. Change arguments
 to run them; decimal, hexadecimal and binary input retain all 64 bits. Results
@@ -80,6 +80,9 @@ packed sensor readings, the computed CRC-8, and a status. The same [TinyGo
 source](../shared/examples/tinygo-telemetry.go) also runs through the LLVM
 backend. See [the frame layout and regeneration
 commands](../llvm/readme.md#tinygo-telemetry-example).
+**Compiled Go · temperature sparkline** accepts eight packed temperature
+readings and returns an 8 × 8 pixel mask. The [graphical
+preview](../llvm/sparkline.html) draws the same mask on canvas with either backend.
 **Change and grow a function table** installs a passive segment, drops it,
 selects a function reference, replaces a slot and grows another slot with that
 reference. It calls the new slot and counts the result's set bits.
