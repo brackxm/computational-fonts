@@ -55,6 +55,7 @@ class Specimen:
     compact: bool = False
     unbroken_run: bool = False
     source_appendix: bool = False
+    shaping_features: str = "standard ligatures"
 
 
 PBM_HEART = (
@@ -314,6 +315,23 @@ SPECS = (
         size=145, line_height=140,
     ),
     Specimen(
+        "graphics/code128", "code128-font.ttf", "Code 128 / barcodes from text",
+        "The font calculates the checksum and draws a Code 128 barcode from the raw ID.",
+        (
+            Example("Asset label", "ASSET-004217", "A Code 128 barcode that scans as ASSET-004217."),
+            Example("Mixed case and leading zeros", "00-bin.A7", "A Code 128 barcode that scans as 00-bin.A7."),
+            Example("Packed digit pairs", "000123456789", "Six Code Set C symbols that scan as 000123456789."),
+            Example("Extended bytes", "CAFÉ-ÁÉÍÓÚ", "A Code 128 barcode that scans as CAFÉ-ÁÉÍÓÚ."),
+        ),
+        "Change the last digit of ASSET-004217 in the blue block. The checksum and bars update together. "
+        "Copy the blue block to recover the edited ID as plain text.",
+        "Use up to 128 characters, including printable ASCII and Latin-1 text. "
+        "The font chooses a shortest encoding and leaves blank margins for scanning. "
+        "Enable Stylistic Set 2 for an optional caption drawn by the font.",
+        size=100, line_height="100%", compact=True, unbroken_run=True,
+        shaping_features="Contextual Alternates",
+    ),
+    Specimen(
         "graphics/smiles", "smiles-font.ttf", "SMILES / molecular diagrams",
         "The font draws atoms, bonds, branches and ring closures from editable SMILES text.",
         (
@@ -554,7 +572,7 @@ def content_xml(spec, family):
     paragraph("Body", spec.exercise)
     paragraph("Note", spec.note)
     paragraph("Note", "Open in LibreOffice Writer. Keep each blue block on one line "
-              "with consistent formatting and standard ligatures enabled. "
+              f"with consistent formatting and {spec.shaping_features} enabled. "
               "Copying it preserves the underlying text.")
     if spec.source_appendix:
         for example in spec.examples:

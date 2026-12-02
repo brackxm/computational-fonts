@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code 128 barcode font</title>
+<style>
+  @font-face { font-family: Code128; src: url("code128-font.ttf") format("truetype"); }
+  * { box-sizing: border-box; }
+  body { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #17212b; font: 1rem/1.5 system-ui, sans-serif; background: #f5f7f9; }
+  h1 { margin: 0 0 .4rem; line-height: 1.2; }
+  label { display: block; margin-top: .9rem; font-weight: 650; }
+  textarea, select { display: block; width: min(100%, 28rem); padding: .55rem .65rem; border: 1px solid #788796; border-radius: .4rem; background: white; color: inherit; font: inherit; }
+  textarea { resize: vertical; }
+  .hint, #status { color: #405366; }
+  #status:empty { margin: 0; }
+  .preview { --measure-font-size: 204.8px; --print-caption-size: 10.8pt; container-type: inline-size; margin: 1rem 0; overflow-x: auto; overflow-y: hidden; border: 1px solid #c9d4df; border-radius: .4rem; background: white; }
+  #barcode { --fit-width: calc(100vw - 2px); display: block; width: max-content; color: #000; background: #fff; forced-color-adjust: none; font: var(--measure-font-size)/1 Code128, monospace; font-feature-settings: "calt" 1; white-space: pre; text-size-adjust: none; }
+  #caption { max-width: 100%; padding: 0 .6rem .5rem; white-space: pre-wrap; overflow-wrap: break-word; overflow-wrap: anywhere; color: #000; font: .9rem/1.3 system-ui, sans-serif; }
+  @media screen {
+    #barcode.native-caption { font-feature-settings: "calt" 1, "ss02" 1; line-height: 1.15; }
+    #barcode.native-caption + #caption { display: none; }
+  }
+  a { color: #14577b; }
+  @page { margin: 12mm; }
+  @media print {
+    body { max-width: none; margin: 0; padding: 0; background: white; }
+    main > :not(.preview) { display: none; }
+    .preview[hidden] { display: none; }
+    .preview { margin: 0; border: 0; overflow: visible; break-inside: avoid; }
+    #barcode { font-size: min(100pt, var(--fit-size, 100pt)); }
+    #caption { font-size: var(--print-caption-size); padding: 0 .67em .56em; }
+    @supports (zoom: calc(1px / 1px)) {
+      #barcode {
+        font-size: var(--measure-font-size);
+        zoom: calc(min(100pt, var(--fit-size)) / var(--measure-font-size));
+      }
+      #caption {
+        font-size: var(--measure-font-size);
+        zoom: calc(var(--print-caption-size) / var(--measure-font-size));
+      }
+    }
+  }
+  @supports (width: 1cqi) {
+    #barcode { --fit-width: calc(100cqi - 2px); }
+    @media screen {
+      #barcode { font-size: clamp(var(--min-preview-size), var(--fit-size), var(--measure-font-size)); }
+    }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Code 128 barcode font</h1>
+  <p>Type an asset ID to see it as a barcode. The font computes the checksum and draws the bars.</p>
+  <p><a href="labels.html">Make a sheet of labels</a></p>
+
+  <label for="mode">Barcode type</label>
+  <select id="mode">
+    <option value="code128">Code 128</option>
+    <option value="hex">Code 128 · hex bytes</option>
+    <option value="gs1">GS1-128</option>
+  </select>
+  <label for="source">Barcode text</label>
+  <textarea id="source" rows="1" autocomplete="off" spellcheck="false"
+            autocapitalize="off" dir="ltr" aria-describedby="hint status">ASSET-004217</textarea>
+  <p id="hint" class="hint"></p>
+  <label><input id="show-caption" type="checkbox"> Show text below the bars</label>
+  <p id="status" role="status">Loading the barcode font…</p>
+  <div id="preview" class="preview" role="region" aria-label="Barcode preview" hidden>
+    <div id="barcode" dir="ltr" role="img"><span id="bars" aria-hidden="true"></span></div>
+    <div id="caption" dir="ltr" aria-hidden="true" hidden></div>
+  </div>
+  <noscript><p>JavaScript copies the input to the live preview. The installed font works without scripts.</p></noscript>
+  <p><a href="code128-font.ttf" download>Download the font</a> ·
+     <a href="code128.odt">Editable LibreOffice specimen</a> ·
+     <a href="readme.md">Usage and build notes</a></p>
+</main>
+<script src="vendor/gs1encoder/gs1encoder.js"></script>
+<script src="gs1-input.js"></script>
+<script src="label-input.js"></script>
+<script>
+const source = document.querySelector('#source');
+const mode = document.querySelector('#mode');
+const barcode = document.querySelector('#barcode');
+const bars = document.querySelector('#bars');
+const preview = document.querySelector('#preview');
+const hint = document.querySelector('#hint');
+const status = document.querySelector('#status');
+const showCaption = document.querySelector('#show-caption');
+const caption = document.querySelector('#caption');
+const normalHint = `Use up to ${MAX_CODE128_LENGTH} characters. Spaces, case and leading zeros are preserved.`;
+const hexHint = `Enter up to ${MAX_CODE128_LENGTH} hex bytes, such as 41 00 80 FF. Spaces or tabs between bytes are optional.`;
+const gs1Hint = 'Use fields such as (01)09506000134352(10)BATCH(17)271231, or compact GS1 data with | separators.';
+let moduleCount = null;
+let scrollBeforeError = 0;
+
+// Keep the narrowest module at two device pixels when fitting the screen.
+function setPreviewScale() {
+  const density = Math.max(1, window.devicePixelRatio || 1);
+  barcode.style.setProperty('--min-preview-size', `${BARCODE_MEASURE_SIZE / density}px`);
+  updateScrollTabStop(preview);
+}
+
+function updateCaption() {
+  const nativeCaption = showCaption.checked && mode.value === 'code128' &&
+    caption.textContent === source.value && !/[\u2400-\u241f\u2421]/.test(source.value);
+  barcode.classList.toggle('native-caption', nativeCaption);
+  caption.hidden = !showCaption.checked;
+}
+
+function measureBarcode(payloadLength, isGS1) {
+  // Measure the shaped advance before fitting the barcode to the page.
+  barcode.style.removeProperty('--fit-size');
+  barcode.style.fontSize = `${BARCODE_MEASURE_SIZE}px`;
+  const modules = barcodeModules(barcode.getBoundingClientRect().width, payloadLength, isGS1);
+  barcode.style.removeProperty('font-size');
+  if (modules !== null) {
+    const widthInEms = modules * 2 / BARCODE_MEASURE_SIZE;
+    barcode.style.setProperty('--fit-size', `calc(var(--fit-width) / ${widthInEms})`);
+  }
+  return modules;
+}
+
+function render() {
+  const value = source.value;
+  const isGS1 = mode.value === 'gs1';
+  const wasHidden = preview.hidden;
+  const prepared = prepareLabel(value, mode.value);
+  const captionText = prepared.caption ?? value;
+  let error = prepared.error;
+  let printWarning = '';
+  if (error && !wasHidden) scrollBeforeError = preview.scrollLeft;
+  hint.textContent = isGS1 ? gs1Hint : mode.value === 'hex' ? hexHint : normalHint;
+  if (caption.textContent !== captionText) caption.textContent = captionText;
+  updateCaption();
+  source.setAttribute('aria-invalid', String(value !== '' && Boolean(prepared.error) && !prepared.pending));
+  if (!error) {
+    preview.hidden = false;
+    const encoded = barcodeText(prepared.payload, isGS1);
+    if (bars.textContent !== encoded) {
+      bars.textContent = encoded;
+      moduleCount = measureBarcode(prepared.payload.length, isGS1);
+      preview.scrollLeft = 0;
+    } else if (wasHidden) {
+      preview.scrollLeft = scrollBeforeError;
+    }
+    barcode.setAttribute('aria-label', barcodeAccessibleName(captionText, isGS1));
+    if (moduleCount === null) {
+      error = 'The browser could not shape this barcode. Reload the page to update the font.';
+    } else if (hasNarrowPrintBars(moduleCount, A4_PRINTABLE_WIDTH_MM - 2 * 25.4 / 96)) {
+      printWarning = `At ${PRINT_REFERENCE_DPI} dpi on portrait A4, some bars may be under two dots wide. Try landscape or wider paper and scan a test print.`;
+    }
+  }
+  status.textContent = error ? (value === '' ? 'Enter barcode text.' : error) : printWarning;
+  preview.hidden = Boolean(error);
+  // Keep the last measured barcode available while the user corrects the input.
+  if (error && moduleCount === null) bars.textContent = '';
+  updateScrollTabStop(preview);
+}
+
+document.fonts.load(`${BARCODE_MEASURE_SIZE}px Code128`).then(fonts => {
+  if (!fonts.length) throw new Error('Font unavailable');
+  setPreviewScale();
+  window.addEventListener('resize', setPreviewScale);
+  source.addEventListener('input', render);
+  mode.addEventListener('change', render);
+  showCaption.addEventListener('change', () => {
+    updateCaption();
+    updateScrollTabStop(preview);
+  });
+  observePreviewWidth(preview, () => updateScrollTabStop(preview));
+  render();
+  loadGS1().then(() => {
+    if (mode.value === 'gs1') render();
+  });
+}).catch(() => {
+  status.textContent = 'The barcode font could not load.';
+});
+</script>
+</body>
+</html>

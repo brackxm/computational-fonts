@@ -99,6 +99,15 @@ Old MIT license. Both notices are retained in
 [`languages/shared/vendor/harfbuzzjs`](languages/shared/vendor/harfbuzzjs/), with
 upstream sources and checksums in its readme.
 
+## GS1 Syntax Engine
+
+The Code 128 playground and label sheets bundle
+[gs1encoder 1.4.1](https://www.npmjs.com/package/gs1encoder/v/1.4.1), Copyright
+2022–2026 GS1 AISBL, under Apache-2.0. The bundle adapts the upstream JavaScript
+for loading as a classic script with embedded, unmodified WebAssembly.
+The upstream license is included in
+[`graphics/code128/vendor/gs1encoder`](graphics/code128/vendor/gs1encoder/).
+
 ## Heraldry font
 
 `graphics/heraldry/heraldry-font.ttf` and its WOFF2 use the pinned Roboto 2

@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code 128 label sheets</title>
+<style>
+  @font-face { font-family: Code128; src: url("code128-font.ttf") format("truetype"); }
+  * { box-sizing: border-box; }
+  body { max-width: 62rem; margin: 2rem auto; padding: 0 1rem; color: #17212b; font: 1rem/1.5 system-ui, sans-serif; background: #f5f7f9; }
+  h1 { margin: 0 0 .4rem; line-height: 1.2; }
+  a { color: #14577b; }
+  .controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem 1rem; }
+  .controls > *, .actions > * { min-width: 0; max-width: 100%; }
+  label { display: block; font-weight: 650; }
+  select, textarea, button, input[type="number"] { padding: .5rem .65rem; border: 1px solid #788796; border-radius: .4rem; background: white; color: inherit; font: inherit; }
+  select { display: block; max-width: 100%; }
+  input[type="number"] { display: block; width: 6rem; max-width: 100%; }
+  input[type="file"] { display: block; width: min(100%, 20rem); font: inherit; }
+  textarea { display: block; width: 100%; resize: vertical; }
+  .entry { margin-top: 1rem; }
+  .entry p, #status { color: #405366; }
+  .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem 1rem; margin-top: .75rem; }
+  button { background: #14577b; border-color: #14577b; color: white; font-weight: 650; }
+  button:disabled { background: #e2e8ee; border-color: #abb9c5; color: #455867; }
+  #status { min-height: 1.5em; }
+  #file-status { max-width: 20rem; margin: 0; color: #405366; }
+  #sheet { --columns: 2; --measure-font-size: 204.8px; --print-font-size: 100pt; --print-caption-size: 10.8pt; --column-gap: 7mm; --label-padding: 3mm; --fit-width: var(--stock-fit-width); }
+  .plain-grid { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 5mm var(--column-gap); }
+  .label { container-type: inline-size; min-width: 0; padding: var(--label-padding); overflow-x: auto; overflow-y: hidden; border: 1px solid #c9d4df; border-radius: .35rem; background: white; color: black; }
+  .barcode { width: max-content; color: #000; background: #fff; forced-color-adjust: none; font: var(--measure-font-size)/1 Code128, monospace; font-feature-settings: "calt" 1; white-space: pre; text-size-adjust: none; }
+  .caption { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .9rem; }
+  #sheet.hide-captions .caption { display: none; }
+  .paper { display: grid; background: white; break-inside: avoid; }
+  /* Include room for the preview border as well as a two-pixel fit margin. */
+  #sheet[data-stock="letter30"] { --print-font-size: 50pt; --stock-fit-width: calc(2.475in - 4px); --print-caption-size: 8pt; }
+  #sheet[data-stock="roll46"] { --stock-fit-width: calc(3.6in - 6mm - 4px); --print-caption-size: 10pt; }
+  #sheet[data-stock="letter30"] .paper {
+    width: 8.5in; height: 11in; padding: .5in .1875in; column-gap: .125in;
+    grid-template-columns: repeat(3, 2.625in); grid-template-rows: repeat(10, 1in);
+  }
+  #sheet:is([data-stock="roll46"], [data-stock="logistics46"]) .paper {
+    width: 4in; height: 6in; padding: .2in; grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+  }
+  .paper .label { display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
+  .paper .barcode { font-size: min(var(--print-font-size), var(--fit-size, var(--print-font-size))); }
+  #sheet[data-stock="letter30"] .label { padding: .035in .075in; }
+  #sheet[data-stock="letter30"] .barcode { line-height: .9; }
+  #sheet[data-stock="letter30"] .caption { font-size: var(--print-caption-size); line-height: 1.15; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  /* Size the caption against the fixed roll height even with larger browser text. */
+  #sheet[data-stock="roll46"] .caption { font-size: var(--print-caption-size); line-height: 1.35; }
+  #sheet[data-stock="logistics46"] .label { width: var(--logistics-width); justify-self: center; padding: 0; align-items: center; }
+  #sheet[data-stock="logistics46"] .barcode { line-height: .9; }
+  #sheet[data-stock="logistics46"] .caption { font-size: 17pt; text-align: center; padding: 0 2mm; }
+  .empty-slot { min-width: 0; }
+  @media screen {
+    #sheet[data-stock]:not([data-stock="plain"]) { overflow-x: auto; }
+    /* Keep barcode layout cached during transient validation errors. */
+    #sheet[hidden][data-stock] {
+      display: block;
+      height: 0;
+      overflow: hidden;
+      visibility: hidden;
+    }
+    .paper { margin-bottom: 1rem; outline: 1px solid #c9d4df; outline-offset: -1px; }
+    .empty-slot { border: 1px dashed #c9d4df; }
+    .empty-slot::before { content: attr(data-slot); display: block; padding: 3mm; color: #677887; font-size: .8rem; }
+  }
+  @media screen and (max-width: 42rem) {
+    .plain-grid { grid-template-columns: minmax(0, 1fr); gap: 4mm; }
+  }
+  @page { margin: 12mm; }
+  @page label-letter { size: letter; margin: 0; }
+  @page label-roll { size: 4in 6in; margin: 0; }
+  @media print {
+    body { max-width: none; margin: 0; padding: 0; background: white; }
+    main > :not(#sheet) { display: none; }
+    #sheet[hidden], #sheet[aria-busy="true"] { display: none; }
+    .label { overflow: visible; border-color: #c5c5c5; border-radius: 0; }
+    .plain-grid .label { break-inside: avoid; }
+    .barcode { font-size: var(--print-font-size); }
+    /* Print viewport widths describe the page area inside the page margins. */
+    #sheet[data-stock="plain"] {
+      --fit-width: calc((100vw - (var(--columns) - 1) * var(--column-gap)) / var(--columns) - 2 * var(--label-padding) - 4px);
+    }
+    #sheet[data-stock="plain"] .barcode { font-size: min(var(--print-font-size), var(--fit-size, var(--print-font-size))); }
+    #sheet[data-stock="plain"] .caption { font-size: var(--print-caption-size); }
+    #sheet[data-stock="letter30"] { page: label-letter; }
+    #sheet:is([data-stock="roll46"], [data-stock="logistics46"]) { page: label-roll; }
+    .paper:not(:last-child) { break-after: page; }
+    .paper .label { border: 0; }
+    #sheet.guides .paper :is(.label, .empty-slot) { outline: .35pt solid #767676; outline-offset: -.35pt; }
+  }
+  @supports (width: 1cqi) {
+    #sheet[data-stock="plain"] { --fit-width: calc(100cqi - 2px); }
+    @media screen {
+      #sheet[data-stock="plain"] .barcode {
+        font-size: clamp(var(--min-preview-size, var(--measure-font-size)), var(--fit-size), var(--measure-font-size));
+      }
+    }
+  }
+  @supports (zoom: calc(1px / 1px)) {
+    #sheet { --caption-zoom: calc(var(--print-caption-size) / var(--measure-font-size)); }
+    .barcode {
+      /* The barcode stays unscaled until measurement sets --fit-size. */
+      --fit-zoom: calc(min(var(--print-font-size), var(--fit-size)) / var(--measure-font-size));
+    }
+    /* Fit fixed stock at a scale below the browser's minimum text size. */
+    #sheet:is([data-stock="letter30"], [data-stock="roll46"]) .barcode {
+      font-size: var(--measure-font-size);
+      zoom: var(--fit-zoom);
+    }
+    #sheet:is([data-stock="letter30"], [data-stock="roll46"]) .caption {
+      font-size: var(--measure-font-size);
+      zoom: var(--caption-zoom);
+    }
+    @media print {
+      #sheet[data-stock="plain"] .barcode {
+        font-size: var(--measure-font-size);
+        zoom: var(--fit-zoom);
+      }
+      #sheet[data-stock="plain"] .caption {
+        font-size: var(--measure-font-size);
+        zoom: var(--caption-zoom);
+      }
+    }
+  }
+</style>
+</head>
+<body>
+<main>
+  <p><a href="playground.html">Single barcode</a></p>
+  <h1>Code 128 label sheets</h1>
+  <p>Paste IDs or import a CSV, then print all the labels together.</p>
+  <div class="controls">
+    <label>Input format
+      <select id="format">
+        <option value="lines">One value per line</option>
+        <option value="csv">CSV with headers</option>
+      </select>
+    </label>
+    <label>Barcode type
+      <select id="mode">
+        <option value="code128">Code 128</option>
+        <option value="hex">Code 128 · hex bytes</option>
+        <option value="gs1">GS1-128</option>
+      </select>
+    </label>
+    <div>
+      <label>Open a CSV file
+        <input id="file" type="file" accept=".csv,text/csv" aria-describedby="file-status">
+      </label>
+      <p id="file-status" role="status"></p>
+    </div>
+    <label id="column-field" hidden>Barcode column
+      <select id="column"></select>
+    </label>
+  </div>
+  <div class="entry">
+    <label for="source">Label data</label>
+    <textarea id="source" rows="5" spellcheck="false" autocapitalize="off" dir="ltr" aria-describedby="hint status">ASSET-004217
+ASSET-004218
+000123456789</textarea>
+    <p id="hint">Use up to 100 labels. Spaces, case and leading zeros are preserved.</p>
+  </div>
+  <div class="actions">
+    <label>Paper layout
+      <select id="stock">
+        <option value="plain">Plain paper</option>
+        <option value="letter30">US Letter · 30 labels (5160)</option>
+        <option value="roll46">4 × 6 in · one label per page</option>
+        <option value="logistics46">4 × 6 in · GS1-128 logistics sizing</option>
+      </select>
+    </label>
+    <label id="columns-field">Columns per page
+      <select id="columns">
+        <option value="2">Two</option>
+        <option value="1">One</option>
+      </select>
+    </label>
+    <label id="slot-field" hidden>Starting slot
+      <input id="slot" type="number" min="1" max="30" step="1" value="1" aria-describedby="stock-hint">
+    </label>
+    <label id="guides-field" hidden><input id="guides" type="checkbox"> Print alignment outlines</label>
+    <label id="captions-field"><input id="captions" type="checkbox" checked> Include text beneath each barcode</label>
+    <button id="print" type="button" disabled>Print labels</button>
+  </div>
+  <p id="stock-hint" hidden></p>
+  <p id="status" role="status">Loading the barcode font…</p>
+  <section id="sheet" aria-label="Label sheet preview" hidden></section>
+</main>
+<script src="vendor/gs1encoder/gs1encoder.js"></script>
+<script src="gs1-input.js"></script>
+<script src="label-input.js"></script>
+<script src="labels.js"></script>
+</body>
+</html>
